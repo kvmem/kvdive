@@ -282,6 +282,14 @@ mod integration_tests {
                 }
                 continue;
             }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with('.'))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if path.extension().and_then(|e| e.to_str()) != Some("rs") {
                 continue;
             }
@@ -339,7 +347,7 @@ mod integration_tests {
                 continue;
             }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "rs" | "md" | "ps1" | "mjs" | "cmd" | "toml" | "json") {
+            if !matches!(ext, "rs" | "md" | "ps1" | "sh" | "mjs" | "cmd" | "toml" | "json") {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&path) {

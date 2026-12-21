@@ -25,16 +25,38 @@ struct RawSettings {
     input_device: Option<String>,
 }
 
+fn default_settings_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        dirs.push(PathBuf::from(xdg).join("kv-dive"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".config").join("kv-dive"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    dirs
+}
+
 pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
-    let dir = base_dir
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
-    let Some(dir) = dir else {
-        return Preferences::default();
+    let mut candidates = Vec::new();
+    if let Some(explicit) = std::env::var_os("KVDIVE_SETTINGS").filter(|v| !v.is_empty()) {
+        if base_dir.is_none() {
+            candidates.push(PathBuf::from(explicit));
+        }
+    }
+    let dirs = match base_dir {
+        Some(d) => vec![PathBuf::from(d)],
+        None => default_settings_dirs(),
     };
-    let candidates = [
-        dir.join("KV-Dive.settings.json"),
-    ];
+    for dir in dirs {
+        candidates.push(dir.join("KV-Dive.settings.json"));
+        candidates.push(dir.join("settings.json"));
+    }
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(parsed) = serde_json::from_str::<RawSettings>(&raw) {

@@ -77,6 +77,7 @@ impl WindowInfo {
             || t.starts_with("KV-Dive")
             || t.contains("KV-Dive.cmd")
             || t.contains("kv-dive.exe")
+            || t.contains("kv-dive")
     }
 }
 

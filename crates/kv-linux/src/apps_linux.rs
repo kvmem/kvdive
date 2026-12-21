@@ -1,0 +1,275 @@
+use kv_core::types::AppEntry;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct DesktopAppRecord {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub exec_cmd: String,
+    pub terminal: bool,
+}
+
+/// Parse a freedesktop `.desktop` file into a launchable record (OS-agnostic for unit testing).
+pub fn parse_desktop_entry(id: &str, content: &str) -> Option<DesktopAppRecord> {
+    let mut in_entry = false;
+    let mut entry_type = String::new();
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut terminal = false;
+    let mut name = String::new();
+    let mut exec_cmd = String::new();
+    let mut aliases = Vec::new();
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Type" => entry_type = val.to_string(),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            "Terminal" => terminal = val.eq_ignore_ascii_case("true"),
+            "Name" => {
+                if name.is_empty() {
+                    name = val.to_string();
+                }
+                aliases.push(val.to_string());
+            }
+            "Exec" => exec_cmd = val.to_string(),
+            "GenericName" | "Keywords" => {
+                for part in val.split(';') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        aliases.push(p.to_string());
+                    }
+                }
+            }
+            k if k.starts_with("Name[") || k.starts_with("GenericName[") => {
+                if !val.is_empty() {
+                    aliases.push(val.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if entry_type != "Application" || no_display || hidden || name.is_empty() || exec_cmd.is_empty()
+    {
+        return None;
+    }
+    if let Some(bin) = split_exec_args(&exec_cmd).first() {
+        if let Some(stem) = Path::new(bin).file_stem().and_then(|s| s.to_str()) {
+            aliases.push(stem.to_string());
+        }
+    }
+    Some(DesktopAppRecord {
+        id: id.to_string(),
+        name,
+        aliases,
+        exec_cmd,
+        terminal,
+    })
+}
+
+/// Split a `.desktop` `Exec=` line into argv, stripping freedesktop `%u`/`%F` placeholders.
+pub fn split_exec_args(exec_cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in exec_cmd.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args.into_iter()
+        .filter(|a| !(a.starts_with('%') && a.len() == 2))
+        .collect()
+}
+
+pub fn score_desktop_app(rec: &DesktopAppRecord, query: &str) -> i32 {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let mut best = 0i32;
+    let id_l = rec.id.to_lowercase();
+    if id_l == q {
+        best = best.max(120);
+    } else if id_l.contains(&q) {
+        best = best.max(70);
+    }
+    for alias in &rec.aliases {
+        let a = alias.to_lowercase();
+        if a == q {
+            best = best.max(110);
+        } else if a.starts_with(&q) || q.starts_with(&a) && a.len() >= 3 {
+            best = best.max(85);
+        } else if a.contains(&q) || (a.len() >= 3 && q.contains(&a)) {
+            best = best.max(60);
+        }
+    }
+    best
+}
+
+pub fn desktop_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/snapd/desktop/applications"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.insert(0, PathBuf::from(home).join(".local/share/applications"));
+    }
+    dirs
+}
+
+pub fn scan_desktop_records() -> Vec<DesktopAppRecord> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in desktop_app_dirs() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !seen.insert(stem.to_lowercase()) {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Some(rec) = parse_desktop_entry(stem, &raw) {
+                    out.push(rec);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn records_to_entries(records: &[DesktopAppRecord], running_exes: &HashSet<String>) -> Vec<AppEntry> {
+    records
+        .iter()
+        .map(|r| {
+            let bin = split_exec_args(&r.exec_cmd).into_iter().next();
+            let is_running = bin
+                .as_deref()
+                .and_then(|b| Path::new(b).file_name().and_then(|s| s.to_str()))
+                .map(|n| running_exes.contains(&n.to_lowercase()))
+                .unwrap_or(false);
+            AppEntry {
+                id: r.id.clone(),
+                display_name: r.name.clone(),
+                exe: bin,
+                is_running,
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn list_apps_sync() -> Vec<AppEntry> {
+    let running: HashSet<String> = crate::windows_linux::list_windows_sync(false, false)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|w| {
+            Path::new(&w.exe)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+        })
+        .collect();
+    let recs = scan_desktop_records();
+    records_to_entries(&recs, &running)
+}
+
+#[cfg(target_os = "linux")]
+pub fn launch_app_sync(query: &str, alt: Option<&str>) -> anyhow::Result<Option<kv_core::types::WindowInfo>> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let before_ids: HashSet<String> = crate::windows_linux::list_windows_sync(false, false)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+
+    let records = scan_desktop_records();
+    let mut best: Option<(i32, &DesktopAppRecord)> = None;
+    for rec in &records {
+        let mut s = score_desktop_app(rec, query);
+        if let Some(a) = alt {
+            s = s.max(score_desktop_app(rec, a));
+        }
+        if s > best.map(|(bs, _)| bs).unwrap_or(0) {
+            best = Some((s, rec));
+        }
+    }
+
+    let argv = if let Some((_, rec)) = best {
+        split_exec_args(&rec.exec_cmd)
+    } else {
+        // Fallback: allow direct executable name if present on PATH.
+        let candidate = alt.unwrap_or(query).trim();
+        if candidate.is_empty() || candidate.contains(' ') {
+            return Ok(None);
+        }
+        vec![candidate.to_string()]
+    };
+    let Some((prog, rest)) = argv.split_first() else {
+        return Ok(None);
+    };
+
+    let mut cmd = Command::new(prog);
+    cmd.args(rest)
+        .env("GTK_MODULES", "gail:atk-bridge")
+        .env("ACCESSIBILITY_ENABLED", "1")
+        .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _child = cmd.spawn()?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(180));
+        if let Ok(wins) = crate::windows_linux::list_windows_sync(false, false) {
+            if let Some(w) = wins.into_iter().find(|w| !before_ids.contains(&w.id)) {
+                let _ = crate::windows_linux::window_action_sync(&w, kv_core::types::WindowAction::Focus);
+                return Ok(Some(w));
+            }
+        }
+    }
+    Ok(None)
+}

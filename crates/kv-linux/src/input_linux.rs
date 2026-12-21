@@ -1,0 +1,481 @@
+#![cfg(target_os = "linux")]
+
+use crate::capture_linux::sample_region_luma;
+use crate::windows_linux::{
+    collect_client_windows, connect_x11, focus_window_x11, is_protected_title, parse_window_id,
+    window_rect_root, window_title, XAtoms,
+};
+use anyhow::{anyhow, Result};
+use kv_core::types::{OverlayClickResult, WindowInfo};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+use x11rb::protocol::xtest::ConnectionExt as XTestExt;
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+fn key_name_to_keysym(raw: &str) -> Option<u32> {
+    let k = raw.trim().to_lowercase();
+    let sym = match k.as_str() {
+        "ctrl" | "control" => 0xffe3,
+        "alt" | "option" => 0xffe9,
+        "shift" => 0xffe1,
+        "win" | "super" | "meta" | "cmd" => 0xffeb,
+        "enter" | "return" => 0xff0d,
+        "tab" => 0xff09,
+        "esc" | "escape" => 0xff1b,
+        "backspace" | "bksp" => 0xff08,
+        "delete" | "del" => 0xffff,
+        "space" => 0x0020,
+        "up" => 0xff52,
+        "down" => 0xff54,
+        "left" => 0xff51,
+        "right" => 0xff53,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "pageup" | "pgup" => 0xff55,
+        "pagedown" | "pgdn" => 0xff56,
+        "insert" | "ins" => 0xff63,
+        "f1" => 0xffbe,
+        "f2" => 0xffbf,
+        "f3" => 0xffc0,
+        "f4" => 0xffc1,
+        "f5" => 0xffc2,
+        "f6" => 0xffc3,
+        "f7" => 0xffc4,
+        "f8" => 0xffc5,
+        "f9" => 0xffc6,
+        "f10" => 0xffc7,
+        "f11" => 0xffc8,
+        "f12" => 0xffc9,
+        "plus" | "+" => 0x002b,
+        "minus" | "-" => 0x002d,
+        "equal" | "=" => 0x003d,
+        "slash" | "/" => 0x002f,
+        "backslash" | "\\" => 0x005c,
+        "period" | "." => 0x002e,
+        "comma" | "," => 0x002c,
+        _ => {
+            let mut chars = raw.trim().chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let cp = ch as u32;
+            if (0x20..=0x7e).contains(&cp) {
+                cp
+            } else {
+                0x0100_0000 | cp
+            }
+        }
+    };
+    Some(sym)
+}
+
+fn lookup_keycode(conn: &RustConnection, keysym: u32) -> Option<(u8, bool)> {
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let count = max_kc.saturating_sub(min_kc) + 1;
+    let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+    let per = reply.keysyms_per_keycode as usize;
+    if per == 0 {
+        return None;
+    }
+    for (idx, chunk) in reply.keysyms.chunks(per).enumerate() {
+        let kc = min_kc.wrapping_add(idx as u8);
+        if chunk.first().copied() == Some(keysym) {
+            return Some((kc, false));
+        }
+        if chunk.get(1).copied() == Some(keysym) {
+            return Some((kc, true));
+        }
+    }
+    None
+}
+
+fn xtest_key(conn: &RustConnection, keycode: u8, press: bool) -> Result<()> {
+    let ev = if press { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT };
+    conn.xtest_fake_input(ev, keycode, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
+    Ok(())
+}
+
+pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
+    let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
+        return false;
+    };
+    let Ok(atoms) = XAtoms::intern(&conn) else {
+        return false;
+    };
+    let Some(win) = parse_window_id(&target.id) else {
+        return false;
+    };
+    if focus_window_x11(&conn, &atoms, root, win).is_err() {
+        return false;
+    }
+    let shift_kc = lookup_keycode(&conn, 0xffe1).map(|(kc, _)| kc);
+
+    for (key, mods) in chords {
+        let Some(sym) = key_name_to_keysym(key) else {
+            continue;
+        };
+        let Some((main_kc, needs_shift)) = lookup_keycode(&conn, sym) else {
+            continue;
+        };
+        let mut mod_kcs = Vec::new();
+        for m in mods {
+            if let Some(msym) = key_name_to_keysym(m) {
+                if let Some((mkc, _)) = lookup_keycode(&conn, msym) {
+                    if !mod_kcs.contains(&mkc) {
+                        mod_kcs.push(mkc);
+                    }
+                }
+            }
+        }
+        if needs_shift {
+            if let Some(skc) = shift_kc {
+                if !mod_kcs.contains(&skc) {
+                    mod_kcs.push(skc);
+                }
+            }
+        }
+        for &mkc in &mod_kcs {
+            let _ = xtest_key(&conn, mkc, true);
+        }
+        let _ = conn.flush();
+        if !mod_kcs.is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = xtest_key(&conn, main_kc, true);
+        let _ = conn.flush();
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = xtest_key(&conn, main_kc, false);
+        let _ = conn.flush();
+        if !mod_kcs.is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+            for &mkc in mod_kcs.iter().rev() {
+                let _ = xtest_key(&conn, mkc, false);
+            }
+            let _ = conn.flush();
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    true
+}
+
+/// Pure-Rust X11 CLIPBOARD selection owner serving arbitrary UTF-8 (including CJK)
+/// without needing `xclip` or `xsel` installed.
+fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>> {
+    let (tx, rx) = mpsc::channel::<Result<()>>();
+    let handle = std::thread::Builder::new()
+        .name("kv-x11-clipboard".into())
+        .spawn(move || {
+            let setup = (|| -> Result<(RustConnection, Window, Atom, Atom, Atom, Atom, Atom)> {
+                let (conn, screen_num) = RustConnection::connect(None)?;
+                let screen = &conn.setup().roots[screen_num];
+                let root = screen.root;
+                let win = conn.generate_id()?;
+                conn.create_window(
+                    x11rb::COPY_FROM_PARENT as u8,
+                    win,
+                    root,
+                    -10,
+                    -10,
+                    1,
+                    1,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0,
+                    &CreateWindowAux::new(),
+                )?;
+                let atom = |n: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, n)?.reply()?.atom) };
+                let clipboard = atom(b"CLIPBOARD")?;
+                let targets = atom(b"TARGETS")?;
+                let utf8 = atom(b"UTF8_STRING")?;
+                let text_plain = atom(b"text/plain;charset=utf-8")?;
+                let primary: Atom = AtomEnum::PRIMARY.into();
+                conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)?;
+                conn.set_selection_owner(win, primary, x11rb::CURRENT_TIME)?;
+                conn.flush()?;
+                Ok((conn, win, clipboard, targets, utf8, text_plain, primary))
+            })();
+
+            let (conn, win, _clipboard, targets, utf8, text_plain, _primary) = match setup {
+                Ok(v) => {
+                    let _ = tx.send(Ok(()));
+                    v
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let bytes = text.into_bytes();
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while Instant::now() < deadline {
+                match conn.poll_for_event() {
+                    Ok(Some(Event::SelectionRequest(req))) => {
+                        let prop = if req.property == x11rb::NONE {
+                            req.target
+                        } else {
+                            req.property
+                        };
+                        let ok = if req.target == targets {
+                            let supported: [u32; 4] =
+                                [targets, utf8, text_plain, AtomEnum::STRING.into()];
+                            conn.change_property32(
+                                PropMode::REPLACE,
+                                req.requestor,
+                                prop,
+                                AtomEnum::ATOM,
+                                &supported,
+                            )
+                            .is_ok()
+                        } else if req.target == utf8
+                            || req.target == text_plain
+                            || req.target == Atom::from(AtomEnum::STRING)
+                        {
+                            conn.change_property8(
+                                PropMode::REPLACE,
+                                req.requestor,
+                                prop,
+                                req.target,
+                                &bytes,
+                            )
+                            .is_ok()
+                        } else {
+                            false
+                        };
+                        let notify = SelectionNotifyEvent {
+                            response_type: SELECTION_NOTIFY_EVENT,
+                            sequence: 0,
+                            time: req.time,
+                            requestor: req.requestor,
+                            selection: req.selection,
+                            target: req.target,
+                            property: if ok { prop } else { x11rb::NONE },
+                        };
+                        let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
+                        let _ = conn.flush();
+                    }
+                    Ok(Some(Event::SelectionClear(_))) => break,
+                    Ok(Some(_)) => {}
+                    Ok(None) => std::thread::sleep(Duration::from_millis(8)),
+                    Err(_) => break,
+                }
+            }
+            let _ = conn.destroy_window(win);
+            let _ = conn.flush();
+        })?;
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|e| anyhow!("Clipboard owner init timeout: {}", e))??;
+    Ok(handle)
+}
+
+pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
+    let Ok(_clip_guard) = spawn_x11_clipboard_owner(text.to_string()) else {
+        return false;
+    };
+    std::thread::sleep(Duration::from_millis(30));
+    let ok = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
+    // Give the receiving app time to read the X11 CLIPBOARD selection before returning.
+    std::thread::sleep(Duration::from_millis(160));
+    ok
+}
+
+pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Result<()> {
+    conn.xtest_fake_input(
+        MOTION_NOTIFY_EVENT,
+        0,
+        x11rb::CURRENT_TIME,
+        root,
+        x as i16,
+        y as i16,
+        0,
+    )?;
+    conn.flush()?;
+    std::thread::sleep(Duration::from_millis(25));
+    conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, x11rb::CURRENT_TIME, root, 0, 0, 0)?;
+    conn.flush()?;
+    std::thread::sleep(Duration::from_millis(30));
+    conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, x11rb::CURRENT_TIME, root, 0, 0, 0)?;
+    conn.flush()?;
+    Ok(())
+}
+
+pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
+    let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
+        return false;
+    };
+    let Ok(atoms) = XAtoms::intern(&conn) else {
+        return false;
+    };
+    let Some(win) = parse_window_id(&target.id) else {
+        return false;
+    };
+    let _ = focus_window_x11(&conn, &atoms, root, win);
+    let Some(r) = window_rect_root(&conn, root, win) else {
+        return false;
+    };
+    let cx = r.left + r.width() / 2;
+    let cy = r.top + r.height() / 2;
+    let _ = conn.xtest_fake_input(
+        MOTION_NOTIFY_EVENT,
+        0,
+        x11rb::CURRENT_TIME,
+        root,
+        cx as i16,
+        cy as i16,
+        0,
+    );
+    let btn: u8 = if delta_lines > 0 { 4 } else { 5 };
+    let ticks = delta_lines.unsigned_abs().clamp(1, 20);
+    for _ in 0..ticks {
+        let _ = conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        let _ =
+            conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        let _ = conn.flush();
+        std::thread::sleep(Duration::from_millis(18));
+    }
+    true
+}
+
+pub fn click_window_relative_sync(
+    target: &WindowInfo,
+    x_thousandths: i32,
+    y_thousandths: i32,
+) -> bool {
+    let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
+        return false;
+    };
+    let Ok(atoms) = XAtoms::intern(&conn) else {
+        return false;
+    };
+    let Some(win) = parse_window_id(&target.id) else {
+        return false;
+    };
+    let _ = focus_window_x11(&conn, &atoms, root, win);
+    let Some(r) = window_rect_root(&conn, root, win) else {
+        return false;
+    };
+    let x = r.left + (r.width() * x_thousandths.clamp(0, 1000)) / 1000;
+    let y = r.top + (r.height() * y_thousandths.clamp(0, 1000)) / 1000;
+    click_abs_x11(&conn, root, x, y).is_ok()
+}
+
+pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
+    let Ok((conn, screen_num, root, sw, sh)) = connect_x11() else {
+        return OverlayClickResult {
+            dispatched: false,
+            blocked: Some("x11-connect-failed".into()),
+            x,
+            y,
+            changed: false,
+            changed_cells: 0,
+            max_delta: 0,
+            window_gone: false,
+        };
+    };
+    let Ok(atoms) = XAtoms::intern(&conn) else {
+        return OverlayClickResult {
+            dispatched: false,
+            blocked: Some("x11-atoms-failed".into()),
+            x,
+            y,
+            changed: false,
+            changed_cells: 0,
+            max_delta: 0,
+            window_gone: false,
+        };
+    };
+    if x < 0 || y < 0 || x >= sw || y >= sh {
+        return OverlayClickResult {
+            dispatched: false,
+            blocked: Some("out-of-bounds".into()),
+            x,
+            y,
+            changed: false,
+            changed_cells: 0,
+            max_delta: 0,
+            window_gone: false,
+        };
+    }
+
+    let before_clients = collect_client_windows(&conn, &atoms, root);
+    let mut hit_win: Option<Window> = None;
+    for &w in &before_clients {
+        let Some(r) = window_rect_root(&conn, root, w) else {
+            continue;
+        };
+        if !r.contains(x, y) {
+            continue;
+        }
+        let title = window_title(&conn, &atoms, w);
+        if is_protected_title(&title) {
+            return OverlayClickResult {
+                dispatched: false,
+                blocked: Some("protected-window".into()),
+                x,
+                y,
+                changed: false,
+                changed_cells: 0,
+                max_delta: 0,
+                window_gone: false,
+            };
+        }
+        hit_win = Some(w);
+        break;
+    }
+
+    let box_sz = 240;
+    let bx = (x - box_sz / 2).clamp(0, (sw - 64).max(0));
+    let by = (y - box_sz / 2).clamp(0, (sh - 64).max(0));
+    let bw = box_sz.min(sw - bx);
+    let bh = box_sz.min(sh - by);
+    let before = sample_region_luma(&conn, screen_num, root, bx, by, bw, bh, 24, 24);
+
+    if click_abs_x11(&conn, root, x, y).is_err() {
+        return OverlayClickResult {
+            dispatched: false,
+            blocked: Some("xtest-click-failed".into()),
+            x,
+            y,
+            changed: false,
+            changed_cells: 0,
+            max_delta: 0,
+            window_gone: false,
+        };
+    }
+    std::thread::sleep(Duration::from_millis(220));
+
+    let after = sample_region_luma(&conn, screen_num, root, bx, by, bw, bh, 24, 24);
+    let mut changed_cells = 0usize;
+    let mut max_delta = 0u8;
+    if let (Some(b), Some(a)) = (before, after) {
+        for (p1, p2) in b.iter().zip(a.iter()) {
+            let d = p1.abs_diff(*p2);
+            if d > max_delta {
+                max_delta = d;
+            }
+            if d >= 14 {
+                changed_cells += 1;
+            }
+        }
+    }
+    let after_clients = collect_client_windows(&conn, &atoms, root);
+    let window_gone = hit_win.map(|hw| !after_clients.contains(&hw)).unwrap_or(false);
+    let changed = window_gone || changed_cells >= 6 || max_delta >= 28;
+
+    OverlayClickResult {
+        dispatched: true,
+        blocked: None,
+        x,
+        y,
+        changed,
+        changed_cells,
+        max_delta,
+        window_gone,
+    }
+}

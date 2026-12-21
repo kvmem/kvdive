@@ -1,0 +1,530 @@
+#![cfg(target_os = "linux")]
+
+use crate::capture_linux::capture_grid_48x32_b64;
+use anyhow::{anyhow, Result};
+use kv_core::types::{Rect, WindowAction, WindowInfo};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::*;
+use x11rb::rust_connection::RustConnection;
+
+pub struct XAtoms {
+    pub net_client_list_stacking: Atom,
+    pub net_client_list: Atom,
+    pub net_active_window: Atom,
+    pub net_wm_name: Atom,
+    pub utf8_string: Atom,
+    pub net_wm_pid: Atom,
+    pub net_wm_state: Atom,
+    pub net_wm_state_hidden: Atom,
+    pub net_wm_state_above: Atom,
+    pub net_wm_state_max_vert: Atom,
+    pub net_wm_state_max_horz: Atom,
+    pub net_close_window: Atom,
+    pub net_supporting_wm_check: Atom,
+    pub wm_protocols: Atom,
+    pub wm_delete_window: Atom,
+    pub wm_change_state: Atom,
+    pub wm_state: Atom,
+}
+
+impl XAtoms {
+    pub fn intern(conn: &RustConnection) -> Result<Self> {
+        let a = |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+        Ok(Self {
+            net_client_list_stacking: a(b"_NET_CLIENT_LIST_STACKING")?,
+            net_client_list: a(b"_NET_CLIENT_LIST")?,
+            net_active_window: a(b"_NET_ACTIVE_WINDOW")?,
+            net_wm_name: a(b"_NET_WM_NAME")?,
+            utf8_string: a(b"UTF8_STRING")?,
+            net_wm_pid: a(b"_NET_WM_PID")?,
+            net_wm_state: a(b"_NET_WM_STATE")?,
+            net_wm_state_hidden: a(b"_NET_WM_STATE_HIDDEN")?,
+            net_wm_state_above: a(b"_NET_WM_STATE_ABOVE")?,
+            net_wm_state_max_vert: a(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+            net_wm_state_max_horz: a(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_close_window: a(b"_NET_CLOSE_WINDOW")?,
+            net_supporting_wm_check: a(b"_NET_SUPPORTING_WM_CHECK")?,
+            wm_protocols: a(b"WM_PROTOCOLS")?,
+            wm_delete_window: a(b"WM_DELETE_WINDOW")?,
+            wm_change_state: a(b"WM_CHANGE_STATE")?,
+            wm_state: a(b"WM_STATE")?,
+        })
+    }
+}
+
+pub fn connect_x11() -> Result<(RustConnection, usize, Window, i32, i32)> {
+    let (conn, screen_num) =
+        RustConnection::connect(None).map_err(|e| anyhow!("X11 connect failed (check DISPLAY/XAUTHORITY): {}", e))?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let sw = screen.width_in_pixels as i32;
+    let sh = screen.height_in_pixels as i32;
+    Ok((conn, screen_num, root, sw, sh))
+}
+
+fn prop_u32_list(conn: &RustConnection, win: Window, prop: Atom, prop_type: Atom) -> Vec<u32> {
+    conn.get_property(false, win, prop, prop_type, 0, 1024)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.collect()))
+        .unwrap_or_default()
+}
+
+fn prop_string(conn: &RustConnection, win: Window, prop: Atom, prop_type: Atom) -> Option<String> {
+    let r = conn
+        .get_property(false, win, prop, prop_type, 0, 4096)
+        .ok()?
+        .reply()
+        .ok()?;
+    if r.value.is_empty() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&r.value)
+        .trim_end_matches('\0')
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn window_title(conn: &RustConnection, atoms: &XAtoms, win: Window) -> String {
+    prop_string(conn, win, atoms.net_wm_name, atoms.utf8_string)
+        .or_else(|| prop_string(conn, win, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
+        .unwrap_or_default()
+}
+
+fn window_class_name(conn: &RustConnection, win: Window) -> String {
+    let Ok(cookie) = conn.get_property(
+        false,
+        win,
+        AtomEnum::WM_CLASS,
+        AtomEnum::STRING,
+        0,
+        256,
+    ) else {
+        return String::new();
+    };
+    let Ok(reply) = cookie.reply() else {
+        return String::new();
+    };
+    let parts: Vec<String> = reply
+        .value
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    parts
+        .get(1)
+        .or_else(|| parts.first())
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn window_pid(conn: &RustConnection, atoms: &XAtoms, win: Window) -> u32 {
+    prop_u32_list(conn, win, atoms.net_wm_pid, AtomEnum::CARDINAL.into())
+        .first()
+        .copied()
+        .unwrap_or(0)
+}
+
+fn proc_exe_and_start(pid: u32) -> (String, String) {
+    if pid == 0 {
+        return (String::new(), String::new());
+    }
+    let exe = fs::read_link(format!("/proc/{}/exe", pid))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let start = fs::read_to_string(format!("/proc/{}/stat", pid))
+        .ok()
+        .and_then(|s| {
+            let after_comm = s.rsplit_once(')')?.1;
+            after_comm.split_whitespace().nth(19).map(|v| v.to_string())
+        })
+        .unwrap_or_default();
+    (exe, start)
+}
+
+pub fn window_rect_root(conn: &RustConnection, root: Window, win: Window) -> Option<Rect> {
+    let geom = conn.get_geometry(win).ok()?.reply().ok()?;
+    let tr = conn.translate_coordinates(win, root, 0, 0).ok()?.reply().ok()?;
+    let left = tr.dst_x as i32;
+    let top = tr.dst_y as i32;
+    let w = geom.width as i32;
+    let h = geom.height as i32;
+    Some(Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    })
+}
+
+pub fn window_states(conn: &RustConnection, atoms: &XAtoms, win: Window) -> Vec<Atom> {
+    prop_u32_list(conn, win, atoms.net_wm_state, AtomEnum::ATOM.into())
+}
+
+pub fn is_protected_title(title: &str) -> bool {
+    let t = title.trim();
+    t == "KV-Dive HUD"
+        || t == "KV-Dive Halo"
+        || t.starts_with("KV-Dive")
+}
+
+/// Enumerate top-level client windows using EWMH `_NET_CLIENT_LIST_STACKING`,
+/// falling back to viewable root children when running in a bare X11 display (e.g. Xephyr).
+pub fn collect_client_windows(conn: &RustConnection, atoms: &XAtoms, root: Window) -> Vec<Window> {
+    let mut list = prop_u32_list(
+        conn,
+        root,
+        atoms.net_client_list_stacking,
+        AtomEnum::WINDOW.into(),
+    );
+    if !list.is_empty() {
+        list.reverse();
+        return list;
+    }
+    let fallback = prop_u32_list(conn, root, atoms.net_client_list, AtomEnum::WINDOW.into());
+    if !fallback.is_empty() {
+        return fallback;
+    }
+
+    // Bare X server fallback (no EWMH WM): inspect viewable mapped windows directly.
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(tree) = conn.query_tree(root).and_then(|c| Ok(c.reply())) else {
+        return out;
+    };
+    let Ok(tree) = tree else {
+        return out;
+    };
+    let mut stack: Vec<(Window, u8)> = tree
+        .children
+        .into_iter()
+        .rev()
+        .map(|w| (w, 0u8))
+        .collect();
+    while let Some((w, depth)) = stack.pop() {
+        if !seen.insert(w) || depth > 3 {
+            continue;
+        }
+        let Ok(attr_c) = conn.get_window_attributes(w) else {
+            continue;
+        };
+        let Ok(attr) = attr_c.reply() else {
+            continue;
+        };
+        if attr.map_state != MapState::VIEWABLE {
+            continue;
+        }
+        let has_name = !window_title(conn, atoms, w).is_empty();
+        let has_class = !window_class_name(conn, w).is_empty();
+        let has_wm_state = !prop_u32_list(conn, w, atoms.wm_state, atoms.wm_state).is_empty();
+        if has_name || has_class || has_wm_state {
+            if let Some(r) = window_rect_root(conn, root, w) {
+                if r.width() >= 40 && r.height() >= 30 {
+                    out.push(w);
+                    continue;
+                }
+            }
+        }
+        if let Ok(sub) = conn.query_tree(w).and_then(|c| Ok(c.reply())) {
+            if let Ok(sub) = sub {
+                for child in sub.children.into_iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn active_window_id(
+    conn: &RustConnection,
+    atoms: &XAtoms,
+    root: Window,
+    clients: &[Window],
+) -> Option<Window> {
+    if let Some(w) = prop_u32_list(conn, root, atoms.net_active_window, AtomEnum::WINDOW.into())
+        .first()
+        .copied()
+        .filter(|&w| w != 0)
+    {
+        return Some(w);
+    }
+    let focus = conn.get_input_focus().ok()?.reply().ok()?.focus;
+    if focus == 0 || focus == root || focus == 1 {
+        return clients.first().copied();
+    }
+    let client_set: HashSet<Window> = clients.iter().copied().collect();
+    let mut cur = focus;
+    for _ in 0..8 {
+        if client_set.contains(&cur) {
+            return Some(cur);
+        }
+        let Ok(tr) = conn.query_tree(cur).and_then(|c| Ok(c.reply())) else {
+            break;
+        };
+        let Ok(tr) = tr else {
+            break;
+        };
+        if tr.parent == 0 || tr.parent == root {
+            break;
+        }
+        cur = tr.parent;
+    }
+    clients.first().copied()
+}
+
+fn infer_folder_from_window(title: &str, name: &str) -> Option<String> {
+    let low_name = name.to_lowercase();
+    let is_file_mgr = low_name.contains("nautilus")
+        || low_name.contains("dolphin")
+        || low_name.contains("thunar")
+        || low_name.contains("nemo")
+        || low_name.contains("pcmanfm")
+        || low_name.contains("files");
+    if !is_file_mgr {
+        return None;
+    }
+    let trimmed = title.trim();
+    if trimmed.starts_with('/') && Path::new(trimmed).is_dir() {
+        return Some(trimmed.to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let candidate = Path::new(&home).join(trimmed);
+        if candidate.is_dir() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub fn parse_window_id(id: &str) -> Option<Window> {
+    if let Some(hex) = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        id.parse::<u32>().ok()
+    }
+}
+
+pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<WindowInfo>> {
+    let (conn, screen_num, root, sw, sh) = connect_x11()?;
+    let atoms = XAtoms::intern(&conn)?;
+    let clients = collect_client_windows(&conn, &atoms, root);
+    let active = active_window_id(&conn, &atoms, root, &clients);
+    let self_pid = std::process::id();
+
+    let mut out = Vec::new();
+    for win in clients {
+        let is_active = Some(win) == active;
+        if foreground_only && !is_active {
+            continue;
+        }
+        let pid = window_pid(&conn, &atoms, win);
+        if pid != 0 && pid == self_pid {
+            continue;
+        }
+        let title = window_title(&conn, &atoms, win);
+        let class_name = window_class_name(&conn, win);
+        if title.is_empty() && class_name.is_empty() {
+            continue;
+        }
+        if is_protected_title(&title) {
+            continue;
+        }
+        let states = window_states(&conn, &atoms, win);
+        let min = states.contains(&atoms.net_wm_state_hidden);
+        let rect = window_rect_root(&conn, root, win);
+        if let Some(ref r) = rect {
+            if !min && (r.width() < 40 || r.height() < 30) {
+                continue;
+            }
+        }
+        let (exe, start) = proc_exe_and_start(pid);
+        let name = if !class_name.is_empty() {
+            class_name
+        } else {
+            Path::new(&exe)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app")
+                .to_string()
+        };
+        let bounds = rect.as_ref().map(|r| r.bounds_str());
+        let frame = if with_frame && !min {
+            rect.as_ref().and_then(|r| {
+                let l = r.left.max(0);
+                let t = r.top.max(0);
+                let rr = r.right.min(sw);
+                let bb = r.bottom.min(sh);
+                if rr > l && bb > t {
+                    capture_grid_48x32_b64(&conn, screen_num, root, l, t, rr - l, bb - t)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let folder = infer_folder_from_window(&title, &name);
+
+        out.push(WindowInfo {
+            id: win.to_string(),
+            pid,
+            start,
+            exe,
+            name,
+            title,
+            active: is_active,
+            min,
+            bounds,
+            folder,
+            frame,
+            ..Default::default()
+        });
+    }
+    Ok(out)
+}
+
+fn send_root_client_msg(
+    conn: &RustConnection,
+    root: Window,
+    win: Window,
+    msg_type: Atom,
+    data: [u32; 5],
+) -> Result<()> {
+    let ev = ClientMessageEvent::new(32, win, msg_type, data);
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    conn.send_event(false, root, mask, ev)?;
+    conn.flush()?;
+    Ok(())
+}
+
+fn has_ewmh_wm(conn: &RustConnection, atoms: &XAtoms, root: Window) -> bool {
+    !prop_u32_list(conn, root, atoms.net_supporting_wm_check, AtomEnum::WINDOW.into()).is_empty()
+}
+
+pub fn focus_window_x11(conn: &RustConnection, atoms: &XAtoms, root: Window, win: Window) -> Result<()> {
+    let _ = conn.map_window(win);
+    if has_ewmh_wm(conn, atoms, root) {
+        let _ = send_root_client_msg(conn, root, win, atoms.net_active_window, [2, 0, 0, 0, 0]);
+    }
+    let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+    let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
+    conn.flush()?;
+    std::thread::sleep(Duration::from_millis(70));
+    Ok(())
+}
+
+fn close_one_window(conn: &RustConnection, atoms: &XAtoms, root: Window, win: Window) -> Result<()> {
+    let protocols = prop_u32_list(conn, win, atoms.wm_protocols, AtomEnum::ATOM.into());
+    if protocols.contains(&atoms.wm_delete_window) {
+        let ev = ClientMessageEvent::new(
+            32,
+            win,
+            atoms.wm_protocols,
+            [atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
+        );
+        let _ = conn.send_event(false, win, EventMask::NO_EVENT, ev);
+    }
+    if has_ewmh_wm(conn, atoms, root) {
+        let _ = send_root_client_msg(conn, root, win, atoms.net_close_window, [0, 2, 0, 0, 0]);
+    } else if !protocols.contains(&atoms.wm_delete_window) {
+        let _ = conn.destroy_window(win);
+    }
+    conn.flush()?;
+    Ok(())
+}
+
+pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<bool> {
+    let (conn, _screen_num, root, sw, sh) = connect_x11()?;
+    let atoms = XAtoms::intern(&conn)?;
+    let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
+    let ewmh = has_ewmh_wm(&conn, &atoms, root);
+
+    match action {
+        WindowAction::Focus => {
+            focus_window_x11(&conn, &atoms, root, win)?;
+            Ok(true)
+        }
+        WindowAction::Close => {
+            close_one_window(&conn, &atoms, root, win)?;
+            std::thread::sleep(Duration::from_millis(120));
+            Ok(true)
+        }
+        WindowAction::CloseAll => {
+            let clients = collect_client_windows(&conn, &atoms, root);
+            let mut closed_any = false;
+            for w in clients {
+                let pid = window_pid(&conn, &atoms, w);
+                let (exe, _) = proc_exe_and_start(pid);
+                let cls = window_class_name(&conn, w);
+                let same_app = (!target.exe.is_empty() && exe == target.exe)
+                    || (!target.name.is_empty() && cls.eq_ignore_ascii_case(&target.name))
+                    || w == win;
+                if same_app {
+                    let _ = close_one_window(&conn, &atoms, root, w);
+                    closed_any = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            Ok(closed_any)
+        }
+        WindowAction::Minimize => {
+            let _ = send_root_client_msg(&conn, root, win, atoms.wm_change_state, [3, 0, 0, 0, 0]);
+            if !ewmh {
+                let _ = conn.unmap_window(win);
+                conn.flush()?;
+            }
+            Ok(true)
+        }
+        WindowAction::Maximize => {
+            if ewmh {
+                send_root_client_msg(
+                    &conn,
+                    root,
+                    win,
+                    atoms.net_wm_state,
+                    [1, atoms.net_wm_state_max_vert, atoms.net_wm_state_max_horz, 2, 0],
+                )?;
+            } else {
+                let aux = ConfigureWindowAux::new()
+                    .x(0)
+                    .y(0)
+                    .width(sw.max(1) as u32)
+                    .height(sh.max(1) as u32);
+                conn.configure_window(win, &aux)?;
+                conn.flush()?;
+            }
+            Ok(true)
+        }
+        WindowAction::Restore | WindowAction::Fit => {
+            if ewmh {
+                send_root_client_msg(
+                    &conn,
+                    root,
+                    win,
+                    atoms.net_wm_state,
+                    [0, atoms.net_wm_state_max_vert, atoms.net_wm_state_max_horz, 2, 0],
+                )?;
+            } else {
+                let w = ((sw as f64) * 0.78).round().max(640.0) as u32;
+                let h = ((sh as f64) * 0.80).round().max(480.0) as u32;
+                let x = ((sw as u32).saturating_sub(w) / 2) as i32;
+                let y = ((sh as u32).saturating_sub(h) / 2) as i32;
+                let aux = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
+                conn.configure_window(win, &aux)?;
+                conn.flush()?;
+            }
+            focus_window_x11(&conn, &atoms, root, win)?;
+            Ok(true)
+        }
+    }
+}

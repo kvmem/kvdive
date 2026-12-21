@@ -1,8 +1,8 @@
 # KV-Dive
 
-**KV-Dive** is a native Rust, local-first voice desktop agent for Windows, built to run cleanly on consumer laptops alongside [KVMem](https://github.com/kvmem/kvmem).
+**KV-Dive** is a native Rust, local-first voice desktop agent for **Windows and Linux**, built to run cleanly on consumer laptops and workstations alongside [KVMem](https://github.com/kvmem/kvmem).
 
-It compiles into a single native binary (`kv-dive.exe`) with direct Win32/COM/UI Automation desktop control, native `cpal` microphone capture, local Silero VAD + `Qwen3-ASR` transcription, multi-slot KV cache reuse across routing/control/agent lanes, and a Per-Monitor DPI-aware overlay HUD — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
+It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on Linux) with direct Win32/COM/UI Automation on Windows, pure-Rust X11/XTest + AT-SPI2 on Linux (zero C `-dev` headers required), local Silero VAD + `Qwen3-ASR` transcription, multi-slot KV cache reuse across routing/control/agent lanes, and a Per-Monitor DPI-aware overlay HUD — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
 
 ---
 
@@ -10,11 +10,12 @@ It compiles into a single native binary (`kv-dive.exe`) with direct Win32/COM/UI
 
 ```mermaid
 flowchart LR
-  CLI["kv-dive.exe<br/>--mic / --run / --eval-server / --check / --test-audio"]
-  CLI --> Audio["kv-audio<br/>cpal 16 kHz capture + auto-reconnect<br/>Silero VAD (sherpa-onnx C-API)<br/>Local ASR (llama-server Vulkan/CPU)"]
+  CLI["kv-dive<br/>--mic / --run / --eval-server / --check / --test-audio"]
+  CLI --> Audio["kv-audio<br/>cpal (Win/Mac) · parec/arecord (Linux)<br/>Silero VAD (sherpa-onnx C-API)<br/>Local ASR (llama-server Vulkan/CPU)"]
   CLI --> Core["kv-core<br/>runtime / planner / grounding<br/>fast · compact · overlay · agent"]
   Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem protocol<br/>Multi-lane cache + auto-reseed"]
-  Core --> Win["kv-win (Win32 &amp; COM)<br/>Dedicated MTA IUIAutomation thread<br/>IShellWindows / BitBlt / SendInput<br/>Click-through DPI-aware HUD &amp; hotkeys"]
+  Core --> Win["kv-win (Windows)<br/>MTA IUIAutomation · IShellWindows<br/>BitBlt · SendInput · DPI HUD"]
+  Core --> Linux["kv-linux (Linux)<br/>Pure-Rust x11rb/XTest · X11 Clipboard<br/>AT-SPI2 · XDG .desktop apps"]
   Client <--> KV["Local KVMem Server (127.0.0.1:18200)<br/>OpenAI-compatible multimodal LLM"]
 ```
 
@@ -26,12 +27,13 @@ kvdive/
 │   ├── kv-client/      # OpenAI-compatible HTTP/SSE client & KVMem multi-lane cache protocol
 │   ├── kv-core/        # OS-agnostic desktop agent (runtime/, planner/, grounding/, types)
 │   ├── kv-win/         # Native Windows backend (Win32, COM, UIA, GDI, SendInput, DPI HUD)
-│   ├── kv-audio/       # cpal capture, Silero VAD (sherpa-onnx C-API), local ASR lifecycle
+│   ├── kv-linux/       # Native Linux backend (pure-Rust x11rb/XTest, X11 capture/clipboard, AT-SPI2)
+│   ├── kv-audio/       # Cross-platform mic capture, Silero VAD, local ASR lifecycle
 │   └── kv-dive/        # Unified CLI & interactive voice daemon binary
 ├── integrations/kvmem/ # Cross-repo KVMem co-design integration notes & protocol test shims
 ├── benchmarks/         # Reproducible desktop eval suites (suites/v1, fixtures/; results/ gitignored)
 ├── docs/               # Architecture overview & KVMem duplex protocol specification
-└── scripts/            # Windows Session 1 end-to-end verification script
+└── scripts/            # Windows (e2e-win.ps1) and Linux (e2e-linux.sh) verification scripts
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the crate dependency graph and three-tier execution pipeline.
@@ -40,8 +42,10 @@ See [docs/architecture.md](docs/architecture.md) for the crate dependency graph 
 
 ## Requirements
 
-- **OS**: Windows 10 / 11 (x64), unlocked interactive desktop session.
-- **Rust toolchain**: Rust 1.80+ (`cargo build --release`).
+- **OS**:
+  - **Windows 10 / 11 (x64)** — unlocked interactive desktop session (`kv-win`).
+  - **Linux (x64, X11)** — Xorg or Xephyr desktop session with optional `python3-gi` + AT-SPI2 for UI tree inspection (`kv-linux`; compiles with zero C `-dev` headers).
+- **Rust toolchain**: Rust 1.85+ (`cargo build --release`).
 - **Local LLM server**: An OpenAI-compatible multimodal endpoint at `http://127.0.0.1:18200` (tested with KVMem running `Qwen4-35B-A3B` with `--retained-sessions 8` and vision enabled; override via `KVMEM_URL` and `KVMEM_MODEL`).
 - **Local voice assets** (not bundled in Git; place under `./audio/` or set `DIVE_AUDIO_DIR`):
   - `audio/silero_vad.onnx`
@@ -62,7 +66,7 @@ cargo build --release
 
 ### 2. Configure Permissions
 
-Copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) to `%LOCALAPPDATA%\KV-Dive.settings.json` and review permissions before enabling desktop control:
+Copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) to `%LOCALAPPDATA%\KV-Dive.settings.json` (Windows) or `~/.config/kv-dive/settings.json` (Linux, or set `KVDIVE_SETTINGS`) and review permissions before enabling desktop control:
 
 ```json
 {
@@ -125,12 +129,18 @@ Includes:
 - Native Win32/COM/HUD/Sherpa integration tests (on Windows).
 - Automated static guards ensuring zero hardcoded app/website names in runtime sources and zero personal paths/secrets in repository files.
 
-### Full Windows Session 1 End-to-End Suite
+### Full End-to-End Verification
 
-On an unlocked Windows desktop session with KVMem running:
+On Windows (unlocked Session 1 desktop with KVMem running):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\e2e-win.ps1
+```
+
+On Linux (active X11 desktop or isolated `Xephyr` display with KVMem running):
+
+```bash
+bash scripts/e2e-linux.sh --xephyr :99
 ```
 
 This runs 6 stages: workspace Cargo tests, release build + CLI checks, live Silero VAD + ASR hardware test, live whole-desktop popup dismissal (positive + negative), live `--mic` lifecycle (`0` orphan processes), and the 17-task real desktop benchmark ([benchmarks/suites/v1](benchmarks/suites/v1/README.md)).

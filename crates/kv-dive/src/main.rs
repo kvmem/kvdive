@@ -6,7 +6,10 @@ use kv_client::KvMemClient;
 use kv_core::prefs::load_preferences;
 use kv_core::runtime::engine::DesktopEngine;
 use kv_core::types::{EngineConfig, HudEvent};
-use kv_win::{HudHandle, HudSignal, WinDesktopBackend};
+#[cfg(target_os = "linux")]
+use kv_linux::{HudHandle, HudSignal, LinuxDesktopBackend as PlatformBackend};
+#[cfg(not(target_os = "linux"))]
+use kv_win::{HudHandle, HudSignal, WinDesktopBackend as PlatformBackend};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -120,6 +123,13 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
     let inputs = list_inputs().unwrap_or_default();
 
     println!("KV-Dive Rust Engine Check (v{})", env!("CARGO_PKG_VERSION"));
+    #[cfg(target_os = "linux")]
+    println!(
+        "  Platform: Linux (X11: {})",
+        if kv_linux::x11_available() { "OK" } else { "UNAVAILABLE" }
+    );
+    #[cfg(windows)]
+    println!("  Platform: Windows (Win32/COM/UIA)");
     println!("  KVMem ({}): {}", cfg.kvmem_url, if kv_ok { "OK" } else { "UNREACHABLE" });
     println!("  Audio dir: {}", audio_dir.display());
     println!("  Silero VAD model: {}", if silero_ok { "OK" } else { "MISSING" });
@@ -404,7 +414,7 @@ async fn main() -> Result<()> {
         eval_cfg.allow_system_input = true;
         eval_cfg.folder_actions = true;
         eval_cfg.overlay_actions = true;
-        let backend = Arc::new(WinDesktopBackend::new(None));
+        let backend = Arc::new(PlatformBackend::new(None));
         let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
         return run_eval_server(engine).await;
     }
@@ -420,7 +430,7 @@ async fn main() -> Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--run") {
         let spoken = args.get(pos + 1).cloned().unwrap_or_default();
         let warm = args.iter().any(|a| a == "--warm");
-        let backend = Arc::new(WinDesktopBackend::new(None));
+        let backend = Arc::new(PlatformBackend::new(None));
         let engine = Arc::new(DesktopEngine::new(backend, cfg));
         if warm {
             let _ = engine.warm().await;
@@ -435,7 +445,7 @@ async fn main() -> Result<()> {
     let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
-    let backend = Arc::new(WinDesktopBackend::new(Some(hud.clone())));
+    let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
     let engine = Arc::new(DesktopEngine::new(backend, cfg));
 
     run_mic_mode(engine, hud, sig_rx, prefs.input_device).await

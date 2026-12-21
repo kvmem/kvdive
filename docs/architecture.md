@@ -7,11 +7,13 @@ KV-Dive is organized around strict unidirectional boundaries so that OS automati
 ```mermaid
 graph TD
     CLI["kv-dive<br/>CLI & Live Voice Daemon"] --> CORE["kv-core<br/>Runtime · Planner · Grounding"]
-    CLI --> AUDIO["kv-audio<br/>cpal · Silero VAD · Local ASR"]
+    CLI --> AUDIO["kv-audio<br/>cpal / parec · Silero VAD · ASR"]
     CLI --> WIN["kv-win<br/>Win32 · COM · UIA · GDI · HUD"]
+    CLI --> LINUX["kv-linux<br/>Pure-Rust X11/XTest · AT-SPI2"]
     CLI --> CLIENT["kv-client<br/>OpenAI API + KVMem Protocol"]
     CORE --> CLIENT
     WIN --> CORE
+    LINUX --> CORE
 ```
 
 ### Crate Responsibilities
@@ -19,9 +21,10 @@ graph TD
 | Crate | Responsibility | OS-Specific? |
 |---|---|---|
 | `crates/kv-client` | OpenAI-compatible HTTP/SSE client, multi-lane KV prefix-cache tracking, eviction self-healing, and upcoming KVMem full-duplex protocol extensions (`kv_priority`, `prefill_only`, pinned lanes, steer rollback). Falls back seamlessly to standard OpenAI-compatible endpoints. | No |
-| `crates/kv-core` | OS-agnostic desktop agent engine split into three pipeline layers: `runtime/` (`engine`, `intent`), `planner/` (`fast`, `loop_engine`, `agent`, `verify`), and `grounding/` (`surface`, `overlay`, `resolve`), plus shared `types`, `prefs`, and safe `folder` validation. | No |
+| `crates/kv-core` | OS-agnostic desktop agent engine split into three pipeline layers: `runtime/` (`engine`, `intent`), `planner/` (`fast`, `loop_engine`, `agent`, `verify`), and `grounding/` (`surface`, `overlay`, `resolve`), plus shared `types`, `prefs`, and transactional `folder` ops. | No |
 | `crates/kv-win` | Windows implementation of `DesktopBackend` and HUD (`IUIAutomation` on a dedicated per-monitor-v2 DPI-aware MTA thread, `IShellWindows`, GDI capture, `SendInput`, global hotkeys, click-through overlay HUD). | Yes (`cfg(windows)`) |
-| `crates/kv-audio` | 16 kHz microphone capture (`cpal`) with auto-reconnect, dual-threshold Silero VAD via dynamic `sherpa-onnx` C-API loading, and local `llama-server` ASR lifecycle management. | Cross-platform (DLLs on Windows) |
+| `crates/kv-linux` | Linux implementation of `DesktopBackend` using pure-Rust `x11rb` + `XTest` (EWMH & bare-X11 window management, X11 `GetImage` capture, pure-Rust X11 `CLIPBOARD` UTF-8 paste, mouse/keyboard injection), persistent AT-SPI2 accessibility bridge, and XDG `.desktop` app launcher. Requires zero C `-dev` headers. | Yes (`cfg(target_os = "linux")`) |
+| `crates/kv-audio` | 16 kHz microphone capture (`cpal` on Windows/macOS; `parec`/`arecord` pipe on Linux with zero `alsa-dev` requirement), dual-threshold Silero VAD via dynamic `sherpa-onnx` C-API loading, and local `llama-server` ASR lifecycle management. | Cross-platform |
 | `crates/kv-dive` | Single native executable (`--mic`, `--run`, `--eval-server`, `--check`, `--list-inputs`, `--test-audio`). | Thin wrapper |
 
 ## Three-Tier Execution Pipeline

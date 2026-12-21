@@ -1,0 +1,438 @@
+#![cfg(target_os = "linux")]
+
+use crate::input_linux::{click_abs_x11, paste_text_sync, send_keys_sync};
+use crate::windows_linux::{connect_x11, focus_window_x11, parse_window_id, XAtoms};
+use anyhow::{anyhow, Result};
+use kv_core::types::{UiaElement, UiaTreeSnapshot, WindowInfo};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
+
+const ATSPI_WORKER_PY: &str = r#"
+import json, sys
+try:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    ATSPI_OK = True
+except Exception as e:
+    ATSPI_OK = False
+    ATSPI_ERR = str(e)
+
+ROLE_MAP = {
+    "push button": "Button",
+    "toggle button": "Button",
+    "spin button": "Edit",
+    "text": "Edit",
+    "entry": "Edit",
+    "password text": "Edit",
+    "page tab": "TabItem",
+    "link": "Hyperlink",
+    "menu item": "MenuItem",
+    "check menu item": "MenuItem",
+    "radio menu item": "MenuItem",
+    "menu": "MenuItem",
+    "check box": "CheckBox",
+    "radio button": "RadioButton",
+    "combo box": "ComboBox",
+    "list item": "ListItem",
+    "tree item": "TreeItem",
+    "table cell": "DataItem",
+    "document web": "Document",
+    "document frame": "Document",
+    "document text": "Document",
+    "label": "Text",
+    "static": "Text",
+    "heading": "Text",
+    "paragraph": "Text",
+    "panel": "Pane",
+    "scroll pane": "Pane",
+    "frame": "Window",
+    "dialog": "Window",
+}
+
+INTERACTIVE = {
+    "Button", "Edit", "TabItem", "Hyperlink", "MenuItem",
+    "CheckBox", "RadioButton", "ComboBox", "ListItem", "TreeItem", "DataItem",
+}
+
+def safe(fn, default=None):
+    try:
+        return fn()
+    except Exception:
+        return default
+
+def find_root_frame(pid, title):
+    desk = Atspi.get_desktop(0)
+    if not desk:
+        return None
+    title_l = (title or "").strip().lower()
+    best = None
+    best_score = -1
+    for i in range(safe(desk.get_child_count, 0) or 0):
+        app = safe(lambda: desk.get_child_at_index(i))
+        if not app:
+            continue
+        apid = safe(app.get_process_id, 0) or 0
+        pid_match = (pid and apid == pid)
+        for j in range(safe(app.get_child_count, 0) or 0):
+            win = safe(lambda: app.get_child_at_index(j))
+            if not win:
+                continue
+            wname = (safe(win.get_name, "") or "").strip()
+            wname_l = wname.lower()
+            score = 0
+            if pid_match:
+                score += 100
+            if title_l and wname_l == title_l:
+                score += 60
+            elif title_l and (title_l in wname_l or wname_l in title_l) and wname_l:
+                score += 30
+            if score > best_score:
+                best_score = score
+                best = win
+    return best if best_score > 0 else None
+
+def node_bounds(acc):
+    comp = safe(acc.get_component_iface)
+    if not comp:
+        return None
+    ext = safe(lambda: comp.get_extents(Atspi.CoordType.SCREEN))
+    if not ext or ext.width <= 0 or ext.height <= 0:
+        return None
+    return [int(ext.x), int(ext.y), int(ext.x + ext.width), int(ext.y + ext.height)]
+
+def walk_tree(root, max_elements, max_depth, include_text):
+    elements = []
+    truncated = False
+    stack = [(root, "", 0, False)]
+    while stack:
+        acc, key, depth, in_doc = stack.pop()
+        if len(elements) >= max_elements:
+            truncated = True
+            break
+        role_raw = (safe(acc.get_role_name, "") or "").lower()
+        kind = ROLE_MAP.get(role_raw, "Group")
+        next_in_doc = in_doc or (kind == "Document")
+        st = safe(acc.get_state_set)
+        visible = bool(st and st.contains(Atspi.StateType.SHOWING)) if st else True
+        if depth > 0 and not visible:
+            continue
+        name = (safe(acc.get_name, "") or "").strip()
+        if not name:
+            name = (safe(acc.get_description, "") or "").strip()
+        focused = bool(st and st.contains(Atspi.StateType.FOCUSED)) if st else False
+        enabled = bool(st and st.contains(Atspi.StateType.ENABLED)) if st else True
+        selected = bool(st and st.contains(Atspi.StateType.SELECTED)) if st else False
+        editable = bool(st and st.contains(Atspi.StateType.EDITABLE)) if st else False
+        password = (role_raw == "password text")
+        act = safe(acc.get_action_iface)
+        n_act = safe(act.get_n_actions, 0) if act else 0
+        val = None
+        if kind == "Edit" or editable:
+            txt = safe(acc.get_text_iface)
+            if txt:
+                cc = safe(txt.get_character_count, 0) or 0
+                if cc > 0:
+                    val = safe(lambda: txt.get_text(0, min(cc, 240)))
+        if kind == "Text" and not name:
+            txt = safe(acc.get_text_iface)
+            if txt:
+                cc = safe(txt.get_character_count, 0) or 0
+                if cc > 0:
+                    name = (safe(lambda: txt.get_text(0, min(cc, 160))) or "").strip()
+        bounds = node_bounds(acc)
+        keep = (
+            depth > 0
+            and bounds is not None
+            and (
+                kind in INTERACTIVE
+                or (n_act and n_act > 0 and bool(name))
+                or (include_text and kind == "Text" and bool(name))
+            )
+        )
+        if keep:
+            elements.append({
+                "key": key,
+                "kind": kind,
+                "name": name[:160],
+                "value": val,
+                "focused": focused,
+                "enabled": enabled,
+                "value_writable": editable or (kind == "Edit" and enabled),
+                "invoke_pattern": bool(n_act and n_act > 0),
+                "select_pattern": (kind == "TabItem" or kind == "ListItem" or kind == "TreeItem"),
+                "selected": selected,
+                "password": password,
+                "inside_doc": in_doc,
+                "shallow": depth <= 6,
+                "bounds": bounds,
+            })
+        if depth < max_depth:
+            n = safe(acc.get_child_count, 0) or 0
+            cap = min(n, 160)
+            for idx in range(cap - 1, -1, -1):
+                ch = safe(lambda idx=idx: acc.get_child_at_index(idx))
+                if ch is not None:
+                    ckey = f"{key}/{idx}" if key else str(idx)
+                    stack.append((ch, ckey, depth + 1, next_in_doc))
+    return elements, truncated
+
+def resolve_key(root, key):
+    cur = root
+    for part in key.split("/"):
+        if not part:
+            continue
+        idx = int(part)
+        cur = safe(lambda: cur.get_child_at_index(idx))
+        if cur is None:
+            return None
+    return cur
+
+def center_of(acc):
+    b = node_bounds(acc)
+    if not b:
+        return None
+    return [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2]
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        if not ATSPI_OK:
+            print(json.dumps({"ok": False, "error": ATSPI_ERR}), flush=True)
+            continue
+        op = req.get("op")
+        root = find_root_frame(req.get("pid", 0), req.get("title", ""))
+        if op == "read":
+            if not root:
+                print(json.dumps({"ok": True, "elements": [], "truncated": False}), flush=True)
+            else:
+                els, trunc = walk_tree(
+                    root,
+                    int(req.get("max_elements", 400)),
+                    int(req.get("max_depth", 16)),
+                    bool(req.get("include_text", False)),
+                )
+                print(json.dumps({"ok": True, "elements": els, "truncated": trunc}), flush=True)
+        elif op in ("invoke", "set_value", "click"):
+            if not root:
+                print(json.dumps({"ok": False, "error": "window-not-found"}), flush=True)
+                continue
+            acc = resolve_key(root, req.get("key", ""))
+            if not acc:
+                print(json.dumps({"ok": False, "error": "element-not-found"}), flush=True)
+                continue
+            ctr = center_of(acc)
+            if op == "click":
+                print(json.dumps({"ok": True, "done": False, "center": ctr}), flush=True)
+            elif op == "invoke":
+                done = False
+                if req.get("select_only"):
+                    parent = safe(acc.get_parent)
+                    sel = safe(parent.get_selection_iface) if parent else None
+                    idx = safe(acc.get_index_in_parent, -1)
+                    if sel is not None and idx is not None and idx >= 0:
+                        done = bool(safe(lambda: sel.select_child(idx), False))
+                if not done:
+                    act = safe(acc.get_action_iface)
+                    if act and (safe(act.get_n_actions, 0) or 0) > 0:
+                        done = bool(safe(lambda: act.do_action(0), False))
+                print(json.dumps({"ok": True, "done": done, "center": ctr}), flush=True)
+            elif op == "set_value":
+                done = False
+                ed = safe(acc.get_editable_text_iface)
+                if ed is not None:
+                    done = bool(safe(lambda: ed.set_text_contents(req.get("text", "")), False))
+                print(json.dumps({"ok": True, "done": done, "center": ctr}), flush=True)
+        else:
+            print(json.dumps({"ok": False, "error": "unknown-op"}), flush=True)
+    except Exception as e:
+        print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+"#;
+
+struct WorkerProc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WorkerProc {
+    fn spawn() -> Result<Self> {
+        let mut child = Command::new("python3")
+            .args(["-u", "-c", ATSPI_WORKER_PY])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| anyhow!("Failed to spawn AT-SPI2 worker: {}", e))?;
+        let stdin = child.stdin.take().ok_or_else(|| anyhow!("No worker stdin"))?;
+        let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("No worker stdout"))?);
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn request(&mut self, payload: &Value) -> Result<Value> {
+        writeln!(self.stdin, "{}", payload)?;
+        self.stdin.flush()?;
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line)?;
+        if n == 0 {
+            return Err(anyhow!("AT-SPI2 worker exited"));
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+impl Drop for WorkerProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub struct A11yWorker {
+    inner: Mutex<Option<WorkerProc>>,
+}
+
+impl A11yWorker {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn call(&self, payload: Value) -> Result<Value> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(WorkerProc::spawn()?);
+        }
+        let res = guard.as_mut().unwrap().request(&payload);
+        if res.is_err() {
+            *guard = None;
+            if let Ok(mut w) = WorkerProc::spawn() {
+                let retry = w.request(&payload);
+                if retry.is_ok() {
+                    *guard = Some(w);
+                }
+                return retry;
+            }
+        }
+        res
+    }
+
+    pub fn read_tree_sync(
+        &self,
+        target: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+        include_text: bool,
+    ) -> Result<UiaTreeSnapshot> {
+        let bounds = target.bounds.clone().unwrap_or_default();
+        let resp = match self.call(json!({
+            "op": "read",
+            "pid": target.pid,
+            "title": target.title,
+            "max_elements": max_elements,
+            "max_depth": max_depth,
+            "include_text": include_text,
+        })) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("AT-SPI2 unavailable ({}), returning empty tree", e);
+                return Ok(UiaTreeSnapshot {
+                    window_id: target.id.clone(),
+                    title: target.title.clone(),
+                    bounds,
+                    elements: Vec::new(),
+                    truncated: false,
+                });
+            }
+        };
+        let elements: Vec<UiaElement> = resp
+            .get("elements")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let truncated = resp
+            .get("truncated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        Ok(UiaTreeSnapshot {
+            window_id: target.id.clone(),
+            title: target.title.clone(),
+            bounds,
+            elements,
+            truncated,
+        })
+    }
+
+    fn click_center(&self, target: &WindowInfo, center: Option<[i32; 2]>) -> bool {
+        let Some([cx, cy]) = center else {
+            return false;
+        };
+        let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
+            return false;
+        };
+        if let (Ok(atoms), Some(win)) = (XAtoms::intern(&conn), parse_window_id(&target.id)) {
+            let _ = focus_window_x11(&conn, &atoms, root, win);
+        }
+        click_abs_x11(&conn, root, cx, cy).is_ok()
+    }
+
+    pub fn invoke_sync(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool> {
+        let resp = self.call(json!({
+            "op": "invoke",
+            "pid": target.pid,
+            "title": target.title,
+            "key": key,
+            "select_only": select_only,
+        }))?;
+        if resp.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Ok(true);
+        }
+        let center = parse_center(&resp);
+        Ok(self.click_center(target, center))
+    }
+
+    pub fn set_value_sync(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+        let resp = self.call(json!({
+            "op": "set_value",
+            "pid": target.pid,
+            "title": target.title,
+            "key": key,
+            "text": text,
+        }))?;
+        if resp.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Ok(true);
+        }
+        let center = parse_center(&resp);
+        if !self.click_center(target, center) {
+            return Ok(false);
+        }
+        let _ = send_keys_sync(target, &[("a".into(), vec!["ctrl".into()])]);
+        Ok(paste_text_sync(target, text))
+    }
+
+    pub fn click_sync(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+        let resp = self.call(json!({
+            "op": "click",
+            "pid": target.pid,
+            "title": target.title,
+            "key": key,
+        }))?;
+        let center = parse_center(&resp);
+        Ok(self.click_center(target, center))
+    }
+}
+
+fn parse_center(v: &Value) -> Option<[i32; 2]> {
+    let arr = v.get("center")?.as_array()?;
+    Some([arr.first()?.as_i64()? as i32, arr.get(1)?.as_i64()? as i32])
+}
