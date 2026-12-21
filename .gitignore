@@ -1,0 +1,38 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Local runtime models, binaries & audio assets
+audio/
+*.gguf
+*.onnx
+*.wav
+*.mp3
+*.exe
+*.dll
+
+# Local user settings & secrets
+KV-Dive.settings.json
+.env
+.env.*
+*.key
+*.pem
+
+# Logs, benchmark outputs & temporary runs
+runs/
+*.log
+*.err
+benchmarks/results/
+benchmarks/**/result-*.json
+benchmarks/**/baseline-*.json
+*.bundle
+*.zstd
+
+# Office / scratch fixtures
+*.docx
+*.xlsx
+*.pptx
+node_modules/
+__pycache__/
+.DS_Store
+Thumbs.db

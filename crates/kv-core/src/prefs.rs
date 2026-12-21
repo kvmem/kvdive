@@ -1,0 +1,97 @@
+use crate::types::DefaultApp;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default)]
+pub struct Preferences {
+    pub allow_apps: bool,
+    pub allow_system_input: bool,
+    pub defaults: HashMap<String, DefaultApp>,
+    pub input_device: Option<String>,
+    pub prompt_hint: String,
+    pub source_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSettings {
+    #[serde(default, rename = "allowDesktopApps")]
+    allow_desktop_apps: serde_json::Value,
+    #[serde(default, rename = "allowSystemInput")]
+    allow_system_input: serde_json::Value,
+    #[serde(default, rename = "defaultApps")]
+    default_apps: HashMap<String, DefaultApp>,
+    #[serde(default, rename = "inputDevice")]
+    input_device: Option<String>,
+}
+
+pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
+    let dir = base_dir
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    let Some(dir) = dir else {
+        return Preferences::default();
+    };
+    let candidates = [
+        dir.join("KV-Dive.settings.json"),
+    ];
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<RawSettings>(&raw) {
+                // Strictly require boolean true (never string "true")
+                let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
+                let allow_system_input = parsed.allow_system_input.as_bool().unwrap_or(false);
+                let input_device = parsed
+                    .input_device
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let mut hints = Vec::new();
+                for (role, app) in &parsed.default_apps {
+                    hints.push(format!(
+                        "Default {} application: {} (id: {}).",
+                        role, app.name, app.id
+                    ));
+                }
+                return Preferences {
+                    allow_apps,
+                    allow_system_input,
+                    defaults: parsed.default_apps,
+                    input_device,
+                    prompt_hint: hints.join(" "),
+                    source_path: Some(path),
+                };
+            }
+        }
+    }
+    Preferences::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn prefers_kv_dive_settings_and_requires_strict_bools() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+                r#"{"allowDesktopApps":true,"allowSystemInput":"true","defaultApps":{"browser":{"name":"Local Browser","id":"LocalApp"}}}"#,
+        )
+        .unwrap();
+        let p = load_preferences(Some(&dir));
+        assert!(p.allow_apps);
+        assert!(!p.allow_system_input);
+        assert_eq!(p.defaults["browser"].id, "LocalApp");
+
+        fs::write(
+            dir.join("KV-Dive.settings.json"),
+            r#"{"allowDesktopApps":false,"allowSystemInput":true}"#,
+        )
+        .unwrap();
+        let p2 = load_preferences(Some(&dir));
+        assert!(!p2.allow_apps);
+        assert!(p2.allow_system_input);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

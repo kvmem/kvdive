@@ -1,0 +1,602 @@
+#![cfg(windows)]
+
+use anyhow::Result;
+use base64::Engine;
+use kv_core::types::{WindowAction, WindowInfo};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
+use windows::core::{Interface, GUID, PWSTR, VARIANT};
+use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+    IServiceProvider,
+};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
+};
+use windows::Win32::UI::Shell::{
+    IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowserApp,
+    SHGetPathFromIDListW, ShellWindows,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+};
+
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+const SID_STOPLEVELBROWSER: GUID = GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00AA004AE837);
+
+pub fn is_overlay_title(title: &str) -> bool {
+    let t = title.trim();
+    t == "KV-Dive HUD" || t == "KV-Dive Halo"
+}
+
+/// Windows that must never be clicked by desktop overlay grounding (assistant UI only).
+pub fn is_protected_overlay_title(title: &str) -> bool {
+    let t = title.trim();
+    is_overlay_title(t)
+        || t == "KV-Dive"
+        || t.starts_with("KV-Dive")
+}
+
+/// Windows that must never receive WM_CLOSE (assistant UI + desktop shell).
+pub fn is_protected_title(title: &str) -> bool {
+    let t = title.trim();
+    is_protected_overlay_title(t) || t == "Program Manager"
+}
+
+pub fn hwnd_to_id(hwnd: HWND) -> String {
+    (hwnd.0 as isize).to_string()
+}
+
+pub fn id_to_hwnd(id: &str) -> Option<HWND> {
+    let v: isize = id.trim().parse().ok()?;
+    if v == 0 {
+        None
+    } else {
+        Some(HWND(v as *mut core::ffi::c_void))
+    }
+}
+
+pub fn window_title(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len as usize).min(256) + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+pub fn is_cloaked(hwnd: HWND) -> bool {
+    unsafe {
+        let mut val: u32 = 0;
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut val as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        hr.is_ok() && val != 0
+    }
+}
+
+pub fn window_rect_dpi(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut r = RECT::default();
+        let ok = GetWindowRect(hwnd, &mut r).is_ok();
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        if ok {
+            Some(r)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn process_info(pid: u32) -> Option<(String, String, String)> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size).is_ok();
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let times_ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        if !ok || !times_ok || size == 0 {
+            return None;
+        }
+        let exe = OsString::from_wide(&buf[..size as usize])
+            .to_string_lossy()
+            .into_owned();
+        let name = Path::new(&exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ticks = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        Some((exe, name, ticks.to_string()))
+    }
+}
+
+fn hosted_child_pid(hwnd: HWND, owner_pid: u32) -> u32 {
+    struct Ctx {
+        owner: u32,
+        found: u32,
+    }
+    unsafe extern "system" fn cb(child: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(child, Some(&mut pid));
+        if pid != 0 && pid != ctx.owner {
+            ctx.found = pid;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        owner: owner_pid,
+        found: 0,
+    };
+    unsafe {
+        let _ = EnumChildWindows(hwnd, Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+fn window_app_id(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let pv = store.GetValue(&PKEY_APPUSERMODEL_ID).ok()?;
+        let s = pv.to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+/// Query active Explorer folder path via ShellWindows COM without PowerShell.
+fn explorer_folder_path(target_hwnd: HWND) -> Option<String> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let need_uninit = hr.is_ok();
+        let res = (|| -> Option<String> {
+            let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+            let count = sw.Count().ok()?;
+            for i in 0..count {
+                let idx = VARIANT::from(i);
+                let Ok(disp) = sw.Item(&idx) else { continue };
+                let Ok(wb) = disp.cast::<IWebBrowserApp>() else {
+                    continue;
+                };
+                let Ok(h) = wb.HWND() else { continue };
+                if h.0 != target_hwnd.0 as isize {
+                    continue;
+                }
+                let Ok(sp) = wb.cast::<IServiceProvider>() else {
+                    continue;
+                };
+                let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STOPLEVELBROWSER) else {
+                    continue;
+                };
+                let Ok(view) = browser.QueryActiveShellView() else {
+                    continue;
+                };
+                let Ok(fview) = view.cast::<IFolderView>() else {
+                    continue;
+                };
+                let Ok(pf) = fview.GetFolder::<IPersistFolder2>() else {
+                    continue;
+                };
+                let Ok(pidl) = pf.GetCurFolder() else {
+                    continue;
+                };
+                let mut buf = [0u16; MAX_PATH as usize];
+                let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+                windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+                if ok {
+                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                    let path = String::from_utf16_lossy(&buf[..end]);
+                    if path.len() >= 3 && path.as_bytes()[1] == b':' {
+                        return Some(path);
+                    }
+                }
+            }
+            None
+        })();
+        if need_uninit {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+pub fn sample_window_luma_grid(hwnd: HWND, gw: i32, gh: i32) -> Option<String> {
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let result = (|| -> Option<String> {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return None;
+            }
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w < 8 || h < 8 {
+                return None;
+            }
+            let scr = GetDC(HWND::default());
+            if scr.is_invalid() {
+                return None;
+            }
+            let mem = CreateCompatibleDC(scr);
+            let bmp = CreateCompatibleBitmap(scr, gw, gh);
+            let old = SelectObject(mem, bmp);
+            let mut out = None;
+            SetStretchBltMode(mem, HALFTONE);
+            if StretchBlt(mem, 0, 0, gw, gh, scr, r.left, r.top, w, h, SRCCOPY).as_bool() {
+                let mut bi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: gw,
+                        biHeight: -gh,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bgra = vec![0u8; (gw * gh * 4) as usize];
+                if GetDIBits(
+                    mem,
+                    bmp,
+                    0,
+                    gh as u32,
+                    Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bi,
+                    DIB_RGB_COLORS,
+                ) != 0
+                {
+                    let mut luma = Vec::with_capacity((gw * gh) as usize);
+                    for px in bgra.chunks_exact(4) {
+                        let y = ((px[2] as u32 * 77 + px[1] as u32 * 150 + px[0] as u32 * 29) >> 8)
+                            as u8;
+                        luma.push(y);
+                    }
+                    out = Some(base64::engine::general_purpose::STANDARD.encode(luma));
+                }
+            }
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(HWND::default(), scr);
+            out
+        })();
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        result
+    }
+}
+
+pub fn enum_visible_hwnds() -> Vec<HWND> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) && GetWindowTextLengthW(hwnd) > 0 {
+            let title = window_title(hwnd);
+            if !is_overlay_title(&title) {
+                let list = &mut *(lp.0 as *mut Vec<HWND>);
+                list.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut Vec<HWND> as isize));
+    }
+    out
+}
+
+pub fn list_windows_sync(
+    foreground_only: bool,
+    with_frame: bool,
+    focused_control: Option<(u32, String)>,
+) -> Vec<WindowInfo> {
+    let fg = unsafe { GetForegroundWindow() };
+    let handles = if foreground_only {
+        if fg.0.is_null() {
+            vec![]
+        } else {
+            vec![fg]
+        }
+    } else {
+        enum_visible_hwnds()
+    };
+
+    let mut rows = Vec::with_capacity(handles.len());
+    for h in handles {
+        let title = window_title(h);
+        if foreground_only && is_overlay_title(&title) {
+            continue;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        if pid == 0 {
+            continue;
+        }
+        let Some((exe, name, start)) = process_info(pid) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("TextInputHost") {
+            continue;
+        }
+        let uwp = if name.eq_ignore_ascii_case("ApplicationFrameHost") {
+            let cpid = hosted_child_pid(h, pid);
+            if cpid != 0 {
+                process_info(cpid).map(|(_, cname, _)| cname)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let active = h == fg;
+        let min = unsafe { IsIconic(h).as_bool() };
+        let bounds = window_rect_dpi(h).map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
+        let app_id = window_app_id(h);
+        let folder = if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {
+            explorer_folder_path(h)
+        } else {
+            None
+        };
+        let control = focused_control
+            .as_ref()
+            .filter(|(fpid, _)| *fpid == pid)
+            .map(|(_, c)| c.clone());
+        let frame = if foreground_only && with_frame {
+            sample_window_luma_grid(h, 48, 32)
+        } else {
+            None
+        };
+        let clip_seq = if foreground_only && with_frame {
+            Some(unsafe { GetClipboardSequenceNumber() })
+        } else {
+            None
+        };
+
+        rows.push(WindowInfo {
+            id: hwnd_to_id(h),
+            pid,
+            start,
+            exe,
+            name,
+            uwp,
+            app_id,
+            title,
+            active,
+            min,
+            bounds,
+            control,
+            folder,
+            frame,
+            clip_seq,
+            ..Default::default()
+        });
+    }
+    rows
+}
+
+pub fn bring_to_front(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let cur = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        let a1 = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
+        let a2 = target_tid != 0
+            && target_tid != cur
+            && target_tid != fg_tid
+            && AttachThreadInput(cur, target_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if a2 {
+            let _ = AttachThreadInput(cur, target_tid, false);
+        }
+        if a1 {
+            let _ = AttachThreadInput(cur, fg_tid, false);
+        }
+        GetForegroundWindow() == hwnd
+    }
+}
+
+fn fit_small(hwnd: HWND, owner_pid: u32) {
+    unsafe {
+        if GetForegroundWindow() != hwnd
+            || IsIconic(hwnd).as_bool()
+            || IsZoomed(hwnd).as_bool()
+            || GetWindow(hwnd, GW_OWNER).map(|w| !w.0.is_null()).unwrap_or(false)
+        {
+            return;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE);
+        if (style & 0x50000) != 0x50000 {
+            return;
+        }
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut r = RECT::default();
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetWindowRect(hwnd, &mut r).is_ok() && GetMonitorInfoW(mon, &mut info).as_bool() {
+            let a = info.rcWork;
+            let width = a.right - a.left;
+            let height = a.bottom - a.top;
+            let mut w = r.right - r.left;
+            let mut h = r.bottom - r.top;
+            if width > 0
+                && height > 0
+                && w > 0
+                && h > 0
+                && !((w as f64) >= width as f64 * 0.70 && (h as f64) >= height as f64 * 0.65)
+            {
+                w = w.max((width as f64 * 0.86).round() as i32);
+                h = h.max((height as f64 * 0.88).round() as i32);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == owner_pid && GetForegroundWindow() == hwnd {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        a.left + (width - w) / 2,
+                        a.top + (height - h) / 2,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+    }
+}
+
+pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<bool> {
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return Ok(false);
+    };
+    let title = window_title(hwnd);
+    if is_overlay_title(&title) {
+        return Ok(false);
+    }
+    let mut actual_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut actual_pid));
+    }
+    if actual_pid == 0 || actual_pid != target.pid {
+        return Ok(false);
+    }
+    let Some((exe, _, start)) = process_info(actual_pid) else {
+        return Ok(false);
+    };
+    if !target.start.is_empty() && start != target.start {
+        return Ok(false);
+    }
+
+    match action {
+        WindowAction::Focus => {
+            if !bring_to_front(hwnd) {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let _ = bring_to_front(hwnd);
+            }
+            Ok(unsafe { GetForegroundWindow() == hwnd })
+        }
+        WindowAction::Fit => {
+            fit_small(hwnd, actual_pid);
+            Ok(true)
+        }
+        WindowAction::Minimize => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            Ok(true)
+        }
+        WindowAction::Maximize => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            Ok(true)
+        }
+        WindowAction::Restore => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            Ok(true)
+        }
+        WindowAction::Close => {
+            if is_protected_title(&title) {
+                return Ok(false);
+            }
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            Ok(true)
+        }
+        WindowAction::CloseAll => {
+            if is_protected_title(&title) {
+                return Ok(false);
+            }
+            for h in enum_visible_hwnds() {
+                let t = window_title(h);
+                if is_protected_title(&t) {
+                    continue;
+                }
+                let mut hp = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(h, Some(&mut hp));
+                }
+                if let Some((hexe, _, _)) = process_info(hp) {
+                    if hexe.eq_ignore_ascii_case(&exe) {
+                        unsafe {
+                            let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        }
+    }
+}

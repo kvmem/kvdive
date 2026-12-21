@@ -1,0 +1,11 @@
+{
+  "allowDesktopApps": true,
+  "allowSystemInput": true,
+  "inputDevice": "",
+  "defaultApps": {
+    "browser": {
+      "name": "Google Chrome",
+      "id": "chrome"
+    }
+  }
+}

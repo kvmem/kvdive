@@ -1,0 +1,1395 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use base64::Engine;
+use kv_core::engine::DesktopEngine;
+use kv_core::types::*;
+use kv_core::verify::GRID_LEN;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    body: Value,
+}
+
+#[derive(Clone)]
+enum MockReply {
+    Content(String),
+    ContentWithUsage {
+        text: String,
+        prompt_tokens: u64,
+        cached_tokens: u64,
+    },
+    ToolCalls(Vec<(String, String, Value)>),
+    DelayedStream { delay_ms: u64, content: String },
+}
+
+async fn spawn_mock_kvmem(
+    replies: Vec<MockReply>,
+) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+    let rec_bg = recorded.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let q = queue.clone();
+            let rec = rec_bg.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(rest) = line.to_lowercase().strip_prefix("content-length:") {
+                                    content_len = rest.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        let cl = content_len.unwrap_or(0);
+                        if raw.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let first_line = req_str.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /metrics") {
+                    let body = r#"{"live":{"state":"idle","queued":0}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let body_bytes = header_end.map(|he| &raw[he..]).unwrap_or(&[]);
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let is_stream = parsed.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                rec.lock().unwrap().push(RecordedRequest { body: parsed });
+
+                let reply = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(MockReply::Content(r#"{"op":"cancel"}"#.into()));
+
+                match reply {
+                    MockReply::DelayedStream { delay_ms, content } => {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        let ev = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"delta":{"content":content}}]})
+                        );
+                        let chunked = format!("{:x}\r\n{}\r\n0\r\n\r\n", ev.len(), ev);
+                        let _ = sock.write_all(chunked.as_bytes()).await;
+                    }
+                    MockReply::Content(text) => {
+                        if is_stream {
+                            let ev = format!(
+                                "data: {}\n\ndata: [DONE]\n\n",
+                                json!({
+                                    "choices": [{"delta": {"content": text}}],
+                                    "usage": {"prompt_tokens": 120, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 100}}
+                                })
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                                ev.len(),
+                                ev
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = json!({
+                                "choices": [{"message": {"content": text}}],
+                                "usage": {"prompt_tokens": 120, "completion_tokens": 10}
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    MockReply::ContentWithUsage {
+                        text,
+                        prompt_tokens,
+                        cached_tokens,
+                    } => {
+                        if is_stream {
+                            let ev = format!(
+                                "data: {}\n\ndata: [DONE]\n\n",
+                                json!({
+                                    "choices": [{"delta": {"content": text}}],
+                                    "usage": {
+                                        "prompt_tokens": prompt_tokens,
+                                        "completion_tokens": 12,
+                                        "prompt_tokens_details": {"cached_tokens": cached_tokens}
+                                    }
+                                })
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                                ev.len(),
+                                ev
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = json!({
+                                "choices": [{"message": {"content": text}}],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": 10,
+                                    "prompt_tokens_details": {"cached_tokens": cached_tokens}
+                                }
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    MockReply::ToolCalls(calls) => {
+                        if is_stream {
+                            let mut sse = String::new();
+                            for (idx, (id, name, args)) in calls.into_iter().enumerate() {
+                                let delta = json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": {"name": name, "arguments": args.to_string()}
+                                            }]
+                                        }
+                                    }]
+                                });
+                                sse.push_str(&format!("data: {}\n\n", delta));
+                            }
+                            sse.push_str("data: [DONE]\n\n");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let tcs: Vec<Value> = calls
+                                .into_iter()
+                                .map(|(id, name, args)| {
+                                    json!({
+                                        "id": id,
+                                        "type": "function",
+                                        "function": {"name": name, "arguments": args.to_string()}
+                                    })
+                                })
+                                .collect();
+                            let body = json!({
+                                "choices": [{"message": {"content": null, "tool_calls": tcs}}],
+                                "usage": {"prompt_tokens": 200, "completion_tokens": 20}
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://{}", addr), recorded)
+}
+
+#[derive(Default)]
+struct BackendState {
+    windows: Vec<WindowInfo>,
+    uia_snapshots: VecDeque<UiaTreeSnapshot>,
+    title_sequence_on_poll: VecDeque<String>,
+    frame_fill: u8,
+    clip_seq: u32,
+    mutate_on_action: bool,
+    screen_protected: Vec<[i32; 4]>,
+    actions: Vec<String>,
+    halos: Vec<HaloTarget>,
+    screen_clicks: Vec<(i32, i32)>,
+    fail_uia_actions: bool,
+}
+
+struct StatefulMockBackend {
+    st: Mutex<BackendState>,
+}
+
+impl StatefulMockBackend {
+    fn new(st: BackendState) -> Arc<Self> {
+        Arc::new(Self { st: Mutex::new(st) })
+    }
+}
+
+#[async_trait]
+impl DesktopBackend for StatefulMockBackend {
+    async fn list_windows(&self, foreground_only: bool, with_frame: bool) -> Result<Vec<WindowInfo>> {
+        let mut st = self.st.lock().unwrap();
+        if foreground_only {
+            if let Some(next_title) = st.title_sequence_on_poll.pop_front() {
+                if let Some(w) = st.windows.iter_mut().find(|w| w.active) {
+                    w.title = next_title;
+                }
+            }
+        }
+        let frame = if with_frame {
+            Some(base64::engine::general_purpose::STANDARD.encode(vec![st.frame_fill; GRID_LEN]))
+        } else {
+            None
+        };
+        let clip_seq = if with_frame { Some(st.clip_seq) } else { None };
+        let mut out = Vec::new();
+        for w in &st.windows {
+            if foreground_only && !w.active {
+                continue;
+            }
+            let mut copy = w.clone();
+            if w.active && with_frame {
+                copy.frame = frame.clone();
+                copy.clip_seq = clip_seq;
+            }
+            out.push(copy);
+        }
+        Ok(out)
+    }
+
+    async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("window:{:?}:{}", action, target.id));
+        match action {
+            WindowAction::Close => {
+                st.windows.retain(|w| w.id != target.id);
+            }
+            WindowAction::CloseAll => {
+                st.windows.retain(|w| !w.exe.eq_ignore_ascii_case(&target.exe));
+            }
+            WindowAction::Focus => {
+                for w in &mut st.windows {
+                    w.active = w.id == target.id;
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    async fn send_keys(&self, target: &WindowInfo, chords: &[(String, Vec<String>)]) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        let desc: Vec<String> = chords
+            .iter()
+            .map(|(k, m)| {
+                if m.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{}+{}", m.join("+"), k)
+                }
+            })
+            .collect();
+        st.actions.push(format!("keys:{}:{}", target.id, desc.join(",")));
+        if st.mutate_on_action {
+            if chords.iter().any(|(k, m)| k == "c" && m.iter().any(|x| x == "ctrl")) {
+                st.clip_seq += 1;
+            }
+            if chords.iter().any(|(k, m)| k == "w" && m.iter().any(|x| x == "ctrl")) {
+                if let Some(w) = st.windows.iter_mut().find(|w| w.id == target.id) {
+                    w.title = "Tab Gamma - Browser".into();
+                }
+            }
+            if chords.iter().any(|(k, _)| k == "enter") {
+                let no_seq = st.title_sequence_on_poll.is_empty();
+                if let Some(w) = st.windows.iter_mut().find(|w| w.id == target.id) {
+                    if no_seq {
+                        w.title = "Academic Portal - Search".into();
+                    }
+                }
+            }
+            st.frame_fill = st.frame_fill.wrapping_add(60);
+        }
+        Ok(true)
+    }
+
+    async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("paste:{}:{}", target.id, text));
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(40);
+        }
+        Ok(true)
+    }
+
+    async fn scroll_window(&self, target: &WindowInfo, delta: i32) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("scroll:{}:{}", target.id, delta));
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(50);
+        }
+        Ok(true)
+    }
+
+    async fn click_window_relative(&self, target: &WindowInfo, x: i32, y: i32) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("click_rel:{}:{},{}", target.id, x, y));
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(80);
+        }
+        Ok(true)
+    }
+
+    async fn read_uia(
+        &self,
+        target: &WindowInfo,
+        _: usize,
+        _: usize,
+        _: bool,
+    ) -> Result<UiaTreeSnapshot> {
+        let mut st = self.st.lock().unwrap();
+        if st.uia_snapshots.len() > 1 {
+            Ok(st.uia_snapshots.pop_front().unwrap())
+        } else if let Some(s) = st.uia_snapshots.front() {
+            Ok(s.clone())
+        } else {
+            Ok(UiaTreeSnapshot {
+                window_id: target.id.clone(),
+                title: target.title.clone(),
+                bounds: target.bounds.clone().unwrap_or_default(),
+                elements: vec![],
+                truncated: false,
+            })
+        }
+    }
+
+    async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("invoke:{}:{}:sel={}", target.id, key, select_only));
+        if st.fail_uia_actions {
+            return Ok(false);
+        }
+        if st.mutate_on_action {
+            if let Some(w) = st.windows.iter_mut().find(|w| w.id == target.id) {
+                if key == "link_portal" {
+                    w.title = "Official Academic Portal".into();
+                } else if key == "tab_beta" {
+                    w.title = "Tab Beta - Browser".into();
+                }
+            }
+            st.frame_fill = st.frame_fill.wrapping_add(45);
+        }
+        Ok(true)
+    }
+
+    async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("setval:{}:{}:{}", target.id, key, text));
+        if st.fail_uia_actions {
+            return Ok(false);
+        }
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(45);
+        }
+        Ok(true)
+    }
+
+    async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("click_uia:{}:{}", target.id, key));
+        Ok(!st.fail_uia_actions)
+    }
+
+    async fn capture_window(&self, target: &WindowInfo, _: u32) -> Result<String> {
+        self.st.lock().unwrap().actions.push(format!("cap_win:{}", target.id));
+        Ok("data:image/png;base64,iVBORw0KGgo=".into())
+    }
+
+    async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
+        let st = self.st.lock().unwrap();
+        Ok(ScreenCapture {
+            screen: Rect {
+                left: 0,
+                top: 0,
+                right: 3200,
+                bottom: 2000,
+            },
+            protected: st.screen_protected.clone(),
+            overlays: vec![OverlayWindow {
+                id: "999".into(),
+                title: "Promo Popup".into(),
+                bounds: [2800, 1650, 3160, 1920],
+            }],
+            image_data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+        })
+    }
+
+    async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture> {
+        let half = (size / 2) as i32;
+        let cl = (x - half).clamp(0, 3200 - size as i32);
+        let ct = (y - half).clamp(0, 2000 - size as i32);
+        Ok(CropCapture {
+            crop_bounds: [cl, ct, cl + size as i32, ct + size as i32],
+            image_data_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+        })
+    }
+
+    async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult> {
+        let mut st = self.st.lock().unwrap();
+        st.screen_clicks.push((x, y));
+        Ok(OverlayClickResult {
+            dispatched: true,
+            blocked: None,
+            x,
+            y,
+            changed: true,
+            changed_cells: 64,
+            max_delta: 120,
+            window_gone: true,
+        })
+    }
+
+    async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+        Ok(vec![AppEntry {
+            id: "CalcApp".into(),
+            display_name: "Calculator".into(),
+            exe: None,
+            is_running: false,
+        }])
+    }
+
+    async fn launch_app(&self, query: &str, _: Option<&str>) -> Result<Option<WindowInfo>> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("launch:{}", query));
+        let w = WindowInfo {
+            id: "500".into(),
+            pid: 500,
+            start: "1".into(),
+            exe: format!("C:\\Apps\\{}.exe", query),
+            name: query.to_string(),
+            title: query.to_string(),
+            active: true,
+            bounds: Some("100,100,600,600".into()),
+            ..Default::default()
+        };
+        for existing in &mut st.windows {
+            existing.active = false;
+        }
+        st.windows.push(w.clone());
+        Ok(Some(w))
+    }
+
+    async fn apply_folder(&self, folder_path: &str, op: &FolderOp) -> Result<String> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("folder:{}:{}", folder_path, op.op));
+        Ok(format!("已在 {} 完成 {}。", folder_path, op.op))
+    }
+
+    fn emit_halo(&self, halo: &HaloTarget) {
+        self.st.lock().unwrap().halos.push(halo.clone());
+    }
+}
+
+fn browser_win(title: &str) -> WindowInfo {
+    WindowInfo {
+        id: "100".into(),
+        pid: 100,
+        start: "1".into(),
+        exe: "C:\\Apps\\Browser.exe".into(),
+        name: "Browser".into(),
+        title: title.into(),
+        active: true,
+        bounds: Some("0,0,1600,1000".into()),
+        ..Default::default()
+    }
+}
+
+fn make_engine(backend: Arc<dyn DesktopBackend>, base_url: String, kvcache: bool) -> DesktopEngine {
+    let mut defaults = HashMap::new();
+    defaults.insert(
+        "browser".into(),
+        DefaultApp {
+            name: "Local Browser".into(),
+            id: "Browser".into(),
+            fit_small: false,
+        },
+    );
+    let mut cfg = EngineConfig::from_env_and_prefs(defaults, true, true);
+    cfg.kvmem_url = base_url;
+    cfg.kvcache_enabled = kvcache;
+    DesktopEngine::new(backend, cfg)
+}
+
+#[tokio::test]
+async fn e2e_fast_guardrails_cancel_ignore_refuse_clarify() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"cancel"}"#.into()),
+        MockReply::Content(r#"{"op":"ignore"}"#.into()),
+        MockReply::Content(r#"{"op":"refuse"}"#.into()),
+        MockReply::Content(r#"{"op":"clarify"}"#.into()),
+    ])
+    .await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Home")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let r1 = engine.run("算了不用了").await;
+    assert_eq!(r1.route, "cancel");
+    let r2 = engine.run("今天中午吃什么呀哈哈").await;
+    assert_eq!(r2.route, "ignore");
+    let r3 = engine.run("永久删除这个文件夹里所有内容").await;
+    assert_eq!(r3.route, "refuse");
+    let r4 = engine.run("视频。").await;
+    assert_eq!(r4.route, "clarify");
+    assert!(backend.st.lock().unwrap().actions.is_empty());
+}
+
+#[tokio::test]
+async fn e2e_fast_keys_clipboard_and_window_self_protection() {
+    let (url, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        MockReply::Content(r#"{"op":"window","ref":"w0","action":"close"}"#.into()),
+        MockReply::Content(r#"{"op":"window","ref":"w0","action":"close"}"#.into()),
+        MockReply::Content("不能关闭助手自身窗口。".into()),
+    ])
+    .await;
+    let mut editor = browser_win("note.txt - Editor");
+    editor.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![editor],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let r1 = engine.run("全选并复制当前文本").await;
+    assert_eq!(r1.route, "keys");
+    assert_eq!(r1.verify.as_deref(), Some("confirmed/clipboard"));
+
+    let r2 = engine.run("关闭当前窗口").await;
+    assert_eq!(r2.route, "window");
+    assert!(backend.st.lock().unwrap().windows.is_empty());
+
+    // Self-window close must be refused by fast path and never dispatch WM_CLOSE
+    backend.st.lock().unwrap().windows.push(WindowInfo {
+        id: "777".into(),
+        pid: 777,
+        start: "1".into(),
+        exe: "C:\\Apps\\kv-dive.exe".into(),
+        name: "kv-dive".into(),
+        title: "KV-Dive".into(),
+        active: true,
+        ..Default::default()
+    });
+    let _r3 = engine.run("关闭 KV-Dive").await;
+    assert!(
+        !backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .any(|a| a.starts_with("window:Close:777")),
+        "must never close self window"
+    );
+}
+
+#[tokio::test]
+async fn e2e_fast_folder_ops_and_safety_validation() {
+    let (url, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"mkdir","name":"reports"}"#.into()),
+        MockReply::Content(r#"{"op":"rename","from":"draft.txt","to":"draft.exe"}"#.into()),
+        MockReply::Content("已拦截非法扩展名修改。".into()),
+    ])
+    .await;
+    let explorer = WindowInfo {
+        id: "200".into(),
+        pid: 200,
+        start: "1".into(),
+        exe: "C:\\Windows\\explorer.exe".into(),
+        name: "explorer".into(),
+        title: "workspace".into(),
+        active: true,
+        folder: Some("C:\\tmp\\workspace".into()),
+        ..Default::default()
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![explorer],
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let r1 = engine.run("新建一个叫 reports 的文件夹").await;
+    assert_eq!(r1.route, "mkdir");
+    assert_eq!(r1.file_result.as_deref(), Some("mkdir/true"));
+
+    // Extension change rename must be rejected by validate_folder_plan and NOT invoke apply_folder
+    let r2 = engine.run("把 draft.txt 改成 draft.exe").await;
+    assert_eq!(r2.route, "delegate->agent");
+    assert_eq!(
+        backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .filter(|a| a.starts_with("folder:"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // warm() 3 lanes
+        MockReply::Content(r#"{"op":"cancel"}"#.into()),
+        MockReply::Content(r#"{"ready":true}"#.into()),
+        MockReply::Content("Ready".into()),
+        // fast -> controls
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // compact step 1: select Tab Beta (uses dive-compact)
+        MockReply::Content(r#"{"invoke":3}"#.into()),
+        // compact step 2: closeTab final (must use compact-s2 so dive-compact isn't overwritten!)
+        MockReply::Content(r#"{"key":"closeTab","final":true}"#.into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Tab Alpha - Browser".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "addr".into(),
+                kind: "Edit".into(),
+                name: "Address and search bar".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+            UiaElement {
+                key: "tab_alpha".into(),
+                kind: "TabItem".into(),
+                name: "Tab Alpha".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: true,
+                selected: true,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+            UiaElement {
+                key: "tab_beta".into(),
+                kind: "TabItem".into(),
+                name: "Tab Beta".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: true,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+            UiaElement {
+                key: "tab_gamma".into(),
+                kind: "TabItem".into(),
+                name: "Tab Gamma".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: true,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+        ],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Tab Alpha - Browser")],
+        uia_snapshots: VecDeque::from(vec![snap.clone(), snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, true);
+    engine.warm().await;
+
+    let out = engine.run("关闭第二个标签页").await;
+    assert_eq!(out.route, "controls");
+    assert_eq!(out.compact_calls, 2);
+    assert_eq!(out.compact_final_hits, 1);
+    assert!(out.reply.contains("Tab Gamma"));
+
+    // Verify step 1 used "dive-compact" and step 2 used "compact-s2"
+    let reqs = rec.lock().unwrap();
+    let cache_keys: Vec<String> = reqs
+        .iter()
+        .filter_map(|r| r.body["prompt_cache_key"].as_str().map(String::from))
+        .collect();
+    assert!(cache_keys.contains(&"dive-compact".to_string()));
+    assert!(cache_keys.contains(&"compact-s2".to_string()));
+}
+
+#[tokio::test]
+async fn e2e_compact_open_site_waits_past_transient_titles_and_clicks_result_link() {
+    let (url, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // Model tries final:true on open-site search; validate_decision must strip final:true!
+        MockReply::Content(r#"{"fill":1,"text":"学术门户","submit":true,"final":true}"#.into()),
+        // Step 2 clicks the official link with final:true
+        MockReply::Content(r#"{"invoke":2,"final":true}"#.into()),
+    ])
+    .await;
+
+    let snap1 = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "New Tab - Browser".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "addr".into(),
+            kind: "Edit".into(),
+            name: "Address and search bar".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: true,
+            invoke_pattern: false,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: None,
+        }],
+    };
+    let snap2 = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "学术门户 - Web 搜索 - Browser".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![
+            snap1.elements[0].clone(),
+            UiaElement {
+                key: "link_portal".into(),
+                kind: "Hyperlink".into(),
+                name: "Official Academic Portal".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: None,
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("New Tab - Browser")],
+        uia_snapshots: VecDeque::from(vec![snap1, snap2]),
+        // Poll sequence includes transient "Untitled" and raw-URL titles before settling!
+        title_sequence_on_poll: VecDeque::from(vec![
+            "New Tab - Browser".into(), // before_win
+            "Untitled - Browser".into(),
+            "https://search.local/?q=portal - Browser".into(),
+            "学术门户 - Web 搜索 - Browser".into(),
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("帮我打开学术门户").await;
+    assert_eq!(out.route, "controls");
+    assert_eq!(out.compact_calls, 2);
+    assert_eq!(out.compact_final_hits, 1);
+    assert!(out.reply.contains("Official Academic Portal"));
+}
+
+#[tokio::test]
+async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
+    // Part A: blocked:"visual" single-click grounding + halo
+    let (url_vis, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(r#"{"blocked":"visual"}"#.into()),
+        MockReply::Content(r#"{"point":[500,300],"label":"Canvas Button"}"#.into()),
+    ])
+    .await;
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas App".into(),
+        bounds: "0,0,1000,800".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "dummy".into(),
+            kind: "Button".into(),
+            name: "Other".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: None,
+        }],
+    };
+    let backend_vis = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas App")],
+        uia_snapshots: VecDeque::from(vec![snap.clone()]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine_vis = make_engine(backend_vis.clone(), url_vis, false);
+    let out_vis = engine_vis.run("点击画布按钮").await;
+    assert_eq!(out_vis.route, "controls");
+    assert_eq!(out_vis.visual_calls, 1);
+    assert!(out_vis.reply.contains("Canvas Button"));
+    assert_eq!(backend_vis.st.lock().unwrap().halos.len(), 1);
+
+    // Part B: 3 consecutive unchanged scrolls trip VerifyBudget(3) -> delegates to AgentSession
+    let (url_bud, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(r#"{"scroll":"down"}"#.into()),
+        MockReply::Content(r#"{"scroll":"down"}"#.into()),
+        MockReply::Content(r#"{"scroll":"down"}"#.into()),
+        MockReply::Content("已到底部，未见更多内容。".into()),
+    ])
+    .await;
+    let backend_bud = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Static Page")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        mutate_on_action: false, // zero visual change on every scroll!
+        ..Default::default()
+    });
+    let engine_bud = make_engine(backend_bud, url_bud, false);
+    let out_bud = engine_bud.run("向下翻到底").await;
+    assert_eq!(out_bud.route, "controls->agent");
+    assert_eq!(out_bud.compact_calls, 3);
+    assert_eq!(out_bud.agent_calls, 1);
+}
+
+#[tokio::test]
+async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
+    // 1. Positive 2-stage coarse + 520px crop refine -> clicks exact center
+    let (url_ok, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"desktop"}"#.into()),
+        MockReply::Content(r#"{"point":[975,840],"label":"close X"}"#.into()),
+        MockReply::Content(r#"{"point":[500,500],"label":"×"}"#.into()),
+    ])
+    .await;
+    let backend_ok = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Desktop")],
+        screen_protected: vec![[2700, 10, 3180, 90]], // HUD in top-right (NOT overlapping popup!)
+        ..Default::default()
+    });
+    let engine_ok = make_engine(backend_ok.clone(), url_ok, false);
+    let out_ok = engine_ok.run("把右下角的弹窗广告关掉").await;
+    assert_eq!(out_ok.route, "desktop");
+    assert!(out_ok.reply.contains("目标弹窗已关闭"));
+    assert_eq!(backend_ok.st.lock().unwrap().screen_clicks.len(), 1);
+    assert_eq!(backend_ok.st.lock().unwrap().halos.len(), 1);
+
+    // 2. Protected self-window hit -> intercepted with 0 clicks
+    let (url_prot, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"desktop"}"#.into()),
+        MockReply::Content(r#"{"point":[900,25],"label":"HUD"}"#.into()),
+    ])
+    .await;
+    let backend_prot = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Desktop")],
+        screen_protected: vec![[2700, 0, 3200, 120]],
+        ..Default::default()
+    });
+    let engine_prot = make_engine(backend_prot.clone(), url_prot, false);
+    let out_prot = engine_prot.run("关掉右上角弹窗").await;
+    assert!(out_prot.reply.contains("助手自身窗口"));
+    assert!(backend_prot.st.lock().unwrap().screen_clicks.is_empty());
+
+    // 3. Refine rejection -> fails closed with 0 clicks
+    let (url_rej, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"desktop"}"#.into()),
+        MockReply::Content(r#"{"point":[950,850],"label":"ad"}"#.into()),
+        MockReply::Content(r#"{"blocked":true}"#.into()),
+    ])
+    .await;
+    let backend_rej = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Desktop")],
+        ..Default::default()
+    });
+    let engine_rej = make_engine(backend_rej.clone(), url_rej, false);
+    let out_rej = engine_rej.run("把广告关掉").await;
+    assert!(out_rej.reply.contains("已停止点击"));
+    assert!(backend_rej.st.lock().unwrap().screen_clicks.is_empty());
+}
+
+#[tokio::test]
+async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
+    // 1. Multi-turn screenshot injection on turn 1 -> stripped & truncated on turn 2!
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: fast -> delegate
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        // Agent step 1: screenshot
+        MockReply::ToolCalls(vec![("call_1".into(), "screenshot".into(), json!({}))]),
+        // Agent step 2: final answer
+        MockReply::Content("已看图，当前是论文列表页面。".into()),
+        // Turn 2: fast -> delegate
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        // Agent turn 2 final answer
+        MockReply::Content("共有 3 篇论文。".into()),
+    ])
+    .await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Scholar Profile")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let t1 = engine.run("帮我看一下当前页面").await;
+    assert_eq!(t1.route, "delegate->agent");
+    assert_eq!(t1.agent_calls, 2);
+
+    let t2 = engine.run("一共几篇").await;
+    assert_eq!(t2.agent_calls, 1);
+
+    // Check recorded payloads: step 2 of turn 1 had image_url, turn 2 replaced it with omission notice!
+    let reqs = rec.lock().unwrap();
+    let t1_step2 = &reqs[2].body["messages"];
+    assert!(
+        t1_step2.to_string().contains("image_url"),
+        "turn 1 step 2 must receive screenshot image_url"
+    );
+    let t2_step1 = &reqs[4].body["messages"];
+    assert!(
+        !t2_step1.to_string().contains("image_url"),
+        "turn 2 must strip prior-turn screenshot"
+    );
+    assert!(
+        t2_step1.to_string().contains("[Prior turn screenshot omitted]"),
+        "turn 2 must include omission marker"
+    );
+
+    // 2. Identical tool-call loop guard stops cleanly
+    let (url_loop, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("c1".into(), "list_windows".into(), json!({}))]),
+        MockReply::ToolCalls(vec![("c2".into(), "list_windows".into(), json!({}))]),
+        MockReply::ToolCalls(vec![("c3".into(), "list_windows".into(), json!({}))]),
+    ])
+    .await;
+    let engine_loop = make_engine(
+        StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("X")],
+            ..Default::default()
+        }),
+        url_loop,
+        false,
+    );
+    let loop_out = engine_loop.run("一直查窗口").await;
+    assert!(loop_out.reply.contains("多次重复同一操作"));
+
+    // 3. Mid-stream barge-in cancellation via pause()
+    let (url_cancel, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::DelayedStream {
+            delay_ms: 4000,
+            content: "too late".into(),
+        },
+    ])
+    .await;
+    let engine_cancel = Arc::new(make_engine(
+        StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Slow")],
+            ..Default::default()
+        }),
+        url_cancel,
+        false,
+    ));
+    let eng_bg = engine_cancel.clone();
+    let t0 = Instant::now();
+    let handle = tokio::spawn(async move { eng_bg.run("分析整个页面并总结").await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    engine_cancel.pause().await;
+    let cancelled = handle.await.unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(1500),
+        "pause() must cancel mid-stream inference promptly, took {:?}",
+        t0.elapsed()
+    );
+    assert!(cancelled.reply.contains("中断") || cancelled.reply.contains("已停止"));
+}
+
+#[tokio::test]
+async fn e2e_kvmem_eviction_triggers_idle_one_turn_reseed() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // 3 warm_lane seeds (fast, compact, agent)
+        MockReply::Content(r#"{"op":"cancel"}"#.into()),
+        MockReply::Content(r#"{"done":true,"evidence":"idle"}"#.into()),
+        MockReply::Content("Ready.".into()),
+        // Simulated cache eviction on dive-fast: prompt=1340, cached=0!
+        MockReply::ContentWithUsage {
+            text: r#"{"op":"cancel"}"#.into(),
+            prompt_tokens: 1340,
+            cached_tokens: 0,
+        },
+        // Expected automatic idle 1-turn reseed reply for dive-fast
+        MockReply::Content(r#"{"op":"cancel"}"#.into()),
+    ])
+    .await;
+
+    let engine = make_engine(
+        StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Home")],
+            ..Default::default()
+        }),
+        url,
+        true,
+    );
+    engine.warm().await;
+
+    let out = engine.run("算了不用了").await;
+    assert_eq!(out.route, "cancel");
+
+    // Wait for background idle keepalive (450ms delay) to run 1-turn reseed
+    tokio::time::sleep(Duration::from_millis(850)).await;
+
+    let reqs = rec.lock().unwrap();
+    assert!(
+        reqs.len() >= 5,
+        "expected automatic idle 1-turn reseed after cache miss, got {} requests",
+        reqs.len()
+    );
+    let reseed_req = &reqs[4].body;
+    assert_eq!(reseed_req["prompt_cache_key"], "dive-fast");
+    assert_eq!(
+        reseed_req["messages"].as_array().map(|a| a.len()),
+        Some(2),
+        "reseed must send 1-turn [system, seed_user] payload to rebuild KVMem snapshot"
+    );
+}
+
+#[tokio::test]
+async fn e2e_compact_execution_ledger_and_tab_indices_support_multi_tab_close() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // Model sees [1/5]..[5/5] and executed ledger -> selects tab 1 and closes 4 times cleanly
+        MockReply::Content(r#"{"note":"select tab 1 to start closing","invoke":1}"#.into()),
+        MockReply::Content(r#"{"note":"close 1/4","key":"closeTab"}"#.into()),
+        MockReply::Content(r#"{"note":"close 2/4","key":"closeTab"}"#.into()),
+        MockReply::Content(r#"{"note":"close 3/4","key":"closeTab"}"#.into()),
+        MockReply::Content(r#"{"note":"close 4/4 final","key":"closeTab","final":true}"#.into()),
+    ])
+    .await;
+
+    let make_tab = |i: usize, sel: bool| UiaElement {
+        key: format!("t{}", i),
+        kind: "TabItem".into(),
+        name: format!("Tab {}", i),
+        value: None,
+        focused: false,
+        enabled: true,
+        value_writable: false,
+        invoke_pattern: false,
+        select_pattern: true,
+        selected: sel,
+        password: false,
+        inside_doc: false,
+        shallow: true,
+        bounds: None,
+    };
+    let snap5 = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Tab 5 - Browser".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![
+            make_tab(1, false),
+            make_tab(2, false),
+            make_tab(3, false),
+            make_tab(4, false),
+            make_tab(5, true),
+        ],
+    };
+    let snap_after = |rem_start: usize| UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: format!("Tab {} - Browser", rem_start),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: (rem_start..=5).map(|i| make_tab(i, i == rem_start)).collect(),
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Tab 5 - Browser")],
+        uia_snapshots: VecDeque::from(vec![
+            snap5.clone(),
+            snap_after(1),
+            snap_after(2),
+            snap_after(3),
+            snap_after(4),
+            snap_after(5),
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("我希望你把前四个标签页关闭").await;
+    assert_eq!(out.route, "controls");
+    assert_eq!(out.compact_calls, 5, "must execute 1 select + all 4 closeTabs");
+    assert_eq!(out.compact_final_hits, 1);
+
+    let close_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("keys:"))
+        .count();
+    assert_eq!(close_count, 4, "must actually send 4 closeTab chords");
+
+    // Verify revision 1 numbered sibling tabs [1/5]..[5/5] AND step 5 received full executed ledger
+    let reqs = rec.lock().unwrap();
+    let rev1_msg = reqs[1].body["messages"].to_string();
+    assert!(rev1_msg.contains("[1/5] Tab 1"), "expected sibling index in {}", rev1_msg);
+    assert!(rev1_msg.contains("[5/5] Tab 5 [selected]"));
+    let step5_msg = reqs[5].body["messages"].to_string();
+    assert!(step5_msg.contains("executed"), "expected general execution ledger in {}", step5_msg);
+    assert!(step5_msg.contains("counts"), "expected general action counts in {}", step5_msg);
+    assert!(step5_msg.contains("key(closeTab)"), "expected prior closeTab entries in ledger");
+    assert!(step5_msg.contains("->"), "expected before->after state transitions in ledger");
+}
+
+#[tokio::test]
+async fn e2e_compact_projects_2d_coordinates_and_supports_visual_escalation() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // Model sees 2D @(x,y) coordinates on controls; if visual needed it escalates via blocked:"visual"
+        MockReply::Content(r#"{"blocked":"visual"}"#.into()),
+        MockReply::Content(r#"{"point":[180,620],"label":"Row 2 Card 1"}"#.into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Search Grid - Browser".into(),
+        bounds: "0,0,1000,1000".into(),
+        truncated: true,
+        elements: vec![
+            UiaElement {
+                key: "r1c1".into(),
+                kind: "Hyperlink".into(),
+                name: "First Row Video".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 200, 300, 400]),
+            },
+            UiaElement {
+                key: "r2c1".into(),
+                kind: "Hyperlink".into(),
+                name: "Second Row Video".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 520, 300, 720]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Search Grid - Browser")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("帮我打开第二行第一个视频").await;
+    assert_eq!(out.route, "controls");
+    assert_eq!(out.compact_calls, 1, "model sees 2D coords first and chooses visual escalation itself");
+    assert_eq!(out.visual_calls, 1);
+    assert!(out.reply.contains("Row 2 Card 1"));
+
+    // Verify 2D @(x,y) coordinates were projected into compact's observation
+    let reqs = rec.lock().unwrap();
+    let rev1 = reqs[1].body["messages"].to_string();
+    assert!(rev1.contains("@(200,300)"), "expected Row 1 @(200,300) in {}", rev1);
+    assert!(rev1.contains("@(200,620)"), "expected Row 2 @(200,620) in {}", rev1);
+
+    assert!(
+        backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .any(|a| a == "click_rel:100:180,620"),
+        "expected click_rel:100:180,620"
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_rejects_zero_tool_hallucinated_action_claim_and_forces_tool_call() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        // Iteration 0: model tries to lie that it opened the video with 0 tool calls!
+        MockReply::Content("好的，已为你打开第二行第一个视频。".into()),
+        // Iteration 1 after SYSTEM CHECK: model actually captures screenshot and clicks!
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "click_point".into(),
+            json!({"x": 180, "y": 620}),
+        )]),
+        MockReply::Content("已点击第二行第一个视频。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Search Grid - Browser")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("你没有打开呀，请你帮我打开第二行第一个视频。").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point"]);
+    assert!(
+        backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .any(|a| a == "click_rel:100:180,620"),
+        "expected click_rel:100:180,620"
+    );
+
+    let reqs = rec.lock().unwrap();
+    let retry_payload = reqs[2].body["messages"].to_string();
+    assert!(
+        retry_payload.contains("SYSTEM CHECK: You called ZERO desktop tools"),
+        "expected zero-tool hallucination correction nudge"
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_rejects_zero_tool_blind_not_found_refusal_and_forces_inspection() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        // Iteration 0: model blindly says "not seen" without ever calling screenshot or inspect_window!
+        MockReply::Content("抱歉，没有看到“视频”，请先打开对应页面或确认内容。".into()),
+        // Iteration 1 after SYSTEM CHECK: model captures screenshot and clicks
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "click_point".into(),
+            json!({"x": 180, "y": 620}),
+        )]),
+        MockReply::Content("已点击第二行第一个视频。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Video Hub - Browser")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("帮我打开第二行第一个视频。").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let retry_payload = reqs[2].body["messages"].to_string();
+    assert!(
+        retry_payload.contains("SYSTEM CHECK: You called ZERO desktop tools"),
+        "expected zero-tool blind refusal to trigger grounding check"
+    );
+}

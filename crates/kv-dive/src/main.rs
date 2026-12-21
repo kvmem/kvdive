@@ -1,0 +1,442 @@
+use anyhow::Result;
+use kv_audio::capture::list_inputs;
+use kv_audio::vad::find_sherpa_dll;
+use kv_audio::{VoiceEvent, VoicePipeline};
+use kv_client::KvMemClient;
+use kv_core::prefs::load_preferences;
+use kv_core::runtime::engine::DesktopEngine;
+use kv_core::types::{EngineConfig, HudEvent};
+use kv_win::{HudHandle, HudSignal, WinDesktopBackend};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+fn find_audio_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("DIVE_AUDIO_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join("audio");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let p = anc.join("audio");
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from("audio")
+}
+
+fn hud_state(hud: &HudHandle, state: &str, label: &str, detail: &str) {
+    hud.update(&HudEvent {
+        state: state.into(),
+        label: label.into(),
+        detail: detail.chars().take(60).collect(),
+        sound: false,
+        tts: String::new(),
+    });
+}
+
+async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
+    let audio_dir = find_audio_dir();
+    let bytes = std::fs::read(wav_path)?;
+    let data_pos = bytes
+        .windows(4)
+        .position(|w| w == b"data")
+        .ok_or_else(|| anyhow::anyhow!("Invalid WAV file: no data chunk"))?;
+    let data_len = u32::from_le_bytes([
+        bytes[data_pos + 4],
+        bytes[data_pos + 5],
+        bytes[data_pos + 6],
+        bytes[data_pos + 7],
+    ]) as usize;
+    let pcm = &bytes[data_pos + 8..(data_pos + 8 + data_len).min(bytes.len())];
+
+    let mut det = kv_audio::vad::UtteranceDetector::from_sherpa(&audio_dir)?;
+    let mut padded = vec![0u8; 16000];
+    padded.extend_from_slice(pcm);
+    padded.extend_from_slice(&vec![0u8; 48000]);
+
+    let mut finals = Vec::new();
+    let mut candidates = 0usize;
+    for chunk in padded.chunks(1024) {
+        for ev in det.feed(chunk) {
+            match ev {
+                kv_audio::vad::VadOutput::Candidate(_) => candidates += 1,
+                kv_audio::vad::VadOutput::Final(seg) => finals.push(seg),
+                _ => {}
+            }
+        }
+    }
+    println!(
+        "VAD OK: candidates={} finals={} first_ms={}",
+        candidates,
+        finals.len(),
+        finals.first().map(|s| s.len() / 32).unwrap_or(0)
+    );
+    let seg = finals
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("VAD produced 0 final segments"))?;
+
+    let asr = kv_audio::asr::AsrServer::new(audio_dir.join("gg"));
+    let load_ms = asr.ensure_started(false).await?;
+    let res = asr
+        .transcribe(&seg, false, tokio_util::sync::CancellationToken::new())
+        .await?;
+    println!(
+        "ASR OK: load_ms={} infer_ms={} audio_ms={} text={}",
+        load_ms, res.ms, res.audio_ms, res.text
+    );
+    asr.shutdown().await;
+    Ok(())
+}
+
+async fn run_check(cfg: &EngineConfig) -> Result<()> {
+    let audio_dir = find_audio_dir();
+    let kv = KvMemClient::new(&cfg.kvmem_url, true, false);
+    let kv_ok = kv.is_idle(Duration::from_secs(3)).await.is_ok();
+    let silero_ok = audio_dir.join("silero_vad.onnx").is_file();
+    let dll_ok = find_sherpa_dll(&audio_dir).is_some();
+    let asr_bin = audio_dir.join("gg").join(if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    });
+    let asr_ok = asr_bin.is_file()
+        && audio_dir.join("gg/Qwen3-ASR-0.6B-Q8_0.gguf").is_file()
+        && audio_dir.join("gg/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf").is_file();
+    let inputs = list_inputs().unwrap_or_default();
+
+    println!("KV-Dive Rust Engine Check (v{})", env!("CARGO_PKG_VERSION"));
+    println!("  KVMem ({}): {}", cfg.kvmem_url, if kv_ok { "OK" } else { "UNREACHABLE" });
+    println!("  Audio dir: {}", audio_dir.display());
+    println!("  Silero VAD model: {}", if silero_ok { "OK" } else { "MISSING" });
+    println!("  Sherpa C-API DLL: {}", if dll_ok { "OK" } else { "MISSING" });
+    println!("  Qwen3-ASR GGUF + llama-server: {}", if asr_ok { "OK" } else { "MISSING" });
+    println!("  Audio input devices: {}", inputs.len());
+    println!(
+        "  Permissions: allowDesktopApps={} allowSystemInput={}",
+        cfg.allow_apps, cfg.allow_system_input
+    );
+
+    if !kv_ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut out = io::stdout().lock();
+    while let Some(line) = rx.recv().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            writeln!(out, "{}", json!({"ok": false, "error": "invalid json"}))?;
+            out.flush()?;
+            continue;
+        };
+        let cmd = req.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+        match cmd {
+            "warm" => {
+                let ms = engine.warm().await;
+                writeln!(out, "{}", json!({"ok": true, "warmup_ms": ms}))?;
+                out.flush()?;
+            }
+            "run" => {
+                let spoken = req.get("spoken").and_then(|v| v.as_str()).unwrap_or("");
+                let outcome = engine.run(spoken).await;
+                writeln!(out, "{}", json!({"ok": true, "outcome": outcome}))?;
+                out.flush()?;
+            }
+            "pause" => {
+                engine.pause().await;
+                writeln!(out, "{}", json!({"ok": true}))?;
+                out.flush()?;
+            }
+            "reset" => {
+                engine.reset_session().await;
+                writeln!(out, "{}", json!({"ok": true}))?;
+                out.flush()?;
+            }
+            "quit" => {
+                writeln!(out, "{}", json!({"ok": true}))?;
+                out.flush()?;
+                break;
+            }
+            other => {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"ok": false, "error": format!("unknown cmd: {}", other)})
+                )?;
+                out.flush()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_mic_mode(
+    engine: Arc<DesktopEngine>,
+    hud: HudHandle,
+    mut sig_rx: mpsc::UnboundedReceiver<HudSignal>,
+    input_device: Option<String>,
+) -> Result<()> {
+    let audio_dir = find_audio_dir();
+    hud_state(&hud, "transcribing", "KV-Dive 启动中", "正在预热模型与语音识别…");
+    println!("KV-Dive Rust 原生语音助手启动中…");
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceEvent>();
+    let warm_fut = engine.warm();
+    let voice_fut = VoicePipeline::start(audio_dir, input_device, ev_tx);
+    let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
+    let voice = voice_res?;
+
+    println!(
+        "就绪（预热 {}ms）！直接说话即可控制电脑；按 Alt+Shift+M 或输入 m 回车静音；Alt+Shift+S 紧急停止；直接按回车退出。",
+        warm_ms
+    );
+    hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut line = String::new();
+        while stdin.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+            let trimmed = line.trim().to_string();
+            let _ = stdin_tx.send(trimmed);
+            line.clear();
+        }
+    });
+
+    let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    loop {
+        tokio::select! {
+            Some(line) = stdin_rx.recv() => {
+                if line.is_empty() {
+                    break;
+                }
+                if line.eq_ignore_ascii_case("m") || line.eq_ignore_ascii_case("mute") {
+                    let next = !voice.is_muted();
+                    voice.set_muted(next);
+                    if next {
+                        println!("[状态] 已静音（再次输入 m 或按 Alt+Shift+M 恢复）");
+                        hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                    } else {
+                        println!("[状态] 已恢复监听");
+                        hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                    }
+                } else {
+                    // Direct typed command fallback
+                    if let Some(h) = active_task.take() {
+                        engine.pause().await;
+                        h.abort();
+                    }
+                    let eng = engine.clone();
+                    let hud_c = hud.clone();
+                    active_task = Some(tokio::spawn(async move {
+                        println!("[指令] {}", line);
+                        hud_state(&hud_c, "acting", "执行中", &line);
+                        let res = eng.run(&line).await;
+                        println!("[结果 {} {:.2}s] {}", res.route, res.elapsed_ms as f64 / 1000.0, res.reply);
+                        hud_state(&hud_c, "ready", "KV-Dive 就绪", &res.reply);
+                    }));
+                }
+            }
+            Some(sig) = sig_rx.recv() => {
+                match sig {
+                    HudSignal::Stop => {
+                        engine.pause().await;
+                        if let Some(h) = active_task.take() {
+                            h.abort();
+                        }
+                        println!("[紧急停止] 已中断当前操作");
+                        hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                    }
+                    HudSignal::Mute => {
+                        let next = !voice.is_muted();
+                        voice.set_muted(next);
+                        if next {
+                            println!("[快捷键] 已静音（Alt+Shift+M 恢复）");
+                            hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                        } else {
+                            println!("[快捷键] 已恢复监听");
+                            hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                        }
+                    }
+                    HudSignal::Takeover => {
+                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            engine.pause().await;
+                            println!("[接管] 检测到手动键鼠操作，已暂停助手");
+                            hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
+                        }
+                    }
+                }
+            }
+            Some(ev) = ev_rx.recv() => {
+                match ev {
+                    VoiceEvent::MicReady(name) => {
+                        println!("[麦克风] 已连接：{}", name);
+                    }
+                    VoiceEvent::SpeechStart => {
+                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            engine.pause().await;
+                        }
+                        hud_state(&hud, "listening", "正在聆听…", "请说出你的指令");
+                    }
+                    VoiceEvent::PreviewText(txt) => {
+                        hud_state(&hud, "preview", "识别预览", &txt);
+                    }
+                    VoiceEvent::Transcribing => {
+                        hud_state(&hud, "transcribing", "正在转写…", "本地语音识别中…");
+                    }
+                    VoiceEvent::SpeechEmpty => {
+                        hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                    }
+                    VoiceEvent::Error(e) => {
+                        println!("[语音错误] {}", e);
+                        hud_state(&hud, "error", "语音识别异常", &e);
+                    }
+                    VoiceEvent::Transcript { text, asr_ms, reused } => {
+                        println!(
+                            "[听见 asr={}ms{}] {}",
+                            asr_ms,
+                            if reused { " preview-hit" } else { "" },
+                            text
+                        );
+                        if let Some(h) = active_task.take() {
+                            engine.pause().await;
+                            h.abort();
+                        }
+                        let eng = engine.clone();
+                        let hud_c = hud.clone();
+                        active_task = Some(tokio::spawn(async move {
+                            hud_state(&hud_c, "acting", "执行中", &text);
+                            let res = eng.run(&text).await;
+                            if !res.reply.is_empty() {
+                                println!(
+                                    "[完成 {} {:.2}s] {}",
+                                    res.route,
+                                    res.elapsed_ms as f64 / 1000.0,
+                                    res.reply
+                                );
+                                hud_state(&hud_c, "ready", "KV-Dive 就绪", &res.reply);
+                            } else {
+                                hud_state(&hud_c, "ready", "KV-Dive 就绪", "等待语音指令…");
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    engine.pause().await;
+    voice.close().await;
+    hud.close();
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(io::stderr)
+        .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args.iter().any(|a| a == "--list-inputs") {
+        for (name, id) in list_inputs()? {
+            println!("{}\t{}", name, id);
+        }
+        return Ok(());
+    }
+
+    let prefs = load_preferences(None);
+    let cfg = EngineConfig::from_env_and_prefs(
+        prefs.defaults.clone(),
+        prefs.allow_apps,
+        prefs.allow_system_input,
+    );
+
+    if args.iter().any(|a| a == "--check") {
+        return run_check(&cfg).await;
+    }
+
+    if args.iter().any(|a| a == "--eval-server") {
+        // Eval mode pre-authorizes folder & overlay actions matching benchmark withConsent(true)
+        let mut eval_cfg = cfg;
+        eval_cfg.allow_apps = true;
+        eval_cfg.allow_system_input = true;
+        eval_cfg.folder_actions = true;
+        eval_cfg.overlay_actions = true;
+        let backend = Arc::new(WinDesktopBackend::new(None));
+        let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
+        return run_eval_server(engine).await;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--test-audio") {
+        let wav_path = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| find_audio_dir().join("probe-zh.wav"));
+        return run_test_audio(&wav_path).await;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--run") {
+        let spoken = args.get(pos + 1).cloned().unwrap_or_default();
+        let warm = args.iter().any(|a| a == "--warm");
+        let backend = Arc::new(WinDesktopBackend::new(None));
+        let engine = Arc::new(DesktopEngine::new(backend, cfg));
+        if warm {
+            let _ = engine.warm().await;
+        }
+        let outcome = engine.run(&spoken).await;
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        return Ok(());
+    }
+
+    let headless = std::env::var("DIVE_HUD").as_deref() == Ok("0")
+        || args.iter().any(|a| a == "--headless");
+    let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
+    let (sig_tx, sig_rx) = mpsc::unbounded_channel();
+    let hud = HudHandle::start(headless, takeover, sig_tx);
+    let backend = Arc::new(WinDesktopBackend::new(Some(hud.clone())));
+    let engine = Arc::new(DesktopEngine::new(backend, cfg));
+
+    run_mic_mode(engine, hud, sig_rx, prefs.input_device).await
+}

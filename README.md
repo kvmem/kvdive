@@ -1,0 +1,158 @@
+# KV-Dive
+
+**KV-Dive** is a native Rust, local-first voice desktop agent for Windows, built to run cleanly on consumer laptops alongside [KVMem](https://github.com/kvmem/kvmem).
+
+It compiles into a single native binary (`kv-dive.exe`) with direct Win32/COM/UI Automation desktop control, native `cpal` microphone capture, local Silero VAD + `Qwen3-ASR` transcription, multi-slot KV cache reuse across routing/control/agent lanes, and a Per-Monitor DPI-aware overlay HUD — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  CLI["kv-dive.exe<br/>--mic / --run / --eval-server / --check / --test-audio"]
+  CLI --> Audio["kv-audio<br/>cpal 16 kHz capture + auto-reconnect<br/>Silero VAD (sherpa-onnx C-API)<br/>Local ASR (llama-server Vulkan/CPU)"]
+  CLI --> Core["kv-core<br/>runtime / planner / grounding<br/>fast · compact · overlay · agent"]
+  Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem protocol<br/>Multi-lane cache + auto-reseed"]
+  Core --> Win["kv-win (Win32 &amp; COM)<br/>Dedicated MTA IUIAutomation thread<br/>IShellWindows / BitBlt / SendInput<br/>Click-through DPI-aware HUD &amp; hotkeys"]
+  Client <--> KV["Local KVMem Server (127.0.0.1:18200)<br/>OpenAI-compatible multimodal LLM"]
+```
+
+### Repository Layout
+
+```text
+kvdive/
+├── crates/
+│   ├── kv-client/      # OpenAI-compatible HTTP/SSE client & KVMem multi-lane cache protocol
+│   ├── kv-core/        # OS-agnostic desktop agent (runtime/, planner/, grounding/, types)
+│   ├── kv-win/         # Native Windows backend (Win32, COM, UIA, GDI, SendInput, DPI HUD)
+│   ├── kv-audio/       # cpal capture, Silero VAD (sherpa-onnx C-API), local ASR lifecycle
+│   └── kv-dive/        # Unified CLI & interactive voice daemon binary
+├── integrations/kvmem/ # Cross-repo KVMem co-design integration notes & protocol test shims
+├── benchmarks/         # Reproducible desktop eval suites (suites/v1, fixtures/; results/ gitignored)
+├── docs/               # Architecture overview & KVMem duplex protocol specification
+└── scripts/            # Windows Session 1 end-to-end verification script
+```
+
+See [docs/architecture.md](docs/architecture.md) for the crate dependency graph and three-tier execution pipeline.
+
+---
+
+## Requirements
+
+- **OS**: Windows 10 / 11 (x64), unlocked interactive desktop session.
+- **Rust toolchain**: Rust 1.80+ (`cargo build --release`).
+- **Local LLM server**: An OpenAI-compatible multimodal endpoint at `http://127.0.0.1:18200` (tested with KVMem running `Qwen4-35B-A3B` with `--retained-sessions 8` and vision enabled; override via `KVMEM_URL` and `KVMEM_MODEL`).
+- **Local voice assets** (not bundled in Git; place under `./audio/` or set `DIVE_AUDIO_DIR`):
+  - `audio/silero_vad.onnx`
+  - `sherpa-onnx-c-api.dll` + matching `onnxruntime.dll` (placed in `audio/` or `audio/node_modules/sherpa-onnx-win-x64/`)
+  - `audio/gg/llama-server.exe` + `Qwen3-ASR-0.6B-Q8_0.gguf` + `mmproj-Qwen3-ASR-0.6B-Q8_0.gguf`
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links and licenses.
+
+---
+
+## Quick Start
+
+### 1. Build
+
+```powershell
+cargo build --release
+```
+
+### 2. Configure Permissions
+
+Copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) to `%LOCALAPPDATA%\KV-Dive.settings.json` and review permissions before enabling desktop control:
+
+```json
+{
+  "allowDesktopApps": true,
+  "allowSystemInput": true,
+  "inputDevice": "",
+  "defaultApps": {
+    "browser": {
+      "name": "Google Chrome",
+      "id": "chrome"
+    }
+  }
+}
+```
+
+### 3. Verify Environment & Audio Inputs
+
+```powershell
+.\target\release\kv-dive.exe --check
+.\target\release\kv-dive.exe --list-inputs
+```
+
+### 4. Start Voice Control
+
+```powershell
+.\KV-Dive.cmd --listen
+```
+
+Runtime controls:
+- **`Alt+Shift+S`** — Emergency stop (cancels active inference and desktop actions).
+- **`Alt+Shift+M`** (or type `m` + Enter) — Toggle microphone mute.
+- **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn.
+- **Type a line + Enter** — Run a text command directly; press Enter on an empty line to exit cleanly.
+
+---
+
+## Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `KVMEM_URL` | `http://127.0.0.1:18200` | Local OpenAI-compatible LLM endpoint |
+| `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests |
+| `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa DLLs, and `gg/` ASR assets |
+| `DIVE_ASR_DEV` | `Vulkan0` | `llama-server -dev` target for local ASR (e.g., `Vulkan0` iGPU or `none` for CPU) |
+| `DIVE_ASR_RECYCLE_REQS` | `80` | Recycle ASR server process after N requests |
+| `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
+
+---
+
+## Testing & Evaluation
+
+### Unit & Mock Engine Integration Tests (Cross-Platform)
+
+```bash
+cargo test --workspace
+```
+
+Includes:
+- 13 async mock-KVMem end-to-end engine tests (fast guardrails, folder safety, multi-tab execution ledger, 2D coordinate projection, visual escalation, zero-tool grounding checks, overlay two-stage safety guards, KVMem cache-eviction auto-reseed, barge-in cancellation).
+- Native Win32/COM/HUD/Sherpa integration tests (on Windows).
+- Automated static guards ensuring zero hardcoded app/website names in runtime sources and zero personal paths/secrets in repository files.
+
+### Full Windows Session 1 End-to-End Suite
+
+On an unlocked Windows desktop session with KVMem running:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\e2e-win.ps1
+```
+
+This runs 6 stages: workspace Cargo tests, release build + CLI checks, live Silero VAD + ASR hardware test, live whole-desktop popup dismissal (positive + negative), live `--mic` lifecycle (`0` orphan processes), and the 17-task real desktop benchmark ([benchmarks/suites/v1](benchmarks/suites/v1/README.md)).
+
+### Reference Performance (Windows 11 Laptop, RTX 5060 8 GiB + iGPU ASR)
+
+Measured on the 17-task real desktop benchmark (`Qwen4-35B-A3B` via KVMem, `--pause-ms 2500`):
+
+- **Pass rate**: 17 / 17 (100%)
+- **Total wall time**: 74.3 s (median **2.49 s**, P90 **9.49 s**)
+- **Fast-path actions** (cancel, clarify, clipboard, Explorer transactions, window close): **0.9–1.9 s**
+- **Single-step 2D UIA control selection**: **5.3–5.5 s** (0 screenshots, 1 model call)
+
+---
+
+## Documentation & Security
+
+- [docs/architecture.md](docs/architecture.md) — Crate boundaries, three-tier execution pipeline, and repository layout conventions.
+- [docs/protocol/kvmem-duplex.md](docs/protocol/kvmem-duplex.md) — Measurements and protocol specification for KV-Dive × KVMem full-duplex co-design.
+- [SECURITY.md](SECURITY.md) — Local-only threat model, consent gates, emergency stop, and prompt-injection boundaries.
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Third-party runtime asset attributions.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -1,0 +1,268 @@
+pub mod folder;
+
+#[cfg(windows)]
+mod apps_win;
+#[cfg(windows)]
+mod capture_win;
+#[cfg(windows)]
+mod hud_win;
+#[cfg(windows)]
+mod input_win;
+#[cfg(windows)]
+mod uia_win;
+#[cfg(windows)]
+mod windows_win;
+
+#[cfg(windows)]
+pub use hud_win::{HudHandle, HudSignal};
+
+#[cfg(not(windows))]
+mod stub {
+    use anyhow::{anyhow, Result};
+    use async_trait::async_trait;
+    use kv_core::types::*;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HudSignal {
+        Stop,
+        Mute,
+        Takeover,
+    }
+
+    #[derive(Clone)]
+    pub struct HudHandle;
+
+    impl HudHandle {
+        pub fn start(_headless: bool, _takeover: bool, _tx: UnboundedSender<HudSignal>) -> Self {
+            Self
+        }
+        pub fn update(&self, _ev: &HudEvent) {}
+        pub fn emit_halo(&self, _halo: &HaloTarget) {}
+        pub fn close(&self) {}
+    }
+
+    pub struct WinDesktopBackend;
+
+    impl WinDesktopBackend {
+        pub fn new(_hud: Option<HudHandle>) -> Self {
+            Self
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for WinDesktopBackend {
+        async fn list_windows(&self, _: bool, _: bool) -> Result<Vec<WindowInfo>> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn window_action(&self, _: &WindowInfo, _: WindowAction) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn send_keys(&self, _: &WindowInfo, _: &[(String, Vec<String>)]) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn paste_text(&self, _: &WindowInfo, _: &str) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn scroll_window(&self, _: &WindowInfo, _: i32) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn click_window_relative(&self, _: &WindowInfo, _: i32, _: i32) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn read_uia(&self, _: &WindowInfo, _: usize, _: usize, _: bool) -> Result<UiaTreeSnapshot> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn invoke_uia(&self, _: &WindowInfo, _: &str, _: bool) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn set_value_uia(&self, _: &WindowInfo, _: &str, _: &str) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn click_uia(&self, _: &WindowInfo, _: &str) -> Result<bool> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn capture_window(&self, _: &WindowInfo, _: u32) -> Result<String> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn crop_screen(&self, _: i32, _: i32, _: u32) -> Result<CropCapture> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn click_screen(&self, _: i32, _: i32) -> Result<OverlayClickResult> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn launch_app(&self, _: &str, _: Option<&str>) -> Result<Option<WindowInfo>> {
+            Err(anyhow!("WinDesktopBackend is only supported on Windows"))
+        }
+        async fn apply_folder(&self, folder_path: &str, op: &FolderOp) -> Result<String> {
+            crate::folder::apply_folder_op(folder_path, op)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub use stub::{HudHandle, HudSignal, WinDesktopBackend};
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use kv_core::types::*;
+    use std::sync::Arc;
+
+    pub struct WinDesktopBackend {
+        uia: Arc<uia_win::UiaWorker>,
+        hud: Option<HudHandle>,
+    }
+
+    impl WinDesktopBackend {
+        pub fn new(hud: Option<HudHandle>) -> Self {
+            Self {
+                uia: Arc::new(uia_win::UiaWorker::spawn()),
+                hud,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for WinDesktopBackend {
+        async fn list_windows(
+            &self,
+            foreground_only: bool,
+            with_frame: bool,
+        ) -> Result<Vec<WindowInfo>> {
+            let focused_ctrl = self.uia.focused_control().await;
+            tokio::task::spawn_blocking(move || {
+                windows_win::list_windows_sync(foreground_only, with_frame, focused_ctrl)
+            })
+            .await
+            .map_err(Into::into)
+        }
+
+        async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || windows_win::window_action_sync(&t, action))
+                .await?
+        }
+
+        async fn send_keys(
+            &self,
+            target: &WindowInfo,
+            chords: &[(String, Vec<String>)],
+        ) -> Result<bool> {
+            let t = target.clone();
+            let c = chords.to_vec();
+            Ok(tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c)).await?)
+        }
+
+        async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
+            let t = target.clone();
+            let s = text.to_string();
+            Ok(tokio::task::spawn_blocking(move || input_win::paste_text_sync(&t, &s)).await?)
+        }
+
+        async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool> {
+            let t = target.clone();
+            Ok(
+                tokio::task::spawn_blocking(move || input_win::scroll_window_sync(&t, delta_lines))
+                    .await?,
+            )
+        }
+
+        async fn click_window_relative(
+            &self,
+            target: &WindowInfo,
+            x_thousandths: i32,
+            y_thousandths: i32,
+        ) -> Result<bool> {
+            let t = target.clone();
+            Ok(tokio::task::spawn_blocking(move || {
+                input_win::click_window_relative_sync(&t, x_thousandths, y_thousandths)
+            })
+            .await?)
+        }
+
+        async fn read_uia(
+            &self,
+            target: &WindowInfo,
+            max_elements: usize,
+            max_depth: usize,
+            include_text: bool,
+        ) -> Result<UiaTreeSnapshot> {
+            self.uia
+                .read_tree(target, max_elements, max_depth, include_text)
+                .await
+        }
+
+        async fn invoke_uia(
+            &self,
+            target: &WindowInfo,
+            key: &str,
+            select_only: bool,
+        ) -> Result<bool> {
+            self.uia.invoke(target, key, select_only).await
+        }
+
+        async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+            self.uia.set_value(target, key, text).await
+        }
+
+        async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+            self.uia.click(target, key).await
+        }
+
+        async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String> {
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || capture_win::capture_window_sync(&t, max_edge))
+                .await?
+        }
+
+        async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture> {
+            tokio::task::spawn_blocking(move || capture_win::capture_screen_sync(max_edge)).await?
+        }
+
+        async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture> {
+            tokio::task::spawn_blocking(move || capture_win::crop_screen_sync(x, y, size)).await?
+        }
+
+        async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult> {
+            Ok(tokio::task::spawn_blocking(move || input_win::click_screen_guarded(x, y)).await?)
+        }
+
+        async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+            Ok(tokio::task::spawn_blocking(apps_win::list_apps_sync).await?)
+        }
+
+        async fn launch_app(
+            &self,
+            query: &str,
+            alt: Option<&str>,
+        ) -> Result<Option<WindowInfo>> {
+            let q = query.to_string();
+            let a = alt.map(|s| s.to_string());
+            tokio::task::spawn_blocking(move || apps_win::launch_app_sync(&q, a.as_deref())).await?
+        }
+
+        async fn apply_folder(&self, folder_path: &str, op: &FolderOp) -> Result<String> {
+            let p = folder_path.to_string();
+            let o = op.clone();
+            tokio::task::spawn_blocking(move || folder::apply_folder_op(&p, &o)).await?
+        }
+
+        fn emit_halo(&self, halo: &HaloTarget) {
+            if let Some(h) = &self.hud {
+                h.emit_halo(halo);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::WinDesktopBackend;

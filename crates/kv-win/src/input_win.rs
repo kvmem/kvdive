@@ -1,0 +1,504 @@
+#![cfg(windows)]
+
+use crate::capture_win::{sample_region_luma, screen_dimensions, topmost_overlays};
+use crate::windows_win::{id_to_hwnd, is_protected_overlay_title, window_rect_dpi, window_title};
+use anyhow::Result;
+use kv_core::types::{OverlayClickResult, WindowInfo};
+use std::time::Duration;
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12,
+    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
+    VK_NEXT, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetForegroundWindow, GetSystemMetrics, WindowFromPoint, GA_ROOT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+fn root_window_at(x: i32, y: i32) -> HWND {
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let h = WindowFromPoint(POINT { x, y });
+        let root = if h.0.is_null() {
+            HWND::default()
+        } else {
+            let r = GetAncestor(h, GA_ROOT);
+            if r.0.is_null() { h } else { r }
+        };
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        root
+    }
+}
+
+fn is_protected_at(x: i32, y: i32) -> bool {
+    let h = root_window_at(x, y);
+    if h.0.is_null() {
+        return false;
+    }
+    is_protected_overlay_title(&window_title(h))
+}
+
+fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        let ax = (((x - vx) as f64) * 65535.0 / ((vw - 1).max(1) as f64)).round() as i32;
+        let ay = (((y - vy) as f64) * 65535.0 / ((vh - 1).max(1) as f64)).round() as i32;
+        (ax, ay)
+    }
+}
+
+pub fn click_point_raw(x: i32, y: i32) -> bool {
+    let (ax, ay) = to_abs_virtual(x, y);
+    let send = |flags| unsafe {
+        let inp = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1
+    };
+    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    if !send(abs | MOUSEEVENTF_MOVE) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(45));
+    if !send(abs | MOUSEEVENTF_LEFTDOWN) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(35));
+    send(abs | MOUSEEVENTF_LEFTUP)
+}
+
+pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
+    let (sw, sh) = screen_dimensions();
+    if x < 0 || y < 0 || x >= sw || y >= sh {
+        return OverlayClickResult {
+            dispatched: false,
+            blocked: Some("out-of-bounds".into()),
+            x,
+            y,
+            changed: false,
+            changed_cells: 0,
+            max_delta: 0,
+            window_gone: false,
+        };
+    }
+    if is_protected_at(x, y) {
+        return OverlayClickResult {
+            dispatched: false,
+            blocked: Some("protected".into()),
+            x,
+            y,
+            changed: false,
+            changed_cells: 0,
+            max_delta: 0,
+            window_gone: false,
+        };
+    }
+    let patch_size = 260;
+    let half = 130;
+    let pl = (x - half).min(sw - patch_size).max(0);
+    let pt = (y - half).min(sh - patch_size).max(0);
+    let pw = patch_size.min(sw - pl);
+    let ph = patch_size.min(sh - pt);
+
+    let before_win = root_window_at(x, y);
+    let before_ovs = topmost_overlays(sw, sh).len();
+    let before = sample_region_luma(pl, pt, pw, ph, 32, 32);
+
+    let ok = click_point_raw(x, y);
+    std::thread::sleep(Duration::from_millis(380));
+
+    let after_win = root_window_at(x, y);
+    let after_ovs = topmost_overlays(sw, sh).len();
+    let after = sample_region_luma(pl, pt, pw, ph, 32, 32);
+
+    let mut changed_cells = 0usize;
+    let mut max_delta = 0u8;
+    if let (Some(a), Some(b)) = (before, after) {
+        for (pa, pb) in a.iter().zip(b.iter()) {
+            let d = pa.abs_diff(*pb);
+            if d > max_delta {
+                max_delta = d;
+            }
+            if d >= 14 {
+                changed_cells += 1;
+            }
+        }
+    }
+    let window_gone = (!before_win.0.is_null() && after_win != before_win) || after_ovs < before_ovs;
+    let changed = window_gone || changed_cells >= 12;
+
+    OverlayClickResult {
+        dispatched: ok,
+        blocked: None,
+        x,
+        y,
+        changed,
+        changed_cells,
+        max_delta,
+        window_gone,
+    }
+}
+
+pub fn click_window_relative_sync(target: &WindowInfo, x_thou: i32, y_thou: i32) -> bool {
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() != hwnd } {
+        return false;
+    }
+    let Some(r) = window_rect_dpi(hwnd) else {
+        return false;
+    };
+    let x = r.left + (((r.right - r.left) as f64) * (x_thou as f64) / 1000.0).round() as i32;
+    let y = r.top + (((r.bottom - r.top) as f64) * (y_thou as f64) / 1000.0).round() as i32;
+    if is_protected_at(x, y) {
+        return false;
+    }
+    click_point_raw(x, y)
+}
+
+pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() != hwnd } {
+        return false;
+    }
+    let Some(r) = window_rect_dpi(hwnd) else {
+        return false;
+    };
+    let cx = r.left + (r.right - r.left) / 2;
+    let cy = r.top + (r.bottom - r.top) / 2;
+    let (ax, ay) = to_abs_virtual(cx, cy);
+    unsafe {
+        let mv = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let wheel = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: (delta_lines * 120) as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) == 2
+    }
+}
+
+fn map_vk(key: &str) -> Option<VIRTUAL_KEY> {
+    let low = key.trim().to_lowercase();
+    match low.as_str() {
+        "ctrl" | "control" => Some(VK_CONTROL),
+        "alt" | "menu" => Some(VK_MENU),
+        "shift" => Some(VK_SHIFT),
+        "win" | "meta" | "super" => Some(VK_LWIN),
+        "enter" | "return" => Some(VK_RETURN),
+        "escape" | "esc" => Some(VK_ESCAPE),
+        "tab" => Some(VK_TAB),
+        "space" => Some(VK_SPACE),
+        "backspace" | "bs" => Some(VK_BACK),
+        "delete" | "del" => Some(VK_DELETE),
+        "home" => Some(VK_HOME),
+        "end" => Some(VK_END),
+        "left" => Some(VK_LEFT),
+        "right" => Some(VK_RIGHT),
+        "up" => Some(VK_UP),
+        "down" => Some(VK_DOWN),
+        "pageup" | "pgup" => Some(VK_PRIOR),
+        "pagedown" | "pgdn" => Some(VK_NEXT),
+        "f1" => Some(VK_F1),
+        "f2" => Some(VK_F2),
+        "f3" => Some(VK_F3),
+        "f4" => Some(VK_F4),
+        "f5" => Some(VK_F5),
+        "f6" => Some(VK_F6),
+        "f7" => Some(VK_F7),
+        "f8" => Some(VK_F8),
+        "f9" => Some(VK_F9),
+        "f10" => Some(VK_F10),
+        "f11" => Some(VK_F11),
+        "f12" => Some(VK_F12),
+        "=" | "+" => Some(VK_OEM_PLUS),
+        "-" => Some(VK_OEM_MINUS),
+        "." => Some(VK_OEM_PERIOD),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                Some(VIRTUAL_KEY((b - b'a' + b'A') as u16))
+            } else if b.is_ascii_digit() {
+                Some(VIRTUAL_KEY(b as u16))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_DELETE
+    )
+}
+
+fn send_vk_event(vk: VIRTUAL_KEY, key_up: bool) -> bool {
+    let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let inp = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe { SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
+fn send_unicode_char(ch: u16) {
+    unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: ch,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: ch,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Normalize chord syntax so both `("s", ["ctrl"])` and `("ctrl+s", [])` work cleanly.
+fn parse_chord<'a>(key: &'a str, mods: &'a [String]) -> (String, Vec<String>) {
+    if !mods.is_empty() || !key.contains('+') || key.trim() == "+" {
+        return (key.to_string(), mods.to_vec());
+    }
+    let parts: Vec<&str> = key.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2
+        && parts[..parts.len() - 1].iter().all(|m| {
+            matches!(
+                m.to_lowercase().as_str(),
+                "ctrl" | "control" | "alt" | "menu" | "shift" | "win" | "meta" | "super"
+            )
+        })
+    {
+        let parsed_mods = parts[..parts.len() - 1]
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+        return (parts[parts.len() - 1].to_string(), parsed_mods);
+    }
+    (key.to_string(), mods.to_vec())
+}
+
+pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() != hwnd } {
+        return false;
+    }
+    for (raw_key, raw_mods) in chords {
+        // Explicit IME-bypassing literal text sequence from agent `send_keys(text=...)`
+        if raw_mods.is_empty() {
+            if let Some(lit) = raw_key.strip_prefix("\0lit:") {
+                for ch in lit.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        send_vk_event(VK_RETURN, false);
+                        std::thread::sleep(Duration::from_millis(16));
+                        send_vk_event(VK_RETURN, true);
+                    } else {
+                        let mut buf = [0u16; 2];
+                        for &u in ch.encode_utf16(&mut buf).iter() {
+                            send_unicode_char(u);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(18));
+                }
+                std::thread::sleep(Duration::from_millis(28));
+                continue;
+            }
+        }
+        let (key, mods) = parse_chord(raw_key, raw_mods);
+        let mod_vks: Vec<VIRTUAL_KEY> = mods.iter().filter_map(|m| map_vk(m)).collect();
+        // Send printable non-modifier characters via Unicode when mods are empty and key isn't a named special key
+        if mod_vks.is_empty() {
+            let trimmed = key.trim();
+            if trimmed.chars().count() == 1 && !trimmed.chars().next().unwrap().is_ascii_alphanumeric() {
+                for u in trimmed.encode_utf16() {
+                    send_unicode_char(u);
+                }
+                std::thread::sleep(Duration::from_millis(28));
+                continue;
+            }
+        }
+        let Some(main_vk) = map_vk(&key) else {
+            if mod_vks.is_empty() {
+                for ch in key.chars() {
+                    if ch == '\n' {
+                        send_vk_event(VK_RETURN, false);
+                        std::thread::sleep(Duration::from_millis(16));
+                        send_vk_event(VK_RETURN, true);
+                    } else {
+                        let mut buf = [0u16; 2];
+                        for &u in ch.encode_utf16(&mut buf).iter() {
+                            send_unicode_char(u);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(18));
+                }
+                std::thread::sleep(Duration::from_millis(28));
+                continue;
+            }
+            return false;
+        };
+        for &m in &mod_vks {
+            if !send_vk_event(m, false) {
+                return false;
+            }
+        }
+        if !mod_vks.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !send_vk_event(main_vk, false) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        if !send_vk_event(main_vk, true) {
+            return false;
+        }
+        if !mod_vks.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+            for &m in mod_vks.iter().rev() {
+                let _ = send_vk_event(m, true);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(45));
+    }
+    true
+}
+
+pub fn set_clipboard_unicode(text: &str) -> Result<()> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if !opened {
+            anyhow::bail!("OpenClipboard failed");
+        }
+        let res = (|| -> Result<()> {
+            EmptyClipboard()?;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                anyhow::bail!("GlobalLock failed");
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+            let _ = GlobalUnlock(hmem);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0))?;
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() != hwnd } {
+        return false;
+    }
+    if set_clipboard_unicode(text).is_err() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])])
+}

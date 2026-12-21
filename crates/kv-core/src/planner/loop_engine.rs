@@ -1,0 +1,704 @@
+use crate::grounding::overlay::{query_vision_point, WINDOW_VISUAL_POLICY};
+use crate::grounding::surface::{
+    is_open_only_request, is_search_results_title, lookup_compact_key, merge_view,
+    validate_decision, CompactAction, CompactHistoryEntry, SurfaceProjector, COMPACT_POLICY,
+};
+use crate::planner::verify::{assess_change, Verdict, VerifyBudget};
+use crate::types::{DesktopBackend, EngineConfig, HaloTarget, WindowInfo};
+use kv_client::{strip_json_fence, KvMemClient, COMPACT_SEED_USER};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+pub enum CompactOutcome {
+    Completed {
+        reply: String,
+        verify: Option<String>,
+        compact_calls: usize,
+        compact_final_hits: usize,
+        visual_calls: usize,
+    },
+    Delegate {
+        compact_calls: usize,
+        compact_final_hits: usize,
+        visual_calls: usize,
+    },
+}
+
+pub async fn warm_compact(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
+    if !cfg.compact_enabled {
+        return;
+    }
+    let _ = kv
+        .warm_lane(
+            "compact",
+            &cfg.model,
+            COMPACT_POLICY,
+            COMPACT_SEED_USER,
+            true,
+            None,
+            16,
+            cancel,
+        )
+        .await;
+}
+
+fn is_transient_title(title: &str) -> bool {
+    let base = title
+        .split(" - ")
+        .next()
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase();
+    let looks_like_raw_url =
+        (base.starts_with("http://") || base.starts_with("https://") || base.contains('/'))
+            && !base.contains(' ');
+    base.is_empty()
+        || looks_like_raw_url
+        || matches!(
+            base.as_str(),
+            "untitled" | "loading" | "loading..." | "正在加载" | "正在加载..." | "new tab" | "新标签页" | "about:blank"
+        )
+}
+
+pub async fn run_compact_loop(
+    backend: &dyn DesktopBackend,
+    kv: &KvMemClient,
+    cfg: &EngineConfig,
+    window: &WindowInfo,
+    spoken: &str,
+    cancel: CancellationToken,
+) -> CompactOutcome {
+    let mut compact_calls = 0usize;
+    let mut compact_final_hits = 0usize;
+    let mut visual_calls = 0usize;
+
+    if !window.active || window.min || window.id.is_empty() || window.is_self_window() {
+        return CompactOutcome::Delegate {
+            compact_calls,
+            compact_final_hits,
+            visual_calls,
+        };
+    }
+
+    let Ok(initial_snap) = backend.read_uia(window, 700, 42, false).await else {
+        return CompactOutcome::Delegate {
+            compact_calls,
+            compact_final_hits,
+            visual_calls,
+        };
+    };
+
+    let mut projector = SurfaceProjector::new();
+    let initial_patch = projector.project(&initial_snap, false);
+    if initial_patch.order.is_empty() {
+        return CompactOutcome::Delegate {
+            compact_calls,
+            compact_final_hits,
+            visual_calls,
+        };
+    }
+
+    let mut view = merge_view(None, &initial_patch);
+    let mut turn_msgs: Vec<Value> = vec![json!({
+        "role": "user",
+        "content": json!({"task": spoken, "screen": initial_patch}).to_string()
+    })];
+    let mut history: Vec<CompactHistoryEntry> = Vec::new();
+    let mut executed_ledger: Vec<String> = Vec::new();
+    let mut action_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut budget = VerifyBudget::new(3);
+    let mut last_verify: Option<String> = None;
+
+    for _step in 0..14 {
+        if cancel.is_cancelled() {
+            return CompactOutcome::Completed {
+                reply: "已停止。".into(),
+                verify: last_verify,
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        }
+
+        let messages = kv
+            .anchored_messages("compact", COMPACT_POLICY, turn_msgs.clone())
+            .await;
+        let mut payload = json!({
+            "model": cfg.model,
+            "temperature": 0,
+            "max_tokens": 180,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": messages,
+        });
+        // Keep step 1 on the dedicated "compact" 2-turn anchor slot so multi-step
+        // turns (step 2+) never overwrite the 2-turn prefix boundary in KVMem.
+        let cache_lane = if compact_calls == 0 {
+            "compact"
+        } else {
+            "compact-s2"
+        };
+        if let Some(k) = kv.lane_key(cache_lane).await {
+            payload["prompt_cache_key"] = Value::String(k);
+        }
+
+        let Ok(res) = kv
+            .complete_stream(&payload, Duration::from_secs(18), cancel.clone())
+            .await
+        else {
+            return CompactOutcome::Delegate {
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        };
+        kv.touch_lane(cache_lane, compact_calls == 0).await;
+        if compact_calls == 0 {
+            kv.observe_usage("compact", &res.usage).await;
+        }
+        compact_calls += 1;
+
+        let raw_content = res.content.trim().to_string();
+        tracing::info!("compact step {}: {}", compact_calls, raw_content);
+        let Ok(plan) = serde_json::from_str::<Value>(strip_json_fence(&raw_content)) else {
+            return CompactOutcome::Delegate {
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        };
+
+        if let Some(blocked) = plan.get("blocked").and_then(|v| v.as_str()) {
+            if blocked == "visual" && cfg.visual_enabled {
+                if let Some(reply) = try_window_visual(
+                    backend,
+                    kv,
+                    cfg,
+                    window,
+                    spoken,
+                    &mut visual_calls,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    kv.schedule_keepalive(cfg.model.clone(), 450);
+                    return CompactOutcome::Completed {
+                        reply,
+                        verify: Some("confirmed/visual".into()),
+                        compact_calls,
+                        compact_final_hits,
+                        visual_calls,
+                    };
+                }
+            }
+            return CompactOutcome::Delegate {
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        }
+
+        let Some(action) = validate_decision(&plan, &view, spoken, &history) else {
+            return CompactOutcome::Delegate {
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        };
+
+        if let CompactAction::Done { evidence } = action {
+            kv.schedule_keepalive(cfg.model.clone(), 450);
+            let reply = if !view.title.is_empty() {
+                format!("已完成操作，当前窗口为「{}」（核验：{}）。", view.title, evidence)
+            } else {
+                format!("已完成操作（核验：{}）。", evidence)
+            };
+            return CompactOutcome::Completed {
+                reply,
+                verify: last_verify.or_else(|| Some(format!("confirmed/{}", evidence))),
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        }
+
+        // Verify window is still the exact foreground target before acting
+        let before_win = backend
+            .list_windows(true, cfg.verify_enabled)
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().find(|w| w.active && w.same_identity(window)));
+        let Some(before_win) = before_win else {
+            return CompactOutcome::Completed {
+                reply: "操作期间前台窗口发生变化，已停止本轮。".into(),
+                verify: last_verify,
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        };
+
+        let before_title = view.title.clone();
+        let mut target_sig: Option<(String, String)> = None;
+        let mut filled_text: Option<String> = None;
+        let is_final;
+        let mut expects_navigation = false;
+
+        let dispatched = match &action {
+            CompactAction::Invoke { ref_id, final_step } => {
+                is_final = *final_step;
+                expects_navigation = true;
+                if let Some(item) = projector.find_ref(*ref_id).cloned() {
+                    target_sig = Some((item.kind.clone(), item.label.clone()));
+                    let ok = backend
+                        .invoke_uia(&before_win, &item.key, item.select_only)
+                        .await
+                        .unwrap_or(false);
+                    if ok {
+                        true
+                    } else {
+                        backend.click_uia(&before_win, &item.key).await.unwrap_or(false)
+                    }
+                } else {
+                    false
+                }
+            }
+            CompactAction::Fill {
+                ref_id,
+                text,
+                submit,
+                invoke,
+                final_step,
+            } => {
+                is_final = *final_step;
+                expects_navigation = *submit || invoke.is_some();
+                filled_text = Some(text.clone());
+                if let Some(field) = projector.find_ref(*ref_id).cloned() {
+                    let typed = if field.kind == "Document" {
+                        let _ = backend.click_uia(&before_win, &field.key).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        backend.paste_text(&before_win, text).await.unwrap_or(false)
+                    } else {
+                        let via_val = backend
+                            .set_value_uia(&before_win, &field.key, text)
+                            .await
+                            .unwrap_or(false);
+                        if via_val {
+                            true
+                        } else {
+                            let _ = backend.click_uia(&before_win, &field.key).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let _ = backend
+                                .send_keys(&before_win, &[("a".into(), vec!["ctrl".into()])])
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            backend.paste_text(&before_win, text).await.unwrap_or(false)
+                        }
+                    };
+                    if !typed {
+                        false
+                    } else if let Some(inv_ref) = invoke {
+                        if let Some(btn) = projector.find_ref(*inv_ref).cloned() {
+                            target_sig = Some((btn.kind.clone(), btn.label.clone()));
+                            let ok = backend
+                                .invoke_uia(&before_win, &btn.key, btn.select_only)
+                                .await
+                                .unwrap_or(false);
+                            if ok {
+                                true
+                            } else {
+                                backend.click_uia(&before_win, &btn.key).await.unwrap_or(false)
+                            }
+                        } else {
+                            false
+                        }
+                    } else if *submit {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        backend
+                            .send_keys(&before_win, &[("enter".into(), vec![])])
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            }
+            CompactAction::Scroll {
+                direction,
+                final_step,
+            } => {
+                is_final = *final_step;
+                let delta = if direction == "down" { -6 } else { 6 };
+                backend.scroll_window(&before_win, delta).await.unwrap_or(false)
+            }
+            CompactAction::Key { name, final_step } => {
+                is_final = *final_step;
+                if let Some(chord) = lookup_compact_key(name) {
+                    backend.send_keys(&before_win, &[chord]).await.unwrap_or(false)
+                } else {
+                    false
+                }
+            }
+            CompactAction::Done { .. } => unreachable!(),
+        };
+
+        if !dispatched {
+            return CompactOutcome::Delegate {
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        }
+
+        // Fast-path completion for `final: true` without extra UIA tree crawl + extra LLM round-trip
+        if is_final {
+            if !expects_navigation {
+                tokio::time::sleep(Duration::from_millis(240)).await;
+                if let Some(after_win) = backend
+                    .list_windows(true, cfg.verify_enabled)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+                {
+                    let check = assess_change(&before_win, &after_win);
+                    let vstr = format!("{}/{}", verdict_str(check.verdict), check.signal);
+                    if check.verdict == Verdict::Confirmed || filled_text.is_some() {
+                        compact_final_hits += 1;
+                        kv.schedule_keepalive(cfg.model.clone(), 450);
+                        return CompactOutcome::Completed {
+                            reply: format!("已完成操作（{}）。", after_win.title),
+                            verify: Some(vstr),
+                            compact_calls,
+                            compact_final_hits,
+                            visual_calls,
+                        };
+                    }
+                }
+            } else {
+                // Poll foreground title up to 4.0s, waiting past transient "Untitled"/raw-URL titles
+                let mut confirmed_title: Option<WindowInfo> = None;
+                for _ in 0..25 {
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Some(cur) = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+                    {
+                        if cur.title != before_win.title && !is_transient_title(&cur.title) {
+                            confirmed_title = Some(cur);
+                            break;
+                        }
+                    }
+                }
+                if let Some(after_win) = confirmed_title {
+                    let blocked_search = is_open_only_request(spoken)
+                        && is_search_results_title(&after_win.title);
+                    if !blocked_search {
+                        compact_final_hits += 1;
+                        kv.schedule_keepalive(cfg.model.clone(), 450);
+                        return CompactOutcome::Completed {
+                            reply: format!("已完成，当前页面为「{}」。", after_win.title),
+                            verify: Some("confirmed/title".into()),
+                            compact_calls,
+                            compact_final_hits,
+                            visual_calls,
+                        };
+                    }
+                } else if let Some(after_win) = backend
+                    .list_windows(true, cfg.verify_enabled)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+                {
+                    let check = assess_change(&before_win, &after_win);
+                    if check.verdict == Verdict::Confirmed
+                        && !is_transient_title(&after_win.title)
+                        && !(is_open_only_request(spoken)
+                            && is_search_results_title(&after_win.title))
+                    {
+                        compact_final_hits += 1;
+                        kv.schedule_keepalive(cfg.model.clone(), 450);
+                        return CompactOutcome::Completed {
+                            reply: format!("已完成操作，页面已更新（{}）。", after_win.title),
+                            verify: Some(format!("confirmed/{}", check.signal)),
+                            compact_calls,
+                            compact_final_hits,
+                            visual_calls,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Standard post-action settle and UIA re-read.
+        // When submitting/invoking navigation (e.g. search or link click), wait past
+        // transient loading titles so the destination page DOM finishes rendering.
+        if expects_navigation {
+            let mut changed = false;
+            for _ in 0..16 {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if let Some(cur) = backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+                {
+                    if cur.title != before_win.title && !is_transient_title(&cur.title) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if changed {
+                // Brief settle so DOM links finish painting after title updates
+                tokio::time::sleep(Duration::from_millis(650)).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(260)).await;
+        }
+
+        let after_win = backend
+            .list_windows(true, cfg.verify_enabled)
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
+        let mut visual_changed = false;
+        let mut verify_tag = "uncertain".to_string();
+        let already_selected_invoke = matches!(&action, CompactAction::Invoke { .. })
+            && target_sig
+                .as_ref()
+                .map(|(_, l)| l.contains("[selected]"))
+                .unwrap_or(false);
+        if let Some(aw) = &after_win {
+            let check = assess_change(&before_win, aw);
+            verify_tag = if already_selected_invoke {
+                "confirmed".to_string()
+            } else {
+                verdict_str(check.verdict).to_string()
+            };
+            visual_changed = check.verdict == Verdict::Confirmed;
+            last_verify = Some(format!("{}/{}", verify_tag, check.signal));
+            if !already_selected_invoke && budget.record(check.verdict) {
+                return CompactOutcome::Delegate {
+                    compact_calls,
+                    compact_final_hits,
+                    visual_calls,
+                };
+            }
+        }
+
+        let target_for_uia = after_win.as_ref().unwrap_or(&before_win);
+        let Ok(next_snap) = backend.read_uia(target_for_uia, 700, 42, false).await else {
+            return CompactOutcome::Delegate {
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        };
+        let mut next_patch = projector.project(&next_snap, false);
+        if next_patch.changed != Some(true) && visual_changed {
+            next_patch.changed = Some(true);
+        }
+        next_patch.filled = filled_text.clone();
+        next_patch.verify = Some(verify_tag);
+        view = merge_view(Some(&view), &next_patch);
+        view.visual_changed = visual_changed;
+
+        let (count_key, base_desc) = match &action {
+            CompactAction::Invoke { ref_id, .. } => {
+                let lbl: String = target_sig
+                    .as_ref()
+                    .map(|(_, l)| l.chars().take(40).collect())
+                    .unwrap_or_default();
+                ("invoke".to_string(), format!("invoke(#{}, \"{}\")", ref_id, lbl))
+            }
+            CompactAction::Fill { ref_id, text, submit, .. } => {
+                let txt: String = text.chars().take(32).collect();
+                ("fill".to_string(), format!("fill(#{}, \"{}\", submit={})", ref_id, txt, submit))
+            }
+            CompactAction::Scroll { direction, .. } => {
+                let k = format!("scroll({})", direction);
+                (k.clone(), k)
+            }
+            CompactAction::Key { name, .. } => {
+                let k = format!("key({})", name);
+                (k.clone(), k)
+            }
+            CompactAction::Done { .. } => ("done".to_string(), "done".into()),
+        };
+        *action_counts.entry(count_key).or_insert(0) += 1;
+        let b_short: String = before_title.chars().take(52).collect();
+        let a_short: String = next_patch.title.chars().take(52).collect();
+        let transition = if already_selected_invoke {
+            format!("already selected: \"{}\"", a_short)
+        } else if b_short != a_short && !a_short.is_empty() {
+            format!("\"{}\" -> \"{}\"", b_short, a_short)
+        } else {
+            format!("title unchanged: \"{}\"", a_short)
+        };
+        executed_ledger.push(format!(
+            "{}. {} [{}]",
+            executed_ledger.len() + 1,
+            base_desc,
+            transition
+        ));
+
+        turn_msgs.push(json!({"role": "assistant", "content": raw_content}));
+        turn_msgs.push(json!({
+            "role": "user",
+            "content": json!({
+                "executed": executed_ledger,
+                "counts": action_counts,
+                "screen": next_patch
+            }).to_string()
+        }));
+        history.push(CompactHistoryEntry {
+            action,
+            before_title,
+            target_sig,
+        });
+    }
+
+    CompactOutcome::Delegate {
+        compact_calls,
+        compact_final_hits,
+        visual_calls,
+    }
+}
+
+async fn try_window_visual(
+    backend: &dyn DesktopBackend,
+    kv: &KvMemClient,
+    cfg: &EngineConfig,
+    window: &WindowInfo,
+    spoken: &str,
+    visual_calls: &mut usize,
+    cancel: CancellationToken,
+) -> Option<String> {
+    let img = backend.capture_window(window, cfg.visual_max_edge).await.ok()?;
+    let prompt = format!(
+        "User spoken request: {}\nActive window title: {}\nLocate the exact single clickable target or return {{\"blocked\":true}}.",
+        serde_json::to_string(spoken).unwrap_or_default(),
+        serde_json::to_string(&window.title).unwrap_or_default(),
+    );
+    *visual_calls += 1;
+    let (pt, label) = query_vision_point(
+        kv,
+        &cfg.model,
+        WINDOW_VISUAL_POLICY,
+        &prompt,
+        &img,
+        8,
+        992,
+        cancel,
+    )
+    .await?;
+    let before = backend
+        .list_windows(true, cfg.verify_enabled)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|w| w.active && w.same_identity(window)))?;
+    if let Some(b) = before.bounds.as_deref() {
+        let nums: Vec<i32> = b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if nums.len() == 4 {
+            let hx = nums[0] + ((nums[2] - nums[0]) as f64 * pt[0] as f64 / 1000.0).round() as i32;
+            let hy = nums[1] + ((nums[3] - nums[1]) as f64 * pt[1] as f64 / 1000.0).round() as i32;
+            backend.emit_halo(&HaloTarget {
+                x: hx,
+                y: hy,
+                width: Some(36),
+                height: Some(36),
+                label: if label.is_empty() {
+                    "点击".into()
+                } else {
+                    label.clone()
+                },
+            });
+        }
+    }
+    if !backend
+        .click_window_relative(&before, pt[0], pt[1])
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut after = backend
+        .list_windows(true, cfg.verify_enabled)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|w| w.active && !w.min))?;
+    // If click hasn't visibly navigated yet (e.g. browser opening a new tab), briefly poll up to 1.2s
+    if assess_change(&before, &after).verdict == Verdict::Unchanged && !is_transient_title(&after.title) {
+        let wait_deadline = std::time::Instant::now() + Duration::from_millis(1200);
+        while std::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(240)).await;
+            if let Some(cur) = backend
+                .list_windows(true, cfg.verify_enabled)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+            {
+                let v = assess_change(&before, &cur).verdict;
+                after = cur;
+                if v == Verdict::Confirmed || is_transient_title(&after.title) {
+                    break;
+                }
+            }
+        }
+    }
+    if is_transient_title(&after.title) {
+        let deadline = std::time::Instant::now() + Duration::from_millis(4500);
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(cur) = backend
+                .list_windows(true, cfg.verify_enabled)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+            {
+                let settled = !is_transient_title(&cur.title);
+                after = cur;
+                if settled {
+                    break;
+                }
+            }
+        }
+    }
+    let check = assess_change(&before, &after);
+    if check.verdict == Verdict::Confirmed {
+        let name = if label.is_empty() {
+            "目标控件"
+        } else {
+            label.as_str()
+        };
+        if !after.title.is_empty() && after.title != before.title {
+            Some(format!("已点击「{}」，当前页面已更新为「{}」。", name, after.title))
+        } else {
+            Some(format!("已点击「{}」，并确认界面已更新。", name))
+        }
+    } else {
+        None
+    }
+}
+
+fn verdict_str(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Confirmed => "confirmed",
+        Verdict::Unchanged => "unchanged",
+        Verdict::Uncertain => "uncertain",
+    }
+}
