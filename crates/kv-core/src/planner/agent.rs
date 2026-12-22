@@ -55,9 +55,8 @@ Efficiency rules:
 - When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
 - Never guess control keys: ALWAYS call inspect_window first before calling act_control.
 - To navigate to a URL or open a website in a browser, NEVER use launch_app for websites — focus the browser (if not already focused), press Ctrl+L via send_keys(chords=[{"key":"l","mods":["ctrl"]}]), call paste_text(text=url_or_query, submit=true), and verify active_title actually reflects the target website before replying. NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
-- Batch sequential keyboard inputs into ONE send_keys call (e.g. send_keys(text="345*28=\n") or multiple chords in one call) instead of clicking one button per turn!
-- To type Chinese or long text into an Edit or Document (e.g. a text editor), call paste_text, then send_keys(chords=[{"key":"s","mods":["ctrl"]}]) if saving is requested.
-- For calculator or desktop utility apps: launch_app -> send_keys(text="345*28=\n") -> inspect_window to read the actual displayed answer before replying (only 3 steps total!).
+- Distinguish direct Q&A from desktop execution: if the user asks a pure knowledge or math question without naming a desktop app AND no relevant tool window is active in front of them, answer concisely directly without launching any app. Conversely, if the user explicitly asks to use an app OR is continuing work inside the currently focused app, you MUST actually operate that app through tools and verify its displayed result before replying.
+- Prefer efficient batched input: combine sequential ASCII keystrokes or shortcuts into one send_keys(text=...) or send_keys(chords=...) call instead of clicking one button per turn, and use paste_text for Chinese or long text (followed by Ctrl+S if saving is requested); call inspect_window to read the actual resulting state whenever reporting an app's output.
 - After opening a website or searching, check the resulting window title / inspect_window to verify the final page or read the requested information before concluding.
 - Stop immediately once the user's request is verified complete."#;
 
@@ -151,7 +150,7 @@ pub fn agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "send_keys",
-                "description": "Send keyboard chords or a literal keystroke sequence to the active or specified window. Either pass `text` (e.g. \"345*28=\\n\" where \\n presses Enter) OR pass `chords` (e.g. [{\"key\":\"l\",\"mods\":[\"ctrl\"]}] or [{\"key\":\"enter\"}]).",
+                "description": "Send keyboard chords or a literal keystroke sequence to the active or specified window. Either pass `text` (e.g. \"12+34=\\n\" where \\n presses Enter) OR pass `chords` (e.g. [{\"key\":\"l\",\"mods\":[\"ctrl\"]}] or [{\"key\":\"enter\"}]).",
                 "parameters": {
                     "type": "object",
                     "properties": {

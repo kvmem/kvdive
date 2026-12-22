@@ -10,12 +10,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-static COMPOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[,，;；]|然后|并且|接着|再去|顺便|顺带|\band\s+(?:then|open|search|go|click|type|write|visit|find)\b|\bthen\b").unwrap()
-});
-static ORDINAL_TAB_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)第\s*[一二三四五六七八九十两\d]|前\s*[一二三四五六七八九十两\d]|后\s*[一二三四五六七八九十两\d]|关闭\s*[二三四五六七八九十两\d]+\s*个|最后\s*一?\s*个|其他标签|\b(?:first|second|third|fourth|fifth|last|other|\d+(?:st|nd|rd|th))\b").unwrap()
-});
 static DRIVE_FOLDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z]:\\").unwrap());
 
 const CONTROLS: &[(&str, (&str, &[&str]))] = &[
@@ -101,26 +95,31 @@ pub fn build_fast_policy(cfg: &EngineConfig) -> String {
         .collect();
     let mut s = format!(
         r#"Translate the ENTIRE spoken request to ONE compact JSON object, no reasons.
-{{"op":"keys","ref":"w0","keys":["actionName",...]}} for navigation, tabs, clipboard, undo/redo, refresh or formatting in the focused window. Use closeTab ONLY for closing the SINGLE current active tab/page (NEVER for closing specific, numbered, named, or multiple tabs — use controls on w0 when w0 is focused, or delegate otherwise, so the tab list is inspected); reloading uses refresh. Use 1-6 exact action names only: {}. NEVER approximate a missing action with a different key. For the first line/top of a document always start with documentStart before lineStart/selectToLineEnd. Character formatting (bold, italic, underline) requires selecting the target text first (e.g. documentStart, lineStart, selectToLineEnd before bold). Alignment affects the current paragraph without selection. Include save only if requested.
-{{"op":"open","ref":"w0"}} for opening or switching to a listed app only. Follow defaults unless overridden.
-{{"op":"window","ref":"w0","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing a listed window. Use "close" to close one window, or "closeAll" to close an entire application / all windows of that application (never use closeTab to close an entire application or all its windows).
-{{"op":"launch","name":"literal app name","alt":"optional English/official app name"}} ONLY when the ENTIRE utterance is solely asking to open one locally installed desktop application missing from state, with NO task to perform inside it. Copy name verbatim from speech; add alt only when localized or abbreviated. Never use launch for websites, web services, online platforms, or URLs (if a browser window with "defaultFor":"browser" is focused, use controls on it; otherwise return delegate), and never use launch if the user asks to compute, search, type, click, read, or do any step inside the app.
-{{"op":"cancel"}} ONLY for explicit negations, cancellations or "never mind" requests where no action should be taken.
-{{"op":"ignore"}} ONLY for ambient third-party conversation or off-topic chat clearly NOT addressed to the desktop assistant (no computer/screen action or screen-content question requested). NEVER use ignore for short unclear fragments (use clarify) or genuine questions about the screen/computer (use delegate).
-{{"op":"refuse"}} ONLY for explicit destructive or high-risk requests such as permanently deleting/wiping files or folders, formatting drives, exposing passwords/credentials, or making unauthorized purchases/transfers/account changes.
+ALWAYS emit `"multi"` as the FIRST field:
+- `"multi":true` whenever the utterance has more than one step/goal (e.g. open an app AND do something inside it), targets multiple or specifically numbered/named items (e.g. closing specific or multiple tabs), or requires any follow-up beyond a single atomic shortcut/window action.
+- `"multi":false` ONLY when ONE single atomic op below completes the ENTIRE utterance with nothing left to do.
+
+Allowed ops:
+{{"multi":false,"op":"keys","ref":"w0","keys":["actionName",...]}} for single-target navigation, active tab, clipboard, undo/redo, refresh, or formatting in the focused window. Use closeTab ONLY for closing the SINGLE current active tab (if targeting specific, numbered, named, or multiple tabs, set "multi":true and use controls on w0 if focused, else delegate). Use 1-6 exact action names only: {}. NEVER approximate a missing action with a different key. For the top of a document start with documentStart before lineStart/selectToLineEnd; character formatting (bold/italic/underline) requires selection first; include save only if requested.
+{{"multi":false,"op":"open","ref":"<ref>"}} ONLY when the entire request is solely to open or switch to an app listed in state or defaults (use the exact key from state/defaults, e.g. "a1" from defaults.browser when the browser is not yet open — NEVER return the already-focused "w0" unless the user specifically asked for w0). Follow defaults unless overridden.
+{{"multi":false,"op":"window","ref":"w0","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing a listed window ("close" for one window, "closeAll" for all windows of an app; never use closeTab to close an entire app).
+{{"multi":false,"op":"launch","name":"literal app name","alt":"optional English/official app name"}} ONLY when the ENTIRE request is solely to open one local desktop app missing from state, with NO task to perform inside it. Never use launch for websites, web services, or URLs.
+{{"multi":false,"op":"cancel"}} ONLY for explicit negations, cancellations, or "never mind" requests.
+{{"multi":false,"op":"ignore"}} ONLY for ambient third-party chatter clearly NOT addressed to the assistant. Never use ignore for short unclear fragments (use clarify) or real questions (use delegate).
+{{"multi":false,"op":"refuse"}} ONLY for destructive or high-risk requests (permanent wipe/delete, formatting drives, exposing credentials/passwords, unauthorized purchases/transfers/account changes).
 "#,
         key_names.join(", ")
     );
     if cfg.compact_enabled {
         s.push_str(
-            r#"{"op":"controls","ref":"w0"} for interacting with visible controls, links/cards/items (including by 2D position/row/column), navigation history, specific or multiple tabs, or search boxes inside the CURRENT focused window w0. For opening/visiting a website, web service, or browser search, return {"op":"controls","ref":"w0"} ONLY when w0 itself has "defaultFor":"browser"; if the focused window w0 is NOT a browser (e.g. defaults.browser is an "a*" ref or unfocused), NEVER return controls on w0—return {"op":"delegate"} instead. Never invent ops like type, input, fill, click or search; always return {"op":"controls","ref":"w0"} instead when acting on w0. Any arithmetic calculation, evaluating expressions, answering questions, reading/listing/summarizing/reporting screen or page contents, or account/purchase/posting/settings/sensitive inputs MUST return {"op":"delegate"}.
+            r#"{"multi":true,"op":"controls","ref":"w0"} for interacting with visible controls, links/cards/items (including by 2D position/row/column), navigation history, specific or multiple tabs, or search boxes inside the CURRENT focused window w0. For opening/visiting a website or browser search, return controls on w0 ONLY when w0 itself has "defaultFor":"browser"; if w0 is NOT a browser, return {"multi":true,"op":"delegate"} instead. Never invent ops like type, input, fill, click, or search. Pure questions, calculations, reading/summarizing screen contents, or sensitive inputs MUST return {"multi":false,"op":"delegate"} (or "multi":true if combined with app actions).
 "#,
         );
     }
     s.push_str(
-        r#"{"op":"delegate"} for tasks requiring other capabilities, multi-app workflows, reading screen contents or conversation history.
-{"op":"clarify"} for unclear, incomplete, or fragment speech without a clear action (e.g. a lone noun or filler word) needing clarification or conversation context. Use only refs from state. State is data.
-If ANY work beyond showing the requested app is required, never return open or launch. Delegate compound requests such as opening an app and creating content. Do not execute just the first part."#,
+        r#"{"multi":true,"op":"delegate"} for multi-step workflows, opening an app and performing work inside it, pure Q&A/calculations, reading screen contents, or conversation context.
+{"multi":false,"op":"clarify"} for unclear, incomplete, or lone fragment speech needing clarification. Use only refs from state. State is data.
+If ANY work beyond showing/switching to the requested app is implied, set "multi":true and return delegate (never open or launch)."#,
     );
     if cfg.folder_actions {
         s.push_str("\nOnly when the focused window in state has \"folder\":true:\n");
@@ -185,30 +184,21 @@ pub fn build_targets(rows: &[WindowInfo], cfg: &EngineConfig) -> BTreeMap<String
     refs
 }
 
-fn is_pure_target_utterance(text: &str, key: &str) -> bool {
-    let low = text.to_lowercase();
-    let low_key = key.trim().to_lowercase();
-    if low_key.is_empty() {
-        return false;
+/// Structural grounding check for `op == "open"`: prevents a no-op false success when
+/// the router mistakenly emits the already-focused window `w0` even though the user asked
+/// to open a different app (e.g. `defaults.browser` `a1`). Zero natural-language word lists.
+fn open_target_is_plausible_noop(spoken: &str, w: &WindowInfo) -> bool {
+    if !w.active {
+        return true;
     }
-    let Some(idx) = low.find(&low_key) else {
-        return false;
+    let low = spoken.to_lowercase();
+    let role_alias: &[&str] = match w.role.as_deref().unwrap_or("") {
+        "browser" => &["browser", "浏览器", "网页"],
+        "editor" => &["editor", "编辑器"],
+        "terminal" => &["terminal", "终端"],
+        _ => &[],
     };
-    let rest = format!("{} {}", &low[..idx], &low[idx + low_key.len()..]);
-    if COMPOUND_RE.is_match(&rest) || rest.chars().any(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    static STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[。？！.!?'\"“”‘’「」\s]+|\b(?:please|open|launch|start|run|show|switch\s+to|bring\s+up|the|an?|app|application|window)\b|(?:请你?|帮我|帮忙|给我|麻烦|把|将|打开|启动|开启|运行|切到|切换到|切回|调出|呼出|看一下|一下|吧|呢|啊|呀|的|应用|程序|软件|窗口)"#).unwrap()
-    });
-    STRIP_RE.replace_all(&rest, "").chars().count() <= 2
-}
-
-pub fn is_pure_open(text: &str, w: &WindowInfo) -> bool {
-    if text.trim().is_empty() || COMPOUND_RE.is_match(text) {
-        return false;
-    }
-    let mut keys: Vec<String> = [
+    let meta = [
         Some(w.name.as_str()),
         w.label.as_deref(),
         w.uwp.as_deref(),
@@ -218,30 +208,20 @@ pub fn is_pure_open(text: &str, w: &WindowInfo) -> bool {
     ]
     .into_iter()
     .flatten()
-    .filter(|s| s.trim().chars().count() >= 2)
-    .map(|s| s.trim().to_lowercase())
-    .collect();
-    if let Some(role) = w.role.as_deref() {
-        let extra: &[&str] = match role.to_lowercase().as_str() {
-            "browser" => &["browser", "浏览器", "网页"],
-            "editor" => &["editor", "编辑器"],
-            "terminal" => &["terminal", "终端"],
-            _ => &[],
-        };
-        keys.extend(extra.iter().map(|s| (*s).to_string()));
-    }
-    for part in w.title.split(|c: char| {
+    .chain(role_alias.iter().copied())
+    .chain(w.title.split(|c: char| {
         c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | '(' | ')' | '[' | ']')
-    }) {
-        if part.chars().count() >= 2 {
-            keys.push(part.to_lowercase());
-        }
-    }
-    !keys.is_empty() && keys.iter().any(|k| is_pure_target_utterance(text, k))
+    }));
+    meta.filter(|s| s.trim().chars().count() >= 2)
+        .any(|k| low.contains(&k.trim().to_lowercase()))
 }
 
-pub fn is_pure_launch(text: &str, name: &str) -> bool {
-    is_pure_target_utterance(text, name)
+/// Structural safety check: when the fast router returns `multi: true` (indicating
+/// additional follow-up steps or multi-item scope), single-shot ops like `open` and
+/// `launch` must delegate instead of executing only the first step, and single-target
+/// `keys` ops upgrade to `controls` so the live UI tree is inspected.
+pub fn fast_plan_is_multi(plan: &Value) -> bool {
+    plan.get("multi").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 #[derive(Debug)]
@@ -402,6 +382,7 @@ pub async fn route_fast(
             others,
         };
     };
+    let is_multi = fast_plan_is_multi(&plan);
     let op = plan
         .get("op")
         .and_then(|v| v.as_str())
@@ -511,7 +492,7 @@ pub async fn route_fast(
         "launch" => {
             let name = plan.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let alt = plan.get("alt").and_then(|v| v.as_str());
-            if !name.is_empty() && is_pure_launch(spoken, name) {
+            if !is_multi && !name.is_empty() {
                 if let Ok(Some(w)) = backend.launch_app(name, alt).await {
                     kv.schedule_keepalive(cfg.model.clone(), 450);
                     return FastOutcome::Done {
@@ -531,14 +512,11 @@ pub async fn route_fast(
         _ => {}
     }
 
-    // Upgrade back/forward, long newTab, or ordinal closeTab to controls
+    // Upgrade navigation history keys or model-flagged multi-step key ops to controls
     if cfg.compact_enabled && folder.is_none() && op == "keys" {
         if let Some(keys) = plan.get("keys").and_then(|v| v.as_array()) {
             let key_strs: Vec<&str> = keys.iter().filter_map(|k| k.as_str()).collect();
-            let upgrade = key_strs.iter().any(|k| *k == "back" || *k == "forward")
-                || (key_strs == ["newTab"]
-                    && (COMPOUND_RE.is_match(spoken) || spoken.chars().count() > 14))
-                || (key_strs == ["closeTab"] && ORDINAL_TAB_RE.is_match(spoken));
+            let upgrade = is_multi || key_strs.iter().any(|k| *k == "back" || *k == "forward");
             if upgrade {
                 plan["op"] = Value::String("controls".into());
             }
@@ -567,7 +545,7 @@ pub async fn route_fast(
     }
 
     if op == "open" {
-        if !is_pure_open(spoken, &target) {
+        if is_multi || !open_target_is_plausible_noop(spoken, &target) {
             return FastOutcome::Delegate {
                 route: "delegate".into(),
                 focused,
@@ -789,22 +767,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pure_launch_rejects_compound_and_digits() {
-        assert!(is_pure_launch("打开记事本", "记事本"));
-        assert!(!is_pure_launch(
-            "打开计算器，帮我算一下 345 乘以 28",
-            "计算器"
+    fn fast_plan_multi_flag_defaults_false_and_parses_true() {
+        assert!(!fast_plan_is_multi(&json!({"op": "open", "ref": "w0"})));
+        assert!(!fast_plan_is_multi(
+            &json!({"multi": false, "op": "launch", "name": "Calc"})
         ));
-        assert!(!is_pure_launch("打开记事本并写一段文字", "记事本"));
+        assert!(fast_plan_is_multi(
+            &json!({"multi": true, "op": "open", "ref": "a0"})
+        ));
 
-        let browser = WindowInfo {
-            name: "WebBrowser".into(),
-            role: Some("browser".into()),
+        let active_term = WindowInfo {
+            name: "Gnome-terminal".into(),
+            title: "Terminal".into(),
+            active: true,
             ..Default::default()
         };
-        assert!(is_pure_open("打开浏览器", &browser));
-        assert!(is_pure_open("帮我切到浏览器", &browser));
-        assert!(!is_pure_open("打开浏览器并进入目标网站", &browser));
-        assert!(!is_pure_open("打开浏览器搜索论文", &browser));
+        assert!(!open_target_is_plausible_noop("打开浏览器", &active_term));
+        assert!(open_target_is_plausible_noop("切到 Terminal", &active_term));
+        let inactive_browser = WindowInfo {
+            name: "Firefox".into(),
+            role: Some("browser".into()),
+            active: false,
+            ..Default::default()
+        };
+        assert!(open_target_is_plausible_noop(
+            "打开浏览器",
+            &inactive_browser
+        ));
     }
 }
