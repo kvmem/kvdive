@@ -2,7 +2,7 @@
 
 **KV-Dive** is a native Rust, local-first voice desktop agent for **Windows and Linux**, built to run cleanly on consumer laptops and workstations alongside [KVMem](https://github.com/kvmem/kvmem).
 
-It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on Linux) with direct Win32/COM/UI Automation on Windows, pure-Rust X11/XTest + native X11 overlay HUD/hotkeys/takeover + AT-SPI2 on Linux (zero C `-dev` headers required), local Silero VAD + `Qwen3-ASR` transcription, and **full-duplex KVMem co-design** (speculative `SpeechStart` zero-decode screen prefill, priority preemption, and millisecond server-side barge-in interrupt) — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
+It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on Linux) with direct Win32/COM/UI Automation on Windows, pure-Rust X11/XTest + native X11 overlay HUD/hotkeys/takeover + AT-SPI2 on Linux (zero C `-dev` headers required), local Silero VAD + in-process `SenseVoice-Small` INT8 ONNX (CPU, 0 VRAM) or `Qwen3-ASR` transcription, and **full-duplex KVMem co-design** (speculative `SpeechStart` zero-decode screen prefill, priority preemption, and millisecond server-side barge-in interrupt) — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
 
 ---
 
@@ -11,7 +11,7 @@ It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on 
 ```mermaid
 flowchart LR
   CLI["kv-dive<br/>--mic / --chat / --run / --eval-server / --check"]
-  CLI --> Audio["kv-audio<br/>cpal (Win/Mac) · parec/arecord (Linux)<br/>Silero VAD (sherpa-onnx C-API)<br/>Local ASR (llama-server Vulkan/CPU)"]
+  CLI --> Audio["kv-audio<br/>cpal (Win/Mac) · parec/arecord (Linux)<br/>Silero VAD (sherpa-onnx C-API)<br/>SenseVoice-Small INT8 ONNX (CPU) or Qwen3-ASR"]
   CLI --> Core["kv-core<br/>runtime / planner / grounding<br/>fast · compact (2D) · overlay · agent"]
   Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem Duplex v1<br/>prefill_only · kv_priority · /v1/kv/interrupt"]
   Core --> Win["kv-win (Windows)<br/>MTA IUIAutomation · IShellWindows<br/>BitBlt · SendInput · DPI HUD"]
@@ -49,8 +49,10 @@ See [docs/architecture.md](docs/architecture.md) for the crate dependency graph 
 - **Local LLM server**: An OpenAI-compatible multimodal endpoint at `http://127.0.0.1:18200` (tested with KVMem running `Qwen4-35B-A3B` with `--retained-sessions 8` and vision enabled; override via `KVMEM_URL` and `KVMEM_MODEL`).
 - **Local voice assets** (not bundled in Git; place under `./audio/` or set `DIVE_AUDIO_DIR`):
   - `audio/silero_vad.onnx`
-  - `sherpa-onnx-c-api.dll` + matching `onnxruntime.dll` (placed in `audio/` or `audio/node_modules/sherpa-onnx-win-x64/`)
-  - `audio/gg/llama-server.exe` + `Qwen3-ASR-0.6B-Q8_0.gguf` + `mmproj-Qwen3-ASR-0.6B-Q8_0.gguf`
+  - `sherpa-onnx` C-API shared library + matching ONNX Runtime (`libsherpa-onnx-c-api.so` + `libonnxruntime.so` on Linux, `sherpa-onnx-c-api.dll` + `onnxruntime.dll` on Windows)
+  - **ASR Option A (Recommended on Linux, 0 VRAM, ~40–130 ms CPU)**: `audio/sense-voice/model.int8.onnx` + `audio/sense-voice/tokens.txt` (auto-selected when present; requires `sherpa-onnx >= 2.0`)
+  - **ASR Option B (GGUF via `llama-server`)**: `audio/gg/llama-server[.exe]` + `Qwen3-ASR-0.6B-Q8_0.gguf` + `mmproj-Qwen3-ASR-0.6B-Q8_0.gguf`
+  - For remote Linux desktops without native microphone redirection, `scripts/linux-remote-mic.sh <ssh-host>` forwards raw 16 kHz PCM from a local microphone into a PulseAudio `module-pipe-source` virtual mic while keeping all VAD, ASR, and LLM inference on the Linux host.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links and licenses.
 
@@ -117,8 +119,11 @@ Runtime controls (Windows & Linux X11):
 |---|---|---|
 | `KVMEM_URL` | `http://127.0.0.1:18200` | Local OpenAI-compatible LLM endpoint |
 | `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests |
-| `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa DLLs, and `gg/` ASR assets |
-| `DIVE_ASR_DEV` | `Vulkan0` | `llama-server -dev` target for local ASR (e.g., `Vulkan0` iGPU or `none` for CPU) |
+| `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa shared libs, and SenseVoice / `gg/` ASR assets |
+| `DIVE_ASR_BACKEND` | auto | Force ASR backend: `sensevoice` (in-process CPU ONNX) or `qwen3` (`llama-server`) |
+| `DIVE_ASR_THREADS` | `4` | CPU thread count for in-process SenseVoice-Small ONNX |
+| `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD |
+| `DIVE_ASR_DEV` | `Vulkan0` | `llama-server -dev` target for Qwen3-ASR (e.g., `Vulkan0` iGPU or `none` for CPU) |
 | `DIVE_ASR_RECYCLE_REQS` | `80` | Recycle ASR server process after N requests |
 | `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
 

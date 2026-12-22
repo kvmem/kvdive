@@ -49,24 +49,55 @@ struct SherpaOnnxVadModelConfig {
 }
 
 #[repr(C)]
-struct SherpaOnnxSpeechSegment {
+struct SherpaOnnxSpeechSegmentV1 {
     start: i32,
     samples: *const f32,
     n: i32,
 }
 
+#[repr(C)]
+struct SherpaOnnxSpeechSegmentV2 {
+    start: i64,
+    samples: *const f32,
+    n: i32,
+}
+
+type FnGetVersionStr = unsafe extern "C" fn() -> *const c_char;
 type FnCreateVad = unsafe extern "C" fn(*const SherpaOnnxVadModelConfig, f32) -> *mut c_void;
 type FnDestroyVad = unsafe extern "C" fn(*mut c_void);
 type FnAccept = unsafe extern "C" fn(*mut c_void, *const f32, i32);
 type FnEmpty = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnDetected = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnPop = unsafe extern "C" fn(*mut c_void);
-type FnFront = unsafe extern "C" fn(*mut c_void) -> *const SherpaOnnxSpeechSegment;
-type FnDestroySeg = unsafe extern "C" fn(*const SherpaOnnxSpeechSegment);
+type FnFront = unsafe extern "C" fn(*mut c_void) -> *const c_void;
+type FnDestroySeg = unsafe extern "C" fn(*const c_void);
+
+pub(crate) type FnCreateOfflineRecognizer = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+pub(crate) type FnDestroyOfflineRecognizer = unsafe extern "C" fn(*mut c_void);
+pub(crate) type FnCreateOfflineStream = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+pub(crate) type FnDestroyOfflineStream = unsafe extern "C" fn(*mut c_void);
+pub(crate) type FnAcceptWaveformOffline = unsafe extern "C" fn(*mut c_void, i32, *const f32, i32);
+pub(crate) type FnDecodeOfflineStream = unsafe extern "C" fn(*mut c_void, *mut c_void);
+pub(crate) type FnGetOfflineStreamResultJson = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub(crate) type FnDestroyOfflineStreamResultJson = unsafe extern "C" fn(*const c_char);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SherpaOfflineApi {
+    pub create_recognizer: FnCreateOfflineRecognizer,
+    pub destroy_recognizer: FnDestroyOfflineRecognizer,
+    pub create_stream: FnCreateOfflineStream,
+    pub destroy_stream: FnDestroyOfflineStream,
+    pub accept_waveform: FnAcceptWaveformOffline,
+    pub decode_stream: FnDecodeOfflineStream,
+    pub get_result_json: FnGetOfflineStreamResultJson,
+    pub destroy_result_json: FnDestroyOfflineStreamResultJson,
+}
 
 pub struct SherpaLib {
     _ort: Option<Library>,
     _lib: Library,
+    version: String,
+    is_v2: bool,
     create: FnCreateVad,
     destroy: FnDestroyVad,
     accept: FnAccept,
@@ -75,6 +106,7 @@ pub struct SherpaLib {
     pop: FnPop,
     front: FnFront,
     destroy_seg: FnDestroySeg,
+    offline: Option<SherpaOfflineApi>,
 }
 
 unsafe impl Send for SherpaLib {}
@@ -88,10 +120,17 @@ impl SherpaLib {
                 dll_path.display()
             ));
         }
-        // Pre-load sibling onnxruntime.dll first so Windows never binds System32's older onnxruntime.dll
+        // Pre-load sibling ONNX Runtime library first so the dynamic loader binds the matching version.
+        let ort_name = if cfg!(windows) {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
+        } else {
+            "libonnxruntime.so"
+        };
         let ort = dll_path
             .parent()
-            .map(|dir| dir.join("onnxruntime.dll"))
+            .map(|dir| dir.join(ort_name))
             .filter(|p| p.is_file())
             .and_then(|p| unsafe { Library::new(&p).ok() });
         #[cfg(windows)]
@@ -105,6 +144,25 @@ impl SherpaLib {
         let lib = unsafe { Library::new(dll_path)? };
 
         unsafe {
+            let version = lib
+                .get::<FnGetVersionStr>(b"SherpaOnnxGetVersionStr\0")
+                .ok()
+                .and_then(|f| {
+                    let ptr = f();
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
+                    }
+                })
+                .unwrap_or_default();
+            let major = version
+                .split('.')
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let is_v2 = major >= 2;
+
             let create: Symbol<FnCreateVad> =
                 lib.get(b"SherpaOnnxCreateVoiceActivityDetector\0")?;
             let destroy: Symbol<FnDestroyVad> =
@@ -117,7 +175,43 @@ impl SherpaLib {
             let pop: Symbol<FnPop> = lib.get(b"SherpaOnnxVoiceActivityDetectorPop\0")?;
             let front: Symbol<FnFront> = lib.get(b"SherpaOnnxVoiceActivityDetectorFront\0")?;
             let destroy_seg: Symbol<FnDestroySeg> = lib.get(b"SherpaOnnxDestroySpeechSegment\0")?;
+
+            let offline = (|| -> Option<SherpaOfflineApi> {
+                Some(SherpaOfflineApi {
+                    create_recognizer: *lib
+                        .get::<FnCreateOfflineRecognizer>(b"SherpaOnnxCreateOfflineRecognizer\0")
+                        .ok()?,
+                    destroy_recognizer: *lib
+                        .get::<FnDestroyOfflineRecognizer>(b"SherpaOnnxDestroyOfflineRecognizer\0")
+                        .ok()?,
+                    create_stream: *lib
+                        .get::<FnCreateOfflineStream>(b"SherpaOnnxCreateOfflineStream\0")
+                        .ok()?,
+                    destroy_stream: *lib
+                        .get::<FnDestroyOfflineStream>(b"SherpaOnnxDestroyOfflineStream\0")
+                        .ok()?,
+                    accept_waveform: *lib
+                        .get::<FnAcceptWaveformOffline>(b"SherpaOnnxAcceptWaveformOffline\0")
+                        .ok()?,
+                    decode_stream: *lib
+                        .get::<FnDecodeOfflineStream>(b"SherpaOnnxDecodeOfflineStream\0")
+                        .ok()?,
+                    get_result_json: *lib
+                        .get::<FnGetOfflineStreamResultJson>(
+                            b"SherpaOnnxGetOfflineStreamResultAsJson\0",
+                        )
+                        .ok()?,
+                    destroy_result_json: *lib
+                        .get::<FnDestroyOfflineStreamResultJson>(
+                            b"SherpaOnnxDestroyOfflineStreamResultJson\0",
+                        )
+                        .ok()?,
+                })
+            })();
+
             Ok(Arc::new(Self {
+                version,
+                is_v2,
                 create: *create,
                 destroy: *destroy,
                 accept: *accept,
@@ -126,10 +220,23 @@ impl SherpaLib {
                 pop: *pop,
                 front: *front,
                 destroy_seg: *destroy_seg,
+                offline,
                 _ort: ort,
                 _lib: lib,
             }))
         }
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.is_v2
+    }
+
+    pub(crate) fn offline_api(&self) -> Option<SherpaOfflineApi> {
+        self.offline
     }
 }
 
@@ -208,10 +315,15 @@ impl VadBackend for SherpaVad {
                 (self.lib.pop)(self.handle);
                 return None;
             }
-            let start = (*seg).start.max(0) as usize;
-            let n = (*seg).n.max(0) as usize;
-            let samples = if n > 0 && !(*seg).samples.is_null() {
-                std::slice::from_raw_parts((*seg).samples, n).to_vec()
+            let (start, samples_ptr, n) = if self.lib.is_v2() {
+                let s = &*(seg as *const SherpaOnnxSpeechSegmentV2);
+                (s.start.max(0) as usize, s.samples, s.n.max(0) as usize)
+            } else {
+                let s = &*(seg as *const SherpaOnnxSpeechSegmentV1);
+                (s.start.max(0) as usize, s.samples, s.n.max(0) as usize)
+            };
+            let samples = if n > 0 && !samples_ptr.is_null() {
+                std::slice::from_raw_parts(samples_ptr, n).to_vec()
             } else {
                 Vec::new()
             };
@@ -222,13 +334,36 @@ impl VadBackend for SherpaVad {
     }
 }
 
-pub fn find_sherpa_dll(audio_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        audio_dir.join("node_modules/sherpa-onnx-win-x64/sherpa-onnx-c-api.dll"),
-        audio_dir.join("sherpa-onnx-c-api.dll"),
-        audio_dir.join("../sherpa-onnx-c-api.dll"),
-    ];
+pub fn find_sherpa_lib(audio_dir: &Path) -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = if cfg!(windows) {
+        vec![
+            audio_dir.join("node_modules/sherpa-onnx-win-x64/sherpa-onnx-c-api.dll"),
+            audio_dir.join("sherpa-onnx-c-api.dll"),
+            audio_dir.join("lib/sherpa-onnx-c-api.dll"),
+            audio_dir.join("../sherpa-onnx-c-api.dll"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            audio_dir.join("libsherpa-onnx-c-api.dylib"),
+            audio_dir.join("lib/libsherpa-onnx-c-api.dylib"),
+            audio_dir.join("node_modules/sherpa-onnx-darwin-arm64/libsherpa-onnx-c-api.dylib"),
+            audio_dir.join("node_modules/sherpa-onnx-darwin-x64/libsherpa-onnx-c-api.dylib"),
+            audio_dir.join("../libsherpa-onnx-c-api.dylib"),
+        ]
+    } else {
+        vec![
+            audio_dir.join("libsherpa-onnx-c-api.so"),
+            audio_dir.join("lib/libsherpa-onnx-c-api.so"),
+            audio_dir.join("sherpa-linux/lib/libsherpa-onnx-c-api.so"),
+            audio_dir.join("node_modules/sherpa-onnx-linux-x64/libsherpa-onnx-c-api.so"),
+            audio_dir.join("../libsherpa-onnx-c-api.so"),
+        ]
+    };
     candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn find_sherpa_dll(audio_dir: &Path) -> Option<PathBuf> {
+    find_sherpa_lib(audio_dir)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,19 +418,28 @@ impl UtteranceDetector {
     }
 
     pub fn from_sherpa(audio_dir: &Path) -> Result<Self> {
-        let dll = find_sherpa_dll(audio_dir).ok_or_else(|| {
+        let lib_path = find_sherpa_lib(audio_dir).ok_or_else(|| {
             anyhow!(
-                "sherpa-onnx-c-api.dll not found under {}",
+                "sherpa-onnx C-API shared library not found under {}",
                 audio_dir.display()
             )
         })?;
+        let lib = SherpaLib::load(&lib_path)?;
+        Self::from_sherpa_lib(lib, audio_dir)
+    }
+
+    pub fn from_sherpa_lib(lib: Arc<SherpaLib>, audio_dir: &Path) -> Result<Self> {
         let model = audio_dir.join("silero_vad.onnx");
         if !model.is_file() {
             return Err(anyhow!("silero_vad.onnx not found at {}", model.display()));
         }
-        let lib = SherpaLib::load(&dll)?;
-        let silence_sec: f32 = 0.90;
-        let preview_sec = silence_sec - (15.0 * 512.0 / 16000.0);
+        let silence_ms: u64 = std::env::var("DIVE_VAD_SILENCE_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(650)
+            .clamp(350, 2000);
+        let silence_sec: f32 = silence_ms as f32 / 1000.0;
+        let preview_sec = (silence_sec - (10.0 * 512.0 / 16000.0)).max(0.25);
         let preview = Box::new(SherpaVad::new(lib.clone(), &model, preview_sec)?);
         let final_vad = Box::new(SherpaVad::new(lib, &model, silence_sec)?);
         let pre_roll_ms = std::env::var("DIVE_VAD_PREROLL_MS")

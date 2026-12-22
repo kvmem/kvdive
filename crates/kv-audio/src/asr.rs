@@ -1,11 +1,13 @@
+use crate::vad::{find_sherpa_lib, SherpaLib, SherpaOfflineApi};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +21,452 @@ pub struct AsrResult {
     pub ms: u64,
     pub audio_ms: u64,
 }
+
+pub fn find_sensevoice_assets(audio_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = audio_dir.join("sense-voice");
+    let tokens = dir.join("tokens.txt");
+    if !tokens.is_file() {
+        return None;
+    }
+    let model = ["model.int8.onnx", "model.onnx"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())?;
+    Some((model, tokens))
+}
+
+pub fn has_qwen_asr_assets(audio_dir: &Path) -> bool {
+    let exe = audio_dir.join("gg").join(if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    });
+    exe.is_file()
+        && audio_dir.join("gg/Qwen3-ASR-0.6B-Q8_0.gguf").is_file()
+        && audio_dir
+            .join("gg/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf")
+            .is_file()
+}
+
+// ---------------------------------------------------------------------------
+// In-process SenseVoice-Small INT8 ONNX via sherpa-onnx >= 2.0 C-API
+// Exact layout matches sherpa-onnx v2.0.4 c-api.h (verified by unit test).
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct SherpaOnnxFeatureConfig {
+    sample_rate: i32,
+    feature_dim: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineTransducerModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    joiner: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineParaformerModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineNemoEncDecCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineWhisperModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    language: *const c_char,
+    task: *const c_char,
+    tail_paddings: i32,
+    enable_token_timestamps: i32,
+    enable_segment_timestamps: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineTdnnModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineSenseVoiceModelConfig {
+    model: *const c_char,
+    language: *const c_char,
+    use_itn: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineMoonshineModelConfig {
+    preprocessor: *const c_char,
+    encoder: *const c_char,
+    uncached_decoder: *const c_char,
+    cached_decoder: *const c_char,
+    merged_decoder: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineFireRedAsrModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineDolphinModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineZipformerCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineCanaryModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    src_lang: *const c_char,
+    tgt_lang: *const c_char,
+    use_pnc: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineWenetCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineOmnilingualAsrCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineMedAsrCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineFunASRNanoModelConfig {
+    encoder_adaptor: *const c_char,
+    llm: *const c_char,
+    embedding: *const c_char,
+    tokenizer: *const c_char,
+    system_prompt: *const c_char,
+    user_prompt: *const c_char,
+    max_new_tokens: i32,
+    temperature: f32,
+    top_p: f32,
+    seed: i32,
+    language: *const c_char,
+    itn: i32,
+    hotwords: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineFireRedAsrCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineQwen3ASRModelConfig {
+    conv_frontend: *const c_char,
+    encoder: *const c_char,
+    decoder: *const c_char,
+    tokenizer: *const c_char,
+    max_total_len: i32,
+    max_new_tokens: i32,
+    temperature: f32,
+    top_p: f32,
+    seed: i32,
+    hotwords: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineCohereTranscribeModelConfig {
+    encoder: *const c_char,
+    decoder: *const c_char,
+    language: *const c_char,
+    use_punct: i32,
+    use_itn: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineW2vBertCtcModelConfig {
+    model: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxKaldiModelConfig {
+    model_dir: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineModelConfig {
+    transducer: SherpaOnnxOfflineTransducerModelConfig,
+    paraformer: SherpaOnnxOfflineParaformerModelConfig,
+    nemo_ctc: SherpaOnnxOfflineNemoEncDecCtcModelConfig,
+    whisper: SherpaOnnxOfflineWhisperModelConfig,
+    tdnn: SherpaOnnxOfflineTdnnModelConfig,
+    tokens: *const c_char,
+    num_threads: i32,
+    debug: i32,
+    provider: *const c_char,
+    model_type: *const c_char,
+    modeling_unit: *const c_char,
+    bpe_vocab: *const c_char,
+    telespeech_ctc: *const c_char,
+    sense_voice: SherpaOnnxOfflineSenseVoiceModelConfig,
+    moonshine: SherpaOnnxOfflineMoonshineModelConfig,
+    fire_red_asr: SherpaOnnxOfflineFireRedAsrModelConfig,
+    dolphin: SherpaOnnxOfflineDolphinModelConfig,
+    zipformer_ctc: SherpaOnnxOfflineZipformerCtcModelConfig,
+    canary: SherpaOnnxOfflineCanaryModelConfig,
+    wenet_ctc: SherpaOnnxOfflineWenetCtcModelConfig,
+    omnilingual: SherpaOnnxOfflineOmnilingualAsrCtcModelConfig,
+    medasr: SherpaOnnxOfflineMedAsrCtcModelConfig,
+    funasr_nano: SherpaOnnxOfflineFunASRNanoModelConfig,
+    fire_red_asr_ctc: SherpaOnnxOfflineFireRedAsrCtcModelConfig,
+    qwen3_asr: SherpaOnnxOfflineQwen3ASRModelConfig,
+    cohere_transcribe: SherpaOnnxOfflineCohereTranscribeModelConfig,
+    w2v_bert_ctc: SherpaOnnxOfflineW2vBertCtcModelConfig,
+    kaldi: SherpaOnnxKaldiModelConfig,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineLMConfig {
+    model: *const c_char,
+    scale: f32,
+}
+
+#[repr(C)]
+struct SherpaOnnxHomophoneReplacerConfig {
+    dict_dir: *const c_char,
+    lexicon: *const c_char,
+    rule_fsts: *const c_char,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineCtcFstDecoderConfig {
+    graph: *const c_char,
+    max_active: i32,
+}
+
+#[repr(C)]
+struct SherpaOnnxOfflineRecognizerConfig {
+    feat_config: SherpaOnnxFeatureConfig,
+    model_config: SherpaOnnxOfflineModelConfig,
+    lm_config: SherpaOnnxOfflineLMConfig,
+    decoding_method: *const c_char,
+    max_active_paths: i32,
+    hotwords_file: *const c_char,
+    hotwords_score: f32,
+    rule_fsts: *const c_char,
+    rule_fars: *const c_char,
+    blank_penalty: f32,
+    hr: SherpaOnnxHomophoneReplacerConfig,
+    ctc_fst_decoder_config: SherpaOnnxOfflineCtcFstDecoderConfig,
+}
+
+struct SenseVoiceHandle {
+    _lib: Arc<SherpaLib>,
+    api: SherpaOfflineApi,
+    recognizer: *mut c_void,
+}
+
+unsafe impl Send for SenseVoiceHandle {}
+
+impl Drop for SenseVoiceHandle {
+    fn drop(&mut self) {
+        if !self.recognizer.is_null() {
+            unsafe {
+                (self.api.destroy_recognizer)(self.recognizer);
+            }
+        }
+    }
+}
+
+impl SenseVoiceHandle {
+    fn create(lib: Arc<SherpaLib>, model_path: &Path, tokens_path: &Path) -> Result<Self> {
+        if !lib.is_v2() {
+            return Err(anyhow!(
+                "SenseVoice in-process ASR requires sherpa-onnx >= 2.0 (found '{}')",
+                lib.version()
+            ));
+        }
+        let api = lib
+            .offline_api()
+            .ok_or_else(|| anyhow!("sherpa-onnx library missing offline recognizer symbols"))?;
+
+        let model_c = CString::new(model_path.to_string_lossy().as_bytes())?;
+        let tokens_c = CString::new(tokens_path.to_string_lossy().as_bytes())?;
+        let lang = std::env::var("DIVE_ASR_LANG").unwrap_or_else(|_| "auto".into());
+        let lang_c = CString::new(lang)?;
+        let provider_c = CString::new("cpu")?;
+        let decoding_c = CString::new("greedy_search")?;
+        let threads = std::env::var("DIVE_ASR_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(4)
+            .clamp(1, 16);
+
+        let mut cfg: SherpaOnnxOfflineRecognizerConfig = unsafe { std::mem::zeroed() };
+        cfg.feat_config.sample_rate = 16000;
+        cfg.feat_config.feature_dim = 80;
+        cfg.model_config.sense_voice.model = model_c.as_ptr();
+        cfg.model_config.sense_voice.language = lang_c.as_ptr();
+        cfg.model_config.sense_voice.use_itn = 1;
+        cfg.model_config.tokens = tokens_c.as_ptr();
+        cfg.model_config.num_threads = threads;
+        cfg.model_config.debug = 0;
+        cfg.model_config.provider = provider_c.as_ptr();
+        cfg.decoding_method = decoding_c.as_ptr();
+
+        let recognizer = unsafe {
+            (api.create_recognizer)((&cfg as *const SherpaOnnxOfflineRecognizerConfig).cast())
+        };
+        if recognizer.is_null() {
+            return Err(anyhow!(
+                "SherpaOnnxCreateOfflineRecognizer returned null for {}",
+                model_path.display()
+            ));
+        }
+        Ok(Self {
+            _lib: lib,
+            api,
+            recognizer,
+        })
+    }
+
+    fn decode_pcm16(&self, pcm: &[u8]) -> Result<String> {
+        let n = pcm.len() / 2;
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            samples.push(i16::from_le_bytes([pcm[2 * i], pcm[2 * i + 1]]) as f32 / 32768.0);
+        }
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        unsafe {
+            let stream = (self.api.create_stream)(self.recognizer);
+            if stream.is_null() {
+                return Err(anyhow!("SherpaOnnxCreateOfflineStream returned null"));
+            }
+            (self.api.accept_waveform)(stream, 16000, samples.as_ptr(), samples.len() as i32);
+            (self.api.decode_stream)(self.recognizer, stream);
+            let json_ptr = (self.api.get_result_json)(stream);
+            let raw_json = if json_ptr.is_null() {
+                String::new()
+            } else {
+                let s = CStr::from_ptr(json_ptr).to_string_lossy().into_owned();
+                (self.api.destroy_result_json)(json_ptr);
+                s
+            };
+            (self.api.destroy_stream)(stream);
+
+            let text = serde_json::from_str::<Value>(&raw_json)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+                .unwrap_or(raw_json);
+            Ok(clean_asr_text(&text))
+        }
+    }
+}
+
+struct SenseVoiceBackend {
+    audio_dir: PathBuf,
+    model_path: PathBuf,
+    tokens_path: PathBuf,
+    shared_lib: Option<Arc<SherpaLib>>,
+    handle: Arc<StdMutex<Option<SenseVoiceHandle>>>,
+}
+
+impl SenseVoiceBackend {
+    async fn ensure_loaded(&self, force_reload: bool) -> Result<u64> {
+        {
+            let guard = self
+                .handle
+                .lock()
+                .map_err(|_| anyhow!("SenseVoice mutex poisoned"))?;
+            if !force_reload && guard.is_some() {
+                return Ok(0);
+            }
+        }
+        let audio_dir = self.audio_dir.clone();
+        let model_path = self.model_path.clone();
+        let tokens_path = self.tokens_path.clone();
+        let shared_lib = self.shared_lib.clone();
+        let handle_slot = self.handle.clone();
+        tokio::task::spawn_blocking(move || -> Result<u64> {
+            let mut guard = handle_slot
+                .lock()
+                .map_err(|_| anyhow!("SenseVoice mutex poisoned"))?;
+            if !force_reload && guard.is_some() {
+                return Ok(0);
+            }
+            *guard = None;
+            let t0 = Instant::now();
+            let lib = match shared_lib {
+                Some(l) => l,
+                None => {
+                    let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
+                        anyhow!(
+                            "sherpa-onnx C-API shared library not found under {}",
+                            audio_dir.display()
+                        )
+                    })?;
+                    SherpaLib::load(&lib_path)?
+                }
+            };
+            let handle = SenseVoiceHandle::create(lib, &model_path, &tokens_path)?;
+            *guard = Some(handle);
+            Ok(t0.elapsed().as_millis() as u64)
+        })
+        .await
+        .context("SenseVoice loader task panicked")?
+    }
+
+    async fn transcribe(&self, pcm: &[u8], cancel: CancellationToken) -> Result<AsrResult> {
+        if cancel.is_cancelled() {
+            return Err(anyhow!("ASR cancelled"));
+        }
+        self.ensure_loaded(false).await?;
+        let handle = self.handle.clone();
+        let pcm_owned = pcm.to_vec();
+        let audio_ms = (pcm.len() / 32) as u64;
+        let t0 = Instant::now();
+        let decode_fut = tokio::task::spawn_blocking(move || {
+            let guard = handle
+                .lock()
+                .map_err(|_| anyhow!("SenseVoice mutex poisoned"))?;
+            let h = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("SenseVoice recognizer not loaded"))?;
+            h.decode_pcm16(&pcm_owned)
+        });
+        let text = tokio::select! {
+            _ = cancel.cancelled() => return Err(anyhow!("ASR cancelled")),
+            res = decode_fut => res.context("SenseVoice worker panicked")??,
+        };
+        Ok(AsrResult {
+            text,
+            ms: t0.elapsed().as_millis() as u64,
+            audio_ms,
+        })
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut guard) = self.handle.lock() {
+            *guard = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Qwen3-ASR via local llama-server HTTP backend (Windows / GGUF fallback)
+// ---------------------------------------------------------------------------
 
 struct ServerInner {
     child: Option<Child>,
@@ -35,7 +483,7 @@ impl Drop for ServerInner {
     }
 }
 
-pub struct AsrServer {
+struct LlamaAsrBackend {
     gg_dir: PathBuf,
     api_key: String,
     recycle_after: usize,
@@ -43,8 +491,8 @@ pub struct AsrServer {
     inner: Arc<Mutex<ServerInner>>,
 }
 
-impl AsrServer {
-    pub fn new(gg_dir: PathBuf) -> Self {
+impl LlamaAsrBackend {
+    fn new(gg_dir: PathBuf) -> Self {
         let recycle_after = std::env::var("DIVE_ASR_RECYCLE_REQS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -68,10 +516,6 @@ impl AsrServer {
         }
     }
 
-    pub fn gg_dir(&self) -> &Path {
-        &self.gg_dir
-    }
-
     fn kill_inner(st: &mut ServerInner) {
         st.host = None;
         if let Some(mut c) = st.child.take() {
@@ -80,7 +524,7 @@ impl AsrServer {
         }
     }
 
-    pub async fn ensure_started(&self, force_restart: bool) -> Result<u64> {
+    async fn ensure_started(&self, force_restart: bool) -> Result<u64> {
         let mut st = self.inner.lock().await;
         if !force_restart {
             if let Some(c) = st.child.as_mut() {
@@ -170,7 +614,7 @@ impl AsrServer {
         Err(anyhow!("llama-server health timeout"))
     }
 
-    pub async fn transcribe(
+    async fn transcribe(
         &self,
         pcm: &[u8],
         preview: bool,
@@ -257,9 +701,90 @@ impl AsrServer {
         })
     }
 
-    pub async fn shutdown(&self) {
+    async fn shutdown(&self) {
         let mut st = self.inner.lock().await;
         Self::kill_inner(&mut st);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified AsrServer facade
+// ---------------------------------------------------------------------------
+
+enum AsrBackend {
+    SenseVoice(SenseVoiceBackend),
+    Llama(LlamaAsrBackend),
+}
+
+pub struct AsrServer {
+    backend: AsrBackend,
+}
+
+impl AsrServer {
+    pub fn new(gg_dir: PathBuf) -> Self {
+        Self {
+            backend: AsrBackend::Llama(LlamaAsrBackend::new(gg_dir)),
+        }
+    }
+
+    /// Auto-select in-process SenseVoice-Small INT8 ONNX when present (0 VRAM, ~40-130ms CPU),
+    /// or fall back to Qwen3-ASR via `llama-server` (`DIVE_ASR_BACKEND=sensevoice|qwen3` overrides).
+    pub fn from_audio_dir(audio_dir: PathBuf, shared_lib: Option<Arc<SherpaLib>>) -> Self {
+        let pref = std::env::var("DIVE_ASR_BACKEND")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let use_sensevoice = match pref.as_str() {
+            "qwen" | "qwen3" | "llama" => false,
+            "sensevoice" | "sherpa" => true,
+            _ => find_sensevoice_assets(&audio_dir).is_some(),
+        };
+        if use_sensevoice {
+            if let Some((model_path, tokens_path)) = find_sensevoice_assets(&audio_dir) {
+                return Self {
+                    backend: AsrBackend::SenseVoice(SenseVoiceBackend {
+                        audio_dir,
+                        model_path,
+                        tokens_path,
+                        shared_lib,
+                        handle: Arc::new(StdMutex::new(None)),
+                    }),
+                };
+            }
+        }
+        Self::new(audio_dir.join("gg"))
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            AsrBackend::SenseVoice(_) => "SenseVoice-Small (CPU ONNX)",
+            AsrBackend::Llama(_) => "Qwen3-ASR (llama-server)",
+        }
+    }
+
+    pub async fn ensure_started(&self, force_restart: bool) -> Result<u64> {
+        match &self.backend {
+            AsrBackend::SenseVoice(sv) => sv.ensure_loaded(force_restart).await,
+            AsrBackend::Llama(ll) => ll.ensure_started(force_restart).await,
+        }
+    }
+
+    pub async fn transcribe(
+        &self,
+        pcm: &[u8],
+        preview: bool,
+        cancel: CancellationToken,
+    ) -> Result<AsrResult> {
+        match &self.backend {
+            AsrBackend::SenseVoice(sv) => sv.transcribe(pcm, cancel).await,
+            AsrBackend::Llama(ll) => ll.transcribe(pcm, preview, cancel).await,
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        match &self.backend {
+            AsrBackend::SenseVoice(sv) => sv.shutdown(),
+            AsrBackend::Llama(ll) => ll.shutdown().await,
+        }
     }
 }
 
@@ -283,12 +808,27 @@ pub fn encode_wav_pcm16_16k(pcm: &[u8]) -> Vec<u8> {
 
 pub fn clean_asr_text(raw: &str) -> String {
     let after = raw.rsplit("<asr_text>").next().unwrap_or(raw).trim();
-    if let Some(rest) = after.strip_prefix("language ") {
-        if let Some(idx) = rest.find(char::is_whitespace) {
-            return rest[idx..].trim().to_string();
+    // Strip SenseVoice inline metadata tags like <|zh|>, <|NEUTRAL|>, <|Speech|>, <|withitn|>
+    let mut stripped = String::with_capacity(after.len());
+    let mut rest = after;
+    while let Some(start) = rest.find("<|") {
+        stripped.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("|>") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            stripped.push_str(&rest[start..]);
+            rest = "";
+            break;
         }
     }
-    after.to_string()
+    stripped.push_str(rest);
+    let cleaned = stripped.trim();
+    if let Some(after_lang) = cleaned.strip_prefix("language ") {
+        if let Some(idx) = after_lang.find(char::is_whitespace) {
+            return after_lang[idx..].trim().to_string();
+        }
+    }
+    cleaned.to_string()
 }
 
 #[cfg(test)]
@@ -296,15 +836,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleans_qwen_asr_prefix_and_builds_valid_wav() {
+    fn cleans_qwen_and_sensevoice_prefixes_and_builds_valid_wav() {
         assert_eq!(
             clean_asr_text("language Chinese<asr_text>打开记事本"),
             "打开记事本"
         );
         assert_eq!(clean_asr_text("language English hello"), "hello");
+        assert_eq!(
+            clean_asr_text("<|zh|><|NEUTRAL|><|Speech|><|withitn|>打开计算器。"),
+            "打开计算器。"
+        );
         let wav = encode_wav_pcm16_16k(&[0u8; 64]);
         assert_eq!(wav.len(), 108);
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[36..40], b"data");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sensevoice_ffi_layout_matches_sherpa_v204() {
+        assert_eq!(std::mem::size_of::<SherpaOnnxOfflineModelConfig>(), 520);
+        assert_eq!(
+            std::mem::size_of::<SherpaOnnxOfflineRecognizerConfig>(),
+            640
+        );
+        assert_eq!(
+            std::mem::offset_of!(SherpaOnnxOfflineRecognizerConfig, model_config),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(SherpaOnnxOfflineModelConfig, tokens),
+            96
+        );
+        assert_eq!(
+            std::mem::offset_of!(SherpaOnnxOfflineModelConfig, sense_voice),
+            152
+        );
+        assert_eq!(
+            std::mem::offset_of!(SherpaOnnxOfflineRecognizerConfig, lm_config),
+            528
+        );
+        assert_eq!(
+            std::mem::offset_of!(SherpaOnnxOfflineRecognizerConfig, decoding_method),
+            544
+        );
     }
 }

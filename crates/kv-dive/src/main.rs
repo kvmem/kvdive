@@ -1,6 +1,7 @@
 use anyhow::Result;
+use kv_audio::asr::{find_sensevoice_assets, has_qwen_asr_assets};
 use kv_audio::capture::list_inputs;
-use kv_audio::vad::find_sherpa_dll;
+use kv_audio::vad::{find_sherpa_lib, SherpaLib};
 use kv_audio::{VoiceEvent, VoicePipeline};
 use kv_client::KvMemClient;
 use kv_core::prefs::load_preferences;
@@ -66,7 +67,15 @@ async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
     ]) as usize;
     let pcm = &bytes[data_pos + 8..(data_pos + 8 + data_len).min(bytes.len())];
 
-    let mut det = kv_audio::vad::UtteranceDetector::from_sherpa(&audio_dir)?;
+    let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "sherpa-onnx C-API shared library not found under {}",
+            audio_dir.display()
+        )
+    })?;
+    let sherpa_lib = SherpaLib::load(&lib_path)?;
+    let mut det =
+        kv_audio::vad::UtteranceDetector::from_sherpa_lib(sherpa_lib.clone(), &audio_dir)?;
     let mut padded = vec![0u8; 16000];
     padded.extend_from_slice(pcm);
     padded.extend_from_slice(&vec![0u8; 48000]);
@@ -93,14 +102,18 @@ async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
         .next()
         .ok_or_else(|| anyhow::anyhow!("VAD produced 0 final segments"))?;
 
-    let asr = kv_audio::asr::AsrServer::new(audio_dir.join("gg"));
+    let asr = kv_audio::asr::AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib));
     let load_ms = asr.ensure_started(false).await?;
     let res = asr
         .transcribe(&seg, false, tokio_util::sync::CancellationToken::new())
         .await?;
     println!(
-        "ASR OK: load_ms={} infer_ms={} audio_ms={} text={}",
-        load_ms, res.ms, res.audio_ms, res.text
+        "ASR OK ({}): load_ms={} infer_ms={} audio_ms={} text={}",
+        asr.backend_name(),
+        load_ms,
+        res.ms,
+        res.audio_ms,
+        res.text
     );
     asr.shutdown().await;
     Ok(())
@@ -116,17 +129,13 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
         Default::default()
     };
     let silero_ok = audio_dir.join("silero_vad.onnx").is_file();
-    let dll_ok = find_sherpa_dll(&audio_dir).is_some();
-    let asr_bin = audio_dir.join("gg").join(if cfg!(windows) {
-        "llama-server.exe"
-    } else {
-        "llama-server"
-    });
-    let asr_ok = asr_bin.is_file()
-        && audio_dir.join("gg/Qwen3-ASR-0.6B-Q8_0.gguf").is_file()
-        && audio_dir
-            .join("gg/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf")
-            .is_file();
+    let lib_path = find_sherpa_lib(&audio_dir);
+    let sherpa_ver = lib_path
+        .as_deref()
+        .and_then(|p| SherpaLib::load(p).ok())
+        .map(|l| l.version().to_string());
+    let sv_ok = find_sensevoice_assets(&audio_dir).is_some();
+    let qwen_ok = has_qwen_asr_assets(&audio_dir);
     let inputs = list_inputs().unwrap_or_default();
 
     println!("KV-Dive Rust Engine Check (v{})", env!("CARGO_PKG_VERSION"));
@@ -166,12 +175,20 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
         if silero_ok { "OK" } else { "MISSING" }
     );
     println!(
-        "  Sherpa C-API DLL: {}",
-        if dll_ok { "OK" } else { "MISSING" }
+        "  Sherpa C-API lib: {}",
+        match (&lib_path, &sherpa_ver) {
+            (Some(_), Some(v)) if !v.is_empty() => format!("OK (v{})", v),
+            (Some(_), _) => "OK".to_string(),
+            (None, _) => "MISSING".to_string(),
+        }
+    );
+    println!(
+        "  SenseVoice-Small ONNX: {}",
+        if sv_ok { "OK" } else { "MISSING" }
     );
     println!(
         "  Qwen3-ASR GGUF + llama-server: {}",
-        if asr_ok { "OK" } else { "MISSING" }
+        if qwen_ok { "OK" } else { "MISSING" }
     );
     println!("  Audio input devices: {}", inputs.len());
     println!(
@@ -472,9 +489,12 @@ async fn run_mic_mode(
     let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
     let voice = voice_res?;
 
+    let caps = engine.capabilities().await;
     println!(
-        "就绪（预热 {}ms）！直接说话即可控制电脑；按 Alt+Shift+M 或输入 m 回车静音；Alt+Shift+S 紧急停止；直接按回车退出。",
-        warm_ms
+        "就绪（预热 {}ms，ASR={}，KVMem 协同={}）！直接说话即可控制电脑；按 Alt+Shift+M 或输入 m 回车静音；Alt+Shift+S 紧急停止；直接按回车退出。",
+        warm_ms,
+        voice.backend_name(),
+        if caps.has_codesign() { "ON" } else { "STOCK" }
     );
     hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
 
@@ -510,7 +530,7 @@ async fn run_mic_mode(
                 } else {
                     // Direct typed command fallback
                     if let Some(h) = active_task.take() {
-                        engine.pause().await;
+                        let _ = engine.interrupt("typed_steer").await;
                         h.abort();
                     }
                     let eng = engine.clone();
@@ -519,7 +539,7 @@ async fn run_mic_mode(
                         println!("[指令] {}", line);
                         hud_state(&hud_c, "acting", "执行中", &line);
                         let res = eng.run(&line).await;
-                        println!("[结果 {} {:.2}s] {}", res.route, res.elapsed_ms as f64 / 1000.0, res.reply);
+                        println!("{}", format_turn_banner(&res));
                         hud_state(&hud_c, "ready", "KV-Dive 就绪", &res.reply);
                     }));
                 }
@@ -527,11 +547,11 @@ async fn run_mic_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
-                        engine.pause().await;
+                        let stop_ms = engine.interrupt("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             h.abort();
                         }
-                        println!("[紧急停止] 已中断当前操作");
+                        println!("[紧急停止 {}ms] 已中断当前操作", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     }
                     HudSignal::Mute => {
@@ -547,8 +567,11 @@ async fn run_mic_mode(
                     }
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
-                            engine.pause().await;
-                            println!("[接管] 检测到手动键鼠操作，已暂停助手");
+                            let stop_ms = engine.interrupt("manual_takeover").await;
+                            if let Some(h) = active_task.take() {
+                                h.abort();
+                            }
+                            println!("[接管 {}ms] 检测到手动键鼠操作，已暂停助手", stop_ms);
                             hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
                         }
                     }
@@ -588,7 +611,7 @@ async fn run_mic_mode(
                             text
                         );
                         if let Some(h) = active_task.take() {
-                            engine.pause().await;
+                            let _ = engine.interrupt("voice_steer").await;
                             h.abort();
                         }
                         let eng = engine.clone();

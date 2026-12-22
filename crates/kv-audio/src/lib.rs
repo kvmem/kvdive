@@ -4,8 +4,8 @@ pub mod vad;
 
 use crate::asr::AsrServer;
 use crate::capture::spawn_mic_capture;
-use crate::vad::{UtteranceDetector, VadOutput};
-use anyhow::Result;
+use crate::vad::{find_sherpa_lib, SherpaLib, UtteranceDetector, VadOutput};
+use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,14 +33,38 @@ pub struct VoicePipeline {
     asr: Arc<AsrServer>,
 }
 
+fn is_silent_tail_extension(cand: &[u8], full: &[u8]) -> bool {
+    if full.len() < cand.len() || &full[..cand.len()] != cand {
+        return false;
+    }
+    let tail = &full[cand.len()..];
+    if tail.len() < 2 {
+        return true;
+    }
+    let n = tail.len() / 2;
+    let mut sum_sq = 0.0f64;
+    for i in 0..n {
+        let s = i16::from_le_bytes([tail[2 * i], tail[2 * i + 1]]) as f64 / 32768.0;
+        sum_sq += s * s;
+    }
+    (sum_sq / n as f64).sqrt() < 0.015
+}
+
 impl VoicePipeline {
     pub async fn start(
         audio_dir: PathBuf,
         device_key: Option<String>,
         ev_tx: mpsc::UnboundedSender<VoiceEvent>,
     ) -> Result<Self> {
-        let mut detector = UtteranceDetector::from_sherpa(&audio_dir)?;
-        let asr = Arc::new(AsrServer::new(audio_dir.join("gg")));
+        let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
+            anyhow!(
+                "sherpa-onnx C-API shared library not found under {}",
+                audio_dir.display()
+            )
+        })?;
+        let sherpa_lib = SherpaLib::load(&lib_path)?;
+        let mut detector = UtteranceDetector::from_sherpa_lib(sherpa_lib.clone(), &audio_dir)?;
+        let asr = Arc::new(AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib)));
         let _ = asr.ensure_started(false).await?;
 
         let muted = Arc::new(AtomicBool::new(false));
@@ -123,7 +147,7 @@ impl VoicePipeline {
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
                             let mut reused = false;
                             let res = if let Some((cand_pcm, handle)) = cached_preview.take() {
-                                if cand_pcm == pcm {
+                                if is_silent_tail_extension(&cand_pcm, &pcm) {
                                     reused = true;
                                     match handle.await {
                                         Ok(Ok(r)) => Ok(r),
@@ -178,8 +202,29 @@ impl VoicePipeline {
         self.muted.load(Ordering::SeqCst)
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        self.asr.backend_name()
+    }
+
     pub async fn close(&self) {
         self.cancel.cancel();
         self.asr.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_candidate_when_final_only_adds_silence() {
+        let speech: Vec<u8> = (0..512).flat_map(|_| (10000i16).to_le_bytes()).collect();
+        let mut with_quiet_tail = speech.clone();
+        with_quiet_tail.extend_from_slice(&vec![0u8; 2048]);
+        assert!(is_silent_tail_extension(&speech, &with_quiet_tail));
+
+        let mut with_more_speech = speech.clone();
+        with_more_speech.extend_from_slice(&speech);
+        assert!(!is_silent_tail_extension(&speech, &with_more_speech));
     }
 }

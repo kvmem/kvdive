@@ -191,17 +191,15 @@ impl KvMemClient {
                 return st.caps.clone();
             }
         }
-        let mut caps = ServerCapabilities {
-            probed: true,
-            ..Default::default()
-        };
+        let mut caps = ServerCapabilities::default();
         if let Ok(resp) = self
             .http
             .get(format!("{}/v1/kv/capabilities", self.base_url))
-            .timeout(Duration::from_millis(900))
+            .timeout(Duration::from_millis(2500))
             .send()
             .await
         {
+            caps.probed = true;
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
                     caps.codesign_version = v["codesign_version"].as_u64().unwrap_or(0) as u32;
@@ -219,8 +217,10 @@ impl KvMemClient {
                 }
             }
         }
-        let mut st = self.state.lock().await;
-        st.caps = caps.clone();
+        if caps.probed {
+            let mut st = self.state.lock().await;
+            st.caps = caps.clone();
+        }
         caps
     }
 

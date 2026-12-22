@@ -252,7 +252,13 @@ mod linux_backend {
         // Prefer PulseAudio / PipeWire parec; fall back to ALSA arecord (zero libasound2-dev needed).
         let mut parec = Command::new("parec");
         parec
-            .args(["--format=s16le", "--rate=16000", "--channels=1", "--raw"])
+            .args([
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--raw",
+                "--latency-msec=32",
+            ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(dev) = &selected {
@@ -283,6 +289,21 @@ mod linux_backend {
         cancel: CancellationToken,
         on_device_name: Arc<dyn Fn(String) + Send + Sync>,
     ) -> std::thread::JoinHandle<()> {
+        let active_child: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let cancel_kill = cancel.clone();
+            let child_kill = active_child.clone();
+            rt.spawn(async move {
+                cancel_kill.cancelled().await;
+                if let Ok(mut guard) = child_kill.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            });
+        }
         std::thread::Builder::new()
             .name("kv-mic-capture-linux".into())
             .spawn(move || {
@@ -295,8 +316,12 @@ mod linux_backend {
                             continue;
                         }
                     };
+                    let stdout = child.stdout.take();
+                    if let Ok(mut guard) = active_child.lock() {
+                        *guard = Some(child);
+                    }
                     on_device_name(name);
-                    if let Some(mut stdout) = child.stdout.take() {
+                    if let Some(mut stdout) = stdout {
                         let mut buf = vec![0u8; 1024];
                         while !cancel.is_cancelled() {
                             match stdout.read_exact(&mut buf) {
@@ -309,8 +334,12 @@ mod linux_backend {
                             }
                         }
                     }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    if let Ok(mut guard) = active_child.lock() {
+                        if let Some(mut c) = guard.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
                     if !cancel.is_cancelled() {
                         std::thread::sleep(Duration::from_millis(1200));
                     }
