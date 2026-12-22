@@ -83,7 +83,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                 if first_line.starts_with("GET /metrics") {
                     let body = r#"{"live":{"state":"idle","queued":0}}"#;
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -91,7 +91,8 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                     return;
                 }
                 if first_line.starts_with("GET /v1/kv/capabilities") {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
                     return;
                 }
@@ -111,7 +112,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
 
                 match reply {
                     MockReply::DelayedStream { delay_ms, content } => {
-                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
                         let _ = sock.write_all(hdr.as_bytes()).await;
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         let ev = format!(
@@ -131,7 +132,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                                 })
                             );
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                                 ev.len(),
                                 ev
                             );
@@ -143,7 +144,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                             })
                             .to_string();
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
@@ -168,7 +169,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                                 })
                             );
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                                 ev.len(),
                                 ev
                             );
@@ -184,7 +185,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                             })
                             .to_string();
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
                                 body
                             );
@@ -211,7 +212,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                             }
                             sse.push_str("data: [DONE]\n\n");
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                                 sse.len(),
                                 sse
                             );
@@ -233,7 +234,7 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                             })
                             .to_string();
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                                 body.len(),
                                 body
                             );

@@ -10,11 +10,13 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 const ATSPI_WORKER_PY: &str = r#"
-import json, sys
+import json, sys, time
 try:
     import gi
     gi.require_version("Atspi", "2.0")
     from gi.repository import Atspi
+    if hasattr(Atspi, "set_timeout"):
+        Atspi.set_timeout(150, 300)
     ATSPI_OK = True
 except Exception as e:
     ATSPI_OK = False
@@ -63,36 +65,94 @@ def safe(fn, default=None):
     except Exception:
         return default
 
+APP_BY_PID = {}
+LAST_ROOT = None
+
+def _best_window_in_app(app, title_l, pid_match):
+    best = None
+    best_score = -1
+    n = safe(app.get_child_count, 0) or 0
+    for j in range(n):
+        win = safe(lambda j=j: app.get_child_at_index(j))
+        if not win:
+            continue
+        wname = (safe(win.get_name, "") or "").strip()
+        wname_l = wname.lower()
+        score = 100 if pid_match else 0
+        if title_l and wname_l == title_l:
+            score += 60
+        elif title_l and (title_l in wname_l or wname_l in title_l) and wname_l:
+            score += 30
+        if score > best_score:
+            best_score = score
+            best = win
+            if pid_match and score >= 160:
+                return best, best_score
+    return best, best_score
+
 def find_root_frame(pid, title):
+    global LAST_ROOT
+    title_l = (title or "").strip().lower()
+    now = time.monotonic()
+    # Fast cache hit for consecutive read -> invoke/set_value/click on the same window
+    if LAST_ROOT is not None:
+        c_pid, c_title, c_win, c_ts = LAST_ROOT
+        if c_pid == pid and c_title == title_l and (now - c_ts) <= 2.0:
+            if safe(c_win.get_child_count, None) is not None:
+                return c_win
+        LAST_ROOT = None
+
+    # Fast PID cache hit without enumerating unrelated desktop apps
+    if pid and pid in APP_BY_PID:
+        cached_app = APP_BY_PID[pid]
+        if (safe(cached_app.get_process_id, 0) or 0) == pid:
+            win, sc = _best_window_in_app(cached_app, title_l, True)
+            if win is not None and sc > 0:
+                LAST_ROOT = (pid, title_l, win, now)
+                return win
+        APP_BY_PID.pop(pid, None)
+
     desk = Atspi.get_desktop(0)
     if not desk:
         return None
-    title_l = (title or "").strip().lower()
+    count = safe(desk.get_child_count, 0) or 0
+    # Pass 1 (PID-first, reverse order so newly opened/active user apps match immediately
+    # without calling get_child_count() on unrelated or busy background desktop processes).
+    apps = []
+    if pid:
+        for i in range(count - 1, -1, -1):
+            app = safe(lambda i=i: desk.get_child_at_index(i))
+            if not app:
+                continue
+            apid = safe(app.get_process_id, 0) or 0
+            if apid == pid:
+                APP_BY_PID[pid] = app
+                win, sc = _best_window_in_app(app, title_l, True)
+                if win is not None and sc > 0:
+                    LAST_ROOT = (pid, title_l, win, now)
+                    return win
+            else:
+                apps.append(app)
+    else:
+        for i in range(count - 1, -1, -1):
+            app = safe(lambda i=i: desk.get_child_at_index(i))
+            if app:
+                apps.append(app)
+
+    # Pass 2: Title fallback only if PID pass found no matching frame
     best = None
     best_score = -1
-    for i in range(safe(desk.get_child_count, 0) or 0):
-        app = safe(lambda: desk.get_child_at_index(i))
-        if not app:
-            continue
-        apid = safe(app.get_process_id, 0) or 0
-        pid_match = (pid and apid == pid)
-        for j in range(safe(app.get_child_count, 0) or 0):
-            win = safe(lambda: app.get_child_at_index(j))
-            if not win:
-                continue
-            wname = (safe(win.get_name, "") or "").strip()
-            wname_l = wname.lower()
-            score = 0
-            if pid_match:
-                score += 100
-            if title_l and wname_l == title_l:
-                score += 60
-            elif title_l and (title_l in wname_l or wname_l in title_l) and wname_l:
-                score += 30
-            if score > best_score:
-                best_score = score
-                best = win
-    return best if best_score > 0 else None
+    for app in apps:
+        win, sc = _best_window_in_app(app, title_l, False)
+        if sc > best_score:
+            best_score = sc
+            best = win
+            if sc >= 60:
+                break
+    if best is not None and best_score > 0:
+        LAST_ROOT = (pid, title_l, best, now)
+        return best
+    return None
 
 def node_bounds(acc):
     comp = safe(acc.get_component_iface)
