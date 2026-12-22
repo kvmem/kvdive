@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use crate::windows_linux::{
-    collect_client_windows, connect_x11, is_protected_title, parse_window_id, window_rect_root,
-    window_states, window_title, XAtoms,
+    collect_client_windows, connect_x11, focus_window_x11, is_protected_title, parse_window_id,
+    window_rect_root, window_states, window_title, window_types, XAtoms,
 };
 use anyhow::{anyhow, Result};
 use base64::Engine;
@@ -143,7 +143,9 @@ fn encode_png_data_url(img: RgbImage, max_edge: u32) -> Result<String> {
 
 pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String> {
     let (conn, screen_num, root, sw, sh) = connect_x11()?;
+    let atoms = XAtoms::intern(&conn)?;
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
+    let _ = focus_window_x11(&conn, &atoms, root, win);
     let r = window_rect_root(&conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;
     let l = r.left.max(0);
     let t = r.top.max(0);
@@ -170,7 +172,20 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
             continue;
         }
         let states = window_states(&conn, &atoms, w);
-        if states.contains(&atoms.net_wm_state_above)
+        let types = window_types(&conn, &atoms, w);
+        let is_non_popup_shell = types.iter().any(|t| {
+            *t == atoms.net_wm_window_type_desktop
+                || *t == atoms.net_wm_window_type_dock
+                || *t == atoms.net_wm_window_type_toolbar
+                || *t == atoms.net_wm_window_type_menu
+                || *t == atoms.net_wm_window_type_dropdown_menu
+                || *t == atoms.net_wm_window_type_popup_menu
+                || *t == atoms.net_wm_window_type_tooltip
+                || *t == atoms.net_wm_window_type_splash
+        }) || (states.contains(&atoms.net_wm_state_skip_taskbar)
+            && title.trim().is_empty());
+        if !is_non_popup_shell
+            && states.contains(&atoms.net_wm_state_above)
             && !states.contains(&atoms.net_wm_state_hidden)
             && r.width() >= 40
             && r.height() >= 30

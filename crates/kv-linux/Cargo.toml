@@ -17,4 +17,4 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 base64.workspace = true
 image.workspace = true
-x11rb = { version = "0.13", features = ["xtest", "randr"] }
+x11rb = { version = "0.13", features = ["xtest", "randr", "shape"] }

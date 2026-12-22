@@ -180,8 +180,8 @@ fn dispatch_keysym(
         for &mkc in mod_kcs.iter().rev() {
             let _ = xtest_key(conn, mkc, false);
         }
-        let _ = conn.flush();
     }
+    let _ = conn.sync();
     std::thread::sleep(Duration::from_millis(tap_delay_ms));
     true
 }
@@ -378,6 +378,25 @@ pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
 
 pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Result<()> {
     crate::hud_linux::suppress_takeover_for(350);
+    // Clear any stale held Button1 state so X11 does not swallow the new ButtonPress
+    // under an implicit grab or trigger false manual-takeover detection.
+    if let Ok(c) = conn.query_pointer(root) {
+        if let Ok(rep) = c.reply() {
+            if rep.mask.contains(KeyButMask::BUTTON1) {
+                let _ = conn.xtest_fake_input(
+                    BUTTON_RELEASE_EVENT,
+                    1,
+                    x11rb::CURRENT_TIME,
+                    x11rb::NONE,
+                    0,
+                    0,
+                    0,
+                );
+                let _ = conn.sync();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
     conn.xtest_fake_input(
         MOTION_NOTIFY_EVENT,
         0,
@@ -386,14 +405,31 @@ pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Res
         x as i16,
         y as i16,
         0,
-    )?;
-    conn.flush()?;
+    )?
+    .check()?;
     std::thread::sleep(Duration::from_millis(25));
-    conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, x11rb::CURRENT_TIME, root, 0, 0, 0)?;
-    conn.flush()?;
+    conn.xtest_fake_input(
+        BUTTON_PRESS_EVENT,
+        1,
+        x11rb::CURRENT_TIME,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    )?
+    .check()?;
     std::thread::sleep(Duration::from_millis(30));
-    conn.xtest_fake_input(BUTTON_RELEASE_EVENT, 1, x11rb::CURRENT_TIME, root, 0, 0, 0)?;
-    conn.flush()?;
+    conn.xtest_fake_input(
+        BUTTON_RELEASE_EVENT,
+        1,
+        x11rb::CURRENT_TIME,
+        x11rb::NONE,
+        0,
+        0,
+        0,
+    )?
+    .check()?;
+    conn.sync()?;
     Ok(())
 }
 
@@ -426,17 +462,25 @@ pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
     let ticks = delta_lines.unsigned_abs().clamp(1, 20);
     crate::hud_linux::suppress_takeover_for((ticks as u64 * 25) + 250);
     for _ in 0..ticks {
-        let _ = conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, x11rb::CURRENT_TIME, root, 0, 0, 0);
         let _ = conn.xtest_fake_input(
-            BUTTON_RELEASE_EVENT,
+            BUTTON_PRESS_EVENT,
             btn,
             x11rb::CURRENT_TIME,
-            root,
+            x11rb::NONE,
             0,
             0,
             0,
         );
-        let _ = conn.flush();
+        let _ = conn.xtest_fake_input(
+            BUTTON_RELEASE_EVENT,
+            btn,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        );
+        let _ = conn.sync();
         std::thread::sleep(Duration::from_millis(18));
     }
     true

@@ -48,11 +48,18 @@ pub struct ServerCapabilities {
     pub prefill_only: bool,
     pub server_interrupt: bool,
     pub pin_registry: bool,
+    #[serde(default)]
+    pub vision_available: Option<bool>,
 }
 
 impl ServerCapabilities {
     pub fn has_codesign(&self) -> bool {
         self.codesign_version >= 1
+    }
+
+    /// True unless the server explicitly reported `"images": false` on `/health`.
+    pub fn vision_supported(&self) -> bool {
+        self.vision_available != Some(false)
     }
 }
 
@@ -213,6 +220,23 @@ impl KvMemClient {
                                 _ => {}
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Probe `/health` to discover whether the multimodal vision encoder is loaded.
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/health", self.base_url))
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(img) = v.get("images").and_then(|x| x.as_bool()) {
+                        caps.vision_available = Some(img);
+                        caps.probed = true;
                     }
                 }
             }
@@ -1013,5 +1037,21 @@ mod tests {
         assert_eq!(KvPriority::Interrupt.as_str(), "interrupt");
         assert_eq!(KvPriority::Interactive.as_str(), "interactive");
         assert_eq!(KvPriority::Background.as_str(), "background");
+    }
+
+    #[test]
+    fn vision_supported_defaults_true_unless_explicitly_disabled() {
+        let unknown = ServerCapabilities::default();
+        assert!(unknown.vision_supported());
+        let disabled = ServerCapabilities {
+            vision_available: Some(false),
+            ..Default::default()
+        };
+        assert!(!disabled.vision_supported());
+        let enabled = ServerCapabilities {
+            vision_available: Some(true),
+            ..Default::default()
+        };
+        assert!(enabled.vision_supported());
     }
 }

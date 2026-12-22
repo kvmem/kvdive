@@ -21,8 +21,21 @@ pub struct XAtoms {
     pub net_wm_state: Atom,
     pub net_wm_state_hidden: Atom,
     pub net_wm_state_above: Atom,
+    pub net_wm_state_skip_taskbar: Atom,
     pub net_wm_state_max_vert: Atom,
     pub net_wm_state_max_horz: Atom,
+    pub net_wm_window_type: Atom,
+    pub net_wm_window_type_desktop: Atom,
+    pub net_wm_window_type_dock: Atom,
+    pub net_wm_window_type_toolbar: Atom,
+    pub net_wm_window_type_menu: Atom,
+    pub net_wm_window_type_dropdown_menu: Atom,
+    pub net_wm_window_type_popup_menu: Atom,
+    pub net_wm_window_type_tooltip: Atom,
+    pub net_wm_window_type_notification: Atom,
+    pub net_wm_window_type_splash: Atom,
+    pub net_wm_user_time: Atom,
+    pub net_wm_user_time_window: Atom,
     pub net_close_window: Atom,
     pub net_supporting_wm_check: Atom,
     pub wm_protocols: Atom,
@@ -44,8 +57,21 @@ impl XAtoms {
             net_wm_state: a(b"_NET_WM_STATE")?,
             net_wm_state_hidden: a(b"_NET_WM_STATE_HIDDEN")?,
             net_wm_state_above: a(b"_NET_WM_STATE_ABOVE")?,
+            net_wm_state_skip_taskbar: a(b"_NET_WM_STATE_SKIP_TASKBAR")?,
             net_wm_state_max_vert: a(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
             net_wm_state_max_horz: a(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_wm_window_type: a(b"_NET_WM_WINDOW_TYPE")?,
+            net_wm_window_type_desktop: a(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
+            net_wm_window_type_dock: a(b"_NET_WM_WINDOW_TYPE_DOCK")?,
+            net_wm_window_type_toolbar: a(b"_NET_WM_WINDOW_TYPE_TOOLBAR")?,
+            net_wm_window_type_menu: a(b"_NET_WM_WINDOW_TYPE_MENU")?,
+            net_wm_window_type_dropdown_menu: a(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
+            net_wm_window_type_popup_menu: a(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
+            net_wm_window_type_tooltip: a(b"_NET_WM_WINDOW_TYPE_TOOLTIP")?,
+            net_wm_window_type_notification: a(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?,
+            net_wm_window_type_splash: a(b"_NET_WM_WINDOW_TYPE_SPLASH")?,
+            net_wm_user_time: a(b"_NET_WM_USER_TIME")?,
+            net_wm_user_time_window: a(b"_NET_WM_USER_TIME_WINDOW")?,
             net_close_window: a(b"_NET_CLOSE_WINDOW")?,
             net_supporting_wm_check: a(b"_NET_SUPPORTING_WM_CHECK")?,
             wm_protocols: a(b"WM_PROTOCOLS")?,
@@ -166,6 +192,83 @@ pub fn window_rect_root(conn: &RustConnection, root: Window, win: Window) -> Opt
 
 pub fn window_states(conn: &RustConnection, atoms: &XAtoms, win: Window) -> Vec<Atom> {
     prop_u32_list(conn, win, atoms.net_wm_state, AtomEnum::ATOM.into())
+}
+
+pub fn window_types(conn: &RustConnection, atoms: &XAtoms, win: Window) -> Vec<Atom> {
+    prop_u32_list(conn, win, atoms.net_wm_window_type, AtomEnum::ATOM.into())
+}
+
+/// Filter out desktop/dock/menu/tooltip/splash shell surfaces and untitled skip-taskbar
+/// floating widgets (e.g. remote-desktop toolbars or desktop icon layers)
+/// so they never pollute the normal application window list or hijack focus.
+pub fn is_shell_or_ghost_window(
+    conn: &RustConnection,
+    atoms: &XAtoms,
+    win: Window,
+    title: &str,
+    states: &[Atom],
+) -> bool {
+    let types = window_types(conn, atoms, win);
+    if types.iter().any(|t| {
+        *t == atoms.net_wm_window_type_desktop
+            || *t == atoms.net_wm_window_type_dock
+            || *t == atoms.net_wm_window_type_toolbar
+            || *t == atoms.net_wm_window_type_menu
+            || *t == atoms.net_wm_window_type_dropdown_menu
+            || *t == atoms.net_wm_window_type_popup_menu
+            || *t == atoms.net_wm_window_type_tooltip
+            || *t == atoms.net_wm_window_type_notification
+            || *t == atoms.net_wm_window_type_splash
+    }) {
+        return true;
+    }
+    if states.contains(&atoms.net_wm_state_skip_taskbar) && title.trim().is_empty() {
+        return true;
+    }
+    false
+}
+
+fn read_user_time(conn: &RustConnection, atoms: &XAtoms, win: Window) -> u32 {
+    if let Some(t) = prop_u32_list(conn, win, atoms.net_wm_user_time, AtomEnum::CARDINAL.into())
+        .first()
+        .copied()
+        .filter(|&v| v != 0)
+    {
+        return t;
+    }
+    if let Some(tw) = prop_u32_list(
+        conn,
+        win,
+        atoms.net_wm_user_time_window,
+        AtomEnum::WINDOW.into(),
+    )
+    .first()
+    .copied()
+    .filter(|&w| w != 0)
+    {
+        if let Some(t) = prop_u32_list(conn, tw, atoms.net_wm_user_time, AtomEnum::CARDINAL.into())
+            .first()
+            .copied()
+            .filter(|&v| v != 0)
+        {
+            return t;
+        }
+    }
+    0
+}
+
+fn top_level_frame(conn: &RustConnection, root: Window, win: Window) -> Window {
+    let mut cur = win;
+    for _ in 0..8 {
+        let Some(tr) = conn.query_tree(cur).ok().and_then(|c| c.reply().ok()) else {
+            break;
+        };
+        if tr.parent == 0 || tr.parent == root {
+            return cur;
+        }
+        cur = tr.parent;
+    }
+    cur
 }
 
 pub fn is_protected_title(title: &str) -> bool {
@@ -306,10 +409,6 @@ pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<
 
     let mut out = Vec::new();
     for win in clients {
-        let is_active = Some(win) == active;
-        if foreground_only && !is_active {
-            continue;
-        }
         let pid = window_pid(&conn, &atoms, win);
         if pid != 0 && pid == self_pid {
             continue;
@@ -323,7 +422,14 @@ pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<
             continue;
         }
         let states = window_states(&conn, &atoms, win);
+        if is_shell_or_ghost_window(&conn, &atoms, win, &title, &states) {
+            continue;
+        }
+        let is_active = Some(win) == active;
         let min = states.contains(&atoms.net_wm_state_hidden);
+        if foreground_only && !is_active && !out.is_empty() {
+            continue;
+        }
         let rect = window_rect_root(&conn, root, win);
         if let Some(ref r) = rect {
             if !min && (r.width() < 40 || r.height() < 30) {
@@ -372,6 +478,23 @@ pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<
             frame,
             ..Default::default()
         });
+        if foreground_only && is_active {
+            // Exact active window matched; drop any earlier fallback candidate.
+            if out.len() > 1 {
+                let last = out.pop().unwrap();
+                out.clear();
+                out.push(last);
+            }
+            break;
+        }
+    }
+    if !out.iter().any(|w| w.active) {
+        if let Some(first_vis) = out.iter_mut().find(|w| !w.min) {
+            first_vis.active = true;
+        }
+    }
+    if foreground_only && out.len() > 1 {
+        out.retain(|w| w.active);
     }
     Ok(out)
 }
@@ -408,12 +531,48 @@ pub fn focus_window_x11(
 ) -> Result<()> {
     let _ = conn.map_window(win);
     if has_ewmh_wm(conn, atoms, root) {
-        let _ = send_root_client_msg(conn, root, win, atoms.net_active_window, [2, 0, 0, 0, 0]);
+        // Supply a non-zero EWMH pager timestamp (>= current active window's _NET_WM_USER_TIME)
+        // so GNOME Mutter's focus-stealing prevention raises and focuses `win` immediately.
+        let cur_active =
+            prop_u32_list(conn, root, atoms.net_active_window, AtomEnum::WINDOW.into())
+                .first()
+                .copied()
+                .unwrap_or(0);
+        let ts_cur = if cur_active != 0 {
+            read_user_time(conn, atoms, cur_active)
+        } else {
+            0
+        };
+        let ts_win = read_user_time(conn, atoms, win);
+        let ts = ts_cur.max(ts_win);
+        let _ = send_root_client_msg(
+            conn,
+            root,
+            win,
+            atoms.net_active_window,
+            [2, ts, cur_active, 0, 0],
+        );
+    }
+    let frame = top_level_frame(conn, root, win);
+    if frame != win {
+        let _ = conn.configure_window(
+            frame,
+            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+        );
     }
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
     let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
     conn.flush()?;
-    std::thread::sleep(Duration::from_millis(70));
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(35));
+        let now_active =
+            prop_u32_list(conn, root, atoms.net_active_window, AtomEnum::WINDOW.into())
+                .first()
+                .copied();
+        if now_active == Some(win) {
+            break;
+        }
+    }
     Ok(())
 }
 

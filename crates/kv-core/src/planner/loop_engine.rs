@@ -272,7 +272,8 @@ pub async fn run_compact_loop(
         };
 
         if let Some(blocked) = plan.get("blocked").and_then(|v| v.as_str()) {
-            if blocked == "visual" && cfg.visual_enabled {
+            let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+            if blocked == "visual" && vision_ok {
                 if let Some(reply) = try_window_visual(
                     backend,
                     kv,

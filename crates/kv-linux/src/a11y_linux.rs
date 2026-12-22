@@ -166,9 +166,9 @@ def node_bounds(acc):
 def walk_tree(root, max_elements, max_depth, include_text):
     elements = []
     truncated = False
-    stack = [(root, "", 0, False)]
+    stack = [(root, "", 0, False, "")]
     while stack:
-        acc, key, depth, in_doc = stack.pop()
+        acc, key, depth, in_doc, parent_label = stack.pop()
         if len(elements) >= max_elements:
             truncated = True
             break
@@ -203,9 +203,18 @@ def walk_tree(root, max_elements, max_depth, include_text):
                 if cc > 0:
                     name = (safe(lambda: txt.get_text(0, min(cc, 160))) or "").strip()
         bounds = node_bounds(acc)
+        # Skip duplicate static Text children that merely repeat an enclosing interactive label
+        # (common in Firefox/Chromium DOM trees where every link/button wraps a Text leaf).
+        dup_text = (
+            kind == "Text"
+            and bool(parent_label)
+            and bool(name)
+            and (name == parent_label or name in parent_label)
+        )
         keep = (
             depth > 0
             and bounds is not None
+            and not dup_text
             and (
                 kind in INTERACTIVE
                 or (n_act and n_act > 0 and bool(name))
@@ -229,6 +238,7 @@ def walk_tree(root, max_elements, max_depth, include_text):
                 "shallow": depth <= 6,
                 "bounds": bounds,
             })
+        next_parent_label = name if (keep and kind in INTERACTIVE and name) else parent_label
         if depth < max_depth:
             n = safe(acc.get_child_count, 0) or 0
             cap = min(n, 160)
@@ -236,7 +246,7 @@ def walk_tree(root, max_elements, max_depth, include_text):
                 ch = safe(lambda idx=idx: acc.get_child_at_index(idx))
                 if ch is not None:
                     ckey = f"{key}/{idx}" if key else str(idx)
-                    stack.append((ch, ckey, depth + 1, next_in_doc))
+                    stack.append((ch, ckey, depth + 1, next_in_doc, next_parent_label))
     return elements, truncated
 
 def resolve_key(root, key):

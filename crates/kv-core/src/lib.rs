@@ -197,10 +197,16 @@ mod integration_tests {
                     if req.starts_with("GET /metrics") {
                         let body = r#"{"live":{"state":"idle","queued":0}}"#;
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
                             body
                         );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if req.starts_with("GET /health") || req.starts_with("GET /v1/kv/capabilities")
+                    {
+                        let resp = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                         let _ = sock.write_all(resp.as_bytes()).await;
                         return;
                     }

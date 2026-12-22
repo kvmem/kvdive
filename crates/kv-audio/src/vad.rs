@@ -251,12 +251,17 @@ impl SherpaVad {
     pub fn new(lib: Arc<SherpaLib>, model_path: &Path, min_silence_duration: f32) -> Result<Self> {
         let model_c = CString::new(model_path.to_string_lossy().as_bytes())?;
         let provider_c = CString::new("cpu")?;
+        let threshold: f32 = std::env::var("DIVE_VAD_THRESHOLD")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.45_f32)
+            .clamp(0.25_f32, 0.85_f32);
         let cfg = SherpaOnnxVadModelConfig {
             silero_vad: SherpaOnnxSileroVadModelConfig {
                 model: model_c.as_ptr(),
-                threshold: 0.38,
+                threshold,
                 min_silence_duration,
-                min_speech_duration: 0.14,
+                min_speech_duration: 0.16,
                 window_size: 512,
                 max_speech_duration: 20.0,
             },

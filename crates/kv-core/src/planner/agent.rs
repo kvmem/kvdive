@@ -52,7 +52,7 @@ Safety rules:
 Efficiency rules:
 - Prefer inspect_window (accessibility tree + visible text, with [tab i/N] tab indices and @(x,y) 0..1000 positions) over screenshot whenever reading text, clicking named buttons, filling boxes, or checking results.
 - Keyboard shortcuts act on the CURRENTLY active item (e.g. Ctrl+W closes ONLY the currently active tab). To close specific or multiple tabs, select a tab you want to CLOSE via act_control (or stay on it if already active) and send Ctrl+W; check before_title -> active_title after each step, and NEVER invent nonexistent shortcuts or select a tab you want to KEEP before pressing Ctrl+W.
-- For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), ALWAYS call screenshot(full_screen=false) FIRST to inspect the actual 2D content grid below the header/search/filter bar (never count the header/filter bar as row 1), then call click_point(x, y) and verify active_title changed before replying!
+- For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, or self-drawn canvas/image controls not listed in inspect_window, ALWAYS call screenshot(full_screen=false) FIRST to inspect the actual live window (never count the header/filter bar as row 1), then answer directly or call click_point(x, y) and verify the result before replying!
 - When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
 - Never guess control keys: ALWAYS call inspect_window first before calling act_control.
 - To navigate to a URL or open a website in a browser, NEVER use launch_app for websites — focus the browser (if not already focused), press Ctrl+L via send_keys(chords=[{"key":"l","mods":["ctrl"]}]), call paste_text(text=url_or_query, submit=true), and verify active_title actually reflects the target website before replying. NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
@@ -61,7 +61,7 @@ Efficiency rules:
 - After opening a website or searching, check the resulting window title / inspect_window to verify the final page or read the requested information before concluding.
 - Stop immediately once the user's request is verified complete."#;
 
-pub fn agent_tools_schema(include_worker: bool) -> Value {
+pub fn agent_tools_schema(include_worker: bool, include_vision: bool) -> Value {
     let mut tools = vec![
         json!({
             "type": "function",
@@ -208,23 +208,8 @@ pub fn agent_tools_schema(include_worker: bool) -> Value {
         json!({
             "type": "function",
             "function": {
-                "name": "screenshot",
-                "description": "Capture a screenshot of the active/specified window (or full_screen desktop) and attach it for visual inspection.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "window_id": {"type": "string"},
-                        "full_screen": {"type": "boolean"}
-                    },
-                    "required": []
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
                 "name": "click_point",
-                "description": "Click a visual point (x, y in 0..1000 thousandths) inside the specified window.",
+                "description": "Click a visual point (x, y in 0..1000 thousandths relative to THAT window — always take screenshot(full_screen=false, window_id=...) first; NEVER reuse full_screen=true coordinates for click_point).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -236,7 +221,24 @@ pub fn agent_tools_schema(include_worker: bool) -> Value {
                 }
             }
         }),
-        json!({
+    ];
+    if include_vision {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "screenshot",
+                "description": "Capture a screenshot of the active/specified window (or full_screen desktop) and attach it for visual inspection.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "window_id": {"type": "string"},
+                        "full_screen": {"type": "boolean"}
+                    },
+                    "required": []
+                }
+            }
+        }));
+        tools.push(json!({
             "type": "function",
             "function": {
                 "name": "desktop_overlay",
@@ -249,8 +251,8 @@ pub fn agent_tools_schema(include_worker: bool) -> Value {
                     "required": ["request"]
                 }
             }
-        }),
-    ];
+        }));
+    }
     if include_worker {
         tools.push(json!({
             "type": "function",
@@ -299,8 +301,15 @@ impl AgentSession {
         self.history.clear();
     }
 
-    pub fn system_prompt(cfg: &EngineConfig) -> String {
+    pub fn system_prompt(cfg: &EngineConfig, include_vision: bool) -> String {
         let mut lines = vec![AGENT_SYSTEM_PROMPT.to_string()];
+        if !include_vision {
+            lines.push(String::new());
+            lines.push(
+                "Note: This inference server runs in text-only mode (no vision encoder). Do not attempt screenshots; use inspect_window (keys, [tab i/N] indices, and @(x,y) 0..1000 coordinates) together with act_control, click_point, or send_keys instead."
+                    .into(),
+            );
+        }
         if cfg.worker.is_some() {
             lines.push(String::new());
             lines.push(
@@ -331,7 +340,8 @@ impl AgentSession {
     }
 
     pub async fn warm(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
-        let sys = Self::system_prompt(cfg);
+        let include_vision = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        let sys = Self::system_prompt(cfg, include_vision);
         let _ = kv
             .warm_lane(
                 "agent",
@@ -339,7 +349,7 @@ impl AgentSession {
                 &sys,
                 AGENT_SEED_USER,
                 false,
-                Some(agent_tools_schema(cfg.worker.is_some())),
+                Some(agent_tools_schema(cfg.worker.is_some(), include_vision)),
                 16,
                 cancel,
             )
@@ -391,8 +401,9 @@ impl AgentSession {
         cancel: CancellationToken,
     ) -> AgentRunResult {
         self.sanitize_history();
-        let sys = Self::system_prompt(cfg);
-        let tools = agent_tools_schema(cfg.worker.is_some());
+        let include_vision = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        let sys = Self::system_prompt(cfg, include_vision);
+        let tools = agent_tools_schema(cfg.worker.is_some(), include_vision);
 
         let ctx_line = format_context_hint(focused, others);
         let user_msg = if ctx_line.is_empty() {
@@ -1181,6 +1192,10 @@ async fn execute_agent_tool(
                 let Some(w) = resolve_window_arg(backend, wid).await else {
                     return ("error: window not found".into(), None, true);
                 };
+                if !w.active {
+                    let _ = backend.window_action(&w, WindowAction::Focus).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
                 match backend.capture_window(&w, cfg.visual_max_edge).await {
                     Ok(url) => (
                         json!({"ok": true, "window_id": w.id, "title": w.title}).to_string(),

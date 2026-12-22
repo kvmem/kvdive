@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-pub const DESKTOP_VISUAL_POLICY: &str = r#"You locate ONE safe, unambiguous clickable UI target on a full Windows desktop screenshot.
+pub const DESKTOP_VISUAL_POLICY: &str = r#"You locate ONE safe, unambiguous clickable UI target on a full desktop screenshot.
 This tool performs ONLY ONE mouse click and CANNOT type text, scroll, or answer questions.
 CRITICAL POPUP / AD / NOTIFICATION RULE: When asked to close or dismiss a popup, ad, banner, or toast notification, locate ONLY its explicit close/dismiss button (such as an "×" / "X" icon, "关闭", "取消", "忽略", "暂不", "不再提示", "Dismiss", or "Close" button). NEVER click an "OK" / "确定" / "Confirm" / "允许" button, and NEVER click the ad image, headline, link, or notification body itself. Strictly respect any screen region/corner mentioned by the user (e.g. bottom-right corner); if no matching popup/ad exists at that location, return {"blocked":true}.
 Never click destructive, delete, uninstall, sign-in, password, payment, permission, or system settings controls.
@@ -157,6 +157,14 @@ pub async fn handle_desktop_overlay(
         return "在当前整个桌面画面中未看到可安全点击的目标或弹窗关闭按钮，未执行点击。".into();
     };
     let (cx, cy) = map_point(coarse_pt, screen_bounds);
+    tracing::info!(
+        "desktop_overlay coarse: pt={:?} -> ({},{}) label={:?} overlays={}",
+        coarse_pt,
+        cx,
+        cy,
+        coarse_label,
+        cap.overlays.len()
+    );
     if point_in_rects(cx, cy, &cap.protected) {
         return "定位到的位置属于助手自身窗口，已拦截未点击。".into();
     }
@@ -189,6 +197,14 @@ pub async fn handle_desktop_overlay(
             return "放大核对后未确认到明确的关闭按钮，为避免误点广告正文，已停止点击。".into();
         };
         let (fx, fy) = map_point(fine_pt, crop.crop_bounds);
+        tracing::info!(
+            "desktop_overlay refine: fine={:?} bounds={:?} -> ({},{}) label={:?}",
+            fine_pt,
+            crop.crop_bounds,
+            fx,
+            fy,
+            fine_label
+        );
         final_x = fx;
         final_y = fy;
         if !fine_label.is_empty() {
@@ -201,22 +217,31 @@ pub async fn handle_desktop_overlay(
     if point_in_rects(final_x, final_y, &cap.protected) {
         return "目标位置属于助手自身窗口，已拦截未点击。".into();
     }
-    backend.emit_halo(&HaloTarget {
-        x: final_x,
-        y: final_y,
-        width: None,
-        height: None,
-        label: if label.is_empty() {
-            "桌面点击".into()
-        } else {
-            label.clone()
-        },
-    });
     match backend.click_screen(final_x, final_y).await {
         Ok(res) if res.blocked.as_deref() == Some("protected") => {
             "点击位置命中受保护的助手窗口，已拦截未执行。".into()
         }
         Ok(res) if res.dispatched => {
+            tracing::info!(
+                "desktop_overlay click: ({},{}) changed={} cells={} max_delta={} window_gone={}",
+                final_x,
+                final_y,
+                res.changed,
+                res.changed_cells,
+                res.max_delta,
+                res.window_gone
+            );
+            backend.emit_halo(&HaloTarget {
+                x: final_x,
+                y: final_y,
+                width: None,
+                height: None,
+                label: if label.is_empty() {
+                    "桌面点击".into()
+                } else {
+                    label.clone()
+                },
+            });
             let name = if label.is_empty() {
                 "目标按钮"
             } else {

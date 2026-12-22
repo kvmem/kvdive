@@ -32,10 +32,24 @@ mod x11_hud {
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection;
+    use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
     use x11rb::protocol::xproto::*;
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    /// Make an X11 overlay window click-through by clearing its XShape input region.
+    fn make_click_through(conn: &RustConnection, win: Window) {
+        let _ = conn.shape_rectangles(
+            shape::SO::SET,
+            shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
+            win,
+            0,
+            0,
+            &[],
+        );
+    }
 
     enum HudCmd {
         State(HudEvent),
@@ -203,6 +217,7 @@ mod x11_hud {
                                     AtomEnum::STRING,
                                     b"KV-Dive HUD",
                                 );
+                                make_click_through(&conn, win);
                                 let _ = conn.create_gc(gc, win, &CreateGCAux::new());
                                 let _ = conn.map_window(win);
                                 draw_pill(&conn, win, gc, pill_w, pill_h, cur_accent);
@@ -242,12 +257,12 @@ mod x11_hud {
                                             let _ = conn.destroy_window(old);
                                         }
                                         if let Ok(hw) = conn.generate_id() {
-                                            let sz = 28u16;
+                                            let sz = 36u16;
+                                            let t = 3u16;
                                             let hx = (h.x - (sz as i32 / 2)).max(0) as i16;
                                             let hy = (h.y - (sz as i32 / 2)).max(0) as i16;
                                             let aux = CreateWindowAux::new()
                                                 .override_redirect(1)
-                                                .border_pixel(0x10B981)
                                                 .background_pixel(0x10B981);
                                             if conn
                                                 .create_window(
@@ -258,7 +273,7 @@ mod x11_hud {
                                                     hy,
                                                     sz,
                                                     sz,
-                                                    2,
+                                                    0,
                                                     WindowClass::INPUT_OUTPUT,
                                                     0,
                                                     &aux,
@@ -272,6 +287,42 @@ mod x11_hud {
                                                     AtomEnum::STRING,
                                                     b"KV-Dive Halo",
                                                 );
+                                                let ring = [
+                                                    Rectangle {
+                                                        x: 0,
+                                                        y: 0,
+                                                        width: sz,
+                                                        height: t,
+                                                    },
+                                                    Rectangle {
+                                                        x: 0,
+                                                        y: (sz - t) as i16,
+                                                        width: sz,
+                                                        height: t,
+                                                    },
+                                                    Rectangle {
+                                                        x: 0,
+                                                        y: t as i16,
+                                                        width: t,
+                                                        height: sz - 2 * t,
+                                                    },
+                                                    Rectangle {
+                                                        x: (sz - t) as i16,
+                                                        y: t as i16,
+                                                        width: t,
+                                                        height: sz - 2 * t,
+                                                    },
+                                                ];
+                                                let _ = conn.shape_rectangles(
+                                                    shape::SO::SET,
+                                                    shape::SK::BOUNDING,
+                                                    ClipOrdering::UNSORTED,
+                                                    hw,
+                                                    0,
+                                                    0,
+                                                    &ring,
+                                                );
+                                                make_click_through(&conn, hw);
                                                 let _ = conn.map_window(hw);
                                                 let _ = conn.flush();
                                                 halo_win = Some((

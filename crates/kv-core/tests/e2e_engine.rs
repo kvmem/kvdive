@@ -90,7 +90,9 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                     let _ = sock.write_all(resp.as_bytes()).await;
                     return;
                 }
-                if first_line.starts_with("GET /v1/kv/capabilities") {
+                if first_line.starts_with("GET /v1/kv/capabilities")
+                    || first_line.starts_with("GET /health")
+                {
                     let resp =
                         "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                     let _ = sock.write_all(resp.as_bytes()).await;
@@ -1529,6 +1531,11 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
                         "features": ["priority_preempt", "prefill_only", "server_interrupt", "pin_registry"]
                     })
                     .to_string(),
+                )
+            } else if path == "/health" {
+                (
+                    "application/json",
+                    json!({"status": "ok", "images": true, "loaded": true}).to_string(),
                 )
             } else if path == "/v1/kv/interrupt" {
                 (

@@ -6,6 +6,7 @@ use kv_audio::{VoiceEvent, VoicePipeline};
 use kv_client::KvMemClient;
 use kv_core::prefs::load_preferences;
 use kv_core::runtime::engine::DesktopEngine;
+use kv_core::runtime::intent::{TurnMode, TurnTracker};
 use kv_core::types::{EngineConfig, HudEvent};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal, LinuxDesktopBackend as PlatformBackend};
@@ -167,6 +168,14 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
             )
         } else {
             "STOCK (standard OpenAI fallback)".to_string()
+        }
+    );
+    println!(
+        "  Vision Encoder: {}",
+        match caps.vision_available {
+            Some(true) => "ENABLED (multimodal screenshots active)",
+            Some(false) => "DISABLED (text-only fallback; configure --vision-worker + --mmproj)",
+            None => "UNKNOWN (assuming multimodal enabled)",
         }
     );
     println!("  Audio dir: {}", audio_dir.display());
@@ -590,36 +599,88 @@ async fn run_mic_mode(
                         println!("[麦克风] 已连接：{}", name);
                     }
                     VoiceEvent::SpeechStart => {
-                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
-                            let _ = engine.interrupt("voice_barge_in").await;
-                        } else {
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if !is_busy {
+                            // Idle: prefill the focused window while the user speaks.
+                            // While busy, wait for PreviewText/Transcript to confirm actual
+                            // stop words or a real command before interrupting (prevents
+                            // ambient noise or speaker leak from killing running tasks).
                             let _ = engine.on_speech_start().await;
+                            hud_state(&hud, "listening", "正在聆听…", "请说出你的指令");
                         }
-                        hud_state(&hud, "listening", "正在聆听…", "请说出你的指令");
                     }
                     VoiceEvent::PreviewText(txt) => {
-                        hud_state(&hud, "preview", "识别预览", &txt);
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if is_busy {
+                            let mode = TurnTracker::new(0).classify(&txt).mode;
+                            if mode == TurnMode::Cancel {
+                                let stop_ms = engine.interrupt("voice_preview_stop").await;
+                                if let Some(h) = active_task.take() {
+                                    h.abort();
+                                }
+                                println!("[语音急停 {}ms] {}", stop_ms, txt);
+                                hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                            }
+                        } else {
+                            hud_state(&hud, "preview", "识别预览", &txt);
+                        }
                     }
                     VoiceEvent::Transcribing => {
-                        hud_state(&hud, "transcribing", "正在转写…", "本地语音识别中…");
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if !is_busy {
+                            hud_state(&hud, "transcribing", "正在转写…", "本地语音识别中…");
+                        }
                     }
                     VoiceEvent::SpeechEmpty => {
-                        hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if !is_busy {
+                            hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                        }
                     }
                     VoiceEvent::Error(e) => {
                         println!("[语音错误] {}", e);
                         hud_state(&hud, "error", "语音识别异常", &e);
                     }
                     VoiceEvent::Transcript { text, asr_ms, reused } => {
+                        let mode = TurnTracker::new(0).classify(&text).mode;
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if is_busy && mode == TurnMode::Backchannel {
+                            // Ignore brief filler ("嗯"/"好"/"ok") while a task is running.
+                            continue;
+                        }
                         println!(
                             "[听见 asr={}ms{}] {}",
                             asr_ms,
                             if reused { " preview-hit" } else { "" },
                             text
                         );
-                        if let Some(h) = active_task.take() {
-                            let _ = engine.interrupt("voice_steer").await;
-                            h.abort();
+                        if is_busy {
+                            let stop_ms = engine.interrupt("voice_steer").await;
+                            if let Some(h) = active_task.take() {
+                                h.abort();
+                            }
+                            if mode == TurnMode::Cancel {
+                                println!("[已停止 {}ms]", stop_ms);
+                                hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                                continue;
+                            }
+                        } else {
+                            let _ = active_task.take();
                         }
                         let eng = engine.clone();
                         let hud_c = hud.clone();
