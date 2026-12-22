@@ -7,5 +7,11 @@
       "name": "Google Chrome",
       "id": "chrome"
     }
+  },
+  "worker": {
+    "cmd": "",
+    "args": ["{prompt}"],
+    "workdir": "~/KV-Dive-Workspace",
+    "timeoutSec": 240
   }
 }

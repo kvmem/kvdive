@@ -217,7 +217,7 @@ mod integration_tests {
                         .to_string();
                         let sse = format!("data: {}\n\ndata: [DONE]\n\n", chunk);
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                             sse.len(),
                             sse
                         );
@@ -229,7 +229,7 @@ mod integration_tests {
                         })
                         .to_string();
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
                             body.len(),
                             body
                         );

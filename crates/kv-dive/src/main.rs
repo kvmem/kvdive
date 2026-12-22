@@ -192,6 +192,13 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
     );
     println!("  Audio input devices: {}", inputs.len());
     println!(
+        "  Slow-Brain Worker: {}",
+        match &cfg.worker {
+            Some(w) => format!("ENABLED ({}, timeout={}s)", w.cmd, w.timeout_sec),
+            None => "DISABLED (configure \"worker\" in settings.json)".to_string(),
+        }
+    );
+    println!(
         "  Permissions: allowDesktopApps={} allowSystemInput={}",
         cfg.allow_apps, cfg.allow_system_input
     );
@@ -662,7 +669,8 @@ async fn main() -> Result<()> {
         prefs.defaults.clone(),
         prefs.allow_apps,
         prefs.allow_system_input,
-    );
+    )
+    .with_worker(prefs.worker.clone());
 
     if args.iter().any(|a| a == "--check") {
         return run_check(&cfg).await;

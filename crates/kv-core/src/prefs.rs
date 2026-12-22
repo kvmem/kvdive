@@ -1,4 +1,4 @@
-use crate::types::DefaultApp;
+use crate::types::{DefaultApp, WorkerConfig};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ pub struct Preferences {
     pub allow_system_input: bool,
     pub defaults: HashMap<String, DefaultApp>,
     pub input_device: Option<String>,
+    pub worker: Option<WorkerConfig>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
 }
@@ -23,6 +24,8 @@ struct RawSettings {
     default_apps: HashMap<String, DefaultApp>,
     #[serde(default, rename = "inputDevice")]
     input_device: Option<String>,
+    #[serde(default)]
+    worker: Option<WorkerConfig>,
 }
 
 fn default_settings_dirs() -> Vec<PathBuf> {
@@ -74,11 +77,13 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         role, app.name, app.id
                     ));
                 }
+                let worker = parsed.worker.filter(|w| !w.cmd.trim().is_empty());
                 return Preferences {
                     allow_apps,
                     allow_system_input,
                     defaults: parsed.default_apps,
                     input_device,
+                    worker,
                     prompt_hint: hints.join(" "),
                     source_path: Some(path),
                 };
@@ -109,12 +114,16 @@ mod tests {
 
         fs::write(
             dir.join("KV-Dive.settings.json"),
-            r#"{"allowDesktopApps":false,"allowSystemInput":true}"#,
+            r#"{"allowDesktopApps":false,"allowSystemInput":true,"worker":{"cmd":"my-agent","args":["--json","{prompt}"],"workdir":"~/ws","timeoutSec":180}}"#,
         )
         .unwrap();
         let p2 = load_preferences(Some(&dir));
         assert!(!p2.allow_apps);
         assert!(p2.allow_system_input);
+        let w = p2.worker.expect("expected worker config");
+        assert_eq!(w.cmd, "my-agent");
+        assert_eq!(w.args, vec!["--json", "{prompt}"]);
+        assert_eq!(w.timeout_sec, 180);
         let _ = fs::remove_dir_all(&dir);
     }
 }

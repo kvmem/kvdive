@@ -4,3 +4,4 @@ pub mod agent;
 pub mod fast;
 pub mod loop_engine;
 pub mod verify;
+pub mod worker;

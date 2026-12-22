@@ -200,6 +200,26 @@ fn default_true() -> bool {
     true
 }
 
+fn default_worker_timeout() -> u64 {
+    240
+}
+
+/// Optional external CLI agent ("slow brain") for deep research, multi-file coding,
+/// HTML/report generation, and shell workflows while KV-Dive handles low-latency voice
+/// control and live desktop interaction. Configured via user settings or env vars.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorkerConfig {
+    pub cmd: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default = "default_worker_timeout", rename = "timeoutSec")]
+    pub timeout_sec: u64,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EngineConfig {
     pub model: String,
@@ -217,6 +237,8 @@ pub struct EngineConfig {
     pub screen_prewarm: bool,
     pub visual_max_edge: u32,
     pub overlay_max_edge: u32,
+    #[serde(default)]
+    pub worker: Option<WorkerConfig>,
 }
 
 impl EngineConfig {
@@ -237,6 +259,31 @@ impl EngineConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1280);
+        let env_worker = std::env::var("KVDIVE_WORKER_CMD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|cmd| {
+                let args: Vec<String> = std::env::var("KVDIVE_WORKER_ARGS")
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .unwrap_or_default();
+                let workdir = std::env::var("KVDIVE_WORKER_WORKDIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let timeout_sec = std::env::var("KVDIVE_WORKER_TIMEOUT_SEC")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(240);
+                WorkerConfig {
+                    cmd,
+                    args,
+                    workdir,
+                    timeout_sec,
+                    env: HashMap::new(),
+                }
+            });
         Self {
             model,
             kvmem_url,
@@ -253,7 +300,15 @@ impl EngineConfig {
             screen_prewarm: env_on("DIVE_SCREEN_PREWARM"),
             visual_max_edge,
             overlay_max_edge,
+            worker: env_worker,
         }
+    }
+
+    pub fn with_worker(mut self, worker: Option<WorkerConfig>) -> Self {
+        if self.worker.is_none() {
+            self.worker = worker.filter(|w| !w.cmd.trim().is_empty());
+        }
+        self
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::grounding::overlay::handle_desktop_overlay;
+use crate::planner::worker::run_worker;
 use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
 use kv_client::{KvMemClient, AGENT_SEED_USER};
 use regex::Regex;
@@ -60,17 +61,17 @@ Efficiency rules:
 - After opening a website or searching, check the resulting window title / inspect_window to verify the final page or read the requested information before concluding.
 - Stop immediately once the user's request is verified complete."#;
 
-pub fn agent_tools_schema() -> Value {
-    json!([
-        {
+pub fn agent_tools_schema(include_worker: bool) -> Value {
+    let mut tools = vec![
+        json!({
             "type": "function",
             "function": {
                 "name": "list_windows",
                 "description": "List visible desktop windows with id, app name, uwp, title, active, minimized, bounds, and folder path.",
                 "parameters": {"type": "object", "properties": {}, "required": []}
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "list_apps",
@@ -81,8 +82,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": []
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "launch_app",
@@ -96,8 +97,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["name"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "window_action",
@@ -111,8 +112,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["window_id", "action"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "inspect_window",
@@ -127,8 +128,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": []
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "act_control",
@@ -145,8 +146,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["key", "action"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "send_keys",
@@ -171,8 +172,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": []
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "paste_text",
@@ -187,8 +188,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["text"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "scroll",
@@ -203,8 +204,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["direction"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "screenshot",
@@ -218,8 +219,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": []
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "click_point",
@@ -234,8 +235,8 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["x", "y"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "desktop_overlay",
@@ -248,8 +249,26 @@ pub fn agent_tools_schema() -> Value {
                     "required": ["request"]
                 }
             }
-        }
-    ])
+        }),
+    ];
+    if include_worker {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "delegate_worker",
+                "description": "Delegate a heavy autonomous task (multi-source research/web fetching, writing complete HTML pages/reports/code/scripts, or creating files in the workspace) to the configured local coding/research worker agent. When open_output is true, any newly created HTML/SVG/PDF artifact is automatically opened in the default browser.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": {"type": "string", "description": "Clear, self-contained task specification including topic, language, desired filename (e.g. report.html), and required structure."},
+                        "open_output": {"type": "boolean", "description": "Automatically open generated viewable files (.html/.svg/.pdf) in the browser (default true)."}
+                    },
+                    "required": ["task"]
+                }
+            }
+        }));
+    }
+    Value::Array(tools)
 }
 
 #[derive(Debug, Default)]
@@ -281,16 +300,32 @@ impl AgentSession {
     }
 
     pub fn system_prompt(cfg: &EngineConfig) -> String {
-        if cfg.defaults.is_empty() {
-            return AGENT_SYSTEM_PROMPT.to_string();
+        let mut lines = vec![AGENT_SYSTEM_PROMPT.to_string()];
+        if cfg.worker.is_some() {
+            lines.push(String::new());
+            lines.push(
+                "External deep-task worker (`delegate_worker`) is available for autonomous research, multi-page web fetching, writing complete HTML/code/reports, and workspace file creation:"
+                    .into(),
+            );
+            lines.push(
+                "- When the user asks to research a topic and build an HTML page/report/code file (and open it to view), call `delegate_worker(task=..., open_output=true)` directly instead of typing code into a GUI editor. Keep the task concise and self-contained (specify language, clean single-file HTML ~150-300 lines with modern CSS/tables and no huge inline SVGs, and saving a `.html` file in the current workspace so it finishes cleanly in one pass)."
+                    .into(),
+            );
+            lines.push(
+                "- When `delegate_worker` returns a non-null `opened_file`, that file is ALREADY opened in the user's browser — stop and reply concisely with the summary and file path immediately without redundantly launching or clicking the browser."
+                    .into(),
+            );
+            lines.push(
+                "- Keep using fast native GUI tools for live desktop/browser clicking, tab management, short app control, and screen reading."
+                    .into(),
+            );
         }
-        let mut lines = vec![
-            AGENT_SYSTEM_PROMPT.to_string(),
-            String::new(),
-            "Configured default apps:".into(),
-        ];
-        for (role, app) in &cfg.defaults {
-            lines.push(format!("- {}: {} (id: {})", role, app.name, app.id));
+        if !cfg.defaults.is_empty() {
+            lines.push(String::new());
+            lines.push("Configured default apps:".into());
+            for (role, app) in &cfg.defaults {
+                lines.push(format!("- {}: {} (id: {})", role, app.name, app.id));
+            }
         }
         lines.join("\n")
     }
@@ -304,7 +339,7 @@ impl AgentSession {
                 &sys,
                 AGENT_SEED_USER,
                 false,
-                Some(agent_tools_schema()),
+                Some(agent_tools_schema(cfg.worker.is_some())),
                 16,
                 cancel,
             )
@@ -357,7 +392,7 @@ impl AgentSession {
     ) -> AgentRunResult {
         self.sanitize_history();
         let sys = Self::system_prompt(cfg);
-        let tools = agent_tools_schema();
+        let tools = agent_tools_schema(cfg.worker.is_some());
 
         let ctx_line = format_context_hint(focused, others);
         let user_msg = if ctx_line.is_empty() {
@@ -393,7 +428,7 @@ impl AgentSession {
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
-                "max_tokens": 768,
+                "max_tokens": 2048,
                 "tools": tools,
                 "chat_template_kwargs": {"enable_thinking": false},
                 "messages": messages,
@@ -1209,6 +1244,34 @@ async fn execute_agent_tool(
                 handle_desktop_overlay(backend, kv, &cfg.model, req, cfg.overlay_max_edge, cancel)
                     .await;
             (msg, None, false)
+        }
+        "delegate_worker" => {
+            let Some(worker_cfg) = cfg.worker.as_ref() else {
+                return (
+                    "error: no external slow-brain worker configured in settings.json".into(),
+                    None,
+                    true,
+                );
+            };
+            let task = args
+                .get("task")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if task.is_empty() {
+                return ("error: missing task description".into(), None, true);
+            }
+            let open_output = args
+                .get("open_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let outcome = run_worker(worker_cfg, task, open_output, kv, cancel).await;
+            let is_err = !outcome.ok;
+            (
+                serde_json::to_string(&outcome).unwrap_or_default(),
+                None,
+                is_err,
+            )
         }
         other => (format!("error: unknown tool '{}'", other), None, true),
     }
