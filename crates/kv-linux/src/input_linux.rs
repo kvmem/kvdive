@@ -78,7 +78,11 @@ fn lookup_keycode(conn: &RustConnection, keysym: u32) -> Option<(u8, bool)> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
     let count = max_kc.saturating_sub(min_kc) + 1;
-    let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+    let reply = conn
+        .get_keyboard_mapping(min_kc, count)
+        .ok()?
+        .reply()
+        .ok()?;
     let per = reply.keysyms_per_keycode as usize;
     if per == 0 {
         return None;
@@ -96,7 +100,11 @@ fn lookup_keycode(conn: &RustConnection, keysym: u32) -> Option<(u8, bool)> {
 }
 
 fn xtest_key(conn: &RustConnection, keycode: u8, press: bool) -> Result<()> {
-    let ev = if press { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT };
+    let ev = if press {
+        KEY_PRESS_EVENT
+    } else {
+        KEY_RELEASE_EVENT
+    };
     conn.xtest_fake_input(ev, keycode, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
     Ok(())
 }
@@ -189,7 +197,8 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
                     0,
                     &CreateWindowAux::new(),
                 )?;
-                let atom = |n: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, n)?.reply()?.atom) };
+                let atom =
+                    |n: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, n)?.reply()?.atom) };
                 let clipboard = atom(b"CLIPBOARD")?;
                 let targets = atom(b"TARGETS")?;
                 let utf8 = atom(b"UTF8_STRING")?;
@@ -286,6 +295,7 @@ pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
 }
 
 pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Result<()> {
+    crate::hud_linux::suppress_takeover_for(350);
     conn.xtest_fake_input(
         MOTION_NOTIFY_EVENT,
         0,
@@ -332,10 +342,18 @@ pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
     );
     let btn: u8 = if delta_lines > 0 { 4 } else { 5 };
     let ticks = delta_lines.unsigned_abs().clamp(1, 20);
+    crate::hud_linux::suppress_takeover_for((ticks as u64 * 25) + 250);
     for _ in 0..ticks {
         let _ = conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, x11rb::CURRENT_TIME, root, 0, 0, 0);
-        let _ =
-            conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn, x11rb::CURRENT_TIME, root, 0, 0, 0);
+        let _ = conn.xtest_fake_input(
+            BUTTON_RELEASE_EVENT,
+            btn,
+            x11rb::CURRENT_TIME,
+            root,
+            0,
+            0,
+            0,
+        );
         let _ = conn.flush();
         std::thread::sleep(Duration::from_millis(18));
     }
@@ -465,7 +483,9 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
         }
     }
     let after_clients = collect_client_windows(&conn, &atoms, root);
-    let window_gone = hit_win.map(|hw| !after_clients.contains(&hw)).unwrap_or(false);
+    let window_gone = hit_win
+        .map(|hw| !after_clients.contains(&hw))
+        .unwrap_or(false);
     let changed = window_gone || changed_cells >= 6 || max_delta >= 28;
 
     OverlayClickResult {

@@ -2,10 +2,53 @@ use crate::types::{DefaultApp, WindowInfo};
 use std::collections::{HashMap, HashSet};
 
 const SKIP_TOKENS: &[&str] = &[
-    "new", "tab", "window", "exe", "com", "org", "net", "www", "http", "https", "app",
-    "system32", "powershell", "cmd", "txt", "doc", "docx", "pdf", "xls", "xlsx", "ppt", "pptx",
-    "csv", "png", "jpg", "jpeg", "gif", "svg", "zip", "rar", "json", "yaml", "yml", "xml", "html",
-    "htm", "css", "log", "tmp", "bak", "ini", "cfg", "rtf", "odt", "mp3", "mp4", "wav",
+    "new",
+    "tab",
+    "window",
+    "exe",
+    "com",
+    "org",
+    "net",
+    "www",
+    "http",
+    "https",
+    "app",
+    "system32",
+    "powershell",
+    "cmd",
+    "txt",
+    "doc",
+    "docx",
+    "pdf",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "csv",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "svg",
+    "zip",
+    "rar",
+    "json",
+    "yaml",
+    "yml",
+    "xml",
+    "html",
+    "htm",
+    "css",
+    "log",
+    "tmp",
+    "bak",
+    "ini",
+    "cfg",
+    "rtf",
+    "odt",
+    "mp3",
+    "mp4",
+    "wav",
 ];
 
 fn role_terms(role: &str) -> &'static [&'static str] {
@@ -35,12 +78,7 @@ fn has_visible_bounds(w: &WindowInfo) -> bool {
 fn window_tokens(w: &WindowInfo) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    let raw = format!(
-        "{} {} {}",
-        w.title,
-        w.uwp.as_deref().unwrap_or(""),
-        w.name
-    );
+    let raw = format!("{} {} {}", w.title, w.uwp.as_deref().unwrap_or(""), w.name);
     for part in raw.split(|c: char| {
         c.is_whitespace()
             || matches!(

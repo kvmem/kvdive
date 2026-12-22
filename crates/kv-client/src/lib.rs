@@ -1,9 +1,10 @@
-//! OpenAI-compatible HTTP client and KVMem multi-lane prefix-cache protocol layer.
+//! OpenAI-compatible HTTP client and KVMem multi-lane / full-duplex co-design protocol layer.
 
 pub mod kvmem;
 
 pub use kvmem::{
-    strip_json_fence, ChatResult, KvMemClient, MetricsLive, MetricsResponse, ToolCall, Usage,
-    AGENT_SEED_USER, COMPACT_SEED_USER, FAST_SEED_USER, LANE_AGENT, LANE_COMPACT, LANE_FAST,
-    LANE_REVIEW, LANE_SPEC, LANE_STEER, LANE_VISION,
+    strip_json_fence, ChatResult, KvMemClient, KvPriority, MetricsLive, MetricsResponse,
+    PrefillResult, ScreenAnchorInfo, ServerCapabilities, ToolCall, TurnKvStats, Usage,
+    AGENT_SEED_USER, COMPACT_SEED_USER, FAST_SEED_USER, LANE_AGENT, LANE_COMPACT,
+    LANE_COMPACT_LIVE, LANE_FAST, LANE_REVIEW, LANE_SPEC, LANE_STEER, LANE_VISION,
 };

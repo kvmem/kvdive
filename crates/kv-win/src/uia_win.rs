@@ -16,9 +16,6 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
-use windows::Win32::UI::HiDpi::{
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
@@ -28,6 +25,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+};
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
 enum UiaCmd {
@@ -71,12 +71,12 @@ impl UiaWorker {
             .name("kv-uia-com".into())
             .spawn(move || {
                 unsafe {
-                    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                    let _ =
+                        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let uia: Option<IUIAutomation> = unsafe {
-                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-                };
+                let uia: Option<IUIAutomation> =
+                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
                 let mut cache_hwnd: isize = 0;
                 let mut cache: HashMap<String, IUIAutomationElement> = HashMap::new();
 
@@ -311,7 +311,11 @@ fn inspect_element(
     include_text: bool,
 ) -> Option<UiaElement> {
     unsafe {
-        if el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+        if el
+            .CurrentIsOffscreen()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
             return None;
         }
         let ct = el.CurrentControlType().ok()?;
@@ -339,7 +343,8 @@ fn inspect_element(
         let mut value = None;
         let mut value_writable = false;
         if matches!(kind, "Edit" | "Document" | "ComboBox" | "Text") {
-            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            {
                 let ro = vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true);
                 value_writable = !ro;
                 if !password {
@@ -364,9 +369,9 @@ fn inspect_element(
             .is_ok();
 
         let (select_pattern, selected) = if matches!(kind, "TabItem" | "RadioButton" | "ListItem") {
-            if let Ok(sp) = el
-                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            {
+            if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            ) {
                 (
                     true,
                     sp.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false),
@@ -431,6 +436,7 @@ fn read_tree_sync(
     let mut visited = 0usize;
     while let Some((node, depth)) = stack.pop() {
         visited += 1;
+        #[allow(clippy::manual_is_multiple_of)]
         if visited > 1600 || (visited % 32 == 0 && Instant::now() >= deadline) {
             truncated = true;
             break;
@@ -470,6 +476,7 @@ fn read_tree_sync(
     let mut doc_visited = 0usize;
     while let Some((node, depth)) = doc_stack.pop() {
         doc_visited += 1;
+        #[allow(clippy::manual_is_multiple_of)]
         if elements.len() >= max_elements
             || doc_visited > 2800
             || (doc_visited % 32 == 0 && Instant::now() >= deadline)
@@ -497,7 +504,7 @@ fn read_tree_sync(
                     elements.push(info);
                 }
             }
-            if depth + 1 <= max_depth {
+            if depth < max_depth {
                 doc_stack.push((ch, depth + 1));
             }
         }
@@ -571,9 +578,9 @@ fn invoke_sync(
     };
     unsafe {
         if select_only {
-            if let Ok(sp) = el
-                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-            {
+            if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            ) {
                 if sp.Select().is_ok() {
                     return Ok(true);
                 }
@@ -584,8 +591,8 @@ fn invoke_sync(
                 return Ok(true);
             }
         }
-        if let Ok(sp) = el
-            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        if let Ok(sp) =
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
             if sp.Select().is_ok() {
                 return Ok(true);
@@ -609,10 +616,10 @@ fn set_value_sync(
     unsafe {
         let _ = el.SetFocus();
         if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            if !vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
-                if vp.SetValue(&BSTR::from(text)).is_ok() {
-                    return Ok(true);
-                }
+            if !vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
+                && vp.SetValue(&BSTR::from(text)).is_ok()
+            {
+                return Ok(true);
             }
         }
     }

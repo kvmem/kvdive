@@ -37,10 +37,7 @@ pub fn validate_folder_plan(plan: &serde_json::Value, spoken: &str) -> Option<Fo
     let low_spoken = spoken.to_lowercase();
     let spoken_has = |name: &str| {
         let low = name.to_lowercase();
-        low_spoken.contains(&low)
-            || low_spoken
-                .replace(' ', "")
-                .contains(&low.replace(' ', ""))
+        low_spoken.contains(&low) || low_spoken.replace(' ', "").contains(&low.replace(' ', ""))
     };
     match op {
         "mkdir" => {
@@ -64,8 +61,14 @@ pub fn validate_folder_plan(plan: &serde_json::Value, spoken: &str) -> Option<Fo
                 return None;
             }
             // Prevent silent extension changes
-            let ext_a = Path::new(from).extension().and_then(|e| e.to_str()).unwrap_or("");
-            let ext_b = Path::new(to).extension().and_then(|e| e.to_str()).unwrap_or("");
+            let ext_a = Path::new(from)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let ext_b = Path::new(to)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
             if !ext_a.eq_ignore_ascii_case(ext_b) {
                 return None;
             }
@@ -187,7 +190,10 @@ pub fn apply_folder_op(folder_path: &str, op: &FolderOp) -> Result<String> {
             fs::copy(&src, &dst)?;
             let h2 = file_sha256(&dst)?;
             if h1 == h2 {
-                Ok(format!("已将「{}」复制到「{}」（SHA-256 核验一致）。", from, to))
+                Ok(format!(
+                    "已将「{}」复制到「{}」（SHA-256 核验一致）。",
+                    from, to
+                ))
             } else {
                 let _ = fs::remove_file(&dst);
                 Err(anyhow!("复制文件校验不一致"))

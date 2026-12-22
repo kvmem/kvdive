@@ -57,8 +57,8 @@ impl XAtoms {
 }
 
 pub fn connect_x11() -> Result<(RustConnection, usize, Window, i32, i32)> {
-    let (conn, screen_num) =
-        RustConnection::connect(None).map_err(|e| anyhow!("X11 connect failed (check DISPLAY/XAUTHORITY): {}", e))?;
+    let (conn, screen_num) = RustConnection::connect(None)
+        .map_err(|e| anyhow!("X11 connect failed (check DISPLAY/XAUTHORITY): {}", e))?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let sw = screen.width_in_pixels as i32;
@@ -100,14 +100,8 @@ pub fn window_title(conn: &RustConnection, atoms: &XAtoms, win: Window) -> Strin
 }
 
 fn window_class_name(conn: &RustConnection, win: Window) -> String {
-    let Ok(cookie) = conn.get_property(
-        false,
-        win,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        0,
-        256,
-    ) else {
+    let Ok(cookie) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+    else {
         return String::new();
     };
     let Ok(reply) = cookie.reply() else {
@@ -153,7 +147,11 @@ fn proc_exe_and_start(pid: u32) -> (String, String) {
 
 pub fn window_rect_root(conn: &RustConnection, root: Window, win: Window) -> Option<Rect> {
     let geom = conn.get_geometry(win).ok()?.reply().ok()?;
-    let tr = conn.translate_coordinates(win, root, 0, 0).ok()?.reply().ok()?;
+    let tr = conn
+        .translate_coordinates(win, root, 0, 0)
+        .ok()?
+        .reply()
+        .ok()?;
     let left = tr.dst_x as i32;
     let top = tr.dst_y as i32;
     let w = geom.width as i32;
@@ -172,9 +170,7 @@ pub fn window_states(conn: &RustConnection, atoms: &XAtoms, win: Window) -> Vec<
 
 pub fn is_protected_title(title: &str) -> bool {
     let t = title.trim();
-    t == "KV-Dive HUD"
-        || t == "KV-Dive Halo"
-        || t.starts_with("KV-Dive")
+    t == "KV-Dive HUD" || t == "KV-Dive Halo" || t.starts_with("KV-Dive")
 }
 
 /// Enumerate top-level client windows using EWMH `_NET_CLIENT_LIST_STACKING`,
@@ -198,18 +194,10 @@ pub fn collect_client_windows(conn: &RustConnection, atoms: &XAtoms, root: Windo
     // Bare X server fallback (no EWMH WM): inspect viewable mapped windows directly.
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let Ok(tree) = conn.query_tree(root).and_then(|c| Ok(c.reply())) else {
+    let Some(tree) = conn.query_tree(root).ok().and_then(|c| c.reply().ok()) else {
         return out;
     };
-    let Ok(tree) = tree else {
-        return out;
-    };
-    let mut stack: Vec<(Window, u8)> = tree
-        .children
-        .into_iter()
-        .rev()
-        .map(|w| (w, 0u8))
-        .collect();
+    let mut stack: Vec<(Window, u8)> = tree.children.into_iter().rev().map(|w| (w, 0u8)).collect();
     while let Some((w, depth)) = stack.pop() {
         if !seen.insert(w) || depth > 3 {
             continue;
@@ -234,11 +222,9 @@ pub fn collect_client_windows(conn: &RustConnection, atoms: &XAtoms, root: Windo
                 }
             }
         }
-        if let Ok(sub) = conn.query_tree(w).and_then(|c| Ok(c.reply())) {
-            if let Ok(sub) = sub {
-                for child in sub.children.into_iter().rev() {
-                    stack.push((child, depth + 1));
-                }
+        if let Some(sub) = conn.query_tree(w).ok().and_then(|c| c.reply().ok()) {
+            for child in sub.children.into_iter().rev() {
+                stack.push((child, depth + 1));
             }
         }
     }
@@ -268,10 +254,7 @@ pub fn active_window_id(
         if client_set.contains(&cur) {
             return Some(cur);
         }
-        let Ok(tr) = conn.query_tree(cur).and_then(|c| Ok(c.reply())) else {
-            break;
-        };
-        let Ok(tr) = tr else {
+        let Some(tr) = conn.query_tree(cur).ok().and_then(|c| c.reply().ok()) else {
             break;
         };
         if tr.parent == 0 || tr.parent == root {
@@ -408,10 +391,21 @@ fn send_root_client_msg(
 }
 
 fn has_ewmh_wm(conn: &RustConnection, atoms: &XAtoms, root: Window) -> bool {
-    !prop_u32_list(conn, root, atoms.net_supporting_wm_check, AtomEnum::WINDOW.into()).is_empty()
+    !prop_u32_list(
+        conn,
+        root,
+        atoms.net_supporting_wm_check,
+        AtomEnum::WINDOW.into(),
+    )
+    .is_empty()
 }
 
-pub fn focus_window_x11(conn: &RustConnection, atoms: &XAtoms, root: Window, win: Window) -> Result<()> {
+pub fn focus_window_x11(
+    conn: &RustConnection,
+    atoms: &XAtoms,
+    root: Window,
+    win: Window,
+) -> Result<()> {
     let _ = conn.map_window(win);
     if has_ewmh_wm(conn, atoms, root) {
         let _ = send_root_client_msg(conn, root, win, atoms.net_active_window, [2, 0, 0, 0, 0]);
@@ -423,7 +417,12 @@ pub fn focus_window_x11(conn: &RustConnection, atoms: &XAtoms, root: Window, win
     Ok(())
 }
 
-fn close_one_window(conn: &RustConnection, atoms: &XAtoms, root: Window, win: Window) -> Result<()> {
+fn close_one_window(
+    conn: &RustConnection,
+    atoms: &XAtoms,
+    root: Window,
+    win: Window,
+) -> Result<()> {
     let protocols = prop_u32_list(conn, win, atoms.wm_protocols, AtomEnum::ATOM.into());
     if protocols.contains(&atoms.wm_delete_window) {
         let ev = ClientMessageEvent::new(
@@ -492,7 +491,13 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
                     root,
                     win,
                     atoms.net_wm_state,
-                    [1, atoms.net_wm_state_max_vert, atoms.net_wm_state_max_horz, 2, 0],
+                    [
+                        1,
+                        atoms.net_wm_state_max_vert,
+                        atoms.net_wm_state_max_horz,
+                        2,
+                        0,
+                    ],
                 )?;
             } else {
                 let aux = ConfigureWindowAux::new()
@@ -512,7 +517,13 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
                     root,
                     win,
                     atoms.net_wm_state,
-                    [0, atoms.net_wm_state_max_vert, atoms.net_wm_state_max_horz, 2, 0],
+                    [
+                        0,
+                        atoms.net_wm_state_max_vert,
+                        atoms.net_wm_state_max_horz,
+                        2,
+                        0,
+                    ],
                 )?;
             } else {
                 let w = ((sw as f64) * 0.78).round().max(640.0) as u32;

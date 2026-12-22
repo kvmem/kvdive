@@ -63,6 +63,7 @@ fn grab_region_rgb(
     let expected_4 = (w as usize) * (h as usize) * 4;
     let expected_3 = (w as usize) * (h as usize) * 3;
     let mut rgb = Vec::with_capacity(expected_3);
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     if reply.data.len() >= expected_4 {
         for px in reply.data[..expected_4].chunks_exact(4) {
             let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
@@ -87,6 +88,7 @@ fn grab_region_rgb(
     RgbImage::from_raw(w as u32, h as u32, rgb).ok_or_else(|| anyhow!("Failed to build RgbImage"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sample_region_luma(
     conn: &RustConnection,
     screen_num: usize,
@@ -168,14 +170,16 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
             continue;
         }
         let states = window_states(&conn, &atoms, w);
-        if states.contains(&atoms.net_wm_state_above) && !states.contains(&atoms.net_wm_state_hidden) {
-            if r.width() >= 40 && r.height() >= 30 {
-                overlays.push(OverlayWindow {
-                    id: w.to_string(),
-                    title,
-                    bounds: [r.left, r.top, r.right, r.bottom],
-                });
-            }
+        if states.contains(&atoms.net_wm_state_above)
+            && !states.contains(&atoms.net_wm_state_hidden)
+            && r.width() >= 40
+            && r.height() >= 30
+        {
+            overlays.push(OverlayWindow {
+                id: w.to_string(),
+                title,
+                bounds: [r.left, r.top, r.right, r.bottom],
+            });
         }
     }
     Ok(ScreenCapture {

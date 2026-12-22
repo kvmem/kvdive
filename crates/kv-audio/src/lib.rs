@@ -18,7 +18,11 @@ pub enum VoiceEvent {
     SpeechStart,
     PreviewText(String),
     Transcribing,
-    Transcript { text: String, asr_ms: u64, reused: bool },
+    Transcript {
+        text: String,
+        asr_ms: u64,
+        reused: bool,
+    },
     SpeechEmpty,
     Error(String),
 }
@@ -58,7 +62,10 @@ impl VoicePipeline {
         let cancel_bg = cancel.clone();
         tokio::spawn(async move {
             let mut active_preview_cancel: Option<CancellationToken> = None;
-            let mut cached_preview: Option<(Vec<u8>, tokio::task::JoinHandle<Result<asr::AsrResult>>)> = None;
+            let mut cached_preview: Option<(
+                Vec<u8>,
+                tokio::task::JoinHandle<Result<asr::AsrResult>>,
+            )> = None;
 
             loop {
                 let chunk = tokio::select! {

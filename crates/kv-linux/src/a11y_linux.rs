@@ -269,8 +269,16 @@ impl WorkerProc {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| anyhow!("Failed to spawn AT-SPI2 worker: {}", e))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("No worker stdin"))?;
-        let stdout = BufReader::new(child.stdout.take().ok_or_else(|| anyhow!("No worker stdout"))?);
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("No worker stdin"))?;
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow!("No worker stdout"))?,
+        );
         Ok(Self {
             child,
             stdin,

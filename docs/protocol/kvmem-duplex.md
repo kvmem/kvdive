@@ -1,39 +1,103 @@
-# KV-Dive × KVMem Co-Design Proposal
+# KV-Dive × KVMem Full-Duplex Co-Design Protocol (v1)
 
-This note summarizes empirical HTTP latency measurements against a local KVMem server (`127.0.0.1:18200`, `qwen4-35b-a3b`, `--retained-sessions 8`, consumer 8 GiB laptop GPU) and outlines minimal server-side primitives that unlock lower-latency full-duplex voice interaction.
-
-## 1. Empirical Observations
-
-### Multimodal Vision Prefix Reuse
-Controlled synthetic 16:9 PNG localization probes (`640×360` to `1920×1080`, `temperature=0`, thinking disabled) show:
-- Image token overhead scales from ~222 tokens (`640×360`) to ~922 tokens (`1280×720`) and ~1,010 tokens (`1920×1080`).
-- Sending a 1-token visual "pre-warm" chat completion before a localization call reuses **0 tokens** on current prefix-pool matching when the user query text changes, adding full serial prefill latency with no hit.
-- Consequently, KV-Dive keeps blind visual pre-warming disabled by default and favors compact 2D UIA `@(x,y)` coordinates first, escalating to vision only when needed.
-
-### Prompt Latency Breakdown
-Across direct visual localization requests:
-- Prompt processing accounts for **~81.9%** of end-to-end HTTP wall time (~77.6% prefill compute).
-- Decode accounts for **~14.5%**.
-- Remaining overhead (~3.6%) covers queueing, serialization, and transport.
-
-### Multi-Lane Seed Anchoring & Eviction
-Under `--retained-sessions 8`, separating `fast`, `compact` (step 1 anchor vs `compact-s2` multi-step turns), and `agent` lanes preserves 90%+ prefix cache hits on steady-state turns, but multi-turn bursts or visual calls can still evict cold anchors. Currently `kv-core` mitigates this on the client side by monitoring `usage.prompt_tokens_details.cached_tokens == 0` and scheduling an idle 1-turn reseed.
+This specification defines the thin serving-layer co-design protocol between **KV-Dive** (`crates/kv-client` + `crates/kv-core`) and **KVMem** (`integrations/kvmem/codesign.py` + `apply_to_polystrata.py`). Every extension is **100% backwards-compatible**: standard OpenAI-compatible servers and stock KVMem ignore unknown fields, return HTTP 404 on `/v1/kv/*`, and degrade gracefully with zero configuration changes.
 
 ---
 
-## 2. Minimal Co-Design Primitives for Full-Duplex Streaming
+## 1. Capability Discovery (`GET /v1/kv/capabilities`)
 
-To eliminate client-side workarounds and support true full-duplex voice interaction (barge-in, mid-flight steering, and speculative screen pre-warming while speaking), four thin serving-layer primitives are recommended:
+`kv-client` probes `GET /v1/kv/capabilities` once per session (900 ms timeout).
 
-1. **Priority & Preemptible Background Admission (`kv_priority`)**
-   - Allow requests to carry `interrupt | interactive | background` priority.
-   - Under `--concurrency 1`, an arriving `interactive` or `interrupt` turn immediately preempts any queued or in-flight `background` pre-warm request so speculative work never stalls user speech or emergency stop.
-2. **Zero-Decode Prefill (`prefill_only: true`)**
-   - When VAD detects `SpeechStart`, the client captures the active window's UIA projection and sends a `background` + `prefill_only` request to populate the target KV slot without wasting decode tokens.
-   - Once transcription completes, the real turn appends only the spoken instruction and reuses the already-prefilled screen prefix.
-3. **Pinned Anchor Slots & Explicit Eviction Telemetry**
-   - Allow pinning core system-prompt anchor slots (`dive-fast`, `dive-compact`, `dive-agent`) so speculative or one-off visual turns only evict unpinned slots.
-   - Report explicit eviction events and separated stage timings (queue, ViT encode, text/image prefill, decode, VRAM usage) keyed by client request ID.
-4. **Session Prefix Fork & Token Rollback (`fork_session` / `rollback_tokens`)**
-   - When the user steers mid-execution ("wait, search for X instead"), fork or roll back only the rejected final assistant turn while retaining the shared system prompt, observed screen state, and committed prior steps.
-   - Rollback applies strictly to model KV state; already-dispatched OS actions are never replayed.
+Response (`200 OK`):
+
+```json
+{
+  "codesign_version": 1,
+  "features": [
+    "priority_preempt",
+    "prefill_only",
+    "server_interrupt",
+    "pin_registry",
+    "duplex_telemetry"
+  ],
+  "pinned_slots": ["dive-fast", "dive-compact", "dive-compact-live", "dive-agent"],
+  "active": {"interactive": 0, "background": 0},
+  "stats": {
+    "bg_prefills": 8,
+    "bg_skipped_busy": 0,
+    "bg_preempted": 1,
+    "interactive_prefills": 0,
+    "interrupts": 4,
+    "interrupt_cancelled_reqs": 3,
+    "pinned_hits": 36,
+    "pinned_evictions": 3
+  },
+  "slots": {
+    "dive-fast": {"prompt_tokens": 1346, "cached_tokens": 1295, "hits": 19, "evictions": 0}
+  }
+}
+```
+
+---
+
+## 2. Chat Completion Extensions (`POST /v1/chat/completions`)
+
+| Field | Type | Default | Semantics |
+|---|---|---|---|
+| `kv_priority` | `"interrupt" \| "interactive" \| "background"` | `"interactive"` | `background` yields immediately if busy (`skipped_busy`) and aborts in ms when `interactive` or `interrupt` arrives; `interrupt` cancels active `background` + `interactive` turns before acquiring the engine lock. |
+| `prefill_only` | `bool` | `false` | Runs zero-decode prefill (`GEN 0 prefill=1` on `kvmem.Prompt`), populating the KV checkpoint for `prompt_cache_key` with `completion_tokens: 0`. |
+| `kv_pin` | `bool` | `false` | Registers `prompt_cache_key` in the server's pin registry and reports per-slot cache hits vs unexpected `cached_tokens == 0` evictions in `kv_duplex`. |
+| `kv_reason` | `string` | `""` | Short diagnostic tag (e.g., `"speech_start_screen_prefill"`). |
+
+### Prefix Alignment Requirement for `prefill_only`
+
+To guarantee 99%+ KV reuse when `kv-core` executes Step 1 after a `SpeechStart` speculative prefill:
+1. Both `prefill_only` and the follow-up interactive turn MUST carry identical `prompt_cache_key` (`dive-compact-live`), identical `response_format` (`{"type": "json_object"}`), and identical `[system, user(screen), assistant({"ready":true})]` turns before the final `user` turn.
+2. Putting the live screen observation in turn 1 (`user(screen)`) followed by `assistant({"ready":true})` aligns PolyStrata's `turn_at` checkpoint right before turn 2 (`user({"task": spoken})`), so only the short spoken instruction (~16 tokens) needs incremental prefill after transcription completes.
+3. Background keepalive pings MUST also preserve `response_format`, because PolyStrata's `prepare_format()` augments the system prompt when JSON mode is requested; omitting it diverges the prefix and evicts the warm slot.
+
+---
+
+## 3. Millisecond Server-Side Interrupt (`POST /v1/kv/interrupt`)
+
+Cancels in-flight generations on the server immediately without waiting for TCP socket teardown or next token emission.
+
+Request:
+
+```json
+{"scope": "all", "reason": "barge_in"}
+```
+
+Response (`200 OK`):
+
+```json
+{"ok": true, "scope": "all", "reason": "barge_in", "cancelled": 1, "elapsed_ms": 0.04}
+```
+
+- `scope`: `"all"` (cancels both `background` and `interactive` turns) or `"background"` (cancels speculative prefills only).
+- Triggered automatically by `DesktopEngine::interrupt()` on voice barge-in, `Alt+Shift+S`, manual mouse/wheel takeover, and mid-flight steer overrides.
+
+---
+
+## 4. Empirical Results (Ubuntu 22.04 Workstation, RTX 4070 Ti SUPER 16 GiB, NVMe SSD)
+
+Measured with `Qwen4-35B-A3B-UD-IQ3_XXS` (`--history-reuse --retained-sessions 8 --budget 8192 --kv-type q8_0`, 86% experts VRAM-resident, ~135–160 tok/s decode):
+
+### A. Zero-Leakage Dense Webpage Speculative Prefill Micro-Benchmark (~3.2K tokens, 72 controls with `@(x,y)`)
+
+| Mode | Prompt Tokens | Cached Tokens | Interactive Wall Time | Speedup |
+|---|---:|---:|---:|---:|
+| Unseen screen, no speculative prefill | 3,144 | 0 (0.0%) | 1,332.9 ms | 1.00× |
+| Unseen screen + `SpeechStart` `prefill_only` (`1,259.1 ms` overlapped with speech) | 3,217 | 3,201 (99.5%) | **152.9 ms** | **8.72×** |
+
+### B. Paired 16-Task Linux Desktop & Full-Duplex Suite (`linux-duplex-v1`)
+
+| Metric | Stock KVMem | Co-Designed KVMem | Delta |
+|---|---:|---:|---:|
+| Pass rate | 15 / 16 (93.8%) | **16 / 16 (100%)** | +1 (`L16` mid-flight steer fixed by `/v1/kv/interrupt`) |
+| Total wall time (16 tasks) | 17.28 s | **16.04 s** | **1.08×** (`L07` −0.72 s, `L12` −0.55 s) |
+| Median wall / Median TTFA | 0.81 s / 232 ms | **0.80 s / 229 ms** | — |
+| Overall KV cache hit rate | 88.9% | **92.5%** | **+3.6 pp** (`L07` 75% → 95%) |
+| Speculative screen prefill hits | 0 | **1** | Active on `SpeechStart` |
+| Pinned anchor evictions (`fast` / `compact` / `compact-live`) | N/A | **0 / 0 / 0** | Zero unexpected evictions |
+| Barge-in stop latency / leaked OS actions (`L15`) | < 1 ms / 0 | **< 1 ms / 0** | Server cancelled in 0.04 ms |

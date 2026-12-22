@@ -16,13 +16,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12,
-    VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
+    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS,
+    VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetSystemMetrics, WindowFromPoint, GA_ROOT,
@@ -37,7 +36,11 @@ fn root_window_at(x: i32, y: i32) -> HWND {
             HWND::default()
         } else {
             let r = GetAncestor(h, GA_ROOT);
-            if r.0.is_null() { h } else { r }
+            if r.0.is_null() {
+                h
+            } else {
+                r
+            }
         };
         if !prev.is_invalid() {
             let _ = SetThreadDpiAwarenessContext(prev);
@@ -157,7 +160,8 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
             }
         }
     }
-    let window_gone = (!before_win.0.is_null() && after_win != before_win) || after_ovs < before_ovs;
+    let window_gone =
+        (!before_win.0.is_null() && after_win != before_win) || after_ovs < before_ovs;
     let changed = window_gone || changed_cells >= 12;
 
     OverlayClickResult {
@@ -352,7 +356,11 @@ fn parse_chord<'a>(key: &'a str, mods: &'a [String]) -> (String, Vec<String>) {
     if !mods.is_empty() || !key.contains('+') || key.trim() == "+" {
         return (key.to_string(), mods.to_vec());
     }
-    let parts: Vec<&str> = key.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = key
+        .split('+')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
     if parts.len() >= 2
         && parts[..parts.len() - 1].iter().all(|m| {
             matches!(
@@ -403,7 +411,9 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
         // Send printable non-modifier characters via Unicode when mods are empty and key isn't a named special key
         if mod_vks.is_empty() {
             let trimmed = key.trim();
-            if trimmed.chars().count() == 1 && !trimmed.chars().next().unwrap().is_ascii_alphanumeric() {
+            if trimmed.chars().count() == 1
+                && !trimmed.chars().next().unwrap().is_ascii_alphanumeric()
+            {
                 for u in trimmed.encode_utf16() {
                     send_unicode_char(u);
                 }

@@ -302,7 +302,10 @@ mod integration_tests {
                 path.display()
             );
         }
-        assert!(checked_files >= 20, "Expected recursive src scan, only checked {checked_files}");
+        assert!(
+            checked_files >= 20,
+            "Expected recursive src scan, only checked {checked_files}"
+        );
     }
 
     #[test]
@@ -322,7 +325,12 @@ mod integration_tests {
             .map(|d| repo_root.join(d))
             .filter(|p| p.is_dir())
             .collect();
-        for root_file in ["README.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md", "KV-Dive.cmd"] {
+        for root_file in [
+            "README.md",
+            "SECURITY.md",
+            "THIRD_PARTY_NOTICES.md",
+            "KV-Dive.cmd",
+        ] {
             let p = repo_root.join(root_file);
             if p.is_file() {
                 stack.push(p);
@@ -331,7 +339,10 @@ mod integration_tests {
         while let Some(path) = stack.pop() {
             if path.is_dir() {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if matches!(name, "target" | "node_modules" | ".git" | "audio" | "runs") {
+                if matches!(
+                    name,
+                    "target" | "node_modules" | ".git" | "audio" | "runs" | "results"
+                ) {
                     continue;
                 }
                 if let Ok(rd) = std::fs::read_dir(&path) {
@@ -341,13 +352,24 @@ mod integration_tests {
                 }
                 continue;
             }
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with('.'))
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if path.file_name().and_then(|n| n.to_str()) == Some("lib.rs")
                 && path.ends_with("crates/kv-core/src/lib.rs")
             {
                 continue;
             }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "rs" | "md" | "ps1" | "sh" | "mjs" | "cmd" | "toml" | "json") {
+            if !matches!(
+                ext,
+                "rs" | "py" | "md" | "ps1" | "sh" | "mjs" | "cmd" | "toml" | "json"
+            ) {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&path) {

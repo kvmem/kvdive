@@ -109,12 +109,21 @@ fn vad_followup_utterance_receives_preroll_via_trailing_silence_walkback() {
 
 #[test]
 fn wav_and_asr_text_cleaning_edge_cases() {
-    assert_eq!(clean_asr_text("<asr_text>language Chinese 你好世界"), "你好世界");
+    assert_eq!(
+        clean_asr_text("<asr_text>language Chinese 你好世界"),
+        "你好世界"
+    );
     assert_eq!(clean_asr_text("plain text"), "plain text");
     let wav = encode_wav_pcm16_16k(&vec![1u8; 3200]);
     assert_eq!(wav.len(), 3244);
-    assert_eq!(u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]), 16000);
-    assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 3200);
+    assert_eq!(
+        u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+        16000
+    );
+    assert_eq!(
+        u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]),
+        3200
+    );
 }
 
 #[cfg(windows)]

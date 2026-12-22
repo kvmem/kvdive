@@ -21,6 +21,7 @@ Terminal=false
 
 #[test]
 fn ignores_hidden_or_nodisplay_desktop_entries() {
-    let sample = "[Desktop Entry]\nType=Application\nName=Internal Helper\nExec=/bin/true\nNoDisplay=true\n";
+    let sample =
+        "[Desktop Entry]\nType=Application\nName=Internal Helper\nExec=/bin/true\nNoDisplay=true\n";
     assert!(parse_desktop_entry("helper", sample).is_none());
 }

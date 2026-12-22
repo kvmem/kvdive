@@ -185,7 +185,10 @@ impl AsrServer {
         match self.transcribe_once(pcm, cancel.clone()).await {
             Ok(r) => Ok(r),
             Err(e) if !preview && !cancel.is_cancelled() => {
-                tracing::warn!("ASR error ({}), restarting llama-server and retrying once", e);
+                tracing::warn!(
+                    "ASR error ({}), restarting llama-server and retrying once",
+                    e
+                );
                 self.ensure_started(true).await?;
                 self.transcribe_once(pcm, cancel).await
             }

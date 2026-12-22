@@ -200,7 +200,10 @@ mod linux_backend {
     use std::process::{Command, Stdio};
 
     pub fn list_inputs() -> Result<Vec<(String, String)>> {
-        if let Ok(out) = Command::new("pactl").args(["list", "short", "sources"]).output() {
+        if let Ok(out) = Command::new("pactl")
+            .args(["list", "short", "sources"])
+            .output()
+        {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut rows = Vec::new();
@@ -223,7 +226,8 @@ mod linux_backend {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let mut rows = Vec::new();
                 for line in text.lines() {
-                    if !line.starts_with(' ') && !line.starts_with('\t') && !line.trim().is_empty() {
+                    if !line.starts_with(' ') && !line.starts_with('\t') && !line.trim().is_empty()
+                    {
                         let id = line.trim().to_string();
                         rows.push((id.clone(), id));
                     }

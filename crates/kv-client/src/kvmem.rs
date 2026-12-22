@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const LANE_FAST: &str = "dive-fast";
 pub const LANE_COMPACT: &str = "dive-compact";
+pub const LANE_COMPACT_LIVE: &str = "dive-compact-live";
 pub const LANE_AGENT: &str = "dive-agent";
 pub const LANE_REVIEW: &str = "dive-review";
 pub const LANE_SPEC: &str = "dive-spec";
@@ -19,8 +20,41 @@ pub const LANE_VISION: &str = "dive-vision";
 
 pub const AGENT_SEED_USER: &str = "Desktop assistant session initialized and ready.";
 pub const FAST_SEED_USER: &str = r#"{"defaults":{},"state":{},"text":"算了，刚才说错了"}"#;
-pub const COMPACT_SEED_USER: &str =
-    r#"{"task":"等待桌面控制指令","screen":{"revision":0,"title":"","more":false,"order":[],"added":[],"removed":[]}}"#;
+pub const COMPACT_SEED_USER: &str = r#"{"task":"等待桌面控制指令","screen":{"revision":0,"title":"","more":false,"order":[],"added":[],"removed":[]}}"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvPriority {
+    Interrupt,
+    Interactive,
+    Background,
+}
+
+impl KvPriority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Interrupt => "interrupt",
+            Self::Interactive => "interactive",
+            Self::Background => "background",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServerCapabilities {
+    pub probed: bool,
+    pub codesign_version: u32,
+    pub priority_preempt: bool,
+    pub prefill_only: bool,
+    pub server_interrupt: bool,
+    pub pin_registry: bool,
+}
+
+impl ServerCapabilities {
+    pub fn has_codesign(&self) -> bool {
+        self.codesign_version >= 1
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Usage {
@@ -30,6 +64,35 @@ pub struct Usage {
     pub completion_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnKvStats {
+    pub calls: usize,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub first_ttft_ms: u64,
+    pub speculative_hit: bool,
+    pub codesign_active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrefillResult {
+    pub status: String,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub prefill_ms: u64,
+    pub preempted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenAnchorInfo {
+    pub window_id: String,
+    pub window_title: String,
+    pub screen_user_msg: String,
+    pub prompt_tokens: u64,
+    pub prefilled_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +137,9 @@ struct CacheState {
     needs_reseed: HashSet<String>,
     steering: bool,
     bg_cancel: Option<CancellationToken>,
+    caps: ServerCapabilities,
+    turn_stats: TurnKvStats,
+    screen_anchor: Option<ScreenAnchorInfo>,
 }
 
 #[derive(Clone)]
@@ -109,6 +175,93 @@ impl KvMemClient {
         &self.base_url
     }
 
+    /// Probe `/v1/kv/capabilities` once to auto-detect KVMem full-duplex co-design
+    /// support (`kv_priority`, `prefill_only`, `/v1/kv/interrupt`, pin registry).
+    /// Stock KVMem and standard OpenAI endpoints return 404 and degrade cleanly.
+    pub async fn probe_capabilities(&self) -> ServerCapabilities {
+        if !self.enabled {
+            return ServerCapabilities {
+                probed: true,
+                ..Default::default()
+            };
+        }
+        {
+            let st = self.state.lock().await;
+            if st.caps.probed {
+                return st.caps.clone();
+            }
+        }
+        let mut caps = ServerCapabilities {
+            probed: true,
+            ..Default::default()
+        };
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/v1/kv/capabilities", self.base_url))
+            .timeout(Duration::from_millis(900))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    caps.codesign_version = v["codesign_version"].as_u64().unwrap_or(0) as u32;
+                    if let Some(feats) = v["features"].as_array() {
+                        for f in feats.iter().filter_map(|x| x.as_str()) {
+                            match f {
+                                "priority_preempt" => caps.priority_preempt = true,
+                                "prefill_only" => caps.prefill_only = true,
+                                "server_interrupt" => caps.server_interrupt = true,
+                                "pin_registry" => caps.pin_registry = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut st = self.state.lock().await;
+        st.caps = caps.clone();
+        caps
+    }
+
+    pub async fn capabilities(&self) -> ServerCapabilities {
+        self.state.lock().await.caps.clone()
+    }
+
+    pub async fn begin_turn_stats(&self) {
+        let caps = self.probe_capabilities().await;
+        let mut st = self.state.lock().await;
+        st.turn_stats = TurnKvStats {
+            codesign_active: caps.has_codesign(),
+            ..Default::default()
+        };
+    }
+
+    pub async fn mark_speculative_hit(&self) {
+        self.state.lock().await.turn_stats.speculative_hit = true;
+    }
+
+    pub async fn take_turn_stats(&self) -> TurnKvStats {
+        let mut st = self.state.lock().await;
+        let out = st.turn_stats.clone();
+        st.turn_stats = TurnKvStats {
+            codesign_active: st.caps.has_codesign(),
+            ..Default::default()
+        };
+        out
+    }
+
+    async fn record_call_usage(&self, usage: &Usage, ttft_ms: u64) {
+        let mut st = self.state.lock().await;
+        st.turn_stats.calls += 1;
+        st.turn_stats.prompt_tokens += usage.prompt_tokens;
+        st.turn_stats.cached_tokens += usage.cached_tokens;
+        st.turn_stats.completion_tokens += usage.completion_tokens;
+        if st.turn_stats.first_ttft_ms == 0 && ttft_ms > 0 {
+            st.turn_stats.first_ttft_ms = ttft_ms;
+        }
+    }
+
     pub async fn is_idle(&self, timeout: Duration) -> Result<bool> {
         let resp = self
             .http
@@ -141,12 +294,35 @@ impl KvMemClient {
         }
     }
 
+    /// Issue a millisecond server-side interrupt (`POST /v1/kv/interrupt`) when
+    /// running against co-designed KVMem, in addition to cancelling local tasks.
+    pub async fn interrupt_server(&self, scope: &str, reason: &str) -> u64 {
+        let t0 = Instant::now();
+        self.cancel_background().await;
+        let has_interrupt = self.state.lock().await.caps.server_interrupt;
+        if has_interrupt {
+            let _ = self
+                .http
+                .post(format!("{}/v1/kv/interrupt", self.base_url))
+                .timeout(Duration::from_millis(600))
+                .json(&json!({"scope": scope, "reason": reason}))
+                .send()
+                .await;
+        }
+        t0.elapsed().as_millis() as u64
+    }
+
     pub async fn lane_key(&self, lane: &str) -> Option<String> {
         if !self.enabled {
             return None;
         }
         let st = self.state.lock().await;
-        let resolved = if st.steering && matches!(lane, "fast" | "compact" | "agent") {
+        // With co-design active, mid-flight steer keeps the warm anchor lane and uses
+        // `kv_priority: "interrupt"` so the shared system+screen prefix is reused.
+        let resolved = if st.steering
+            && !st.caps.has_codesign()
+            && matches!(lane, "fast" | "compact" | "agent")
+        {
             "steer"
         } else {
             lane
@@ -154,6 +330,7 @@ impl KvMemClient {
         let key = match resolved {
             "fast" => LANE_FAST,
             "compact" => LANE_COMPACT,
+            "compact-live" => LANE_COMPACT_LIVE,
             "agent" => LANE_AGENT,
             "review" => LANE_REVIEW,
             "spec" => LANE_SPEC,
@@ -228,6 +405,133 @@ impl KvMemClient {
         msgs
     }
 
+    /// Background zero-decode prefill (`kv_priority: "background", prefill_only: true`)
+    /// that warms `[system, user(screen), assistant({"ready":true})]` into `dive-compact-live`
+    /// while the user is speaking. Preempted instantaneously if an interactive turn arrives.
+    pub async fn prefill_screen_anchor(
+        &self,
+        model: &str,
+        sys_prompt: &str,
+        window_id: &str,
+        window_title: &str,
+        screen_user_msg: String,
+    ) -> Result<PrefillResult> {
+        let caps = self.probe_capabilities().await;
+        if !self.enabled || !caps.prefill_only {
+            return Ok(PrefillResult {
+                status: "unsupported".into(),
+                ..Default::default()
+            });
+        }
+        let token = CancellationToken::new();
+        {
+            let mut st = self.state.lock().await;
+            if let Some(old) = st.bg_cancel.replace(token.clone()) {
+                old.cancel();
+            }
+        }
+        let payload = json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": 0,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "prompt_cache_key": LANE_COMPACT_LIVE,
+            "kv_priority": KvPriority::Background.as_str(),
+            "prefill_only": true,
+            "kv_pin": true,
+            "kv_reason": "speech_start_screen_prefill",
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": &screen_user_msg},
+                {"role": "assistant", "content": "{\"ready\":true}"},
+                {"role": "user", "content": "waiting"}
+            ]
+        });
+        let req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .header("authorization", "Bearer local")
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(12))
+            .json(&payload)
+            .send();
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Ok(PrefillResult { status: "cancelled".into(), preempted: true, ..Default::default() }),
+            r = req => r.context("KVMem prefill_only HTTP error")?,
+        };
+        if !resp.status().is_success() {
+            return Err(anyhow!("KVMem prefill_only HTTP {}", resp.status()));
+        }
+        let body: Value = tokio::select! {
+            _ = token.cancelled() => return Ok(PrefillResult { status: "cancelled".into(), preempted: true, ..Default::default() }),
+            b = resp.json() => b.context("KVMem prefill_only JSON")?,
+        };
+        let dp = &body["kv_duplex"];
+        let status = dp["status"].as_str().unwrap_or("prefilled").to_string();
+        let prompt_tokens = dp["prompt_tokens"]
+            .as_u64()
+            .or_else(|| body["usage"]["prompt_tokens"].as_u64())
+            .unwrap_or(0);
+        let cached_tokens = dp["cached_tokens"]
+            .as_u64()
+            .or_else(|| body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .unwrap_or(0);
+        let prefill_ms = dp["prefill_ms"].as_f64().unwrap_or(0.0).round() as u64;
+        let preempted = dp["preempted"].as_bool().unwrap_or(false);
+
+        if status == "prefilled" && prompt_tokens >= 512 {
+            let mut st = self.state.lock().await;
+            st.screen_anchor = Some(ScreenAnchorInfo {
+                window_id: window_id.to_string(),
+                window_title: window_title.to_string(),
+                screen_user_msg,
+                prompt_tokens,
+                prefilled_at: Instant::now(),
+            });
+        }
+        Ok(PrefillResult {
+            status,
+            prompt_tokens,
+            cached_tokens,
+            prefill_ms,
+            preempted,
+        })
+    }
+
+    pub async fn take_screen_anchor(
+        &self,
+        window_id: &str,
+        window_title: &str,
+        max_age: Duration,
+    ) -> Option<ScreenAnchorInfo> {
+        let mut st = self.state.lock().await;
+        let matches = st.screen_anchor.as_ref().map(|a| {
+            a.window_id == window_id
+                && a.window_title == window_title
+                && a.prefilled_at.elapsed() <= max_age
+        })?;
+        if matches {
+            st.screen_anchor.clone()
+        } else {
+            if st
+                .screen_anchor
+                .as_ref()
+                .map(|a| a.prefilled_at.elapsed() > max_age)
+                .unwrap_or(false)
+            {
+                st.screen_anchor = None;
+            }
+            None
+        }
+    }
+
+    pub async fn clear_screen_anchor(&self) {
+        self.state.lock().await.screen_anchor = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn warm_lane(
         &self,
         lane: &str,
@@ -242,6 +546,7 @@ impl KvMemClient {
         if !self.enabled {
             return Ok(false);
         }
+        let caps = self.probe_capabilities().await;
         {
             let st = self.state.lock().await;
             if let Some(existing) = st.seeds.get(lane) {
@@ -264,6 +569,10 @@ impl KvMemClient {
         });
         if let Some(k) = cache_key {
             payload["prompt_cache_key"] = Value::String(k);
+        }
+        if caps.has_codesign() {
+            payload["kv_priority"] = Value::String(KvPriority::Interactive.as_str().into());
+            payload["kv_pin"] = Value::Bool(true);
         }
         if json_mode {
             payload["response_format"] = json!({"type": "json_object"});
@@ -295,8 +604,8 @@ impl KvMemClient {
 
     /// Background idle maintenance:
     /// 1) Re-seed any lane whose 1-turn KVMem prefix snapshot was evicted (`needs_reseed`).
-    /// 2) Send cheap 2-turn `max_tokens=1` pings (~210-340ms) for aged lanes (`fast`/`compact`/`agent`),
-    ///    promoting any silent miss straight into a 1-turn reseed.
+    /// 2) Send cheap background pings (zero-decode `prefill_only` when co-designed KVMem is active)
+    ///    to keep aged anchor lanes warm without stalling interactive turns.
     pub fn schedule_keepalive(&self, model: String, delay_ms: u64) {
         if !self.enabled || !self.keepalive_enabled {
             return;
@@ -314,6 +623,7 @@ impl KvMemClient {
                 _ = token.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
             }
+            let caps = client.capabilities().await;
             for _ in 0..3 {
                 if token.is_cancelled() {
                     break;
@@ -321,7 +631,6 @@ impl KvMemClient {
                 let pick: Option<(String, bool, LaneSeed)> = {
                     let st = client.state.lock().await;
                     let mut chosen: Option<(String, bool, LaneSeed)> = None;
-                    // Priority 1: restore any evicted 1-turn prefix snapshot
                     for lane in ["fast", "compact", "agent"] {
                         if st.needs_reseed.contains(lane) {
                             if let Some(seed) = st.seeds.get(lane) {
@@ -330,7 +639,6 @@ impl KvMemClient {
                             }
                         }
                     }
-                    // Priority 2: keep aged warm lanes pinned in KVMem LRU
                     if chosen.is_none() {
                         let mut best: Option<(String, u32, LaneSeed)> = None;
                         for lane in ["fast", "compact", "agent"] {
@@ -361,6 +669,11 @@ impl KvMemClient {
                     let mut reseed = seed.warm_payload.clone();
                     reseed["model"] = Value::String(model.clone());
                     reseed["stream"] = Value::Bool(false);
+                    if caps.has_codesign() {
+                        reseed["kv_priority"] =
+                            Value::String(KvPriority::Background.as_str().into());
+                        reseed["kv_pin"] = Value::Bool(true);
+                    }
                     match client
                         .complete_json_raw(&reseed, Duration::from_secs(20), token.clone())
                         .await
@@ -384,10 +697,17 @@ impl KvMemClient {
                     let mut ping = seed.warm_payload.clone();
                     ping["model"] = Value::String(model.clone());
                     ping["stream"] = Value::Bool(false);
-                    ping["max_tokens"] = Value::Number(1.into());
-                    if let Some(obj) = ping.as_object_mut() {
-                        obj.remove("response_format");
+                    if caps.prefill_only {
+                        ping["max_tokens"] = Value::Number(0.into());
+                        ping["kv_priority"] = Value::String(KvPriority::Background.as_str().into());
+                        ping["prefill_only"] = Value::Bool(true);
+                        ping["kv_pin"] = Value::Bool(true);
+                    } else {
+                        ping["max_tokens"] = Value::Number(1.into());
                     }
+                    // Preserve `response_format` from `warm_payload`: PolyStrata's prepare_format
+                    // augments the system message when response_format is set, so stripping it
+                    // would diverge the prefix and evict the warm KV slot.
                     let mut msgs = seed.warm_payload["messages"]
                         .as_array()
                         .cloned()
@@ -401,7 +721,6 @@ impl KvMemClient {
                     {
                         Ok(res) => {
                             if res.usage.prompt_tokens >= 500 && res.usage.cached_tokens == 0 {
-                                // Silent eviction caught by keepalive ping -> re-seed 1-turn snapshot next step
                                 let mut st = client.state.lock().await;
                                 st.needs_reseed.insert(lane.clone());
                             } else {
@@ -413,6 +732,31 @@ impl KvMemClient {
                 }
             }
         });
+    }
+
+    async fn enrich_codesign_fields(&self, p: &mut Value) {
+        let (has_codesign, steering) = {
+            let st = self.state.lock().await;
+            (st.caps.has_codesign(), st.steering)
+        };
+        if !has_codesign {
+            return;
+        }
+        if p.get("kv_priority").is_none() {
+            let prio = if steering {
+                KvPriority::Interrupt
+            } else {
+                KvPriority::Interactive
+            };
+            p["kv_priority"] = Value::String(prio.as_str().into());
+        }
+        if p.get("kv_pin").is_none() {
+            if let Some(k) = p.get("prompt_cache_key").and_then(|v| v.as_str()) {
+                if matches!(k, LANE_FAST | LANE_COMPACT | LANE_COMPACT_LIVE | LANE_AGENT) {
+                    p["kv_pin"] = Value::Bool(true);
+                }
+            }
+        }
     }
 
     pub async fn complete_json_raw(
@@ -461,7 +805,8 @@ impl KvMemClient {
         })
     }
 
-    /// Streaming SSE completion with instant mid-prefill / mid-decode abort.
+    /// Streaming SSE completion with instant mid-prefill / mid-decode abort and
+    /// automatic KVMem co-design priority & pin enrichment.
     pub async fn complete_stream(
         &self,
         payload: &Value,
@@ -472,6 +817,7 @@ impl KvMemClient {
         let mut p = payload.clone();
         p["stream"] = Value::Bool(true);
         p["stream_options"] = json!({"include_usage": true});
+        self.enrich_codesign_fields(&mut p).await;
         let t0 = Instant::now();
         let send_fut = self
             .http
@@ -582,12 +928,14 @@ impl KvMemClient {
             })
             .collect();
         let elapsed_ms = t0.elapsed().as_millis() as u64;
+        let final_ttft = if ttft_ms == 0 { elapsed_ms } else { ttft_ms };
+        self.record_call_usage(&usage, final_ttft).await;
         Ok(ChatResult {
             content,
             tool_calls,
             usage,
             elapsed_ms,
-            ttft_ms: if ttft_ms == 0 { elapsed_ms } else { ttft_ms },
+            ttft_ms: final_ttft,
         })
     }
 }
@@ -643,8 +991,14 @@ mod tests {
 
     #[test]
     fn strips_markdown_json_fences() {
-        assert_eq!(strip_json_fence("```json\n{\"op\":\"cancel\"}\n```"), "{\"op\":\"cancel\"}");
-        assert_eq!(strip_json_fence("  {\"op\":\"keys\"} "), "{\"op\":\"keys\"}");
+        assert_eq!(
+            strip_json_fence("```json\n{\"op\":\"cancel\"}\n```"),
+            "{\"op\":\"cancel\"}"
+        );
+        assert_eq!(
+            strip_json_fence("  {\"op\":\"keys\"} "),
+            "{\"op\":\"keys\"}"
+        );
     }
 
     #[test]
@@ -652,5 +1006,12 @@ mod tests {
         assert!(AGENT_SEED_USER.len() >= 12);
         assert!(FAST_SEED_USER.len() >= 12);
         assert!(COMPACT_SEED_USER.len() >= 12);
+    }
+
+    #[test]
+    fn priority_serializes_as_lowercase_protocol_strings() {
+        assert_eq!(KvPriority::Interrupt.as_str(), "interrupt");
+        assert_eq!(KvPriority::Interactive.as_str(), "interactive");
+        assert_eq!(KvPriority::Background.as_str(), "background");
     }
 }

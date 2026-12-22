@@ -1,0 +1,390 @@
+"""KV-Dive x KVMem Full-Duplex Co-Design Coordinator.
+
+Provides four thin, backwards-compatible serving-layer primitives on top of
+KVMem's PolyStrata server without modifying the underlying inference binary:
+
+1. Preemptible Priority Admission (`kv_priority`: "interrupt" | "interactive" | "background"):
+   - `background` speculative prefills yield immediately if busy (`skipped_busy`)
+     and abort in milliseconds when an `interactive` or `interrupt` turn arrives.
+   - `interrupt` cancels active `background` and `interactive` turns before
+     acquiring the worker lock (true server-side barge-in / steer preemption).
+2. Zero-Decode Speculative Prefill (`prefill_only: true`):
+   - Runs `engine.generate(ids, 0, {}, cancel, prefill_only=True)` (`GEN 0 prefill=1`)
+     on a full `kvmem.Prompt` (preserving `prompt_cache_key` owner & query span)
+     so screen/UIA observations can be prefilled while the user is speaking.
+3. Anchor Slot Pin Registry & Explicit Eviction Telemetry (`kv_pin: true`):
+   - Tracks pinned anchor lanes (`dive-fast`, `dive-compact`, `dive-agent`), counts
+     cache hits vs unexpected `cached_tokens == 0` evictions, and exposes live
+     diagnostics via `GET /v1/kv/capabilities`.
+4. Millisecond Server-Side Interrupt Endpoint (`POST /v1/kv/interrupt`):
+   - Immediately aborts in-flight generation (`scope`: "all" | "background")
+     without waiting for TCP socket teardown.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import threading
+import time
+from typing import Any
+
+
+VALID_PRIORITIES = ("interrupt", "interactive", "background")
+
+
+@dataclass(frozen=True)
+class DuplexOptions:
+    priority: str = "interactive"
+    prefill_only: bool = False
+    kv_pin: bool = False
+    slot_key: str = ""
+    reason: str = ""
+    explicit: bool = False
+
+
+class CombinedEvent:
+    """Thread-safe logical OR over multiple threading.Event cancel tokens."""
+
+    def __init__(self, *events: Any):
+        self._events = [e for e in events if e is not None]
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self._events)
+
+    def set(self) -> None:
+        if self._events:
+            self._events[0].set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if not self._events:
+            return False
+        if len(self._events) == 1:
+            return self._events[0].wait(timeout)
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                step = min(0.01, rem)
+            else:
+                step = 0.01
+            time.sleep(step)
+
+
+class DuplexCoordinator:
+    """Thread-safe scheduler & telemetry registry for full-duplex KV-Dive sessions."""
+
+    CODESIGN_VERSION = 1
+    FEATURES = [
+        "priority_preempt",
+        "prefill_only",
+        "server_interrupt",
+        "pin_registry",
+        "duplex_telemetry",
+    ]
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.bg_preempt = threading.Event()
+        self._bg_cancels: set[threading.Event] = set()
+        self._interactive_cancels: set[threading.Event] = set()
+        self._pinned_slots: dict[str, dict[str, Any]] = {}
+        self._stats: dict[str, int] = {
+            "bg_prefills": 0,
+            "bg_skipped_busy": 0,
+            "bg_preempted": 0,
+            "interactive_prefills": 0,
+            "interrupts": 0,
+            "interrupt_cancelled_reqs": 0,
+            "pinned_hits": 0,
+            "pinned_evictions": 0,
+        }
+
+    @staticmethod
+    def parse_options(req: dict[str, Any], slot_key: str = "") -> DuplexOptions:
+        if not isinstance(req, dict):
+            return DuplexOptions(slot_key=slot_key)
+        raw_prio = req.get("kv_priority")
+        explicit = any(
+            k in req for k in ("kv_priority", "prefill_only", "kv_pin", "kv_reason")
+        )
+        if raw_prio is None:
+            priority = "interactive"
+        else:
+            if not isinstance(raw_prio, str) or raw_prio.lower() not in VALID_PRIORITIES:
+                raise ValueError(
+                    f"kv_priority must be one of {', '.join(VALID_PRIORITIES)}"
+                )
+            priority = raw_prio.lower()
+        prefill_only = req.get("prefill_only", False)
+        if not isinstance(prefill_only, bool):
+            raise ValueError("prefill_only must be a boolean")
+        kv_pin = req.get("kv_pin", False)
+        if not isinstance(kv_pin, bool):
+            raise ValueError("kv_pin must be a boolean")
+        reason = str(req.get("kv_reason") or "")[:64]
+        return DuplexOptions(
+            priority=priority,
+            prefill_only=prefill_only,
+            kv_pin=kv_pin,
+            slot_key=slot_key or str(req.get("prompt_cache_key") or ""),
+            reason=reason,
+            explicit=explicit,
+        )
+
+    def has_interactive(self) -> bool:
+        with self._lock:
+            return bool(self._interactive_cancels)
+
+    def interrupt(self, scope: str = "all", reason: str = "api") -> dict[str, Any]:
+        """Cancel active background (and optionally interactive) in-flight requests."""
+        t0 = time.perf_counter()
+        scope_norm = "background" if scope == "background" else "all"
+        to_cancel: list[threading.Event] = []
+        with self._lock:
+            self.bg_preempt.set()
+            to_cancel.extend(self._bg_cancels)
+            if scope_norm == "all":
+                to_cancel.extend(self._interactive_cancels)
+            self._stats["interrupts"] += 1
+            self._stats["interrupt_cancelled_reqs"] += len(to_cancel)
+            if not self._interactive_cancels:
+                # Re-arm cleanly if nothing interactive holds the engine; callers
+                # already received the signal via their cancel Event.
+                pass
+        for ev in to_cancel:
+            ev.set()
+        if not self.has_interactive():
+            # Allow subsequent speculative prefills after a brief settle window.
+            self.bg_preempt.clear()
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "scope": scope_norm,
+            "reason": str(reason or "api")[:64],
+            "cancelled": len(to_cancel),
+            "elapsed_ms": elapsed_ms,
+        }
+
+    @contextmanager
+    def admit(self, opts: DuplexOptions, cancel: threading.Event):
+        """Register request priority and preempt lower-priority work on entry."""
+        preempted_bg = 0
+        preempted_interactive = 0
+        with self._lock:
+            if opts.priority == "interrupt":
+                self.bg_preempt.set()
+                bg_list = [e for e in self._bg_cancels if e is not cancel]
+                inter_list = [e for e in self._interactive_cancels if e is not cancel]
+                preempted_bg = len(bg_list)
+                preempted_interactive = len(inter_list)
+                self._stats["interrupts"] += 1
+                self._stats["interrupt_cancelled_reqs"] += preempted_bg + preempted_interactive
+                if preempted_bg:
+                    self._stats["bg_preempted"] += preempted_bg
+                self._interactive_cancels.add(cancel)
+            elif opts.priority == "interactive":
+                self.bg_preempt.set()
+                bg_list = [e for e in self._bg_cancels if e is not cancel]
+                inter_list = []
+                preempted_bg = len(bg_list)
+                if preempted_bg:
+                    self._stats["bg_preempted"] += preempted_bg
+                self._interactive_cancels.add(cancel)
+            else:
+                bg_list = []
+                inter_list = []
+                self._bg_cancels.add(cancel)
+        for ev in bg_list:
+            ev.set()
+        for ev in inter_list:
+            ev.set()
+        meta = {
+            "priority": opts.priority,
+            "slot_key": opts.slot_key,
+            "preempted_bg": preempted_bg,
+            "preempted_interactive": preempted_interactive,
+        }
+        try:
+            yield meta
+        finally:
+            with self._lock:
+                self._bg_cancels.discard(cancel)
+                self._interactive_cancels.discard(cancel)
+                if not self._interactive_cancels:
+                    self.bg_preempt.clear()
+
+    def record_slot_usage(
+        self,
+        opts: DuplexOptions,
+        prompt_tokens: int,
+        cached_tokens: int,
+    ) -> dict[str, Any]:
+        evicted = False
+        pinned = False
+        with self._lock:
+            key = opts.slot_key
+            if key and (opts.kv_pin or key in self._pinned_slots):
+                pinned = True
+                entry = self._pinned_slots.get(key)
+                if entry is None:
+                    self._pinned_slots[key] = {
+                        "prompt_tokens": prompt_tokens,
+                        "cached_tokens": cached_tokens,
+                        "hits": 1 if cached_tokens > 0 else 0,
+                        "evictions": 0,
+                        "updated_at": round(time.time(), 3),
+                    }
+                else:
+                    was_warm = entry.get("prompt_tokens", 0) >= 64
+                    if cached_tokens > 0:
+                        entry["hits"] = entry.get("hits", 0) + 1
+                        self._stats["pinned_hits"] += 1
+                    elif was_warm and prompt_tokens >= 64:
+                        evicted = True
+                        entry["evictions"] = entry.get("evictions", 0) + 1
+                        self._stats["pinned_evictions"] += 1
+                    entry["prompt_tokens"] = prompt_tokens
+                    entry["cached_tokens"] = cached_tokens
+                    entry["updated_at"] = round(time.time(), 3)
+        return {
+            "pinned": pinned,
+            "evicted": evicted,
+            "slot_key": opts.slot_key,
+        }
+
+    def note_bg_skipped(self) -> None:
+        with self._lock:
+            self._stats["bg_skipped_busy"] += 1
+
+    def note_bg_preempted(self) -> None:
+        with self._lock:
+            self._stats["bg_preempted"] += 1
+
+    def note_prefill_done(self, priority: str) -> None:
+        with self._lock:
+            if priority == "background":
+                self._stats["bg_prefills"] += 1
+            else:
+                self._stats["interactive_prefills"] += 1
+
+    def capabilities_payload(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "codesign_version": self.CODESIGN_VERSION,
+                "features": list(self.FEATURES),
+                "pinned_slots": sorted(self._pinned_slots.keys()),
+                "active": {
+                    "interactive": len(self._interactive_cancels),
+                    "background": len(self._bg_cancels),
+                },
+                "stats": dict(self._stats),
+                "slots": {k: dict(v) for k, v in self._pinned_slots.items()},
+            }
+
+
+def run_duplex_prefill(
+    svc: Any,
+    ids: Any,
+    opts: DuplexOptions,
+    cancel: threading.Event,
+) -> dict[str, Any]:
+    """Execute zero-decode `prefill_only` on a prepared `kvmem.Prompt`.
+
+    For `background` priority, never blocks an interactive turn: returns
+    `skipped_busy` immediately if the engine lock is held, and aborts via
+    `CombinedEvent(cancel, svc.duplex.bg_preempt)` if an interactive turn
+    arrives mid-prefill.
+    """
+    t0 = time.perf_counter()
+    duplex: DuplexCoordinator = svc.duplex
+    is_bg = opts.priority == "background"
+
+    if is_bg and (getattr(svc, "real_requests_pending", 0) > 0 or duplex.has_interactive()):
+        duplex.note_bg_skipped()
+        return {
+            "status": "skipped_busy",
+            "priority": opts.priority,
+            "slot_key": opts.slot_key,
+            "prompt_tokens": len(ids),
+            "cached_tokens": 0,
+            "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "preempted": False,
+        }
+
+    bg_preempt_ev = threading.Event() if is_bg else cancel
+    with duplex.admit(opts, bg_preempt_ev) as admit_meta:
+        acquired = svc.fifo.acquire(blocking=not is_bg)
+        if not acquired:
+            duplex.note_bg_skipped()
+            return {
+                "status": "skipped_busy",
+                "priority": opts.priority,
+                "slot_key": opts.slot_key,
+                "prompt_tokens": len(ids),
+                "cached_tokens": 0,
+                "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "preempted": False,
+            }
+        try:
+            if is_bg and (bg_preempt_ev.is_set() or duplex.bg_preempt.is_set() or cancel.is_set()):
+                duplex.note_bg_preempted()
+                return {
+                    "status": "preempted",
+                    "priority": opts.priority,
+                    "slot_key": opts.slot_key,
+                    "prompt_tokens": len(ids),
+                    "cached_tokens": 0,
+                    "prefill_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "preempted": True,
+                }
+            warm_cancel = (
+                CombinedEvent(cancel, bg_preempt_ev, duplex.bg_preempt, getattr(svc, "pin_preempt", None))
+                if is_bg
+                else cancel
+            )
+            gen = svc.engine.generate(ids, 0, {}, warm_cancel, prefill_only=True)
+            try:
+                for _ in gen:
+                    if warm_cancel.is_set():
+                        break
+            finally:
+                gen.close()
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if is_bg and (bg_preempt_ev.is_set() or duplex.bg_preempt.is_set()) and not cancel.is_set():
+                duplex.note_bg_preempted()
+                return {
+                    "status": "preempted",
+                    "priority": opts.priority,
+                    "slot_key": opts.slot_key,
+                    "prompt_tokens": len(ids),
+                    "cached_tokens": 0,
+                    "prefill_ms": elapsed_ms,
+                    "preempted": True,
+                }
+
+            last = dict(getattr(svc.engine, "last", None) or {})
+            reused = int(last.get("reused") or 0)
+            prompt_ms = float(last.get("prompt_ms") or elapsed_ms)
+            duplex.note_prefill_done(opts.priority)
+            slot_info = duplex.record_slot_usage(opts, len(ids), reused)
+            return {
+                "status": "prefilled",
+                "priority": opts.priority,
+                "slot_key": opts.slot_key,
+                "prompt_tokens": len(ids),
+                "cached_tokens": reused,
+                "prefill_ms": round(prompt_ms, 1),
+                "preempted": False,
+                "preempted_bg": admit_meta["preempted_bg"],
+                "preempted_interactive": admit_meta["preempted_interactive"],
+                **slot_info,
+            }
+        finally:
+            svc.fifo.release()

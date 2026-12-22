@@ -22,9 +22,8 @@ Output {"ready":true} ONLY when input has no "task" field."#;
 static SEARCH_PAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[\-–—]\s*(?:[^\s\-–—]+\s*)?(?:Search|搜索)\s*(?:[\-–—]|$)").unwrap()
 });
-static OPEN_NOT_SEARCH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:打开|访问|进入|\bopen\b|\bvisit\b|\bgo to\b)").unwrap()
-});
+static OPEN_NOT_SEARCH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:打开|访问|进入|\bopen\b|\bvisit\b|\bgo to\b)").unwrap());
 static EXPLICIT_SEARCH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:搜索|搜一下|查一下|查找|\bsearch\b|\bfind\b|\blook up\b)").unwrap()
 });
@@ -117,6 +116,7 @@ pub struct SurfaceProjector {
     last_items: Vec<ProjectedItem>,
     pub last_title: String,
     pub last_bounds: String,
+    pub has_doc: bool,
 }
 
 impl Default for SurfaceProjector {
@@ -134,6 +134,7 @@ impl SurfaceProjector {
             last_items: Vec::new(),
             last_title: String::new(),
             last_bounds: String::new(),
+            has_doc: false,
         }
     }
 
@@ -143,6 +144,8 @@ impl SurfaceProjector {
 
     pub fn project(&mut self, snap: &UiaTreeSnapshot, expanded: bool) -> ScreenPatch {
         let cap: usize = if expanded { 72 } else { 58 };
+        let has_doc = snap.elements.iter().any(|e| e.inside_doc);
+        self.has_doc = has_doc;
         let win_rect: Option<[i32; 4]> = snap
             .bounds
             .split(',')
@@ -183,6 +186,9 @@ impl SurfaceProjector {
             if !el.inside_doc && el.kind == "Button" && WIN_CTRL_BTN_RE.is_match(&clean_name) {
                 continue;
             }
+            // Native desktop apps (GTK/Qt/Win32/WPF) have no Document container: their own
+            // non-tab controls ARE the 2D content surface and deserve full capacity + @(x,y).
+            let is_surface = el.inside_doc || (!has_doc && !is_tab);
             let mut label = if is_tab && el.selected {
                 format!("{} [selected]", clean_name)
             } else if is_edit && el.inside_doc {
@@ -196,9 +202,9 @@ impl SurfaceProjector {
             } else {
                 clean_name
             };
-            // Attach normalized 2D center coordinates @(x,y) in 0..1000 for page controls
+            // Attach normalized 2D center coordinates @(x,y) in 0..1000 for surface controls
             let mut norm_xy: Option<(i32, i32)> = None;
-            if el.inside_doc {
+            if is_surface {
                 if let (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b])) =
                     (win_rect, el.bounds)
                 {
@@ -220,7 +226,7 @@ impl SurfaceProjector {
                 el.inside_doc,
                 el.shallow,
             );
-            if !el.inside_doc {
+            if !is_surface {
                 if is_edit {
                     outer_edits.push(item);
                 } else if is_tab {
@@ -234,12 +240,36 @@ impl SurfaceProjector {
             }
         }
 
-        // Sort inner page controls in visual 2D reading order (row band top-to-bottom, then left-to-right),
-        // keeping original DOM order for items without bounds or within the same position.
-        inner_items.sort_by_key(|(xy, ord, _)| match xy {
-            Some((cx, cy)) => (0u8, *cy / 45, *cx, *ord),
-            None => (1u8, 0, 0, *ord),
+        // Sort surface controls in adaptive 2D visual reading order: cluster consecutive controls
+        // whose vertical center y lies within 45/1000 of the row anchor into one visual row,
+        // then sort each visual row left-to-right by x (eliminates fixed-bucket boundary splits).
+        let mut with_xy: Vec<_> = Vec::new();
+        let mut without_xy: Vec<_> = Vec::new();
+        for entry in inner_items {
+            if entry.0.is_some() {
+                with_xy.push(entry);
+            } else {
+                without_xy.push(entry);
+            }
+        }
+        with_xy.sort_by_key(|(xy, ord, _)| {
+            let (cx, cy) = xy.unwrap();
+            (cy, cx, *ord)
         });
+        let mut sorted_inner = Vec::with_capacity(with_xy.len() + without_xy.len());
+        let mut i = 0usize;
+        while i < with_xy.len() {
+            let row_y = with_xy[i].0.unwrap().1;
+            let mut j = i + 1;
+            while j < with_xy.len() && (with_xy[j].0.unwrap().1 - row_y).abs() <= 45 {
+                j += 1;
+            }
+            with_xy[i..j].sort_by_key(|(xy, ord, _)| (xy.unwrap().0, *ord));
+            i = j;
+        }
+        sorted_inner.extend(with_xy);
+        sorted_inner.extend(without_xy);
+        let inner_items = sorted_inner;
 
         let mut selected = Vec::new();
         selected.extend(outer_edits.into_iter().take(4));
@@ -251,7 +281,12 @@ impl SurfaceProjector {
         selected.extend(outer_buttons.into_iter().take(8));
         let remaining = cap.saturating_sub(selected.len());
         let more = snap.truncated || inner_items.len() > remaining;
-        selected.extend(inner_items.into_iter().take(remaining).map(|(_, _, item)| item));
+        selected.extend(
+            inner_items
+                .into_iter()
+                .take(remaining)
+                .map(|(_, _, item)| item),
+        );
 
         let prev_refs: HashMap<String, usize> = self
             .last_items
@@ -313,7 +348,11 @@ impl SurfaceProjector {
             order,
             added,
             removed,
-            changed: if self.revision > 1 { Some(changed) } else { None },
+            changed: if self.revision > 1 {
+                Some(changed)
+            } else {
+                None
+            },
             filled: None,
             verify: None,
         }
@@ -352,8 +391,13 @@ pub fn merge_view(prev: Option<&SurfaceView>, patch: &ScreenPatch) -> SurfaceVie
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactAction {
-    Done { evidence: String },
-    Invoke { ref_id: usize, final_step: bool },
+    Done {
+        evidence: String,
+    },
+    Invoke {
+        ref_id: usize,
+        final_step: bool,
+    },
     Fill {
         ref_id: usize,
         text: String,
@@ -361,8 +405,14 @@ pub enum CompactAction {
         invoke: Option<usize>,
         final_step: bool,
     },
-    Scroll { direction: String, final_step: bool },
-    Key { name: String, final_step: bool },
+    Scroll {
+        direction: String,
+        final_step: bool,
+    },
+    Key {
+        name: String,
+        final_step: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -403,8 +453,7 @@ pub fn validate_decision(
         if q.trim().len() < 2 {
             return None;
         }
-        let premature_search =
-            is_open_only_request(spoken) && is_search_results_title(&view.title);
+        let premature_search = is_open_only_request(spoken) && is_search_results_title(&view.title);
         if premature_search {
             return None;
         }
@@ -414,7 +463,12 @@ pub fn validate_decision(
                 evidence: "title".into(),
             });
         }
-        if view.filled.as_deref().map(|f| f.contains(q)).unwrap_or(false) {
+        if view
+            .filled
+            .as_deref()
+            .map(|f| f.contains(q))
+            .unwrap_or(false)
+        {
             return Some(CompactAction::Done {
                 evidence: "fill".into(),
             });
@@ -614,5 +668,61 @@ mod tests {
             &hist
         )
         .is_some());
+    }
+
+    #[test]
+    fn native_app_without_document_projects_full_2d_grid_in_row_order() {
+        use crate::types::UiaElement;
+        let mut elements = Vec::new();
+        // Deliberately push row 2 before row 1 and > 8 buttons total to verify full capacity + 2D sort
+        let specs = [
+            ("r2c4", "Formal Verification", [750, 380, 950, 520]),
+            ("r2c1", "Neural Rendering", [50, 380, 250, 520]),
+            ("r1c4", "Kernel Security", [750, 180, 950, 320]),
+            ("r1c1", "Quantum Computing", [50, 180, 250, 320]),
+            ("r1c2", "Distributed Systems", [280, 180, 480, 320]),
+            ("r1c3", "Compiler Design", [510, 180, 710, 320]),
+            ("r2c2", "Graph Databases", [280, 380, 480, 520]),
+            ("r2c3", "Storage Engines", [510, 380, 710, 520]),
+            ("btn_s", "Search", [700, 40, 820, 80]),
+            ("btn_r", "Reset", [840, 40, 940, 80]),
+        ];
+        for (k, name, b) in specs {
+            elements.push(UiaElement {
+                key: k.into(),
+                kind: "Button".into(),
+                name: name.into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some(b),
+            });
+        }
+        let snap = UiaTreeSnapshot {
+            window_id: "0x1".into(),
+            title: "Research Catalog Grid".into(),
+            bounds: "0,0,1000,600".into(),
+            elements,
+            truncated: false,
+        };
+        let mut proj = SurfaceProjector::new();
+        let patch = proj.project(&snap, false);
+        assert!(!proj.has_doc);
+        assert_eq!(patch.added.len(), 10);
+        // Check Search, Reset (top row), then R1C1..R1C4, then R2C1..R2C4, all carrying @(x,y)
+        let labels: Vec<&str> = patch.added.iter().map(|r| r.2.as_str()).collect();
+        assert!(labels.iter().all(|l| l.contains("@(")));
+        assert!(labels[0].starts_with("Search "));
+        assert!(labels[2].starts_with("Quantum Computing "));
+        assert!(labels[5].starts_with("Kernel Security "));
+        assert!(labels[6].starts_with("Neural Rendering "));
+        assert!(labels[9].starts_with("Formal Verification "));
     }
 }

@@ -2,7 +2,7 @@
 
 **KV-Dive** is a native Rust, local-first voice desktop agent for **Windows and Linux**, built to run cleanly on consumer laptops and workstations alongside [KVMem](https://github.com/kvmem/kvmem).
 
-It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on Linux) with direct Win32/COM/UI Automation on Windows, pure-Rust X11/XTest + AT-SPI2 on Linux (zero C `-dev` headers required), local Silero VAD + `Qwen3-ASR` transcription, multi-slot KV cache reuse across routing/control/agent lanes, and a Per-Monitor DPI-aware overlay HUD — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
+It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on Linux) with direct Win32/COM/UI Automation on Windows, pure-Rust X11/XTest + native X11 overlay HUD/hotkeys/takeover + AT-SPI2 on Linux (zero C `-dev` headers required), local Silero VAD + `Qwen3-ASR` transcription, and **full-duplex KVMem co-design** (speculative `SpeechStart` zero-decode screen prefill, priority preemption, and millisecond server-side barge-in interrupt) — with zero PowerShell or Node.js runtime dependencies on the hot path and zero hardcoded app or website names.
 
 ---
 
@@ -10,13 +10,13 @@ It compiles into a single native binary (`kv-dive.exe` on Windows, `kv-dive` on 
 
 ```mermaid
 flowchart LR
-  CLI["kv-dive<br/>--mic / --run / --eval-server / --check / --test-audio"]
+  CLI["kv-dive<br/>--mic / --chat / --run / --eval-server / --check"]
   CLI --> Audio["kv-audio<br/>cpal (Win/Mac) · parec/arecord (Linux)<br/>Silero VAD (sherpa-onnx C-API)<br/>Local ASR (llama-server Vulkan/CPU)"]
-  CLI --> Core["kv-core<br/>runtime / planner / grounding<br/>fast · compact · overlay · agent"]
-  Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem protocol<br/>Multi-lane cache + auto-reseed"]
+  CLI --> Core["kv-core<br/>runtime / planner / grounding<br/>fast · compact (2D) · overlay · agent"]
+  Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem Duplex v1<br/>prefill_only · kv_priority · /v1/kv/interrupt"]
   Core --> Win["kv-win (Windows)<br/>MTA IUIAutomation · IShellWindows<br/>BitBlt · SendInput · DPI HUD"]
-  Core --> Linux["kv-linux (Linux)<br/>Pure-Rust x11rb/XTest · X11 Clipboard<br/>AT-SPI2 · XDG .desktop apps"]
-  Client <--> KV["Local KVMem Server (127.0.0.1:18200)<br/>OpenAI-compatible multimodal LLM"]
+  Core --> Linux["kv-linux (Linux)<br/>Pure-Rust x11rb/XTest · X11 HUD &amp; Hotkeys<br/>X11 Clipboard · AT-SPI2 · XDG .desktop"]
+  Client <--> KV["Local KVMem Server (127.0.0.1:18200)<br/>Stock or Co-Designed PolyStrata"]
 ```
 
 ### Repository Layout
@@ -89,17 +89,25 @@ Copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) to `%LOCALAP
 .\target\release\kv-dive.exe --list-inputs
 ```
 
-### 4. Start Voice Control
+### 4. Start Full-Duplex Voice or Terminal Control
 
-```powershell
-.\KV-Dive.cmd --listen
+Voice mode (Windows & Linux):
+
+```bash
+./target/release/kv-dive --mic
 ```
 
-Runtime controls:
-- **`Alt+Shift+S`** — Emergency stop (cancels active inference and desktop actions).
+Interactive full-duplex terminal mode (works even without a microphone; type commands, type `停`/`stop` mid-flight to barge in, type a new command mid-flight to steer, or type `:prewarm` to trigger speculative screen prefill):
+
+```bash
+./target/release/kv-dive --chat
+```
+
+Runtime controls (Windows & Linux X11):
+- **`Alt+Shift+S`** — Emergency stop (cancels local actions + sends `POST /v1/kv/interrupt` in < 1 ms).
 - **`Alt+Shift+M`** (or type `m` + Enter) — Toggle microphone mute.
-- **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn.
-- **Type a line + Enter** — Run a text command directly; press Enter on an empty line to exit cleanly.
+- **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn (synthetic clicks are ignored).
+- **Type a line + Enter** — Run or steer a text command directly; press Enter on an empty line to exit cleanly.
 
 ---
 
@@ -145,7 +153,22 @@ bash scripts/e2e-linux.sh --xephyr :99
 
 This runs 6 stages: workspace Cargo tests, release build + CLI checks, live Silero VAD + ASR hardware test, live whole-desktop popup dismissal (positive + negative), live `--mic` lifecycle (`0` orphan processes), and the 17-task real desktop benchmark ([benchmarks/suites/v1](benchmarks/suites/v1/README.md)).
 
-### Reference Performance (Windows 11 Laptop, RTX 5060 8 GiB + iGPU ASR)
+### Reference Performance
+
+#### Linux Full-Duplex Suite (`linux-duplex-v1`, Ubuntu 22.04 Workstation, RTX 4070 Ti SUPER 16 GiB, NVMe SSD, `Qwen4-35B-A3B`)
+
+Paired A/B comparison on identical hardware & model (`benchmarks/suites/linux-duplex-v1`):
+
+| Metric | Stock KVMem | Co-Designed KVMem (v1) |
+|---|---:|---:|
+| **Pass rate (16 tasks)** | 15 / 16 (93.8%) | **16 / 16 (100%)** |
+| **Total wall time** | 17.28 s | **16.04 s** (median **0.80 s**, TTFA **229 ms**) |
+| **Overall KV hit rate** | 88.9% | **92.5%** (0 evictions on pinned anchors) |
+| **Mid-flight barge-in stop (`L15`)** | < 1 ms, 0 leaked | **< 1 ms, 0 leaked** |
+| **Mid-flight steer redirect (`L16`)** | FAIL (in-flight race) | **PASS in 0.85 s** |
+| **3.2K-token unseen webpage `SpeechStart` prefill** | 1,332.9 ms cold | **152.9 ms interactive (8.72× speedup, 99.5% KV hit)** |
+
+#### Windows Baseline Suite (`v1`, Windows 11 Laptop, RTX 5060 8 GiB + iGPU ASR)
 
 Measured on the 17-task real desktop benchmark (`Qwen4-35B-A3B` via KVMem, `--pause-ms 2500`):
 

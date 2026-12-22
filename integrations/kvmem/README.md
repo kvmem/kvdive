@@ -1,8 +1,41 @@
-# KVMem Co-Design Integration
+# KVMem Full-Duplex Co-Design Integration
 
-`kvdive` is intentionally maintained as a **pure client** repository:
+`kvdive` remains a **pure client** that works out of the box against stock KVMem, `llama.cpp`, and vLLM. When paired with a PolyStrata-based KVMem server, this directory provides a self-contained, zero-intrusion serving-layer adapter implementing **KV-Dive × KVMem Co-Design Protocol v1** (see [docs/protocol/kvmem-duplex.md](../../docs/protocol/kvmem-duplex.md)).
 
-- All standard OpenAI-compatible multimodal servers (stock KVMem, `llama.cpp`, vLLM) work out of the box via `crates/kv-client`.
-- Optional KVMem full-duplex serving extensions (`kv_priority`, `prefill_only`, pinned anchor lanes, explicit eviction telemetry, and mid-turn prefix rollback) are specified in [docs/protocol/kvmem-duplex.md](../../docs/protocol/kvmem-duplex.md).
-- Production server-side implementations belong in the upstream [`kvmem/kvmem`](https://github.com/kvmem/kvmem) repository rather than duplicating KVMem server sources here.
-- This directory is reserved for lightweight protocol schemas, compatibility test shims, or mock server fixtures used to verify `kv-client` against the duplex contract offline.
+## Files
+
+- `codesign.py` — Standalone `DuplexCoordinator` + `run_duplex_prefill` implementing:
+  - `kv_priority` (`interrupt` > `interactive` > `background`) preemptible admission
+  - Zero-decode `prefill_only: true` (`GEN 0 prefill=1`) preserving `kvmem.Prompt` boundaries
+  - Pinned anchor slot telemetry (`kv_pin: true`)
+  - Millisecond server-side cancellation (`POST /v1/kv/interrupt`) and capability discovery (`GET /v1/kv/capabilities`)
+- `apply_to_polystrata.py` — Idempotent 6-hook patcher (`--revert` supported) targeting an isolated copy of PolyStrata's `terminal/serve/server.py` without modifying upstream binaries (`strata-poly`).
+- `test_codesign.py` — Offline unit tests verifying priority preemption, `skipped_busy`, zero-decode prefill, millisecond interrupt, and slot eviction tracking.
+
+## Usage
+
+```bash
+# 1. Verify unit tests offline
+python3 integrations/kvmem/test_codesign.py
+
+# 2. Apply to an isolated copy of PolyStrata (never modify an active checkout in place)
+cp -a /path/to/kvmem/backends/polystrata ~/kvdive-runtime/polystrata-codesign
+python3 integrations/kvmem/apply_to_polystrata.py ~/kvdive-runtime/polystrata-codesign
+
+# 3. Launch KVMem pointing --source at the patched copy
+python3 /path/to/kvmem/tools/polystrata/server.py \
+  --source ~/kvdive-runtime/polystrata-codesign \
+  --model /path/to/Qwen4-35B-A3B.gguf \
+  --host 127.0.0.1 --port 18200 \
+  --history-reuse --retained-sessions 8
+
+# 4. Confirm live capability negotiation from KV-Dive
+./target/release/kv-dive --check
+# -> KVMem Co-Design: ACTIVE (v1, prefill_only=true, interrupt=true, priority=true)
+```
+
+To revert the patched copy back to stock PolyStrata:
+
+```bash
+python3 integrations/kvmem/apply_to_polystrata.py --revert ~/kvdive-runtime/polystrata-codesign
+```

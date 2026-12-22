@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-    IServiceProvider,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider, CLSCTX_LOCAL_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::{
@@ -36,10 +36,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_CLOSE,
 };
 
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -57,9 +57,7 @@ pub fn is_overlay_title(title: &str) -> bool {
 /// Windows that must never be clicked by desktop overlay grounding (assistant UI only).
 pub fn is_protected_overlay_title(title: &str) -> bool {
     let t = title.trim();
-    is_overlay_title(t)
-        || t == "KV-Dive"
-        || t.starts_with("KV-Dive")
+    is_overlay_title(t) || t == "KV-Dive" || t.starts_with("KV-Dive")
 }
 
 /// Windows that must never receive WM_CLOSE (assistant UI + desktop shell).
@@ -130,7 +128,9 @@ pub fn process_info(pid: u32) -> Option<(String, String, String)> {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 1024];
         let mut size = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size).is_ok();
+        let ok =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size)
+                .is_ok();
         let mut creation = FILETIME::default();
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
@@ -197,7 +197,8 @@ fn explorer_folder_path(target_hwnd: HWND) -> Option<String> {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let need_uninit = hr.is_ok();
         let res = (|| -> Option<String> {
-            let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+            let sw: IShellWindows =
+                CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
             let count = sw.Count().ok()?;
             for i in 0..count {
                 let idx = VARIANT::from(i);
@@ -294,6 +295,7 @@ pub fn sample_window_luma_grid(hwnd: HWND, gw: i32, gh: i32) -> Option<String> {
                 ) != 0
                 {
                     let mut luma = Vec::with_capacity((gw * gh) as usize);
+                    #[allow(clippy::chunks_exact_to_as_chunks)]
                     for px in bgra.chunks_exact(4) {
                         let y = ((px[2] as u32 * 77 + px[1] as u32 * 150 + px[0] as u32 * 29) >> 8)
                             as u8;
@@ -380,7 +382,8 @@ pub fn list_windows_sync(
         };
         let active = h == fg;
         let min = unsafe { IsIconic(h).as_bool() };
-        let bounds = window_rect_dpi(h).map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
+        let bounds =
+            window_rect_dpi(h).map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
         let app_id = window_app_id(h);
         let folder = if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {
             explorer_folder_path(h)
@@ -464,7 +467,9 @@ fn fit_small(hwnd: HWND, owner_pid: u32) {
         if GetForegroundWindow() != hwnd
             || IsIconic(hwnd).as_bool()
             || IsZoomed(hwnd).as_bool()
-            || GetWindow(hwnd, GW_OWNER).map(|w| !w.0.is_null()).unwrap_or(false)
+            || GetWindow(hwnd, GW_OWNER)
+                .map(|w| !w.0.is_null())
+                .unwrap_or(false)
         {
             return;
         }

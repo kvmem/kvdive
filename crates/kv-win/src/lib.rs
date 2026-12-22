@@ -70,7 +70,13 @@ mod stub {
         async fn click_window_relative(&self, _: &WindowInfo, _: i32, _: i32) -> Result<bool> {
             Err(anyhow!("WinDesktopBackend is only supported on Windows"))
         }
-        async fn read_uia(&self, _: &WindowInfo, _: usize, _: usize, _: bool) -> Result<UiaTreeSnapshot> {
+        async fn read_uia(
+            &self,
+            _: &WindowInfo,
+            _: usize,
+            _: usize,
+            _: bool,
+        ) -> Result<UiaTreeSnapshot> {
             Err(anyhow!("WinDesktopBackend is only supported on Windows"))
         }
         async fn invoke_uia(&self, _: &WindowInfo, _: &str, _: bool) -> Result<bool> {
@@ -148,8 +154,7 @@ mod win_impl {
 
         async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
             let t = target.clone();
-            tokio::task::spawn_blocking(move || windows_win::window_action_sync(&t, action))
-                .await?
+            tokio::task::spawn_blocking(move || windows_win::window_action_sync(&t, action)).await?
         }
 
         async fn send_keys(
@@ -240,11 +245,7 @@ mod win_impl {
             Ok(tokio::task::spawn_blocking(apps_win::list_apps_sync).await?)
         }
 
-        async fn launch_app(
-            &self,
-            query: &str,
-            alt: Option<&str>,
-        ) -> Result<Option<WindowInfo>> {
+        async fn launch_app(&self, query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>> {
             let q = query.to_string();
             let a = alt.map(|s| s.to_string());
             tokio::task::spawn_blocking(move || apps_win::launch_app_sync(&q, a.as_deref())).await?

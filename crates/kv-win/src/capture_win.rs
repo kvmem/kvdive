@@ -86,6 +86,7 @@ pub fn capture_region_png_data_url(
     };
 
     let mut rgb = Vec::with_capacity((sw as usize) * (sh as usize) * 3);
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for px in bgra.chunks_exact(4) {
         rgb.push(px[2]);
         rgb.push(px[1]);
@@ -149,6 +150,7 @@ pub fn sample_region_luma(sx: i32, sy: i32, sw: i32, sh: i32, gw: i32, gh: i32) 
                 ) != 0
                 {
                     let mut luma = Vec::with_capacity((gw * gh) as usize);
+                    #[allow(clippy::chunks_exact_to_as_chunks)]
                     for px in bgra.chunks_exact(4) {
                         luma.push(
                             ((px[2] as u32 * 77 + px[1] as u32 * 150 + px[0] as u32 * 29) >> 8)

@@ -22,7 +22,8 @@ fn enumerate_apps_folder() -> Vec<(String, String)> {
         if let Ok(folder) =
             SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None)
         {
-            if let Ok(enumerator) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems)
+            if let Ok(enumerator) =
+                folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems)
             {
                 loop {
                     let mut items: [Option<IShellItem>; 1] = [None];
@@ -210,7 +211,10 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
                 && (!before_ids.contains(&w.id)
                     || queries.iter().any(|q| {
                         score_match(&w.name, q) >= 60
-                            || w.uwp.as_deref().map(|u| score_match(u, q) >= 60).unwrap_or(false)
+                            || w.uwp
+                                .as_deref()
+                                .map(|u| score_match(u, q) >= 60)
+                                .unwrap_or(false)
                             || score_match(&w.title, q) >= 60
                     }))
         }) {

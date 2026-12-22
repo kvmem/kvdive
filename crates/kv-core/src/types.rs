@@ -226,8 +226,7 @@ impl EngineConfig {
         allow_system_input: bool,
     ) -> Self {
         let env_on = |k: &str| std::env::var(k).map(|v| v != "0").unwrap_or(true);
-        let model =
-            std::env::var("DIVE_MODEL").unwrap_or_else(|_| "qwen4-35b-a3b".to_string());
+        let model = std::env::var("DIVE_MODEL").unwrap_or_else(|_| "qwen4-35b-a3b".to_string());
         let kvmem_url = std::env::var("DIVE_KVMEM_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:18200".to_string());
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
@@ -262,11 +261,17 @@ impl EngineConfig {
 /// runs full deterministic unit tests on macOS and Linux as well as Windows.
 #[async_trait]
 pub trait DesktopBackend: Send + Sync {
-    async fn list_windows(&self, foreground_only: bool, with_frame: bool)
-        -> Result<Vec<WindowInfo>>;
+    async fn list_windows(
+        &self,
+        foreground_only: bool,
+        with_frame: bool,
+    ) -> Result<Vec<WindowInfo>>;
     async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool>;
-    async fn send_keys(&self, target: &WindowInfo, chords: &[(String, Vec<String>)])
-        -> Result<bool>;
+    async fn send_keys(
+        &self,
+        target: &WindowInfo,
+        chords: &[(String, Vec<String>)],
+    ) -> Result<bool>;
     async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool>;
     async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool>;
     async fn click_window_relative(

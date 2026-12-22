@@ -139,10 +139,7 @@ pub fn build_targets(rows: &[WindowInfo], cfg: &EngineConfig) -> BTreeMap<String
     let mut refs: BTreeMap<String, WindowInfo> = BTreeMap::new();
     for (i, w) in rows.iter().enumerate() {
         let same: Vec<&WindowInfo> = rows.iter().filter(|r| r.exe == w.exe).collect();
-        if !w.active
-            && same.len() > 1
-            && (w.min || same.iter().filter(|r| !r.min).count() != 1)
-        {
+        if !w.active && same.len() > 1 && (w.min || same.iter().filter(|r| !r.min).count() != 1) {
             continue;
         }
         refs.insert(format!("w{}", i), w.clone());
@@ -215,10 +212,9 @@ pub fn is_pure_open(text: &str, w: &WindowInfo) -> bool {
         };
         keys.extend(extra.iter().map(|s| (*s).to_string()));
     }
-    for part in w
-        .title
-        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | '(' | ')' | '[' | ']'))
-    {
+    for part in w.title.split(|c: char| {
+        c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | '(' | ')' | '[' | ']')
+    }) {
         if part.chars().count() >= 2 {
             keys.push(part.to_lowercase());
         }
@@ -283,10 +279,7 @@ pub async fn route_fast(
     spoken: &str,
     cancel: CancellationToken,
 ) -> FastOutcome {
-    let rows = backend
-        .list_windows(false, false)
-        .await
-        .unwrap_or_default();
+    let rows = backend.list_windows(false, false).await.unwrap_or_default();
     let focused = rows.iter().find(|w| w.active && !w.min).cloned();
     let others: Vec<WindowInfo> = rows
         .iter()
@@ -403,7 +396,11 @@ pub async fn route_fast(
             others,
         };
     };
-    let op = plan.get("op").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let op = plan
+        .get("op")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     match op.as_str() {
         "cancel" => {
@@ -623,12 +620,11 @@ pub async fn route_fast(
                 let mut after = Vec::new();
                 for _ in 0..6 {
                     tokio::time::sleep(Duration::from_millis(160)).await;
-                    after = backend
-                        .list_windows(false, false)
-                        .await
-                        .unwrap_or_default();
+                    after = backend.list_windows(false, false).await.unwrap_or_default();
                     let gone = if act == WindowAction::CloseAll {
-                        !after.iter().any(|w| w.exe.eq_ignore_ascii_case(&target.exe))
+                        !after
+                            .iter()
+                            .any(|w| w.exe.eq_ignore_ascii_case(&target.exe))
                     } else {
                         !after.iter().any(|w| w.id == target.id)
                     };
@@ -653,7 +649,10 @@ pub async fn route_fast(
                 } else if !after.iter().any(|w| w.id == target.id) {
                     format!("已关闭 {} 窗口。", label)
                 } else {
-                    format!("已向 {} 发送关闭请求，窗口仍在打开（可能有保存提示）。", label)
+                    format!(
+                        "已向 {} 发送关闭请求，窗口仍在打开（可能有保存提示）。",
+                        label
+                    )
                 };
                 return FastOutcome::Done {
                     route: "window".into(),
@@ -708,7 +707,10 @@ pub async fn route_fast(
                             file_result: None,
                         };
                     };
-                    let dispatched = backend.send_keys(&before_win, &chords).await.unwrap_or(false);
+                    let dispatched = backend
+                        .send_keys(&before_win, &chords)
+                        .await
+                        .unwrap_or(false);
                     if !dispatched {
                         return FastOutcome::Done {
                             route: "keys".into(),
@@ -783,7 +785,10 @@ mod tests {
     #[test]
     fn pure_launch_rejects_compound_and_digits() {
         assert!(is_pure_launch("打开记事本", "记事本"));
-        assert!(!is_pure_launch("打开计算器，帮我算一下 345 乘以 28", "计算器"));
+        assert!(!is_pure_launch(
+            "打开计算器，帮我算一下 345 乘以 28",
+            "计算器"
+        ));
         assert!(!is_pure_launch("打开记事本并写一段文字", "记事本"));
     }
 }

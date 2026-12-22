@@ -83,7 +83,10 @@ unsafe impl Sync for SherpaLib {}
 impl SherpaLib {
     pub fn load(dll_path: &Path) -> Result<Arc<Self>> {
         if !dll_path.is_file() {
-            return Err(anyhow!("sherpa-onnx library not found: {}", dll_path.display()));
+            return Err(anyhow!(
+                "sherpa-onnx library not found: {}",
+                dll_path.display()
+            ));
         }
         // Pre-load sibling onnxruntime.dll first so Windows never binds System32's older onnxruntime.dll
         let ort = dll_path
@@ -102,11 +105,15 @@ impl SherpaLib {
         let lib = unsafe { Library::new(dll_path)? };
 
         unsafe {
-            let create: Symbol<FnCreateVad> = lib.get(b"SherpaOnnxCreateVoiceActivityDetector\0")?;
-            let destroy: Symbol<FnDestroyVad> = lib.get(b"SherpaOnnxDestroyVoiceActivityDetector\0")?;
-            let accept: Symbol<FnAccept> = lib.get(b"SherpaOnnxVoiceActivityDetectorAcceptWaveform\0")?;
+            let create: Symbol<FnCreateVad> =
+                lib.get(b"SherpaOnnxCreateVoiceActivityDetector\0")?;
+            let destroy: Symbol<FnDestroyVad> =
+                lib.get(b"SherpaOnnxDestroyVoiceActivityDetector\0")?;
+            let accept: Symbol<FnAccept> =
+                lib.get(b"SherpaOnnxVoiceActivityDetectorAcceptWaveform\0")?;
             let empty: Symbol<FnEmpty> = lib.get(b"SherpaOnnxVoiceActivityDetectorEmpty\0")?;
-            let detected: Symbol<FnDetected> = lib.get(b"SherpaOnnxVoiceActivityDetectorDetected\0")?;
+            let detected: Symbol<FnDetected> =
+                lib.get(b"SherpaOnnxVoiceActivityDetectorDetected\0")?;
             let pop: Symbol<FnPop> = lib.get(b"SherpaOnnxVoiceActivityDetectorPop\0")?;
             let front: Symbol<FnFront> = lib.get(b"SherpaOnnxVoiceActivityDetectorFront\0")?;
             let destroy_seg: Symbol<FnDestroySeg> = lib.get(b"SherpaOnnxDestroySpeechSegment\0")?;
@@ -134,11 +141,7 @@ pub struct SherpaVad {
 unsafe impl Send for SherpaVad {}
 
 impl SherpaVad {
-    pub fn new(
-        lib: Arc<SherpaLib>,
-        model_path: &Path,
-        min_silence_duration: f32,
-    ) -> Result<Self> {
+    pub fn new(lib: Arc<SherpaLib>, model_path: &Path, min_silence_duration: f32) -> Result<Self> {
         let model_c = CString::new(model_path.to_string_lossy().as_bytes())?;
         let provider_c = CString::new("cpu")?;
         let cfg = SherpaOnnxVadModelConfig {
@@ -165,7 +168,9 @@ impl SherpaVad {
         };
         let handle = unsafe { (lib.create)(&cfg, 32.0) };
         if handle.is_null() {
-            return Err(anyhow!("SherpaOnnxCreateVoiceActivityDetector returned null"));
+            return Err(anyhow!(
+                "SherpaOnnxCreateVoiceActivityDetector returned null"
+            ));
         }
         Ok(Self { lib, handle })
     }
@@ -260,7 +265,7 @@ impl UtteranceDetector {
         let pre_roll_samples = pre_roll_ms.min(1500) * 16;
         let rolling_enabled = rolling_ms.is_some();
         let period = rolling_ms
-            .map(|ms| ((ms.clamp(384, 10000) + 31) / 32).max(1))
+            .map(|ms| ms.clamp(384, 10000).div_ceil(32).max(1))
             .unwrap_or(30);
         Self {
             preview,
@@ -278,8 +283,12 @@ impl UtteranceDetector {
     }
 
     pub fn from_sherpa(audio_dir: &Path) -> Result<Self> {
-        let dll = find_sherpa_dll(audio_dir)
-            .ok_or_else(|| anyhow!("sherpa-onnx-c-api.dll not found under {}", audio_dir.display()))?;
+        let dll = find_sherpa_dll(audio_dir).ok_or_else(|| {
+            anyhow!(
+                "sherpa-onnx-c-api.dll not found under {}",
+                audio_dir.display()
+            )
+        })?;
         let model = audio_dir.join("silero_vad.onnx");
         if !model.is_file() {
             return Err(anyhow!("silero_vad.onnx not found at {}", model.display()));
@@ -411,7 +420,7 @@ impl UtteranceDetector {
                 events.push(VadOutput::SpeechStart);
             }
 
-            if self.preview.is_some() {
+            if let Some(preview) = self.preview.as_mut() {
                 let base = self.history_base_sample;
                 let pre = self.pre_roll_samples;
                 let hist_ref = &self.history_frames;
@@ -423,7 +432,9 @@ impl UtteranceDetector {
                     let f1 = (to - 1 - base) / 512;
                     let mut out = Vec::with_capacity((to - from) * 2);
                     for f in f0..=f1 {
-                        let Some(c) = hist_ref.get(f) else { return Vec::new() };
+                        let Some(c) = hist_ref.get(f) else {
+                            return Vec::new();
+                        };
                         let s = if f == f0 { (from - base) % 512 } else { 0 };
                         let e = if f == f1 { to - base - f * 512 } else { 512 };
                         out.extend_from_slice(&c[s * 2..e * 2]);
@@ -431,14 +442,8 @@ impl UtteranceDetector {
                     out
                 };
                 let mut dummy_end = self.last_final_end;
-                let cand = Self::drain_one(
-                    self.preview.as_mut().unwrap().as_mut(),
-                    base,
-                    pre,
-                    &mut dummy_end,
-                    false,
-                    &slicer,
-                );
+                let cand =
+                    Self::drain_one(preview.as_mut(), base, pre, &mut dummy_end, false, &slicer);
                 for pcm in cand {
                     events.push(VadOutput::Candidate(pcm));
                 }
@@ -458,6 +463,7 @@ impl UtteranceDetector {
                         .as_ref()
                         .map(|p| p.is_detected())
                         .unwrap_or(true);
+                    #[allow(clippy::manual_is_multiple_of)]
                     if speech && preview_ok && self.rolling_frames.len() % self.rolling_period == 0
                     {
                         let mut joined = Vec::with_capacity(self.rolling_frames.len() * 1024);
@@ -482,7 +488,9 @@ impl UtteranceDetector {
                 let f1 = (to - 1 - base) / 512;
                 let mut out = Vec::with_capacity((to - from) * 2);
                 for f in f0..=f1 {
-                    let Some(c) = hist_ref.get(f) else { return Vec::new() };
+                    let Some(c) = hist_ref.get(f) else {
+                        return Vec::new();
+                    };
                     let s = if f == f0 { (from - base) % 512 } else { 0 };
                     let e = if f == f1 { to - base - f * 512 } else { 512 };
                     out.extend_from_slice(&c[s * 2..e * 2]);
@@ -580,9 +588,7 @@ mod tests {
             None,
         );
         let quiet = vec![0u8; 1024];
-        let loud: Vec<u8> = (0..512)
-            .flat_map(|_| (12000i16).to_le_bytes())
-            .collect();
+        let loud: Vec<u8> = (0..512).flat_map(|_| (12000i16).to_le_bytes()).collect();
 
         // 5 quiet frames -> 3 loud frames -> 4 quiet frames
         let mut outs = Vec::new();

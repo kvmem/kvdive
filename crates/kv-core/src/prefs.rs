@@ -98,7 +98,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kv-pref-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(
-                r#"{"allowDesktopApps":true,"allowSystemInput":"true","defaultApps":{"browser":{"name":"Local Browser","id":"LocalApp"}}}"#,
+            dir.join("settings.json"),
+            r#"{"allowDesktopApps":true,"allowSystemInput":"true","defaultApps":{"browser":{"name":"Local Browser","id":"LocalApp"}}}"#,
         )
         .unwrap();
         let p = load_preferences(Some(&dir));

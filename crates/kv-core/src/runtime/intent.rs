@@ -6,10 +6,14 @@ static CANCEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:停|停下|停止|别动|别做了|算了|取消|不用了|不要了|先停一下|stop|cancel|never\s*mind|abort)[。，！!.\s]*$").unwrap()
 });
 static BACKCHANNEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:嗯|哦|好|好的|行|可以|对|ok|okay|yes|yeah|uh\s*huh)[。，！!.\s]*$").unwrap()
+    Regex::new(r"(?i)^(?:嗯|哦|好|好的|行|可以|对|ok|okay|yes|yeah|uh\s*huh)[。，！!.\s]*$")
+        .unwrap()
 });
 static STEER_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:不对|不是|换一个|改为|改成|别|不要|先不|等等|actually|wait|no[,\s]|instead)").unwrap()
+    Regex::new(
+        r"(?i)^(?:不对|不是|换一个|改为|改成|别|不要|先不|等等|actually|wait|no[,\s]|instead)",
+    )
+    .unwrap()
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +112,10 @@ impl TurnTracker {
         if fresh {
             if let Some(prev) = &self.interrupted_spoken {
                 let state = if self.interrupted_receipts > 0 {
-                    format!("已收到 {} 次工具回执，动作效果仍须核验", self.interrupted_receipts)
+                    format!(
+                        "已收到 {} 次工具回执，动作效果仍须核验",
+                        self.interrupted_receipts
+                    )
                 } else {
                     "尚未派发桌面操作".to_string()
                 };

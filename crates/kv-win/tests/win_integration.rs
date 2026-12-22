@@ -108,7 +108,10 @@ mod windows_native_tests {
             cap.protected
         );
 
-        let crop = backend.crop_screen(200, 200, 256).await.expect("crop_screen");
+        let crop = backend
+            .crop_screen(200, 200, 256)
+            .await
+            .expect("crop_screen");
         assert_eq!(crop.crop_bounds[2] - crop.crop_bounds[0], 256);
         assert_eq!(crop.crop_bounds[3] - crop.crop_bounds[1], 256);
         assert!(crop.image_data_url.starts_with("data:image/png;base64,"));

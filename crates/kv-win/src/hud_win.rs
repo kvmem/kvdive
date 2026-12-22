@@ -60,7 +60,11 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let injected = (info.flags.0 & 0x10) != 0;
         if !injected {
-            if let Some(h) = GLOBAL_HUD_HWND.get().and_then(|m| m.lock().ok()).map(|g| *g) {
+            if let Some(h) = GLOBAL_HUD_HWND
+                .get()
+                .and_then(|m| m.lock().ok())
+                .map(|g| *g)
+            {
                 if h != 0 {
                     let _ = PostMessageW(
                         HWND(h as *mut core::ffi::c_void),
@@ -87,7 +91,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let injected = (info.flags & 0x01) != 0;
         if !injected {
-            if let Some(h) = GLOBAL_HUD_HWND.get().and_then(|m| m.lock().ok()).map(|g| *g) {
+            if let Some(h) = GLOBAL_HUD_HWND
+                .get()
+                .and_then(|m| m.lock().ok())
+                .map(|g| *g)
+            {
                 if h != 0 {
                     let _ = PostMessageW(
                         HWND(h as *mut core::ffi::c_void),
@@ -112,14 +120,13 @@ unsafe fn hud_dpi_scale(hwnd: HWND) -> f32 {
         dpi
     } else {
         let hdc = GetDC(HWND::default());
-        let d = if !hdc.is_invalid() {
+        if !hdc.is_invalid() {
             let v = GetDeviceCaps(hdc, LOGPIXELSX);
             let _ = ReleaseDC(HWND::default(), hdc);
             v.max(96) as u32
         } else {
             96
-        };
-        d
+        }
     };
     (dpi as f32 / 96.0).clamp(1.0, 3.0)
 }
@@ -141,12 +148,7 @@ fn state_dot_color(state: &str) -> COLORREF {
     }
 }
 
-unsafe extern "system" fn hud_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HUD_UPDATE => {
             let _ = InvalidateRect(hwnd, None, true);
@@ -311,11 +313,7 @@ pub struct HudHandle {
 }
 
 impl HudHandle {
-    pub fn start(
-        headless: bool,
-        takeover: bool,
-        tx: UnboundedSender<HudSignal>,
-    ) -> Self {
+    pub fn start(headless: bool, takeover: bool, tx: UnboundedSender<HudSignal>) -> Self {
         let hwnd_slot = Arc::new(Mutex::new(0isize));
         let slot_bg = hwnd_slot.clone();
 

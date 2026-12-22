@@ -198,9 +198,7 @@ mod tests {
         assert!(!d1.meaningful);
 
         let mut scrolled = base.clone();
-        for i in 0..80 {
-            scrolled[i] = 180;
-        }
+        scrolled[..80].fill(180);
         let d2 = compare_frame_grid(&encode(&base), &encode(&scrolled));
         assert!(d2.valid);
         assert!(d2.meaningful);

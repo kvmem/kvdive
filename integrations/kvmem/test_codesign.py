@@ -1,0 +1,122 @@
+import threading
+import time
+import unittest
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codesign
+
+
+class FakeEngine:
+    def __init__(self, delay_s: float = 0.05, reused: int = 0):
+        self.delay_s = delay_s
+        self.reused = reused
+        self.last = {}
+        self.calls = []
+        self.aborted = False
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        self.calls.append((len(ids), max_new, prefill_only))
+        t0 = time.perf_counter()
+        deadline = t0 + self.delay_s
+        done = False
+        try:
+            while time.perf_counter() < deadline:
+                if cancel.is_set():
+                    self.aborted = True
+                    return
+                time.sleep(0.005)
+                yield None
+            done = True
+            self.last = {
+                "reused": self.reused,
+                "prompt_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+        finally:
+            if not done:
+                self.aborted = True
+
+
+class FakeService:
+    def __init__(self, engine: FakeEngine):
+        self.engine = engine
+        self.fifo = threading.Lock()
+        self.duplex = codesign.DuplexCoordinator()
+        self.pin_preempt = threading.Event()
+        self.real_requests_pending = 0
+
+
+class DuplexCodesignTests(unittest.TestCase):
+    def test_background_prefill_skips_immediately_when_busy(self):
+        svc = FakeService(FakeEngine(delay_s=0.1))
+        svc.fifo.acquire()
+        try:
+            opts = svc.duplex.parse_options(
+                {"kv_priority": "background", "prefill_only": True, "prompt_cache_key": "dive-compact"}
+            )
+            res = codesign.run_duplex_prefill(svc, [1] * 256, opts, threading.Event())
+            self.assertEqual(res["status"], "skipped_busy")
+            self.assertEqual(svc.engine.calls, [])
+            self.assertEqual(svc.duplex.capabilities_payload()["stats"]["bg_skipped_busy"], 1)
+        finally:
+            svc.fifo.release()
+
+    def test_interactive_preempts_in_flight_background_prefill(self):
+        eng = FakeEngine(delay_s=0.4)
+        svc = FakeService(eng)
+        bg_opts = svc.duplex.parse_options(
+            {"kv_priority": "background", "prefill_only": True, "prompt_cache_key": "dive-compact"}
+        )
+        bg_res = {}
+
+        def run_bg():
+            bg_res.update(codesign.run_duplex_prefill(svc, [1] * 300, bg_opts, threading.Event()))
+
+        t = threading.Thread(target=run_bg)
+        t.start()
+        time.sleep(0.04)
+        inter_opts = svc.duplex.parse_options({"kv_priority": "interactive", "prompt_cache_key": "dive-fast"})
+        with svc.duplex.admit(inter_opts, threading.Event()) as meta:
+            self.assertEqual(meta["preempted_bg"], 1)
+        t.join(timeout=1.0)
+        self.assertTrue(eng.aborted)
+        self.assertEqual(bg_res["status"], "preempted")
+
+    def test_interrupt_cancels_active_interactive_in_milliseconds(self):
+        coord = codesign.DuplexCoordinator()
+        inter_ev = threading.Event()
+        opts = coord.parse_options({"kv_priority": "interactive", "prompt_cache_key": "dive-compact"})
+        with coord.admit(opts, inter_ev):
+            res = coord.interrupt(scope="all", reason="barge_in")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["cancelled"], 1)
+            self.assertLess(res["elapsed_ms"], 50.0)
+            self.assertTrue(inter_ev.is_set())
+
+    def test_pin_registry_tracks_hits_and_evictions(self):
+        eng = FakeEngine(delay_s=0.01, reused=0)
+        svc = FakeService(eng)
+        opts = svc.duplex.parse_options(
+            {"kv_priority": "background", "prefill_only": True, "kv_pin": True, "prompt_cache_key": "dive-fast"}
+        )
+        r1 = codesign.run_duplex_prefill(svc, [7] * 128, opts, threading.Event())
+        self.assertEqual(r1["status"], "prefilled")
+        self.assertTrue(r1["pinned"])
+        self.assertFalse(r1["evicted"])
+
+        eng.reused = 120
+        r2 = codesign.run_duplex_prefill(svc, [7] * 128, opts, threading.Event())
+        self.assertEqual(r2["cached_tokens"], 120)
+        self.assertFalse(r2["evicted"])
+
+        eng.reused = 0
+        r3 = codesign.run_duplex_prefill(svc, [7] * 128, opts, threading.Event())
+        self.assertTrue(r3["evicted"])
+        caps = svc.duplex.capabilities_payload()
+        self.assertEqual(caps["stats"]["pinned_hits"], 1)
+        self.assertEqual(caps["stats"]["pinned_evictions"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

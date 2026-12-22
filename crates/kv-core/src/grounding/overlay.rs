@@ -45,6 +45,7 @@ pub fn map_point(point: [i32; 2], bounds: [i32; 4]) -> (i32, i32) {
     (x, y)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn query_vision_point(
     kv: &KvMemClient,
     model: &str,
@@ -228,7 +229,10 @@ pub async fn handle_desktop_overlay(
                     format!("已在桌面点击「{}」，已检测到画面变化。", name)
                 }
             } else {
-                format!("已在桌面点击「{}」，但未检测到弹窗消失或画面变化，请确认是否已关闭。", name)
+                format!(
+                    "已在桌面点击「{}」，但未检测到弹窗消失或画面变化，请确认是否已关闭。",
+                    name
+                )
             }
         }
         _ => "桌面点击执行失败，请手动处理。".into(),

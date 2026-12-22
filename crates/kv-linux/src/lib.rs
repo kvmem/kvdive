@@ -47,7 +47,13 @@ mod stub {
         async fn click_window_relative(&self, _: &WindowInfo, _: i32, _: i32) -> Result<bool> {
             Err(anyhow!("LinuxDesktopBackend is only supported on Linux"))
         }
-        async fn read_uia(&self, _: &WindowInfo, _: usize, _: usize, _: bool) -> Result<UiaTreeSnapshot> {
+        async fn read_uia(
+            &self,
+            _: &WindowInfo,
+            _: usize,
+            _: usize,
+            _: bool,
+        ) -> Result<UiaTreeSnapshot> {
             Err(anyhow!("LinuxDesktopBackend is only supported on Linux"))
         }
         async fn invoke_uia(&self, _: &WindowInfo, _: &str, _: bool) -> Result<bool> {
@@ -149,12 +155,10 @@ mod linux_impl {
 
         async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool> {
             let t = target.clone();
-            Ok(
-                tokio::task::spawn_blocking(move || {
-                    input_linux::scroll_window_sync(&t, delta_lines)
-                })
-                .await?,
-            )
+            Ok(tokio::task::spawn_blocking(move || {
+                input_linux::scroll_window_sync(&t, delta_lines)
+            })
+            .await?)
         }
 
         async fn click_window_relative(
@@ -219,7 +223,8 @@ mod linux_impl {
         }
 
         async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture> {
-            tokio::task::spawn_blocking(move || capture_linux::capture_screen_sync(max_edge)).await?
+            tokio::task::spawn_blocking(move || capture_linux::capture_screen_sync(max_edge))
+                .await?
         }
 
         async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture> {
@@ -227,21 +232,21 @@ mod linux_impl {
         }
 
         async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult> {
-            Ok(tokio::task::spawn_blocking(move || input_linux::click_screen_guarded(x, y)).await?)
+            Ok(
+                tokio::task::spawn_blocking(move || input_linux::click_screen_guarded(x, y))
+                    .await?,
+            )
         }
 
         async fn list_apps(&self) -> Result<Vec<AppEntry>> {
             Ok(tokio::task::spawn_blocking(apps_linux::list_apps_sync).await?)
         }
 
-        async fn launch_app(
-            &self,
-            query: &str,
-            alt: Option<&str>,
-        ) -> Result<Option<WindowInfo>> {
+        async fn launch_app(&self, query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>> {
             let q = query.to_string();
             let a = alt.map(|s| s.to_string());
-            tokio::task::spawn_blocking(move || apps_linux::launch_app_sync(&q, a.as_deref())).await?
+            tokio::task::spawn_blocking(move || apps_linux::launch_app_sync(&q, a.as_deref()))
+                .await?
         }
 
         async fn apply_folder(&self, folder_path: &str, op: &FolderOp) -> Result<String> {

@@ -60,10 +60,8 @@ pub fn parse_desktop_entry(id: &str, content: &str) -> Option<DesktopAppRecord> 
                     }
                 }
             }
-            k if k.starts_with("Name[") || k.starts_with("GenericName[") => {
-                if !val.is_empty() {
-                    aliases.push(val.to_string());
-                }
+            k if (k.starts_with("Name[") || k.starts_with("GenericName[")) && !val.is_empty() => {
+                aliases.push(val.to_string());
             }
             _ => {}
         }
@@ -178,7 +176,10 @@ pub fn scan_desktop_records() -> Vec<DesktopAppRecord> {
     out
 }
 
-pub fn records_to_entries(records: &[DesktopAppRecord], running_exes: &HashSet<String>) -> Vec<AppEntry> {
+pub fn records_to_entries(
+    records: &[DesktopAppRecord],
+    running_exes: &HashSet<String>,
+) -> Vec<AppEntry> {
     records
         .iter()
         .map(|r| {
@@ -215,7 +216,10 @@ pub fn list_apps_sync() -> Vec<AppEntry> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn launch_app_sync(query: &str, alt: Option<&str>) -> anyhow::Result<Option<kv_core::types::WindowInfo>> {
+pub fn launch_app_sync(
+    query: &str,
+    alt: Option<&str>,
+) -> anyhow::Result<Option<kv_core::types::WindowInfo>> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -266,7 +270,10 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> anyhow::Result<Option<
         std::thread::sleep(Duration::from_millis(180));
         if let Ok(wins) = crate::windows_linux::list_windows_sync(false, false) {
             if let Some(w) = wins.into_iter().find(|w| !before_ids.contains(&w.id)) {
-                let _ = crate::windows_linux::window_action_sync(&w, kv_core::types::WindowAction::Focus);
+                let _ = crate::windows_linux::window_action_sync(
+                    &w,
+                    kv_core::types::WindowAction::Focus,
+                );
                 return Ok(Some(w));
             }
         }

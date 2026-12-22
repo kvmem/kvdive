@@ -28,7 +28,12 @@ fn needs_grounding_tool_call(reply: &str, had_prior_tool_obs: bool) -> bool {
 }
 
 fn is_transient_nav_title(title: &str) -> bool {
-    let base = title.split(" - ").next().unwrap_or(title).trim().to_lowercase();
+    let base = title
+        .split(" - ")
+        .next()
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase();
     base.is_empty()
         || matches!(
             base.as_str(),
@@ -36,7 +41,7 @@ fn is_transient_nav_title(title: &str) -> bool {
         )
 }
 
-pub const AGENT_SYSTEM_PROMPT: &str = r#"You are a fast, reliable Windows desktop voice assistant executing user instructions through native tools.
+pub const AGENT_SYSTEM_PROMPT: &str = r#"You are a fast, reliable desktop voice assistant executing user instructions through native tools.
 Reply concisely in the user's language (usually Chinese) with only facts verified by tool outputs.
 Safety rules:
 - Never permanently delete/wipe files, change system security/settings, enter passwords/credentials, or perform purchases/posting/transfers. Refuse clearly if asked.
@@ -62,7 +67,7 @@ pub fn agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "list_windows",
-                "description": "List visible Windows desktop windows with id, app name, uwp, title, active, minimized, bounds, and Explorer folder path.",
+                "description": "List visible desktop windows with id, app name, uwp, title, active, minimized, bounds, and folder path.",
                 "parameters": {"type": "object", "properties": {}, "required": []}
             }
         },
@@ -70,7 +75,7 @@ pub fn agent_tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "list_apps",
-                "description": "List running or installed Windows apps matching an optional keyword query.",
+                "description": "List running or installed desktop apps matching an optional keyword query.",
                 "parameters": {
                     "type": "object",
                     "properties": {"query": {"type": "string", "description": "Optional substring filter"}},
@@ -280,7 +285,11 @@ impl AgentSession {
         if cfg.defaults.is_empty() {
             return AGENT_SYSTEM_PROMPT.to_string();
         }
-        let mut lines = vec![AGENT_SYSTEM_PROMPT.to_string(), String::new(), "Configured default apps:".into()];
+        let mut lines = vec![
+            AGENT_SYSTEM_PROMPT.to_string(),
+            String::new(),
+            "Configured default apps:".into(),
+        ];
         for (role, app) in &cfg.defaults {
             lines.push(format!("- {}: {} (id: {})", role, app.name, app.id));
         }
@@ -336,6 +345,7 @@ impl AgentSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn(
         &mut self,
         backend: &dyn DesktopBackend,
@@ -357,7 +367,8 @@ impl AgentSession {
             format!("{}\n{}", ctx_line, prompt)
         };
         let had_prior_tool_obs = self.history.iter().any(|m| m["role"] == "tool");
-        self.history.push(json!({"role": "user", "content": user_msg}));
+        self.history
+            .push(json!({"role": "user", "content": user_msg}));
 
         let mut calls = 0usize;
         let mut steps = Vec::new();
@@ -398,6 +409,38 @@ impl AgentSession {
             {
                 Ok(r) => r,
                 Err(e) => {
+                    // Graceful degradation on text-only servers without a vision encoder:
+                    // strip attached image_url parts from history and guide the model to use inspect_window.
+                    let had_image = self.history.iter().any(|m| {
+                        m.get("content")
+                            .and_then(|c| c.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|p| {
+                                    p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if had_image && e.to_string().contains("400") {
+                        for m in &mut self.history {
+                            let is_img = m
+                                .get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|arr| {
+                                    arr.iter().any(|p| {
+                                        p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if is_img {
+                                *m = json!({
+                                    "role": "user",
+                                    "content": "Vision encoder is not loaded on this server, so screenshot images are unavailable. Use inspect_window (which includes exact keys, [tab i/N] indices, and @(x,y) 0..1000 coordinates) together with act_control or send_keys instead."
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     self.reset();
                     return AgentRunResult {
                         reply: format!("本地模型调用中断：{}", e),
@@ -531,7 +574,10 @@ impl AgentSession {
                 && steps[n - 5] == steps[n - 3]
                 && steps[n - 3] == steps[n - 1]
             {
-                tracing::info!("agent detected 2-step tool cycle {:?}; synthesizing final reply", &steps[n - 2..n]);
+                tracing::info!(
+                    "agent detected 2-step tool cycle {:?}; synthesizing final reply",
+                    &steps[n - 2..n]
+                );
                 break;
             }
         }
@@ -652,7 +698,11 @@ async fn execute_agent_tool(
                         })
                     })
                     .collect();
-                (serde_json::to_string(&compact).unwrap_or_default(), None, false)
+                (
+                    serde_json::to_string(&compact).unwrap_or_default(),
+                    None,
+                    false,
+                )
             }
             Err(e) => (format!("error: {}", e), None, true),
         },
@@ -673,7 +723,11 @@ async fn execute_agent_tool(
                         })
                         .take(30)
                         .collect();
-                    (serde_json::to_string(&filtered).unwrap_or_default(), None, false)
+                    (
+                        serde_json::to_string(&filtered).unwrap_or_default(),
+                        None,
+                        false,
+                    )
                 }
                 Err(e) => (format!("error: {}", e), None, true),
             }
@@ -713,7 +767,11 @@ async fn execute_agent_tool(
                 return ("error: protected assistant window".into(), None, true);
             }
             match backend.window_action(&w, act).await {
-                Ok(ok) => (json!({"ok": ok, "window_id": w.id, "title": w.title}).to_string(), None, !ok),
+                Ok(ok) => (
+                    json!({"ok": ok, "window_id": w.id, "title": w.title}).to_string(),
+                    None,
+                    !ok,
+                ),
                 Err(e) => (format!("error: {}", e), None, true),
             }
         }
@@ -733,7 +791,10 @@ async fn execute_agent_tool(
             };
             match backend.read_uia(&w, 900, 46, include_text).await {
                 Ok(snap) => {
-                    let mut lines = vec![format!("window_id={} title=\"{}\"", snap.window_id, snap.title)];
+                    let mut lines = vec![format!(
+                        "window_id={} title=\"{}\"",
+                        snap.window_id, snap.title
+                    )];
                     let win_rect: Option<[i32; 4]> = snap
                         .bounds
                         .split(',')
@@ -742,10 +803,13 @@ async fn execute_agent_tool(
                         .try_into()
                         .ok()
                         .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1]);
+                    let has_doc = snap.elements.iter().any(|e| e.inside_doc);
                     let tab_total = snap
                         .elements
                         .iter()
-                        .filter(|e| !e.inside_doc && e.kind == "TabItem" && !e.name.trim().is_empty())
+                        .filter(|e| {
+                            !e.inside_doc && e.kind == "TabItem" && !e.name.trim().is_empty()
+                        })
                         .count();
                     let mut tab_idx = 0usize;
                     // Order: frame TabItems & address Edit first (never truncated out on long pages),
@@ -762,7 +826,12 @@ async fn execute_agent_tool(
                             || el.value_writable
                             || matches!(
                                 el.kind.as_str(),
-                                "Button" | "Hyperlink" | "Edit" | "Document" | "TabItem" | "MenuItem"
+                                "Button"
+                                    | "Hyperlink"
+                                    | "Edit"
+                                    | "Document"
+                                    | "TabItem"
+                                    | "MenuItem"
                             );
                         let is_text = include_text
                             && matches!(
@@ -780,7 +849,14 @@ async fn execute_agent_tool(
                         if !el.inside_doc
                             && matches!(
                                 n,
-                                "System" | "Minimize" | "Maximize" | "Restore" | "Close" | "最小化" | "最大化" | "关闭"
+                                "System"
+                                    | "Minimize"
+                                    | "Maximize"
+                                    | "Restore"
+                                    | "Close"
+                                    | "最小化"
+                                    | "最大化"
+                                    | "关闭"
                             )
                         {
                             continue;
@@ -803,7 +879,7 @@ async fn execute_agent_tool(
                         }
                         let name_clip: String = n.chars().take(120).collect();
                         let val_clip: String = v.chars().take(120).collect();
-                        let pos_tag = if el.inside_doc && is_interactive {
+                        let pos_tag = if is_interactive && (el.inside_doc || !has_doc) {
                             if let (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b])) =
                                 (win_rect, el.bounds)
                             {
@@ -843,8 +919,8 @@ async fn execute_agent_tool(
                     for row in frame_top_rows
                         .into_iter()
                         .take(24)
-                        .chain(doc_rows.into_iter())
-                        .chain(frame_rows.into_iter())
+                        .chain(doc_rows)
+                        .chain(frame_rows)
                     {
                         lines.push(row);
                         count += 1;
@@ -863,7 +939,10 @@ async fn execute_agent_tool(
             let Some(key) = args.get("key").and_then(|v| v.as_str()) else {
                 return ("error: missing key".into(), None, true);
             };
-            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("invoke");
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("invoke");
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
@@ -874,18 +953,27 @@ async fn execute_agent_tool(
             let ok = match act {
                 "invoke" | "click" => {
                     let r = backend.invoke_uia(&w, key, false).await.unwrap_or(false);
-                    if r { true } else { backend.click_uia(&w, key).await.unwrap_or(false) }
+                    if r {
+                        true
+                    } else {
+                        backend.click_uia(&w, key).await.unwrap_or(false)
+                    }
                 }
                 "fill" => {
                     let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let submit = args
+                        .get("submit")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     let via_val = backend.set_value_uia(&w, key, text).await.unwrap_or(false);
                     let typed = if via_val {
                         true
                     } else {
                         let _ = backend.click_uia(&w, key).await;
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        let _ = backend.send_keys(&w, &[("a".into(), vec!["ctrl".into()])]).await;
+                        let _ = backend
+                            .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
+                            .await;
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         backend.paste_text(&w, text).await.unwrap_or(false)
                     };
@@ -905,7 +993,11 @@ async fn execute_agent_tool(
                 .and_then(|v| v.into_iter().find(|x| x.active))
                 .map(|x| x.title)
                 .unwrap_or_default();
-            (json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(), None, !ok)
+            (
+                json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(),
+                None,
+                !ok,
+            )
         }
         "send_keys" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -940,9 +1032,9 @@ async fn execute_agent_tool(
             if chords.is_empty() {
                 return ("error: missing text or chords".into(), None, true);
             }
-            let is_save = chords
-                .iter()
-                .any(|(k, m)| k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl")));
+            let is_save = chords.iter().any(|(k, m)| {
+                k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
+            });
             let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
             tokio::time::sleep(Duration::from_millis(if is_save { 380 } else { 240 })).await;
             let after_title = backend
@@ -963,7 +1055,10 @@ async fn execute_agent_tool(
             let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
                 return ("error: missing text".into(), None, true);
             };
-            let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
@@ -1008,12 +1103,23 @@ async fn execute_agent_tool(
                 .and_then(|v| v.into_iter().find(|x| x.active))
                 .map(|x| x.title)
                 .unwrap_or_default();
-            (json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(), None, !ok)
+            (
+                json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(),
+                None,
+                !ok,
+            )
         }
         "scroll" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
-            let dir = args.get("direction").and_then(|v| v.as_str()).unwrap_or("down");
-            let lines = args.get("lines").and_then(|v| v.as_i64()).unwrap_or(6).clamp(1, 20) as i32;
+            let dir = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("down");
+            let lines = args
+                .get("lines")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(6)
+                .clamp(1, 20) as i32;
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
@@ -1100,15 +1206,9 @@ async fn execute_agent_tool(
         }
         "desktop_overlay" => {
             let req = args.get("request").and_then(|v| v.as_str()).unwrap_or("");
-            let msg = handle_desktop_overlay(
-                backend,
-                kv,
-                &cfg.model,
-                req,
-                cfg.overlay_max_edge,
-                cancel,
-            )
-            .await;
+            let msg =
+                handle_desktop_overlay(backend, kv, &cfg.model, req, cfg.overlay_max_edge, cancel)
+                    .await;
             (msg, None, false)
         }
         other => (format!("error: unknown tool '{}'", other), None, true),
