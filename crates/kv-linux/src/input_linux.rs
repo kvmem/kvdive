@@ -109,6 +109,83 @@ fn xtest_key(conn: &RustConnection, keycode: u8, press: bool) -> Result<()> {
     Ok(())
 }
 
+/// Normalize chord syntax so both `("s", ["ctrl"])` and `("ctrl+s", [])` work cleanly.
+fn parse_chord(key: &str, mods: &[String]) -> (String, Vec<String>) {
+    if !mods.is_empty() || !key.contains('+') || key.trim() == "+" {
+        return (key.to_string(), mods.to_vec());
+    }
+    let parts: Vec<&str> = key
+        .split('+')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() >= 2
+        && parts[..parts.len() - 1].iter().all(|m| {
+            matches!(
+                m.to_lowercase().as_str(),
+                "ctrl" | "control" | "alt" | "menu" | "shift" | "win" | "meta" | "super"
+            )
+        })
+    {
+        let parsed_mods = parts[..parts.len() - 1]
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+        return (parts[parts.len() - 1].to_string(), parsed_mods);
+    }
+    (key.to_string(), mods.to_vec())
+}
+
+fn dispatch_keysym(
+    conn: &RustConnection,
+    shift_kc: Option<u8>,
+    sym: u32,
+    mods: &[String],
+    tap_delay_ms: u64,
+) -> bool {
+    let Some((main_kc, needs_shift)) = lookup_keycode(conn, sym) else {
+        return false;
+    };
+    let mut mod_kcs = Vec::new();
+    for m in mods {
+        if let Some(msym) = key_name_to_keysym(m) {
+            if let Some((mkc, _)) = lookup_keycode(conn, msym) {
+                if !mod_kcs.contains(&mkc) {
+                    mod_kcs.push(mkc);
+                }
+            }
+        }
+    }
+    if needs_shift {
+        if let Some(skc) = shift_kc {
+            if !mod_kcs.contains(&skc) {
+                mod_kcs.push(skc);
+            }
+        }
+    }
+    for &mkc in &mod_kcs {
+        let _ = xtest_key(conn, mkc, true);
+    }
+    let _ = conn.flush();
+    if !mod_kcs.is_empty() {
+        std::thread::sleep(Duration::from_millis(18));
+    }
+    let _ = xtest_key(conn, main_kc, true);
+    let _ = conn.flush();
+    std::thread::sleep(Duration::from_millis(16));
+    let _ = xtest_key(conn, main_kc, false);
+    let _ = conn.flush();
+    if !mod_kcs.is_empty() {
+        std::thread::sleep(Duration::from_millis(16));
+        for &mkc in mod_kcs.iter().rev() {
+            let _ = xtest_key(conn, mkc, false);
+        }
+        let _ = conn.flush();
+    }
+    std::thread::sleep(Duration::from_millis(tap_delay_ms));
+    true
+}
+
 pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
     let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
         return false;
@@ -123,53 +200,58 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
         return false;
     }
     let shift_kc = lookup_keycode(&conn, 0xffe1).map(|(kc, _)| kc);
+    let mut dispatched = 0usize;
 
-    for (key, mods) in chords {
-        let Some(sym) = key_name_to_keysym(key) else {
-            continue;
-        };
-        let Some((main_kc, needs_shift)) = lookup_keycode(&conn, sym) else {
-            continue;
-        };
-        let mut mod_kcs = Vec::new();
-        for m in mods {
-            if let Some(msym) = key_name_to_keysym(m) {
-                if let Some((mkc, _)) = lookup_keycode(&conn, msym) {
-                    if !mod_kcs.contains(&mkc) {
-                        mod_kcs.push(mkc);
+    for (raw_key, raw_mods) in chords {
+        // Explicit literal text sequence from agent `send_keys(text=...)` (matches input_win.rs)
+        if raw_mods.is_empty() {
+            if let Some(lit) = raw_key.strip_prefix("\0lit:") {
+                let mut unmapped_buf = String::new();
+                let flush_unmapped = |buf: &mut String, count: &mut usize| {
+                    if !buf.is_empty() {
+                        if paste_text_sync(target, buf) {
+                            *count += buf.chars().count();
+                        }
+                        buf.clear();
+                    }
+                };
+                for ch in lit.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        flush_unmapped(&mut unmapped_buf, &mut dispatched);
+                        if dispatch_keysym(&conn, shift_kc, 0xff0d, &[], 22) {
+                            dispatched += 1;
+                        }
+                    } else if ch == '\t' {
+                        flush_unmapped(&mut unmapped_buf, &mut dispatched);
+                        if dispatch_keysym(&conn, shift_kc, 0xff09, &[], 22) {
+                            dispatched += 1;
+                        }
+                    } else if ch.is_ascii() && (0x20..=0x7e).contains(&(ch as u32)) {
+                        flush_unmapped(&mut unmapped_buf, &mut dispatched);
+                        if dispatch_keysym(&conn, shift_kc, ch as u32, &[], 18) {
+                            dispatched += 1;
+                        } else {
+                            unmapped_buf.push(ch);
+                        }
+                    } else {
+                        unmapped_buf.push(ch);
                     }
                 }
+                flush_unmapped(&mut unmapped_buf, &mut dispatched);
+                std::thread::sleep(Duration::from_millis(28));
+                continue;
             }
         }
-        if needs_shift {
-            if let Some(skc) = shift_kc {
-                if !mod_kcs.contains(&skc) {
-                    mod_kcs.push(skc);
-                }
-            }
+
+        let (key, mods) = parse_chord(raw_key, raw_mods);
+        let Some(sym) = key_name_to_keysym(&key) else {
+            continue;
+        };
+        if dispatch_keysym(&conn, shift_kc, sym, &mods, 35) {
+            dispatched += 1;
         }
-        for &mkc in &mod_kcs {
-            let _ = xtest_key(&conn, mkc, true);
-        }
-        let _ = conn.flush();
-        if !mod_kcs.is_empty() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = xtest_key(&conn, main_kc, true);
-        let _ = conn.flush();
-        std::thread::sleep(Duration::from_millis(20));
-        let _ = xtest_key(&conn, main_kc, false);
-        let _ = conn.flush();
-        if !mod_kcs.is_empty() {
-            std::thread::sleep(Duration::from_millis(20));
-            for &mkc in mod_kcs.iter().rev() {
-                let _ = xtest_key(&conn, mkc, false);
-            }
-            let _ = conn.flush();
-        }
-        std::thread::sleep(Duration::from_millis(35));
     }
-    true
+    chords.is_empty() || dispatched > 0
 }
 
 /// Pure-Rust X11 CLIPBOARD selection owner serving arbitrary UTF-8 (including CJK)
