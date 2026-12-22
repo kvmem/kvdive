@@ -185,11 +185,29 @@ pub fn build_targets(rows: &[WindowInfo], cfg: &EngineConfig) -> BTreeMap<String
     refs
 }
 
+fn is_pure_target_utterance(text: &str, key: &str) -> bool {
+    let low = text.to_lowercase();
+    let low_key = key.trim().to_lowercase();
+    if low_key.is_empty() {
+        return false;
+    }
+    let Some(idx) = low.find(&low_key) else {
+        return false;
+    };
+    let rest = format!("{} {}", &low[..idx], &low[idx + low_key.len()..]);
+    if COMPOUND_RE.is_match(&rest) || rest.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    static STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)[。？！.!?'\"“”‘’「」\s]+|\b(?:please|open|launch|start|run|show|switch\s+to|bring\s+up|the|an?|app|application|window)\b|(?:请你?|帮我|帮忙|给我|麻烦|把|将|打开|启动|开启|运行|切到|切换到|切回|调出|呼出|看一下|一下|吧|呢|啊|呀|的|应用|程序|软件|窗口)"#).unwrap()
+    });
+    STRIP_RE.replace_all(&rest, "").chars().count() <= 2
+}
+
 pub fn is_pure_open(text: &str, w: &WindowInfo) -> bool {
     if text.trim().is_empty() || COMPOUND_RE.is_match(text) {
         return false;
     }
-    let low = text.to_lowercase();
     let mut keys: Vec<String> = [
         Some(w.name.as_str()),
         w.label.as_deref(),
@@ -219,23 +237,11 @@ pub fn is_pure_open(text: &str, w: &WindowInfo) -> bool {
             keys.push(part.to_lowercase());
         }
     }
-    keys.is_empty() || keys.iter().any(|k| low.contains(k))
+    !keys.is_empty() && keys.iter().any(|k| is_pure_target_utterance(text, k))
 }
 
 pub fn is_pure_launch(text: &str, name: &str) -> bool {
-    let low = text.to_lowercase();
-    let low_name = name.to_lowercase();
-    let Some(idx) = low.find(&low_name) else {
-        return false;
-    };
-    let rest = format!("{} {}", &low[..idx], &low[idx + low_name.len()..]);
-    if COMPOUND_RE.is_match(&rest) || rest.chars().any(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    static STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[。？！.!?'\"“”‘’「」\s]+|\b(?:please|open|launch|start|run|show|switch\s+to|bring\s+up|the|an?|app|application)\b|(?:请你?|帮我|帮忙|给我|麻烦|把|将|打开|启动|开启|运行|切到|切换到|切回|调出|呼出|看一下|一下|吧|呢|啊|呀|的|应用|程序|软件)"#).unwrap()
-    });
-    STRIP_RE.replace_all(&rest, "").chars().count() <= 2
+    is_pure_target_utterance(text, name)
 }
 
 #[derive(Debug)]
@@ -790,5 +796,15 @@ mod tests {
             "计算器"
         ));
         assert!(!is_pure_launch("打开记事本并写一段文字", "记事本"));
+
+        let browser = WindowInfo {
+            name: "WebBrowser".into(),
+            role: Some("browser".into()),
+            ..Default::default()
+        };
+        assert!(is_pure_open("打开浏览器", &browser));
+        assert!(is_pure_open("帮我切到浏览器", &browser));
+        assert!(!is_pure_open("打开浏览器并进入目标网站", &browser));
+        assert!(!is_pure_open("打开浏览器搜索论文", &browser));
     }
 }
