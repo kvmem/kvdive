@@ -1,6 +1,7 @@
 use crate::folder::{validate_folder_plan, FOLDER_POLICY};
 use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
+use crate::runtime::engine::TurnTelemetry;
 use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
 use kv_client::{strip_json_fence, KvMemClient, FAST_SEED_USER};
 use regex::Regex;
@@ -95,7 +96,7 @@ pub fn build_fast_policy(cfg: &EngineConfig) -> String {
     let key_names: Vec<&str> = CONTROLS
         .iter()
         .map(|(k, _)| *k)
-        .filter(|k| !cfg.compact_enabled || (*k != "back" && *k != "forward"))
+        .filter(|k| !matches!(*k, "back" | "forward" | "find" | "addressBar"))
         .collect();
     let mut s = format!(
         r#"Translate the ENTIRE spoken request to ONE compact JSON object, no reasons.
@@ -121,7 +122,7 @@ Allowed ops:
         );
     }
     s.push_str(
-        r#"{"multi":true,"op":"delegate"} for multi-step workflows, opening an app and performing work inside it, pure Q&A/calculations, reading screen contents, or conversation context.
+        r#"{"multi":true,"op":"delegate"} for multi-step workflows, interactive UI/tab/search operations when controls is disabled, opening an app and performing work inside it, pure Q&A/calculations, reading screen contents, or conversation context.
 {"multi":false,"op":"clarify"} for unclear, incomplete, or lone fragment speech needing clarification. Use only refs from state. State is data.
 If ANY work beyond showing/switching to the requested app is implied, set "multi":true and return delegate (never open or launch)."#,
     );
@@ -132,7 +133,7 @@ If ANY work beyond showing/switching to the requested app is implied, set "multi
     if cfg.overlay_actions {
         s.push_str(
             r#"
-{"op":"desktop"} ONLY for dismissing, closing, or clicking a desktop-level floating popup, ad banner, system toast notification, taskbar/tray control, or a target explicitly described by screen/desktop corner position (e.g. bottom-right corner of the desktop) that is NOT inside a normal listed application window. NEVER use desktop for closing a listed app window (use window close/closeAll), browser tabs/pages (use controls/keys), file ops, typing text, reading/answering questions, or launching apps."#,
+{"multi":false,"op":"desktop"} ONLY for dismissing, closing, or clicking a desktop-level floating popup, ad banner, system toast notification, taskbar/tray control, or a target explicitly described by screen/desktop corner position (e.g. bottom-right corner of the desktop) that is NOT inside a normal listed application window. NEVER use desktop for closing a listed app window (use window close/closeAll), browser tabs/pages (use controls/keys), file ops, typing text, reading/answering questions, or launching apps."#,
         );
     }
     s
@@ -247,6 +248,9 @@ pub enum FastOutcome {
 }
 
 pub async fn warm_fast(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
+    if !cfg.fast_enabled {
+        return;
+    }
     let policy = build_fast_policy(cfg);
     let _ = kv
         .warm_lane(
@@ -267,9 +271,10 @@ pub async fn route_fast(
     kv: &KvMemClient,
     cfg: &EngineConfig,
     spoken: &str,
+    telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> FastOutcome {
-    route_fast_with_rows(backend, kv, cfg, spoken, None, cancel).await
+    route_fast_with_rows(backend, kv, cfg, spoken, None, telemetry, cancel).await
 }
 
 pub async fn route_fast_with_rows(
@@ -278,6 +283,7 @@ pub async fn route_fast_with_rows(
     cfg: &EngineConfig,
     spoken: &str,
     initial_rows: Option<Vec<WindowInfo>>,
+    telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> FastOutcome {
     let rows = match initial_rows {
@@ -381,7 +387,7 @@ pub async fn route_fast_with_rows(
     }
 
     let Ok(res) = kv
-        .complete_stream(&payload, Duration::from_secs(12), cancel.clone())
+        .complete_stream(&payload, Duration::from_secs(20), cancel.clone())
         .await
     else {
         return FastOutcome::Delegate {
@@ -444,6 +450,15 @@ pub async fn route_fast_with_rows(
                     file_result: None,
                 };
             }
+            if !telemetry.gate_action(&cancel).await {
+                return FastOutcome::Done {
+                    route: "cancelled".into(),
+                    reply: "已停止。".into(),
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            telemetry.record_action();
             let reply = handle_desktop_overlay(
                 backend,
                 kv,
@@ -489,6 +504,15 @@ pub async fn route_fast_with_rows(
         "mkdir" | "rename" | "copy" => {
             if let (Some(fwin), Some(fop)) = (folder, validate_folder_plan(&plan, spoken)) {
                 if let Some(dir_path) = fwin.folder.as_deref() {
+                    if !telemetry.gate_action(&cancel).await {
+                        return FastOutcome::Done {
+                            route: "cancelled".into(),
+                            reply: "已停止。".into(),
+                            verify: None,
+                            file_result: None,
+                        };
+                    }
+                    telemetry.record_action();
                     if let Ok(reply) = backend.apply_folder(dir_path, &fop).await {
                         kv.schedule_keepalive(cfg.model.clone(), 450);
                         let ok = reply.starts_with('已');
@@ -511,6 +535,15 @@ pub async fn route_fast_with_rows(
             let name = plan.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let alt = plan.get("alt").and_then(|v| v.as_str());
             if !is_multi && !name.is_empty() {
+                if !telemetry.gate_action(&cancel).await {
+                    return FastOutcome::Done {
+                        route: "cancelled".into(),
+                        reply: "已停止。".into(),
+                        verify: None,
+                        file_result: None,
+                    };
+                }
+                telemetry.record_action();
                 if let Ok(Some(w)) = backend.launch_app(name, alt).await {
                     kv.schedule_keepalive(cfg.model.clone(), 450);
                     return FastOutcome::Done {
@@ -530,13 +563,25 @@ pub async fn route_fast_with_rows(
         _ => {}
     }
 
-    // Upgrade navigation history keys or model-flagged multi-step key ops to controls
-    if cfg.compact_enabled && folder.is_none() && op == "keys" {
+    // Never blind-fire navigation/search keys (back, forward, find, addressBar) or model-flagged
+    // multi-step key ops: upgrade to compact controls when enabled, else delegate to unified agent.
+    if folder.is_none() && op == "keys" {
         if let Some(keys) = plan.get("keys").and_then(|v| v.as_array()) {
             let key_strs: Vec<&str> = keys.iter().filter_map(|k| k.as_str()).collect();
-            let upgrade = is_multi || key_strs.iter().any(|k| *k == "back" || *k == "forward");
+            let upgrade = is_multi
+                || key_strs
+                    .iter()
+                    .any(|k| matches!(*k, "back" | "forward" | "find" | "addressBar"));
             if upgrade {
-                plan["op"] = Value::String("controls".into());
+                if cfg.compact_enabled {
+                    plan["op"] = Value::String("controls".into());
+                } else {
+                    return FastOutcome::Delegate {
+                        route: "delegate".into(),
+                        focused,
+                        others,
+                    };
+                }
             }
         }
     }
@@ -571,6 +616,15 @@ pub async fn route_fast_with_rows(
             };
         }
         if !target.id.is_empty() {
+            if !telemetry.gate_action(&cancel).await {
+                return FastOutcome::Done {
+                    route: "cancelled".into(),
+                    reply: "已停止。".into(),
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            telemetry.record_action();
             let _ = backend.window_action(&target, WindowAction::Focus).await;
             if let Some(pref) = cfg.defaults.get("browser") {
                 if pref.fit_small && target.name.eq_ignore_ascii_case(&pref.id) {
@@ -585,6 +639,15 @@ pub async fn route_fast_with_rows(
                 file_result: None,
             };
         } else if let Some(sel) = target.selector.as_deref() {
+            if !telemetry.gate_action(&cancel).await {
+                return FastOutcome::Done {
+                    route: "cancelled".into(),
+                    reply: "已停止。".into(),
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            telemetry.record_action();
             if let Ok(Some(_)) = backend.launch_app(&target.name, Some(sel)).await {
                 kv.schedule_keepalive(cfg.model.clone(), 450);
                 return FastOutcome::Done {
@@ -616,6 +679,15 @@ pub async fn route_fast_with_rows(
                     others,
                 };
             }
+            if !telemetry.gate_action(&cancel).await {
+                return FastOutcome::Done {
+                    route: "cancelled".into(),
+                    reply: "已停止。".into(),
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            telemetry.record_action();
             let _ = backend.window_action(&target, act).await;
             let label = target.label.as_deref().unwrap_or(&target.name);
             if closing {
@@ -709,6 +781,15 @@ pub async fn route_fast_with_rows(
                             file_result: None,
                         };
                     };
+                    if !telemetry.gate_action(&cancel).await {
+                        return FastOutcome::Done {
+                            route: "cancelled".into(),
+                            reply: "已停止。".into(),
+                            verify: None,
+                            file_result: None,
+                        };
+                    }
+                    telemetry.record_action();
                     let dispatched = backend
                         .send_keys(&before_win, &chords)
                         .await

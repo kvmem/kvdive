@@ -1,11 +1,16 @@
-use crate::grounding::overlay::{query_vision_point, WINDOW_VISUAL_POLICY};
-use crate::grounding::surface::{
-    is_open_only_request, is_search_results_title, lookup_compact_key, merge_view,
-    validate_decision, CompactAction, CompactHistoryEntry, ScreenPatch, SurfaceProjector,
-    COMPACT_POLICY,
+use crate::grounding::overlay::{
+    map_point, needs_crop_refinement, query_vision_hit, query_vision_point, WINDOW_REFINE_POLICY,
+    WINDOW_VISUAL_POLICY,
 };
+use crate::grounding::surface::{
+    has_substantive_controls, is_open_only_request, is_search_results_title, lookup_compact_key,
+    merge_view, validate_decision, CompactAction, CompactHistoryEntry, ScreenPatch,
+    SurfaceProjector, COMPACT_POLICY,
+};
+use crate::planner::agent::format_agent_prewarm_context;
 use crate::planner::verify::{assess_change, Verdict, VerifyBudget};
-use crate::types::{DesktopBackend, EngineConfig, HaloTarget, WindowInfo};
+use crate::runtime::engine::TurnTelemetry;
+use crate::types::{DesktopBackend, EngineConfig, HaloTarget, UiaTreeSnapshot, WindowInfo};
 use kv_client::{strip_json_fence, KvMemClient, COMPACT_SEED_USER};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -15,53 +20,160 @@ use tokio_util::sync::CancellationToken;
 pub struct PrewarmedScreen {
     pub window_id: String,
     pub window_title: String,
+    pub snap: UiaTreeSnapshot,
     pub patch: ScreenPatch,
     pub projector: SurfaceProjector,
+    pub prefilled_compact: bool,
+    pub image_data_url: Option<String>,
+    pub vision_preencoded: bool,
+    pub agent_context: Option<String>,
+    pub agent_prefilled: bool,
     pub prefilled_at: Instant,
 }
 
-/// Capture the focused window's UIA/AT-SPI2 projection and fire a preemptible
-/// zero-decode `prefill_only` request while the user is speaking.
+/// Capture the focused window's UIA/AT-SPI2 projection (and weak-UIA screenshot if needed)
+/// and fire a preemptible zero-decode `prefill_only` request while the user is speaking.
 pub async fn prefill_active_screen(
     backend: &dyn DesktopBackend,
     kv: &KvMemClient,
     cfg: &EngineConfig,
     window: &WindowInfo,
+    others: &[WindowInfo],
+    agent_sys_prompt: &str,
+    agent_tools: Value,
 ) -> Option<PrewarmedScreen> {
-    if !cfg.compact_enabled
-        || !cfg.screen_prewarm
-        || !window.active
-        || window.min
-        || window.is_self_window()
-    {
+    if !cfg.screen_prewarm || !window.active || window.min || window.is_self_window() {
         return None;
     }
     let snap = backend.read_uia(window, 700, 42, false).await.ok()?;
     let mut projector = SurfaceProjector::new();
     let patch = projector.project(&snap, false);
-    if patch.order.is_empty() {
-        return None;
-    }
-    let screen_user_msg = json!({"screen": &patch}).to_string();
-    match kv
-        .prefill_screen_anchor(
-            &cfg.model,
-            COMPACT_POLICY,
-            &window.id,
-            &window.title,
-            screen_user_msg,
-        )
-        .await
-    {
-        Ok(res) if res.status == "prefilled" => Some(PrewarmedScreen {
+    let substantive = has_substantive_controls(&patch);
+    let is_folder_win = window.folder.is_some();
+    let include_controls = substantive && !is_folder_win;
+    let agent_ctx =
+        format_agent_prewarm_context(Some(window), others, include_controls.then_some(&snap));
+    let agent_ctx_opt = (!agent_ctx.is_empty()).then_some(agent_ctx);
+
+    let caps = kv.probe_capabilities().await;
+    let vision_ok = cfg.visual_enabled && caps.vision_supported();
+
+    if !substantive && !is_folder_win {
+        if !vision_ok {
+            return None;
+        }
+        let img_opt = backend
+            .capture_window(window, cfg.visual_max_edge)
+            .await
+            .ok();
+        let mut vision_preencoded = false;
+        if let Some(ref img) = img_opt {
+            if caps.vision_preencode {
+                if let Ok(true) = kv.preencode_vision(img, CancellationToken::new()).await {
+                    vision_preencoded = true;
+                }
+            }
+        }
+        let mut agent_prefilled = false;
+        if caps.prefill_only && kv.is_lane_warmed("agent").await {
+            if let Some(ref ctx) = agent_ctx_opt {
+                if let Ok(pr) = kv
+                    .prefill_agent_anchor(
+                        &cfg.model,
+                        agent_sys_prompt,
+                        agent_tools,
+                        &window.id,
+                        &window.title,
+                        ctx.clone(),
+                    )
+                    .await
+                {
+                    agent_prefilled = pr.status == "prefilled" && pr.prompt_tokens > 0;
+                }
+            }
+        }
+        return Some(PrewarmedScreen {
             window_id: window.id.clone(),
             window_title: window.title.clone(),
+            snap,
             patch,
             projector,
+            prefilled_compact: false,
+            image_data_url: img_opt,
+            vision_preencoded,
+            agent_context: agent_ctx_opt,
+            agent_prefilled,
             prefilled_at: Instant::now(),
-        }),
-        _ => None,
+        });
     }
+
+    if cfg.compact_enabled && !is_folder_win && !patch.order.is_empty() {
+        let screen_user_msg = json!({"screen": &patch}).to_string();
+        let prefilled_compact = if caps.prefill_only {
+            matches!(
+                kv.prefill_screen_anchor(
+                    &cfg.model,
+                    COMPACT_POLICY,
+                    &window.id,
+                    &window.title,
+                    screen_user_msg,
+                )
+                .await,
+                Ok(res) if res.status == "prefilled"
+            )
+        } else {
+            false
+        };
+        if prefilled_compact {
+            return Some(PrewarmedScreen {
+                window_id: window.id.clone(),
+                window_title: window.title.clone(),
+                snap,
+                patch,
+                projector,
+                prefilled_compact: true,
+                image_data_url: None,
+                vision_preencoded: false,
+                agent_context: agent_ctx_opt,
+                agent_prefilled: false,
+                prefilled_at: Instant::now(),
+            });
+        }
+        return None;
+    }
+
+    if !cfg.compact_enabled && caps.prefill_only && kv.is_lane_warmed("agent").await {
+        if let Some(ref ctx) = agent_ctx_opt {
+            if let Ok(pr) = kv
+                .prefill_agent_anchor(
+                    &cfg.model,
+                    agent_sys_prompt,
+                    agent_tools,
+                    &window.id,
+                    &window.title,
+                    ctx.clone(),
+                )
+                .await
+            {
+                if pr.status == "prefilled" && pr.prompt_tokens > 0 {
+                    return Some(PrewarmedScreen {
+                        window_id: window.id.clone(),
+                        window_title: window.title.clone(),
+                        snap,
+                        patch,
+                        projector,
+                        prefilled_compact: false,
+                        image_data_url: None,
+                        vision_preencoded: false,
+                        agent_context: agent_ctx_opt,
+                        agent_prefilled: true,
+                        prefilled_at: Instant::now(),
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -170,6 +282,7 @@ fn is_transient_title(title: &str) -> bool {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_compact_loop(
     backend: &dyn DesktopBackend,
     kv: &KvMemClient,
@@ -177,6 +290,7 @@ pub async fn run_compact_loop(
     window: &WindowInfo,
     spoken: &str,
     prewarmed: Option<PrewarmedScreen>,
+    telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> CompactOutcome {
     let mut compact_calls = 0usize;
@@ -196,33 +310,43 @@ pub async fn run_compact_loop(
     let screen_anchor = kv
         .take_screen_anchor(&window.id, &window.title, Duration::from_secs(15))
         .await;
-    let (mut projector, initial_patch, live_anchor_msg) = match (prewarmed, screen_anchor) {
-        (Some(pw), Some(anchor))
-            if pw.window_id == window.id
-                && pw.window_title == window.title
-                && pw.prefilled_at.elapsed() <= Duration::from_secs(15) =>
-        {
-            (pw.projector, pw.patch, Some(anchor.screen_user_msg))
-        }
-        _ => {
-            let Ok(initial_snap) = backend.read_uia(window, 700, 42, false).await else {
-                return CompactOutcome::Delegate {
-                    compact_calls,
-                    compact_final_hits,
-                    visual_calls,
-                    handoff: None,
-                    handoff_image: None,
+    let (mut projector, initial_patch, live_anchor_msg, prewarm_image) =
+        match (prewarmed, screen_anchor) {
+            (Some(pw), Some(anchor))
+                if pw.window_id == window.id
+                    && pw.window_title == window.title
+                    && pw.prefilled_at.elapsed() <= Duration::from_secs(15) =>
+            {
+                (
+                    pw.projector,
+                    pw.patch,
+                    Some(anchor.screen_user_msg),
+                    pw.image_data_url,
+                )
+            }
+            (Some(pw), None)
+                if pw.window_id == window.id
+                    && pw.window_title == window.title
+                    && pw.prefilled_at.elapsed() <= Duration::from_secs(15) =>
+            {
+                (pw.projector, pw.patch, None, pw.image_data_url)
+            }
+            _ => {
+                let Ok(initial_snap) = backend.read_uia(window, 700, 42, false).await else {
+                    return CompactOutcome::Delegate {
+                        compact_calls,
+                        compact_final_hits,
+                        visual_calls,
+                        handoff: None,
+                        handoff_image: None,
+                    };
                 };
-            };
-            let mut proj = SurfaceProjector::new();
-            let patch = proj.project(&initial_snap, false);
-            (proj, patch, None)
-        }
-    };
-    if initial_patch.order.is_empty() {
-        // Zero-accessibility / self-drawn canvas window: try single-shot visual grounding
-        // first before escalating to the multi-turn agent loop. `WINDOW_VISUAL_POLICY`
-        // strictly returns `{"blocked":true}` for Q&A, typing, or multi-step workflows.
+                let mut proj = SurfaceProjector::new();
+                let patch = proj.project(&initial_snap, false);
+                (proj, patch, None, None)
+            }
+        };
+    if !has_substantive_controls(&initial_patch) {
         let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
         let mut handoff_image = None;
         if vision_ok {
@@ -232,7 +356,9 @@ pub async fn run_compact_loop(
                 cfg,
                 window,
                 spoken,
+                prewarm_image.as_deref(),
                 &mut visual_calls,
+                telemetry,
                 cancel.clone(),
             )
             .await;
@@ -384,7 +510,9 @@ pub async fn run_compact_loop(
                     cfg,
                     window,
                     spoken,
+                    None,
                     &mut visual_calls,
+                    telemetry,
                     cancel.clone(),
                 )
                 .await;
@@ -466,6 +594,16 @@ pub async fn run_compact_loop(
             };
         };
 
+        if !telemetry.gate_action(&cancel).await {
+            return CompactOutcome::Completed {
+                reply: "已停止。".into(),
+                verify: last_verify,
+                compact_calls,
+                compact_final_hits,
+                visual_calls,
+            };
+        }
+
         let before_title = view.title.clone();
         let mut target_sig: Option<(String, String)> = None;
         let mut filled_text: Option<String> = None;
@@ -478,18 +616,35 @@ pub async fn run_compact_loop(
                 is_final = *final_step;
                 expects_navigation = true;
                 if let Some(item) = projector.find_ref(*ref_id).cloned() {
+                    let already_sel = item.label.contains("[selected]");
                     target_sig = Some((item.kind.clone(), item.label.clone()));
                     let ok = backend
                         .invoke_uia(&before_win, &item.key, item.select_only)
                         .await
                         .unwrap_or(false);
-                    if ok {
-                        true
-                    } else {
+                    if !ok {
                         backend
                             .click_uia(&before_win, &item.key)
                             .await
                             .unwrap_or(false)
+                    } else if cfg.verify_enabled && !already_sel {
+                        // Some Electron/WebView controls return S_OK on UIA Invoke/Select without
+                        // firing their JS click handler; probe for visual/title change and fall
+                        // back to a real pointer click when unchanged.
+                        tokio::time::sleep(Duration::from_millis(140)).await;
+                        let unchanged = backend
+                            .list_windows(true, true)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+                            .map(|aw| assess_change(&before_win, &aw).verdict == Verdict::Unchanged)
+                            .unwrap_or(false);
+                        if unchanged {
+                            let _ = backend.click_uia(&before_win, &item.key).await;
+                        }
+                        true
+                    } else {
+                        true
                     }
                 } else {
                     false
@@ -565,7 +720,7 @@ pub async fn run_compact_loop(
                 final_step,
             } => {
                 is_final = *final_step;
-                let delta = if direction == "down" { -6 } else { 6 };
+                let delta = if direction == "down" { -10 } else { 10 };
                 backend
                     .scroll_window(&before_win, delta)
                     .await
@@ -603,6 +758,7 @@ pub async fn run_compact_loop(
                 handoff_image: None,
             };
         }
+        telemetry.record_action();
 
         // Fast-path completion for `final: true` without extra UIA tree crawl + extra LLM round-trip
         let is_web_doc = projector.has_doc;
@@ -880,25 +1036,32 @@ pub async fn run_compact_loop(
 /// When vision declines with `{"blocked":true}` (e.g. visual Q&A / reading / multi-step task),
 /// the already-captured live window screenshot is returned so the escalated `agent` can inspect
 /// it directly on Turn 1 without taking a duplicate screenshot.
+#[allow(clippy::too_many_arguments)]
 async fn try_window_visual(
     backend: &dyn DesktopBackend,
     kv: &KvMemClient,
     cfg: &EngineConfig,
     window: &WindowInfo,
     spoken: &str,
+    prewarm_image: Option<&str>,
     visual_calls: &mut usize,
+    telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> (Option<String>, Option<String>) {
-    let Ok(img) = backend.capture_window(window, cfg.visual_max_edge).await else {
-        return (None, None);
+    let img = match prewarm_image {
+        Some(u) if !u.is_empty() => u.to_string(),
+        _ => match backend.capture_window(window, cfg.visual_max_edge).await {
+            Ok(i) => i,
+            Err(_) => return (None, None),
+        },
     };
     let prompt = format!(
-        "User spoken request: {}\nActive window title: {}\nLocate the exact single clickable target or return {{\"blocked\":true}}.",
+        "User spoken request: {}\nActive window title: {}\nLocate the exact single clickable target (returning point, tight box, and label) or return {{\"blocked\":true}}.",
         serde_json::to_string(spoken).unwrap_or_default(),
         serde_json::to_string(&window.title).unwrap_or_default(),
     );
     *visual_calls += 1;
-    let Some((pt, label)) = query_vision_point(
+    let Some(hit) = query_vision_hit(
         kv,
         &cfg.model,
         WINDOW_VISUAL_POLICY,
@@ -906,12 +1069,14 @@ async fn try_window_visual(
         &img,
         8,
         992,
-        cancel,
+        cancel.clone(),
     )
     .await
     else {
         return (None, Some(img));
     };
+    let coarse_pt = hit.point;
+    let mut label = hit.label;
     let Some(before) = backend
         .list_windows(true, cfg.verify_enabled)
         .await
@@ -920,30 +1085,90 @@ async fn try_window_visual(
     else {
         return (None, None);
     };
+
+    let mut final_pt = coarse_pt;
+    let win_bounds: Option<[i32; 4]> = before.bounds.as_deref().and_then(|b| {
+        let nums: Vec<i32> = b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+            Some([nums[0], nums[1], nums[2], nums[3]])
+        } else {
+            None
+        }
+    });
+
+    if cfg.window_visual_refine {
+        if let Some(wb) = win_bounds {
+            if needs_crop_refinement(hit.box_norm, wb) {
+                let (cx, cy) = map_point(coarse_pt, wb);
+                if let Ok(crop) = backend.crop_screen(cx, cy, 520).await {
+                    if cancel.is_cancelled() {
+                        return (None, None);
+                    }
+                    let refine_prompt = format!(
+                        "User spoken request: {}\nCandidate target from full window: {}\nReturn the exact center of this clickable target in this 1:1 zoomed crop, or {{\"blocked\":true}} if absent.",
+                        serde_json::to_string(spoken).unwrap_or_default(),
+                        serde_json::to_string(if label.is_empty() {
+                            "target control"
+                        } else {
+                            &label
+                        })
+                        .unwrap_or_default()
+                    );
+                    *visual_calls += 1;
+                    if let Some((fine_pt, fine_label)) = query_vision_point(
+                        kv,
+                        &cfg.model,
+                        WINDOW_REFINE_POLICY,
+                        &refine_prompt,
+                        &crop.image_data_url,
+                        2,
+                        998,
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        let (fx, fy) = map_point(fine_pt, crop.crop_bounds);
+                        let rx = (((fx - wb[0]) as f64 * 1000.0) / (wb[2] - wb[0]) as f64)
+                            .round()
+                            .clamp(4.0, 996.0) as i32;
+                        let ry = (((fy - wb[1]) as f64 * 1000.0) / (wb[3] - wb[1]) as f64)
+                            .round()
+                            .clamp(4.0, 996.0) as i32;
+                        final_pt = [rx, ry];
+                        if !fine_label.is_empty() {
+                            label = fine_label;
+                        }
+                    } else {
+                        return (None, Some(img));
+                    }
+                }
+            }
+        }
+    }
+    if !telemetry.gate_action(&cancel).await {
+        return (None, None);
+    }
+    telemetry.record_action();
     if !backend
-        .click_window_relative(&before, pt[0], pt[1])
+        .click_window_relative(&before, final_pt[0], final_pt[1])
         .await
         .unwrap_or(false)
     {
         return (None, None);
     }
-    if let Some(b) = before.bounds.as_deref() {
-        let nums: Vec<i32> = b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-        if nums.len() == 4 {
-            let hx = nums[0] + ((nums[2] - nums[0]) as f64 * pt[0] as f64 / 1000.0).round() as i32;
-            let hy = nums[1] + ((nums[3] - nums[1]) as f64 * pt[1] as f64 / 1000.0).round() as i32;
-            backend.emit_halo(&HaloTarget {
-                x: hx,
-                y: hy,
-                width: Some(36),
-                height: Some(36),
-                label: if label.is_empty() {
-                    "点击".into()
-                } else {
-                    label.clone()
-                },
-            });
-        }
+    if let Some(wb) = win_bounds {
+        let (hx, hy) = map_point(final_pt, wb);
+        backend.emit_halo(&HaloTarget {
+            x: hx,
+            y: hy,
+            width: Some(36),
+            height: Some(36),
+            label: if label.is_empty() {
+                "点击".into()
+            } else {
+                label.clone()
+            },
+        });
     }
     // Adaptive early-exit settle: native apps repaint/retitle in <80ms; keep full 500ms budget
     // before falling through to browser navigation polling.

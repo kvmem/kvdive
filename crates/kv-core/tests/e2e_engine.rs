@@ -561,6 +561,32 @@ impl DesktopBackend for StatefulMockBackend {
     fn emit_halo(&self, halo: &HaloTarget) {
         self.st.lock().unwrap().halos.push(halo.clone());
     }
+
+    async fn run_command(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        _timeout_secs: u64,
+    ) -> Result<ShellCommandResult> {
+        self.st
+            .lock()
+            .unwrap()
+            .actions
+            .push(format!("shell:{}", command));
+        if let Some(dir) = cwd {
+            if command.contains("CREATE_REPORT") {
+                let _ = std::fs::write(std::path::Path::new(dir).join("report.txt"), "ok\n");
+            }
+        }
+        Ok(ShellCommandResult {
+            ok: true,
+            exit_code: 0,
+            stdout: format!("ran: {}", command),
+            stderr: String::new(),
+            truncated: false,
+            cwd: cwd.unwrap_or("").to_string(),
+        })
+    }
 }
 
 fn browser_win(title: &str) -> WindowInfo {
@@ -909,11 +935,12 @@ async fn e2e_compact_open_site_waits_past_transient_titles_and_clicks_result_lin
 
 #[tokio::test]
 async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
-    // Part A: blocked:"visual" single-click grounding + halo
+    // Part A: blocked:"visual" adaptive 2-pass crop refinement (when `box` is omitted) + halo
     let (url_vis, _) = spawn_mock_kvmem(vec![
         MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
         MockReply::Content(r#"{"blocked":"visual"}"#.into()),
         MockReply::Content(r#"{"point":[500,300],"label":"Canvas Button"}"#.into()),
+        MockReply::Content(r#"{"point":[500,500],"label":"Canvas Button"}"#.into()),
     ])
     .await;
     let snap = UiaTreeSnapshot {
@@ -947,7 +974,7 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
     let engine_vis = make_engine(backend_vis.clone(), url_vis, false);
     let out_vis = engine_vis.run("点击画布按钮").await;
     assert_eq!(out_vis.route, "controls");
-    assert_eq!(out_vis.visual_calls, 1);
+    assert_eq!(out_vis.visual_calls, 2);
     assert!(out_vis.reply.contains("Canvas Button"));
     assert_eq!(backend_vis.st.lock().unwrap().halos.len(), 1);
 
@@ -1295,7 +1322,10 @@ async fn e2e_compact_projects_2d_coordinates_and_supports_visual_escalation() {
         MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
         // Model sees 2D @(x,y) coordinates on controls; if visual needed it escalates via blocked:"visual"
         MockReply::Content(r#"{"blocked":"visual"}"#.into()),
-        MockReply::Content(r#"{"point":[180,620],"label":"Row 2 Card 1"}"#.into()),
+        // Large card bounding box (>=64x36 px) triggers 1-pass direct click without crop refinement
+        MockReply::Content(
+            r#"{"point":[180,620],"box":[80,520,280,720],"label":"Row 2 Card 1"}"#.into(),
+        ),
     ])
     .await;
 
@@ -1852,4 +1882,619 @@ async fn e2e_empty_uia_visual_qa_handoff_attaches_live_screenshot_to_agent_turn1
         sanitized_t1.is_some(),
         "expected Turn 1 text preserved after screenshot sanitization"
     );
+}
+
+#[tokio::test]
+async fn e2e_agent_runs_safe_command_and_blocks_destructive_command() {
+    let tmp = std::env::temp_dir().join(format!("kvdive_shell_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let doc = tmp.join("draft.txt");
+    std::fs::write(&doc, "hello").unwrap();
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let doc_str = doc.to_string_lossy().to_string();
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "run_command".into(),
+            json!({"command": "rm -rf /"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "run_command".into(),
+            json!({"command": "echo CREATE_REPORT", "cwd": tmp_str}),
+        )]),
+        MockReply::Content("已生成 report.txt。".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Editor - draft.txt");
+    win.doc_path = Some(doc_str.clone());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("帮我在当前目录生成一个报告文件").await;
+
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["run_command", "run_command"]);
+    assert!(out.reply.contains("report.txt"));
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        !actions.iter().any(|a| a.contains("rm -rf")),
+        "destructive command must be blocked before backend: {:?}",
+        actions
+    );
+    assert!(actions.iter().any(|a| a == "shell:echo CREATE_REPORT"));
+
+    let reqs = rec.lock().unwrap();
+    let msgs_all = reqs.last().unwrap().body["messages"].to_string();
+    assert!(
+        msgs_all.contains("refused by safety guard"),
+        "expected shell_guard refusal receipt in {}",
+        msgs_all
+    );
+    assert!(
+        msgs_all.contains("report.txt") && msgs_all.contains("cwd_created"),
+        "expected cwd_created receipt in {}",
+        msgs_all
+    );
+    assert!(
+        msgs_all.contains("open_files") && msgs_all.contains("write_locked_by_app"),
+        "expected open_files receipt in {}",
+        msgs_all
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn e2e_unified_agent_receives_visible_controls_and_ui_diff_when_compact_disabled() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Fast planner chooses controls, but compact_enabled=false redirects straight to agent
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "a1".into(),
+            "act_control".into(),
+            json!({"key": "chk_agree", "action": "invoke"}),
+        )]),
+        MockReply::Content("已勾选同意并确认弹窗出现。".into()),
+    ])
+    .await;
+
+    let snap1 = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Settings Dialog".into(),
+        bounds: "0,0,1000,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "chk_agree".into(),
+                kind: "CheckBox".into(),
+                name: "Agree Terms".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([100, 200, 300, 240]),
+            },
+            UiaElement {
+                key: "btn_save".into(),
+                kind: "Button".into(),
+                name: "Save".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([100, 280, 240, 320]),
+            },
+        ],
+    };
+    let snap2 = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Settings Dialog".into(),
+        bounds: "0,0,1000,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "chk_agree".into(),
+                kind: "CheckBox".into(),
+                name: "Agree Terms".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: true,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([100, 200, 300, 240]),
+            },
+            UiaElement {
+                key: "btn_confirm".into(),
+                kind: "Button".into(),
+                name: "Confirm Now".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([300, 280, 440, 320]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings Dialog")],
+        uia_snapshots: VecDeque::from(vec![snap1, snap2]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.compact_enabled = false;
+    let engine = DesktopEngine::new(backend, cfg);
+
+    let out = engine.run("勾选 Agree Terms").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.compact_calls, 0);
+    assert_eq!(out.steps, vec!["act_control"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_step1 = reqs[1].body["messages"].to_string();
+    assert!(
+        agent_step1.contains("[Visible controls]") && agent_step1.contains("[unchecked]"),
+        "expected Turn-1 [Visible controls] with [unchecked] in {}",
+        agent_step1
+    );
+    let agent_step2 = reqs[2].body["messages"].to_string();
+    assert!(
+        agent_step2.contains("ui_added") && agent_step2.contains("Confirm Now"),
+        "expected post-action ui_added diff in {}",
+        agent_step2
+    );
+    assert!(
+        agent_step2.contains("ui_changed") && agent_step2.contains("[checked]"),
+        "expected post-action ui_changed diff in {}",
+        agent_step2
+    );
+}
+
+#[tokio::test]
+async fn e2e_soft_hold_pauses_action_dispatch_and_backchannel_resumes_cleanly() {
+    use kv_core::engine::PreviewAction;
+
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::DelayedStream {
+            delay_ms: 80,
+            content: r#"{"op":"keys","ref":"w0","keys":["copy"]}"#.into(),
+        },
+        MockReply::DelayedStream {
+            delay_ms: 300,
+            content: r#"{"op":"keys","ref":"w0","keys":["paste"]}"#.into(),
+        },
+    ])
+    .await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Doc Editor")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = Arc::new(make_engine(backend.clone(), url, false));
+
+    // Turn 1: soft-hold on steer preview, then resume on backchannel so action completes cleanly
+    let eng1 = engine.clone();
+    let h1 = tokio::spawn(async move { eng1.run("复制当前内容").await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        engine.on_preview_text("等一下").await,
+        PreviewAction::SoftHold
+    );
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    // Action must still be held while soft_hold is true!
+    assert!(
+        backend.st.lock().unwrap().actions.is_empty(),
+        "no OS action should dispatch while soft_hold is active"
+    );
+    assert_eq!(engine.on_preview_text("嗯嗯").await, PreviewAction::Resume);
+    let out1 = h1.await.unwrap();
+    assert!(!out1.cancelled);
+    assert!(backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|a| a.contains("ctrl+c")));
+
+    // Turn 2: fast stop word on PreviewText cancels immediately with zero paste dispatched
+    let eng2 = engine.clone();
+    let h2 = tokio::spawn(async move { eng2.run("粘贴内容").await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(engine.on_preview_text("停").await, PreviewAction::Cancel);
+    let out2 = h2.await.unwrap();
+    assert!(out2.cancelled || out2.reply.contains("已停止"));
+    assert!(
+        !backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .any(|a| a.contains("ctrl+v")),
+        "cancelled turn must not dispatch trailing paste"
+    );
+}
+
+#[tokio::test]
+async fn e2e_compact_projects_checkbox_state_and_handles_multicontrol_form() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(r#"{"note":"fill name","fill":1,"text":"Alice"}"#.into()),
+        MockReply::Content(r#"{"note":"check box","invoke":2}"#.into()),
+        MockReply::Content(r#"{"note":"submit form","invoke":3,"final":true}"#.into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Signup Form".into(),
+        bounds: "0,0,1000,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "ed_name".into(),
+                kind: "Edit".into(),
+                name: "Name".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 100, 400, 140]),
+            },
+            UiaElement {
+                key: "chk_tos".into(),
+                kind: "CheckBox".into(),
+                name: "Accept Terms".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 160, 300, 200]),
+            },
+            UiaElement {
+                key: "btn_submit".into(),
+                kind: "Button".into(),
+                name: "Register".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 220, 260, 260]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Signup Form")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine
+        .run("填入 Alice，勾选 Accept Terms 并点击 Register")
+        .await;
+    assert_eq!(out.route, "controls");
+    assert_eq!(out.compact_calls, 3);
+    assert_eq!(out.compact_final_hits, 1);
+
+    let reqs = rec.lock().unwrap();
+    let rev1 = reqs[1].body["messages"].to_string();
+    assert!(
+        rev1.contains("Accept Terms [unchecked]"),
+        "expected [unchecked] projection in {}",
+        rev1
+    );
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(actions
+        .iter()
+        .any(|a| a.starts_with("setval:100:ed_name:Alice")));
+    assert!(actions.iter().any(|a| a.starts_with("invoke:100:chk_tos:")));
+    assert!(actions
+        .iter()
+        .any(|a| a.starts_with("invoke:100:btn_submit:")));
+}
+
+#[tokio::test]
+async fn e2e_compact_delegate_carries_handoff_context_into_agent() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(r#"{"note":"fill search","fill":1,"text":"Demo"}"#.into()),
+        MockReply::Content(r#"{"note":"needs agent","blocked":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "t1".into(),
+            "act_control".into(),
+            json!({"key": "btn_go", "action": "invoke"}),
+        )]),
+        MockReply::Content("已继续完成提交。".into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Form Page".into(),
+        bounds: "0,0,1000,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "ed_q".into(),
+                kind: "Edit".into(),
+                name: "Query".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 100, 400, 140]),
+            },
+            UiaElement {
+                key: "btn_go".into(),
+                kind: "Button".into(),
+                name: "Go".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([420, 100, 500, 140]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Form Page")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("输入 Demo 并继续处理").await;
+    assert_eq!(out.route, "controls->agent");
+    assert_eq!(out.compact_calls, 2);
+    assert_eq!(out.steps, vec!["act_control"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_first = reqs[3].body["messages"].to_string();
+    assert!(
+        agent_first.contains("[Handoff from compact")
+            && agent_first.contains("Already executed steps")
+            && agent_first.contains("btn_go"),
+        "expected compact handoff with executed ledger and keys in {}",
+        agent_first
+    );
+}
+
+#[tokio::test]
+async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_bg = calls.clone();
+
+    tokio::spawn(async move {
+        let mut step = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let calls_bg = calls_bg.clone();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if raw.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let head_end = header_end.unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let first = head.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body_json: Value =
+                serde_json::from_slice(&raw[head_end..]).unwrap_or_else(|_| json!({}));
+            calls_bg
+                .lock()
+                .unwrap()
+                .push((path.clone(), body_json.clone()));
+
+            let (ct, body_str) = if path == "/v1/kv/capabilities" {
+                (
+                    "application/json",
+                    json!({
+                        "codesign_version": 1,
+                        "features": ["priority_preempt", "prefill_only", "server_interrupt", "pin_registry", "vision_preencode"]
+                    })
+                    .to_string(),
+                )
+            } else if path == "/health" {
+                (
+                    "application/json",
+                    json!({"status": "ok", "images": true, "loaded": true}).to_string(),
+                )
+            } else if body_json["prefill_only"].as_bool() == Some(true) {
+                (
+                    "application/json",
+                    json!({
+                        "id": "cmpl-prefill",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 900, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}},
+                        "kv_duplex": {"status": "prefilled", "prompt_tokens": 900, "cached_tokens": 0, "prefill_ms": 65.0, "preempted": false}
+                    })
+                    .to_string(),
+                )
+            } else if body_json["stream"].as_bool() == Some(false) {
+                // warm_lane responses
+                (
+                    "application/json",
+                    json!({
+                        "choices": [{"message": {"content": "ready"}}],
+                        "usage": {"prompt_tokens": 600, "completion_tokens": 2}
+                    })
+                    .to_string(),
+                )
+            } else {
+                let (ct, body) = if step == 0 {
+                    // fast planner -> controls (redirected to agent since compact_enabled=false)
+                    let c1 = json!({"choices": [{"delta": {"content": r#"{"op":"controls","ref":"w0"}"#}}]});
+                    let c2 = json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 500, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 480}}});
+                    (
+                        "text/event-stream",
+                        format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", c1, c2),
+                    )
+                } else {
+                    // agent reply on prefilled dive-agent-live lane
+                    let c1 =
+                        json!({"choices": [{"delta": {"content": "当前窗口包含 Submit 按钮。"}}]});
+                    let c2 = json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 940, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 890}}});
+                    (
+                        "text/event-stream",
+                        format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", c1, c2),
+                    )
+                };
+                step += 1;
+                (ct, body)
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ct,
+                body_str.len(),
+                body_str
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Unified Portal")],
+        uia_snapshots: vec![UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Unified Portal".into(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: vec![UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "Submit".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([120, 200, 240, 240]),
+            }],
+        }]
+        .into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = format!("http://{}", addr);
+    cfg.kvcache_enabled = true;
+    cfg.compact_enabled = false;
+    let engine = DesktopEngine::new(backend, cfg);
+
+    // Warm lanes so agent lane is marked warmed, then trigger speech_start prefill
+    let _ = engine.warm().await;
+    assert!(engine.on_speech_start().await);
+    assert!(engine.await_speech_prefill().await);
+
+    let out = engine.run("这个页面上有什么按钮").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(out.codesign_active);
+    assert!(
+        out.speculative_hit,
+        "expected unified agent to reuse dive-agent-live prefill"
+    );
+
+    let logged = calls.lock().unwrap();
+    assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
+        && b["prefill_only"] == Value::Bool(true)
+        && b["prompt_cache_key"] == "dive-agent-live"));
+    assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
+        && b["kv_priority"] == "interactive"
+        && b["prompt_cache_key"] == "dive-agent-live"));
 }

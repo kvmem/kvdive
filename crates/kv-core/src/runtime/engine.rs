@@ -1,17 +1,90 @@
 use crate::grounding::resolve::resolve_target_window;
-use crate::planner::agent::AgentSession;
+use crate::planner::agent::{agent_tools_schema, AgentSession};
 use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
 use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
 };
-use crate::runtime::intent::{TurnMode, TurnTracker};
-use crate::types::{DesktopBackend, EngineConfig, WindowAction};
+use crate::runtime::intent::{
+    is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
+};
+use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
 use kv_client::{KvMemClient, ServerCapabilities};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
+
+/// Live per-turn telemetry & soft-hold gate shared across `fast`, `compact`, `overlay`,
+/// and `agent` loops so every OS action records exact TTFA and respects mid-speech soft hold.
+pub struct TurnTelemetry {
+    started_at: Instant,
+    actions: std::sync::Mutex<Vec<u64>>,
+    soft_hold: Arc<AtomicBool>,
+    soft_hold_notify: Arc<Notify>,
+}
+
+impl TurnTelemetry {
+    pub fn new(soft_hold: Arc<AtomicBool>, soft_hold_notify: Arc<Notify>) -> Self {
+        Self {
+            started_at: Instant::now(),
+            actions: std::sync::Mutex::new(Vec::new()),
+            soft_hold,
+            soft_hold_notify,
+        }
+    }
+
+    /// Wait while soft-hold is active (user is speaking mid-turn; waiting to classify
+    /// backchannel vs cancel/steer). Returns `false` if the turn is cancelled while waiting.
+    pub async fn gate_action(&self, cancel: &CancellationToken) -> bool {
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            if !self.soft_hold.load(Ordering::Acquire) {
+                return true;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return false,
+                _ = self.soft_hold_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+    }
+
+    pub fn record_action(&self) {
+        let ms = self.started_at.elapsed().as_millis() as u64;
+        if let Ok(mut guard) = self.actions.lock() {
+            guard.push(ms);
+        }
+    }
+
+    pub fn ttfa_ms(&self) -> Option<u64> {
+        self.actions.lock().ok().and_then(|g| g.first().copied())
+    }
+
+    pub fn actions_count(&self) -> usize {
+        self.actions.lock().ok().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn timestamps(&self) -> Vec<u64> {
+        self.actions
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewAction {
+    Ignore,
+    Cancel,
+    SoftHold,
+    Resume,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -28,13 +101,25 @@ pub struct TurnOutcome {
     #[serde(default)]
     pub ttfa_ms: u64,
     #[serde(default)]
+    pub actions_dispatched: usize,
+    #[serde(default)]
+    pub action_timestamps_ms: Vec<u64>,
+    #[serde(default)]
     pub prompt_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
     #[serde(default)]
+    pub kv_evictions: usize,
+    #[serde(default)]
     pub speculative_hit: bool,
     #[serde(default)]
+    pub prewarm_hit: bool,
+    #[serde(default)]
     pub codesign_active: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub turn_mode: String,
 }
 
 pub struct DesktopEngine {
@@ -44,6 +129,9 @@ pub struct DesktopEngine {
     tracker: Mutex<TurnTracker>,
     agent: Mutex<AgentSession>,
     active_cancel: Mutex<Option<CancellationToken>>,
+    active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
+    soft_hold: Arc<AtomicBool>,
+    soft_hold_notify: Arc<Notify>,
     prewarmed_screen: Arc<Mutex<Option<PrewarmedScreen>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -58,6 +146,9 @@ impl DesktopEngine {
             tracker: Mutex::new(TurnTracker::new(30_000)),
             agent: Mutex::new(AgentSession::new()),
             active_cancel: Mutex::new(None),
+            active_telemetry: Mutex::new(None),
+            soft_hold: Arc::new(AtomicBool::new(false)),
+            soft_hold_notify: Arc::new(Notify::new()),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
         }
@@ -75,6 +166,54 @@ impl DesktopEngine {
         self.kv.probe_capabilities().await
     }
 
+    pub async fn is_busy(&self) -> bool {
+        self.active_cancel.lock().await.is_some()
+    }
+
+    pub fn set_soft_hold(&self, hold: bool) {
+        self.soft_hold.store(hold, Ordering::Release);
+        if !hold {
+            self.soft_hold_notify.notify_waiters();
+        }
+    }
+
+    pub fn is_soft_held(&self) -> bool {
+        self.soft_hold.load(Ordering::Acquire)
+    }
+
+    pub async fn active_actions_count(&self) -> usize {
+        self.active_telemetry
+            .lock()
+            .await
+            .as_ref()
+            .map(|t| t.actions_count())
+            .unwrap_or(0)
+    }
+
+    /// Classify streaming ASR `PreviewText` while a turn is active:
+    /// - Explicit short stop words (`停`, `停下`, `算了`, `stop`, ...) immediately interrupt.
+    /// - Pure backchannels (`嗯`, `好的`, `ok`, ...) release soft-hold without interrupting.
+    /// - Steer/correction prefixes (`不对`, `改成`, ...) hold action dispatch pending final text.
+    pub async fn on_preview_text(&self, text: &str) -> PreviewAction {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || !self.is_busy().await {
+            return PreviewAction::Ignore;
+        }
+        if is_fast_cancel_text(trimmed) {
+            let _ = self.interrupt("preview_cancel").await;
+            return PreviewAction::Cancel;
+        }
+        if is_backchannel_text(trimmed) {
+            self.set_soft_hold(false);
+            return PreviewAction::Resume;
+        }
+        if is_steer_prefix_text(trimmed) || trimmed.chars().count() >= 4 {
+            self.set_soft_hold(true);
+            return PreviewAction::SoftHold;
+        }
+        PreviewAction::Ignore
+    }
+
     pub async fn warm(&self) -> u64 {
         let t0 = Instant::now();
         let _ = self.kv.probe_capabilities().await;
@@ -86,30 +225,52 @@ impl DesktopEngine {
     }
 
     /// Triggered on `SpeechStart` (or explicit duplex pre-warm): captures the
-    /// active window's UIA/AT-SPI2 projection and fires a preemptible zero-decode
-    /// `prefill_only` request while the user is still speaking.
+    /// active window's UIA/AT-SPI2 projection (or weak-UIA screenshot) and fires
+    /// preemptible zero-decode `prefill_only` / `vision/preencode` while the user speaks.
     pub async fn on_speech_start(&self) -> bool {
-        if !self.cfg.screen_prewarm || !self.cfg.compact_enabled {
+        if !self.cfg.screen_prewarm {
+            return false;
+        }
+        if self.active_cancel.lock().await.is_some() {
             return false;
         }
         let caps = self.kv.probe_capabilities().await;
-        if !caps.prefill_only {
+        if !caps.prefill_only && !caps.vision_preencode {
             return false;
         }
         let backend = self.backend.clone();
         let kv = self.kv.clone();
         let cfg = self.cfg.clone();
         let slot = self.prewarmed_screen.clone();
+        let include_vision = cfg.visual_enabled && caps.vision_supported();
+        let agent_sys = AgentSession::system_prompt(&cfg, include_vision);
+        let agent_tools =
+            agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
         if let Some(old) = self.prewarm_handle.lock().await.take() {
             old.abort();
         }
         let handle = tokio::spawn(async move {
-            if let Ok(rows) = backend.list_windows(true, false).await {
+            if let Ok(rows) = backend.list_windows(false, false).await {
                 if let Some(win) = rows
-                    .into_iter()
+                    .iter()
                     .find(|w| w.active && !w.min && !w.is_self_window())
+                    .cloned()
                 {
-                    if let Some(pw) = prefill_active_screen(backend.as_ref(), &kv, &cfg, &win).await
+                    let others: Vec<WindowInfo> = rows
+                        .into_iter()
+                        .filter(|w| w.id != win.id && !w.min && !w.is_self_window())
+                        .take(5)
+                        .collect();
+                    if let Some(pw) = prefill_active_screen(
+                        backend.as_ref(),
+                        &kv,
+                        &cfg,
+                        &win,
+                        &others,
+                        &agent_sys,
+                        agent_tools,
+                    )
+                    .await
                     {
                         *slot.lock().await = Some(pw);
                     }
@@ -134,6 +295,7 @@ impl DesktopEngine {
     /// with zero trailing OS actions dispatched.
     pub async fn interrupt(&self, reason: &str) -> u64 {
         let t0 = Instant::now();
+        self.set_soft_hold(false);
         if let Some(h) = self.prewarm_handle.lock().await.take() {
             h.abort();
         }
@@ -141,7 +303,10 @@ impl DesktopEngine {
             tok.cancel();
         }
         let _ = self.kv.interrupt_server("all", reason).await;
-        self.tracker.lock().await.interrupt();
+        let receipts = self.active_actions_count().await;
+        let mut tr = self.tracker.lock().await;
+        tr.set_active_receipts(receipts);
+        tr.interrupt();
         t0.elapsed().as_millis() as u64
     }
 
@@ -150,10 +315,12 @@ impl DesktopEngine {
     }
 
     pub async fn reset_session(&self) {
+        self.set_soft_hold(false);
         self.agent.lock().await.reset();
         self.tracker.lock().await.clear();
         *self.prewarmed_screen.lock().await = None;
         self.kv.clear_screen_anchor().await;
+        self.kv.clear_agent_anchor().await;
     }
 
     pub async fn run(&self, spoken: &str) -> TurnOutcome {
@@ -172,10 +339,16 @@ impl DesktopEngine {
                 agent_calls: 0,
                 elapsed_ms: 0,
                 ttfa_ms: 0,
+                actions_dispatched: 0,
+                action_timestamps_ms: vec![],
                 prompt_tokens: 0,
                 cached_tokens: 0,
+                kv_evictions: 0,
                 speculative_hit: false,
+                prewarm_hit: false,
                 codesign_active: false,
+                cancelled: false,
+                turn_mode: "empty".into(),
             };
         }
 
@@ -191,6 +364,7 @@ impl DesktopEngine {
         };
 
         if classified.mode == TurnMode::Backchannel {
+            self.set_soft_hold(false);
             let stats = self.kv.take_turn_stats().await;
             return TurnOutcome {
                 reply: String::new(),
@@ -204,14 +378,25 @@ impl DesktopEngine {
                 agent_calls: 0,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 ttfa_ms: 0,
+                actions_dispatched: 0,
+                action_timestamps_ms: vec![],
                 prompt_tokens: stats.prompt_tokens,
                 cached_tokens: stats.cached_tokens,
+                kv_evictions: stats.evictions,
                 speculative_hit: false,
+                prewarm_hit: false,
                 codesign_active: stats.codesign_active,
+                cancelled: false,
+                turn_mode: classified.mode.as_str().into(),
             };
         }
 
+        self.set_soft_hold(false);
         let cancel = CancellationToken::new();
+        let telemetry = Arc::new(TurnTelemetry::new(
+            self.soft_hold.clone(),
+            self.soft_hold_notify.clone(),
+        ));
         let was_active = {
             let mut slot = self.active_cancel.lock().await;
             if let Some(old) = slot.replace(cancel.clone()) {
@@ -221,6 +406,7 @@ impl DesktopEngine {
                 false
             }
         };
+        *self.active_telemetry.lock().await = Some(telemetry.clone());
         let is_steer = classified.mode == TurnMode::Steer || was_active;
         self.kv.set_steering(is_steer).await;
         if was_active {
@@ -228,30 +414,40 @@ impl DesktopEngine {
         }
 
         // Auto-focus explicitly mentioned target window or step aside from self window,
-        // and reuse the snapshot in `route_fast` when focus did not change.
+        // Auto-focus explicitly mentioned target window or step aside from self window,
+        // and reuse the snapshot in `route_fast_with_rows` when focus did not change.
         let mut cached_rows = None;
         if let Ok(rows) = self.backend.list_windows(false, false).await {
             if let Some(resolved) = resolve_target_window(&rows, raw, &self.cfg.defaults) {
-                let _ = self
-                    .backend
-                    .window_action(&resolved.window, WindowAction::Focus)
-                    .await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                if telemetry.gate_action(&cancel).await {
+                    let _ = self
+                        .backend
+                        .window_action(&resolved.window, WindowAction::Focus)
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             } else {
                 cached_rows = Some(rows);
             }
         }
 
+        let fast_text = if classified.mode == TurnMode::Followup {
+            classified.prompt.as_str()
+        } else {
+            raw
+        };
         let fast_res = route_fast_with_rows(
             self.backend.as_ref(),
             &self.kv,
             &self.cfg,
-            raw,
+            fast_text,
             cached_rows,
+            &telemetry,
             cancel.clone(),
         )
         .await;
 
+        let mut prewarm_hit = false;
         let mut outcome = match fast_res {
             FastOutcome::Done {
                 route,
@@ -270,20 +466,41 @@ impl DesktopEngine {
                 agent_calls: 0,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 ttfa_ms: 0,
+                actions_dispatched: 0,
+                action_timestamps_ms: vec![],
                 prompt_tokens: 0,
                 cached_tokens: 0,
+                kv_evictions: 0,
                 speculative_hit: false,
+                prewarm_hit: false,
                 codesign_active: false,
+                cancelled: cancel.is_cancelled(),
+                turn_mode: classified.mode.as_str().into(),
             },
             FastOutcome::Controls { window } => {
-                let prewarmed = self.prewarmed_screen.lock().await.take();
+                let prewarmed = self.prewarmed_screen.lock().await.take().filter(|pw| {
+                    pw.window_id == window.id
+                        && pw.window_title == window.title
+                        && pw.prefilled_at.elapsed() <= Duration::from_secs(15)
+                });
+                prewarm_hit = prewarmed
+                    .as_ref()
+                    .map(|p| p.prefilled_compact || p.vision_preencoded)
+                    .unwrap_or(false);
+                let compact_task =
+                    if matches!(classified.mode, TurnMode::Steer | TurnMode::Followup) {
+                        classified.prompt.as_str()
+                    } else {
+                        raw
+                    };
                 match run_compact_loop(
                     self.backend.as_ref(),
                     &self.kv,
                     &self.cfg,
                     &window,
-                    raw,
+                    compact_task,
                     prewarmed,
+                    &telemetry,
                     cancel.clone(),
                 )
                 .await
@@ -306,10 +523,16 @@ impl DesktopEngine {
                         agent_calls: 0,
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                         ttfa_ms: 0,
+                        actions_dispatched: 0,
+                        action_timestamps_ms: vec![],
                         prompt_tokens: 0,
                         cached_tokens: 0,
+                        kv_evictions: 0,
                         speculative_hit: false,
+                        prewarm_hit,
                         codesign_active: false,
+                        cancelled: cancel.is_cancelled(),
+                        turn_mode: classified.mode.as_str().into(),
                     },
                     CompactOutcome::Delegate {
                         compact_calls,
@@ -340,6 +563,8 @@ impl DesktopEngine {
                                 handoff_image,
                                 focused.as_ref(),
                                 &others,
+                                None,
+                                &telemetry,
                                 cancel.clone(),
                             )
                             .await;
@@ -355,10 +580,16 @@ impl DesktopEngine {
                             agent_calls: ares.calls,
                             elapsed_ms: t0.elapsed().as_millis() as u64,
                             ttfa_ms: 0,
+                            actions_dispatched: 0,
+                            action_timestamps_ms: vec![],
                             prompt_tokens: 0,
                             cached_tokens: 0,
+                            kv_evictions: 0,
                             speculative_hit: false,
+                            prewarm_hit,
                             codesign_active: false,
+                            cancelled: cancel.is_cancelled(),
+                            turn_mode: classified.mode.as_str().into(),
                         }
                     }
                 }
@@ -368,6 +599,18 @@ impl DesktopEngine {
                 focused,
                 others,
             } => {
+                let prewarmed = match focused.as_ref() {
+                    Some(w) => self.prewarmed_screen.lock().await.take().filter(|pw| {
+                        pw.window_id == w.id
+                            && pw.window_title == w.title
+                            && pw.prefilled_at.elapsed() <= Duration::from_secs(15)
+                    }),
+                    None => None,
+                };
+                prewarm_hit = prewarmed
+                    .as_ref()
+                    .map(|p| p.agent_prefilled || p.prefilled_compact || p.vision_preencoded)
+                    .unwrap_or(false);
                 let mut agent = self.agent.lock().await;
                 let ares = agent
                     .run_turn(
@@ -379,6 +622,8 @@ impl DesktopEngine {
                         None,
                         focused.as_ref(),
                         &others,
+                        prewarmed,
+                        &telemetry,
                         cancel.clone(),
                     )
                     .await;
@@ -394,32 +639,46 @@ impl DesktopEngine {
                     agent_calls: ares.calls,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     ttfa_ms: 0,
+                    actions_dispatched: 0,
+                    action_timestamps_ms: vec![],
                     prompt_tokens: 0,
                     cached_tokens: 0,
+                    kv_evictions: 0,
                     speculative_hit: false,
+                    prewarm_hit,
                     codesign_active: false,
+                    cancelled: cancel.is_cancelled(),
+                    turn_mode: classified.mode.as_str().into(),
                 }
             }
         };
 
         let stats = self.kv.take_turn_stats().await;
         outcome.elapsed_ms = t0.elapsed().as_millis() as u64;
-        outcome.ttfa_ms = if stats.first_ttft_ms > 0 {
+        outcome.ttfa_ms = telemetry.ttfa_ms().unwrap_or(if stats.first_ttft_ms > 0 {
             stats.first_ttft_ms
         } else {
             outcome.elapsed_ms
-        };
+        });
+        outcome.actions_dispatched = telemetry.actions_count();
+        outcome.action_timestamps_ms = telemetry.timestamps();
         outcome.prompt_tokens = stats.prompt_tokens;
         outcome.cached_tokens = stats.cached_tokens;
+        outcome.kv_evictions = stats.evictions;
         outcome.speculative_hit = stats.speculative_hit;
+        outcome.prewarm_hit = prewarm_hit || stats.speculative_hit;
         outcome.codesign_active = stats.codesign_active;
+        outcome.cancelled = cancel.is_cancelled();
 
         {
             let mut slot = self.active_cancel.lock().await;
             *slot = None;
         }
+        *self.active_telemetry.lock().await = None;
         self.kv.set_steering(false).await;
-        self.tracker.lock().await.complete(&outcome.reply);
+        if !outcome.cancelled {
+            self.tracker.lock().await.complete(&outcome.reply);
+        }
         outcome
     }
 }
