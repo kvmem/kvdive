@@ -351,8 +351,12 @@ impl AgentSession {
         let mut calls = 0usize;
         let mut steps = Vec::new();
         let mut last_sig = String::new();
+        let mut last_tool_name = String::new();
         let mut last_out = String::new();
         let mut repeat_count = 0usize;
+        let mut same_out_streak = 0usize;
+        let mut same_out_nudged = false;
+        let mut retried_ctx_compact = false;
         let mut consecutive_errors = 0usize;
         let mut retried_no_tool = false;
         let mut final_reply = String::new();
@@ -366,13 +370,20 @@ impl AgentSession {
                     steps,
                 };
             }
+            // Keep long-horizon turns within the local model's context window without
+            // disturbing KVMem prefix reuse on normal short/medium turns.
+            let est_chars: usize = self.history.iter().map(|m| m.to_string().len()).sum();
+            if est_chars > 52_000 {
+                compact_older_turn_payloads(&mut self.history, 6);
+            }
+            let max_toks = if est_chars > 40_000 { 2048 } else { 4096 };
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
-                "max_tokens": 4096,
+                "max_tokens": max_toks,
                 "tools": tools,
                 "chat_template_kwargs": {"enable_thinking": false},
                 "messages": messages,
@@ -423,6 +434,12 @@ impl AgentSession {
                                 });
                             }
                         }
+                        continue;
+                    }
+                    if !retried_ctx_compact && e.to_string().contains("400") && self.history.len() > 4 {
+                        tracing::warn!("agent hit HTTP 400 on long context; compacting older tool payloads and retrying");
+                        retried_ctx_compact = true;
+                        compact_older_turn_payloads(&mut self.history, 4);
                         continue;
                     }
                     self.reset();
@@ -586,8 +603,15 @@ impl AgentSession {
                     repeat_count += 1;
                 } else {
                     last_sig = sig;
-                    last_out = out_text.clone();
                     repeat_count = 0;
+                }
+                if tc.name == last_tool_name && out_text == last_out && !out_text.is_empty() {
+                    same_out_streak += 1;
+                } else {
+                    last_tool_name = tc.name.clone();
+                    last_out = out_text.clone();
+                    same_out_streak = 0;
+                    same_out_nudged = false;
                 }
                 if repeat_count >= 2 {
                     self.reset();
@@ -627,6 +651,28 @@ impl AgentSession {
                     .collect();
                 parts.push(json!({"type": "text", "text": "Here is the captured screenshot from the tool call above."}));
                 self.history.push(json!({"role": "user", "content": parts}));
+            }
+
+            if same_out_streak >= 4 {
+                tracing::info!(
+                    "agent detected {} consecutive identical outputs from '{}'; synthesizing final reply",
+                    same_out_streak + 1,
+                    last_tool_name
+                );
+                break;
+            } else if same_out_streak == 2 && !same_out_nudged {
+                same_out_nudged = true;
+                tracing::info!(
+                    "agent nudging out of 3x identical-output streak on '{}'",
+                    last_tool_name
+                );
+                self.history.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "SYSTEM CHECK: Your last 3 calls to `{}` produced the exact same output. That step is already complete (or not making progress). Do NOT repeat that script/action again — move immediately to the next remaining step (e.g., open the generated file with `open_file`) or reply with your verified summary.",
+                        last_tool_name
+                    )
+                }));
             }
 
             // Detect 2-step alternating tool oscillation (two distinct tools alternating 4x,
@@ -707,6 +753,38 @@ impl AgentSession {
             reply: final_reply,
             calls,
             steps,
+        }
+    }
+}
+
+fn compact_older_turn_payloads(history: &mut [Value], keep_tail: usize) {
+    let cutoff = history.len().saturating_sub(keep_tail);
+    for m in &mut history[..cutoff] {
+        if m["role"] == "tool" {
+            if let Some(s) = m["content"].as_str() {
+                if s.chars().count() > 500 {
+                    let head: String = s.chars().take(500).collect();
+                    m["content"] = Value::String(format!("{}...[earlier output compacted]", head));
+                }
+            }
+        } else if m["role"] == "assistant" {
+            if let Some(tcs) = m.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                for tc in tcs {
+                    if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                        if args.chars().count() > 500 {
+                            let head: String = args.chars().take(240).collect();
+                            if let Some(fobj) = tc.get_mut("function").and_then(|v| v.as_object_mut()) {
+                                fobj.insert(
+                                    "arguments".into(),
+                                    Value::String(
+                                        json!({"_compacted": head}).to_string(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
