@@ -278,6 +278,11 @@ pub fn launch_app_sync(
     };
 
     let mut cmd = Command::new(prog);
+    if let Ok(home) = std::env::var("HOME") {
+        if Path::new(&home).is_dir() {
+            cmd.current_dir(home);
+        }
+    }
     cmd.args(rest)
         .env("GTK_MODULES", "gail:atk-bridge")
         .env("ACCESSIBILITY_ENABLED", "1")

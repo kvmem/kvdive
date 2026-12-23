@@ -423,10 +423,47 @@ fn spawn_x11_clipboard_owner(
     Ok((handle, served_rx))
 }
 
+/// Detect POSIX terminal emulator windows by checking whether their process holds a
+/// pseudo-terminal master descriptor (`/dev/ptmx` or `/dev/pty*`) in `/proc/<pid>/fd`.
+/// Terminal emulators treat `Ctrl+V` as tty `LNEXT` (swallowing the next key as `^M`)
+/// and expect `Ctrl+Shift+V` or `Shift+Insert` to paste from the X11 clipboard.
+fn is_pty_terminal_window(target: &WindowInfo) -> bool {
+    if target.pid != 0 {
+        if let Ok(rd) = std::fs::read_dir(format!("/proc/{}/fd", target.pid)) {
+            for entry in rd.flatten().take(256) {
+                if let Ok(link) = std::fs::read_link(entry.path()) {
+                    let s = link.to_string_lossy();
+                    if s == "/dev/ptmx" || s.starts_with("/dev/pty") {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    let low_name = target.name.to_lowercase();
+    let low_exe = target.exe.to_lowercase();
+    low_name.contains("terminal") || low_exe.contains("terminal")
+}
+
 pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
     let Ok((_clip_guard, served_rx)) = spawn_x11_clipboard_owner(text.to_string()) else {
         return false;
     };
+    if is_pty_terminal_window(target) {
+        let ok = send_keys_sync(target, &[("v".into(), vec!["ctrl".into(), "shift".into()])]);
+        if ok && served_rx.recv_timeout(Duration::from_millis(260)).is_ok() {
+            std::thread::sleep(Duration::from_millis(60));
+            return true;
+        }
+        // Fallback for terminal emulators bound to PRIMARY paste via Shift+Insert (e.g. xterm).
+        let ok_ins = send_keys_sync(target, &[("insert".into(), vec!["shift".into()])]);
+        if ok_ins && served_rx.recv_timeout(Duration::from_millis(260)).is_ok() {
+            std::thread::sleep(Duration::from_millis(60));
+            return true;
+        }
+        return ok || ok_ins;
+    }
     let ok = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
     if ok && served_rx.recv_timeout(Duration::from_millis(450)).is_ok() {
         // Target app read the selection; give heavy apps (e.g. LibreOffice) a brief commit settle.
