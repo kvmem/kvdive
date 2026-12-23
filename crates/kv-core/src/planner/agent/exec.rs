@@ -9,6 +9,58 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+fn is_standalone_modifier_key(k: &str) -> Option<&'static str> {
+    match k.trim().to_lowercase().as_str() {
+        "ctrl" | "control" => Some("ctrl"),
+        "alt" | "option" | "menu" => Some("alt"),
+        "shift" => Some("shift"),
+        "win" | "meta" | "super" | "cmd" => Some("win"),
+        _ => None,
+    }
+}
+
+/// Fold accidental standalone modifier chords emitted before a target key
+/// (e.g. `[{"key":"ctrl"}, {"key":"l"}]` -> `[{"key":"l", "mods":["ctrl"]}]`)
+/// so shortcuts never degrade into bare keypresses like typing `'l'` into a file manager.
+pub(crate) fn normalize_chords(chords: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::with_capacity(chords.len());
+    let mut pending_mods: Vec<String> = Vec::new();
+    let len = chords.len();
+    for (idx, (key, mut mods)) in chords.into_iter().enumerate() {
+        let is_lit = mods.is_empty() && key.starts_with("\0lit:");
+        let has_next_non_lit = chords_has_later_non_lit_hint(idx, len);
+        if !is_lit && mods.is_empty() && has_next_non_lit {
+            if let Some(norm_mod) = is_standalone_modifier_key(&key) {
+                if !pending_mods.iter().any(|m| m == norm_mod) {
+                    pending_mods.push(norm_mod.to_string());
+                }
+                continue;
+            }
+        }
+        if !is_lit && !pending_mods.is_empty() {
+            for pm in pending_mods.drain(..) {
+                if !mods.iter().any(|m| m.eq_ignore_ascii_case(&pm)) {
+                    mods.push(pm);
+                }
+            }
+        } else if is_lit && !pending_mods.is_empty() {
+            for pm in pending_mods.drain(..) {
+                out.push((pm, vec![]));
+            }
+        }
+        out.push((key, mods));
+    }
+    for pm in pending_mods {
+        out.push((pm, vec![]));
+    }
+    out
+}
+
+#[inline]
+fn chords_has_later_non_lit_hint(idx: usize, len: usize) -> bool {
+    idx + 1 < len
+}
+
 pub(super) fn is_transient_nav_title(title: &str) -> bool {
     let base = title
         .split(" - ")
@@ -537,6 +589,7 @@ pub(super) async fn execute_agent_tool(
             if chords.is_empty() {
                 return ("error: missing text or chords".into(), None, true);
             }
+            let chords = normalize_chords(chords);
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
@@ -1025,5 +1078,60 @@ pub(super) async fn execute_agent_tool(
             )
         }
         other => (format!("error: unknown tool '{}'", other), None, true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_chords_folds_standalone_modifier_into_following_key() {
+        let input = vec![("ctrl".to_string(), vec![]), ("l".to_string(), vec![])];
+        assert_eq!(
+            normalize_chords(input),
+            vec![("l".to_string(), vec!["ctrl".to_string()])]
+        );
+
+        let dup = vec![
+            ("ctrl".to_string(), vec![]),
+            ("r".to_string(), vec!["ctrl".to_string()]),
+        ];
+        assert_eq!(
+            normalize_chords(dup),
+            vec![("r".to_string(), vec!["ctrl".to_string()])]
+        );
+
+        let multi = vec![
+            ("ctrl".to_string(), vec![]),
+            ("shift".to_string(), vec![]),
+            ("v".to_string(), vec![]),
+        ];
+        assert_eq!(
+            normalize_chords(multi),
+            vec![(
+                "v".to_string(),
+                vec!["ctrl".to_string(), "shift".to_string()]
+            )]
+        );
+    }
+
+    #[test]
+    fn self_window_does_not_hide_user_workspace_folders() {
+        let nautilus = WindowInfo {
+            name: "Org.gnome.Nautilus".into(),
+            exe: "/usr/bin/nautilus".into(),
+            title: "KV-Dive-Workspace".into(),
+            ..Default::default()
+        };
+        assert!(!nautilus.is_self_window());
+
+        let hud = WindowInfo {
+            name: "kv-dive".into(),
+            exe: "/home/demo/kvdive/target/release/kv-dive".into(),
+            title: "KV-Dive HUD".into(),
+            ..Default::default()
+        };
+        assert!(hud.is_self_window());
     }
 }

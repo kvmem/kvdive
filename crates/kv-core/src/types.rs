@@ -74,12 +74,16 @@ impl WindowInfo {
 
     pub fn is_self_window(&self) -> bool {
         let t = self.title.trim();
-        t == "KV-Dive HUD"
+        let exe_low = self.exe.to_lowercase();
+        t == "KV-Dive"
+            || t == "KV-Dive HUD"
             || t == "KV-Dive Halo"
-            || t.starts_with("KV-Dive")
             || t.contains("KV-Dive.cmd")
             || t.contains("kv-dive.exe")
-            || t.contains("kv-dive")
+            || exe_low.ends_with("/kv-dive")
+            || exe_low.ends_with("\\kv-dive.exe")
+            || exe_low == "kv-dive"
+            || exe_low == "kv-dive.exe"
     }
 }
 

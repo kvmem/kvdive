@@ -594,7 +594,7 @@ fn top_level_frame(conn: &RustConnection, root: Window, win: Window) -> Window {
 
 pub fn is_protected_title(title: &str) -> bool {
     let t = title.trim();
-    t == "KV-Dive HUD" || t == "KV-Dive Halo" || t.starts_with("KV-Dive")
+    t == "KV-Dive" || t == "KV-Dive HUD" || t == "KV-Dive Halo" || t.contains("KV-Dive.cmd")
 }
 
 /// Enumerate top-level client windows using EWMH `_NET_CLIENT_LIST_STACKING`,

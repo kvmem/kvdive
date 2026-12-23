@@ -292,16 +292,48 @@ pub fn launch_app_sync(
         .stderr(Stdio::null());
     let _child = cmd.spawn()?;
 
+    let prog_stem = Path::new(prog)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog)
+        .to_lowercase();
+    let query_low = query.trim().to_lowercase();
+    let alt_low = alt.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    let match_existing = |w: &kv_core::types::WindowInfo| -> bool {
+        let wn = w.name.to_lowercase();
+        let we = Path::new(&w.exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let wt = w.title.to_lowercase();
+        (!prog_stem.is_empty() && (wn.contains(&prog_stem) || we.contains(&prog_stem)))
+            || (!query_low.is_empty() && (wn.contains(&query_low) || wt.contains(&query_low)))
+            || (!alt_low.is_empty() && (wn.contains(&alt_low) || wt.contains(&alt_low)))
+    };
+
     let deadline = Instant::now() + Duration::from_secs(5);
+    let reuse_after = Instant::now() + Duration::from_millis(1600);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(60));
         if let Ok(wins) = crate::windows_linux::list_windows_sync(false, false) {
-            if let Some(w) = wins.into_iter().find(|w| !before_ids.contains(&w.id)) {
+            if let Some(w) = wins.iter().find(|w| !before_ids.contains(&w.id)) {
                 let _ = crate::windows_linux::window_action_sync(
-                    &w,
+                    w,
                     kv_core::types::WindowAction::Focus,
                 );
-                return Ok(Some(w));
+                return Ok(Some(w.clone()));
+            }
+            // Single-instance GTK/desktop apps (e.g. gedit, Files, Firefox) may reuse an
+            // existing window instead of spawning a new X11 window ID.
+            if Instant::now() >= reuse_after {
+                if let Some(w) = wins.into_iter().find(match_existing) {
+                    let _ = crate::windows_linux::window_action_sync(
+                        &w,
+                        kv_core::types::WindowAction::Focus,
+                    );
+                    return Ok(Some(w));
+                }
             }
         }
     }

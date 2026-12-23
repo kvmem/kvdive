@@ -58,7 +58,7 @@ pub fn is_overlay_title(title: &str) -> bool {
 /// Windows that must never be clicked by desktop overlay grounding (assistant UI only).
 pub fn is_protected_overlay_title(title: &str) -> bool {
     let t = title.trim();
-    is_overlay_title(t) || t == "KV-Dive" || t.starts_with("KV-Dive")
+    is_overlay_title(t) || t == "KV-Dive" || t.contains("KV-Dive.cmd")
 }
 
 /// Windows that must never receive WM_CLOSE (assistant UI + desktop shell).
