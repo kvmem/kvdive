@@ -68,6 +68,18 @@ impl AgentSession {
 
     pub fn system_prompt(cfg: &EngineConfig, include_vision: bool) -> String {
         let mut lines = vec![AGENT_SYSTEM_PROMPT.to_string()];
+        lines.push(String::new());
+        if cfg!(target_os = "windows") {
+            lines.push(
+                "Host environment: Windows desktop (`run_command` executes PowerShell; never use Unix-only commands)."
+                    .into(),
+            );
+        } else {
+            lines.push(format!(
+                "Host environment: {} desktop (`run_command` executes POSIX `/bin/sh` with standard Unix tools like `find`, `grep`, `python3`, `curl`; NEVER run Windows PowerShell cmdlets such as `Get-ChildItem` or `Where-Object`).",
+                std::env::consts::OS
+            ));
+        }
         if !include_vision {
             lines.push(String::new());
             lines.push(
@@ -591,11 +603,17 @@ impl AgentSession {
                 self.history.push(json!({"role": "user", "content": parts}));
             }
 
-            // Detect 2-step tool oscillation (non-scroll pair repeated 3x, or scroll+inspect
-            // repeated 5x) and transition straight to grounded final summary.
+            // Detect 2-step alternating tool oscillation (two distinct tools alternating 4x,
+            // or scroll+inspect alternating 5x) and transition straight to grounded final summary.
+            // Consecutive calls of the same tool with different args (e.g. multi-step run_command)
+            // are NOT an oscillation cycle (identical repeats are already caught by repeat_count).
             let n = steps.len();
-            let is_scroll_pair = n >= 2 && (steps[n - 1] == "scroll" || steps[n - 2] == "scroll");
-            let stuck_cycle = if is_scroll_pair {
+            let is_distinct_pair = n >= 2 && steps[n - 2] != steps[n - 1];
+            let is_scroll_pair =
+                is_distinct_pair && (steps[n - 1] == "scroll" || steps[n - 2] == "scroll");
+            let stuck_cycle = if !is_distinct_pair {
+                false
+            } else if is_scroll_pair {
                 n >= 10
                     && steps[n - 10] == steps[n - 8]
                     && steps[n - 8] == steps[n - 6]
@@ -606,9 +624,11 @@ impl AgentSession {
                     && steps[n - 5] == steps[n - 3]
                     && steps[n - 3] == steps[n - 1]
             } else {
-                n >= 6
+                n >= 8
+                    && steps[n - 8] == steps[n - 6]
                     && steps[n - 6] == steps[n - 4]
                     && steps[n - 4] == steps[n - 2]
+                    && steps[n - 7] == steps[n - 5]
                     && steps[n - 5] == steps[n - 3]
                     && steps[n - 3] == steps[n - 1]
             };
