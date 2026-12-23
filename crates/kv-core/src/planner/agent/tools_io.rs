@@ -379,8 +379,12 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
     let mut out = String::new();
     let mut last_shown = start_line.saturating_sub(1);
     let mut truncated = false;
-    for idx in (start_line - 1)..total_lines.min(end_line) {
-        let line = all_lines[idx];
+    for (idx, line) in all_lines
+        .iter()
+        .enumerate()
+        .take(total_lines.min(end_line))
+        .skip(start_line - 1)
+    {
         if out.len() + line.len() + 1 > 16_000 {
             truncated = true;
             break;

@@ -97,6 +97,14 @@ pub struct PrefillResult {
     pub preempted: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StreamProgress {
+    pub tool_name: String,
+    pub args_bytes: usize,
+    pub content_bytes: usize,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScreenAnchorInfo {
     pub window_id: String,
@@ -1061,6 +1069,22 @@ impl KvMemClient {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<ChatResult> {
+        self.complete_stream_with_progress(payload, timeout, cancel, |_| {})
+            .await
+    }
+
+    /// Streaming SSE completion that periodically notifies `on_progress` (~350ms cadence)
+    /// while generating long tool-call arguments or replies so HUDs stay responsive.
+    pub async fn complete_stream_with_progress<F>(
+        &self,
+        payload: &Value,
+        timeout: Duration,
+        cancel: CancellationToken,
+        mut on_progress: F,
+    ) -> Result<ChatResult>
+    where
+        F: FnMut(StreamProgress) + Send,
+    {
         self.cancel_background().await;
         let mut p = payload.clone();
         p["stream"] = Value::Bool(true);
@@ -1090,6 +1114,9 @@ impl KvMemClient {
         let mut ttft_ms = 0u64;
         let mut saw_done = false;
         let mut tc_map: HashMap<usize, (String, String, String)> = HashMap::new();
+        let mut last_progress_at = Instant::now();
+        let mut active_tool_name = String::new();
+        let mut total_args_bytes = 0usize;
 
         loop {
             let next = tokio::select! {
@@ -1140,12 +1167,28 @@ impl KvMemClient {
                         }
                         if let Some(name) = tc["function"]["name"].as_str() {
                             entry.1.push_str(name);
+                            if !entry.1.is_empty() {
+                                active_tool_name = entry.1.clone();
+                            }
                         }
                         if let Some(args) = tc["function"]["arguments"].as_str() {
                             entry.2.push_str(args);
+                            total_args_bytes += args.len();
                         }
                     }
                 }
+            }
+            if !saw_done
+                && last_progress_at.elapsed() >= Duration::from_millis(350)
+                && (total_args_bytes >= 120 || content.len() >= 60)
+            {
+                last_progress_at = Instant::now();
+                on_progress(StreamProgress {
+                    tool_name: active_tool_name.clone(),
+                    args_bytes: total_args_bytes,
+                    content_bytes: content.len(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                });
             }
             if saw_done {
                 break;

@@ -19,11 +19,45 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmCallProfile {
+    pub lane: String,
+    pub step: usize,
+    pub elapsed_ms: u64,
+    pub ttft_ms: u64,
+    pub decode_ms: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallProfile {
+    pub name: String,
+    pub elapsed_ms: u64,
+    pub ok: bool,
+    pub parallel_batch: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TurnProfile {
+    pub llm_total_ms: u64,
+    pub prefill_total_ms: u64,
+    pub decode_total_ms: u64,
+    pub tool_total_ms: u64,
+    pub completion_tokens: u64,
+    pub decode_tok_s: f64,
+    pub llm_calls: Vec<LlmCallProfile>,
+    pub tool_calls: Vec<ToolCallProfile>,
+}
+
 /// Live per-turn telemetry & soft-hold gate shared across `fast`, `compact`, `overlay`,
 /// and `agent` loops so every OS action records exact TTFA and respects mid-speech soft hold.
 pub struct TurnTelemetry {
     started_at: Instant,
     actions: std::sync::Mutex<Vec<u64>>,
+    llm_calls: std::sync::Mutex<Vec<LlmCallProfile>>,
+    tool_calls: std::sync::Mutex<Vec<ToolCallProfile>>,
     soft_hold: Arc<AtomicBool>,
     soft_hold_notify: Arc<Notify>,
     sink: Option<ActivitySink>,
@@ -42,6 +76,8 @@ impl TurnTelemetry {
         Self {
             started_at: Instant::now(),
             actions: std::sync::Mutex::new(Vec::new()),
+            llm_calls: std::sync::Mutex::new(Vec::new()),
+            tool_calls: std::sync::Mutex::new(Vec::new()),
             soft_hold,
             soft_hold_notify,
             sink,
@@ -115,6 +151,68 @@ impl TurnTelemetry {
             .map(|g| g.clone())
             .unwrap_or_default()
     }
+
+    pub fn record_llm_call(&self, lane: &str, step: usize, res: &kv_client::ChatResult) {
+        let decode_ms = res.elapsed_ms.saturating_sub(res.ttft_ms);
+        if let Ok(mut g) = self.llm_calls.lock() {
+            g.push(LlmCallProfile {
+                lane: lane.to_string(),
+                step,
+                elapsed_ms: res.elapsed_ms,
+                ttft_ms: res.ttft_ms,
+                decode_ms,
+                prompt_tokens: res.usage.prompt_tokens,
+                cached_tokens: res.usage.cached_tokens,
+                completion_tokens: res.usage.completion_tokens,
+            });
+        }
+    }
+
+    pub fn record_tool_call(&self, name: &str, elapsed_ms: u64, ok: bool, parallel_batch: usize) {
+        if let Ok(mut g) = self.tool_calls.lock() {
+            g.push(ToolCallProfile {
+                name: name.to_string(),
+                elapsed_ms,
+                ok,
+                parallel_batch,
+            });
+        }
+    }
+
+    pub fn snapshot_profile(&self) -> TurnProfile {
+        let llm_calls = self
+            .llm_calls
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let tool_calls = self
+            .tool_calls
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let llm_total_ms: u64 = llm_calls.iter().map(|c| c.elapsed_ms).sum();
+        let prefill_total_ms: u64 = llm_calls.iter().map(|c| c.ttft_ms).sum();
+        let decode_total_ms: u64 = llm_calls.iter().map(|c| c.decode_ms).sum();
+        let tool_total_ms: u64 = tool_calls.iter().map(|c| c.elapsed_ms).sum();
+        let completion_tokens: u64 = llm_calls.iter().map(|c| c.completion_tokens).sum();
+        let decode_tok_s = if decode_total_ms > 0 && completion_tokens > 0 {
+            ((completion_tokens as f64) / (decode_total_ms as f64 / 1000.0) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        TurnProfile {
+            llm_total_ms,
+            prefill_total_ms,
+            decode_total_ms,
+            tool_total_ms,
+            completion_tokens,
+            decode_tok_s,
+            llm_calls,
+            tool_calls,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +258,8 @@ pub struct TurnOutcome {
     pub cancelled: bool,
     #[serde(default)]
     pub turn_mode: String,
+    #[serde(default)]
+    pub profile: TurnProfile,
 }
 
 pub struct DesktopEngine {
@@ -361,6 +461,15 @@ impl DesktopEngine {
         let _ = self.interrupt("pause").await;
     }
 
+    /// Explicit user stop ("停"/"停止"/Alt+Shift+S): interrupts in-flight work AND clears
+    /// agent conversation history so the stopped task does not leak into future requests.
+    /// Use `interrupt(...)` for mid-task steer so completed steps & KV prefix stay intact.
+    pub async fn stop_and_reset(&self, reason: &str) -> u64 {
+        let ms = self.interrupt(reason).await;
+        self.agent.lock().await.reset();
+        ms
+    }
+
     pub async fn reset_session(&self) {
         self.set_soft_hold(false);
         self.agent.lock().await.reset();
@@ -396,6 +505,7 @@ impl DesktopEngine {
                 codesign_active: false,
                 cancelled: false,
                 turn_mode: "empty".into(),
+                profile: TurnProfile::default(),
             };
         }
 
@@ -435,6 +545,7 @@ impl DesktopEngine {
                 codesign_active: stats.codesign_active,
                 cancelled: false,
                 turn_mode: classified.mode.as_str().into(),
+                profile: TurnProfile::default(),
             };
         }
 
@@ -528,6 +639,7 @@ impl DesktopEngine {
                 codesign_active: false,
                 cancelled: cancel.is_cancelled(),
                 turn_mode: classified.mode.as_str().into(),
+                profile: TurnProfile::default(),
             },
             FastOutcome::Controls { window } => {
                 let prewarmed = self.prewarmed_screen.lock().await.take().filter(|pw| {
@@ -585,6 +697,7 @@ impl DesktopEngine {
                         codesign_active: false,
                         cancelled: cancel.is_cancelled(),
                         turn_mode: classified.mode.as_str().into(),
+                        profile: TurnProfile::default(),
                     },
                     CompactOutcome::Delegate {
                         compact_calls,
@@ -616,6 +729,7 @@ impl DesktopEngine {
                                 focused.as_ref(),
                                 &others,
                                 None,
+                                is_steer,
                                 &telemetry,
                                 cancel.clone(),
                             )
@@ -642,6 +756,7 @@ impl DesktopEngine {
                             codesign_active: false,
                             cancelled: cancel.is_cancelled(),
                             turn_mode: classified.mode.as_str().into(),
+                            profile: TurnProfile::default(),
                         }
                     }
                 }
@@ -675,6 +790,7 @@ impl DesktopEngine {
                         focused.as_ref(),
                         &others,
                         prewarmed,
+                        is_steer,
                         &telemetry,
                         cancel.clone(),
                     )
@@ -701,6 +817,7 @@ impl DesktopEngine {
                     codesign_active: false,
                     cancelled: cancel.is_cancelled(),
                     turn_mode: classified.mode.as_str().into(),
+                    profile: TurnProfile::default(),
                 }
             }
         };
@@ -721,6 +838,7 @@ impl DesktopEngine {
         outcome.prewarm_hit = prewarm_hit || stats.speculative_hit;
         outcome.codesign_active = stats.codesign_active;
         outcome.cancelled = cancel.is_cancelled();
+        outcome.profile = telemetry.snapshot_profile();
 
         {
             let mut slot = self.active_cancel.lock().await;

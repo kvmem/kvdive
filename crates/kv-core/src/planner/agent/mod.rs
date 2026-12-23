@@ -11,11 +11,13 @@ use crate::planner::loop_engine::PrewarmedScreen;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
 use exec::execute_agent_tool;
+use futures_util::future::join_all;
 use kv_client::{KvMemClient, AGENT_SEED_USER};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{attach_ui_diff, has_substantive_controls_in_snap, snapshot_control_map};
 
@@ -48,6 +50,7 @@ pub struct AgentRunResult {
 
 pub struct AgentSession {
     history: Vec<Value>,
+    compacted_up_to: usize,
 }
 
 impl Default for AgentSession {
@@ -60,11 +63,46 @@ impl AgentSession {
     pub fn new() -> Self {
         Self {
             history: Vec::new(),
+            compacted_up_to: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.history.clear();
+        self.compacted_up_to = 0;
+    }
+
+    /// Repair conversation history after a mid-turn interrupt / steer so all completed
+    /// tool observations and KV prefixes are preserved while any dangling assistant
+    /// `tool_calls` batch without matching tool responses is cleanly trimmed.
+    pub fn repair_interrupted_history(&mut self) {
+        // Walk backwards over any trailing tool results from a partially executed batch.
+        let mut tail_tool_ids: HashSet<String> = HashSet::new();
+        let mut idx = self.history.len();
+        while idx > 0 && self.history[idx - 1]["role"] == "tool" {
+            if let Some(id) = self.history[idx - 1]["tool_call_id"].as_str() {
+                tail_tool_ids.insert(id.to_string());
+            }
+            idx -= 1;
+        }
+        if idx > 0 && self.history[idx - 1]["role"] == "assistant" {
+            if let Some(tcs) = self.history[idx - 1]
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+            {
+                let all_answered = !tcs.is_empty()
+                    && tcs.iter().all(|tc| {
+                        tc.get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|id| tail_tool_ids.contains(id))
+                            .unwrap_or(false)
+                    });
+                if !all_answered {
+                    self.history.truncate(idx - 1);
+                }
+            }
+        }
+        self.compacted_up_to = self.compacted_up_to.min(self.history.len());
     }
 
     pub fn system_prompt(cfg: &EngineConfig, include_vision: bool) -> String {
@@ -164,6 +202,7 @@ impl AgentSession {
     /// Strip images and truncate tool messages from prior turns so context stays
     /// compact and KVMem prefix reuse stays high while preserving non-image user text.
     fn sanitize_history(&mut self) {
+        self.compacted_up_to = 0;
         if self.history.len() > 16 {
             let keep_from = self.history.len() - 16;
             let start = self.history[keep_from..]
@@ -221,10 +260,15 @@ impl AgentSession {
         focused: Option<&WindowInfo>,
         others: &[WindowInfo],
         prewarm: Option<PrewarmedScreen>,
+        is_steer: bool,
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
-        self.sanitize_history();
+        if !is_steer {
+            self.sanitize_history();
+        } else {
+            self.repair_interrupted_history();
+        }
         let caps = kv.capabilities().await;
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
@@ -287,6 +331,12 @@ impl AgentSession {
             .unwrap_or_default();
 
         let mut task_parts = Vec::new();
+        if is_steer && !self.history.is_empty() {
+            task_parts.push(
+                "[USER STEER — you were interrupted mid-task; keep all completed work and tool observations above and adapt immediately to this updated instruction:]"
+                    .to_string(),
+            );
+        }
         if let Some(h) = handoff.filter(|s| !s.trim().is_empty()) {
             task_parts.push(h.to_string());
         }
@@ -363,20 +413,23 @@ impl AgentSession {
 
         for _iter in 0..24 {
             if cancel.is_cancelled() {
-                self.reset();
+                self.repair_interrupted_history();
                 return AgentRunResult {
                     reply: "已停止。".into(),
                     calls,
                     steps,
                 };
             }
-            // Keep long-horizon turns within the local model's context window without
-            // disturbing KVMem prefix reuse on normal short/medium turns.
-            let est_chars: usize = self.history.iter().map(|m| m.to_string().len()).sum();
-            if est_chars > 52_000 {
+            // Estimate budget using text size + fixed token-equivalent per image (~512 vision
+            // tokens = 1,600 chars) instead of raw base64 length, and compact only in one-shot
+            // epochs so multi-image turns (e.g. preview_doc) keep high KVMem prefix cache hits.
+            let est_chars = estimate_history_budget_chars(&self.history);
+            if est_chars > 68_000 && self.history.len() >= self.compacted_up_to + 6 {
+                let cutoff = self.history.len().saturating_sub(6);
                 compact_older_turn_payloads(&mut self.history, 6);
+                self.compacted_up_to = cutoff;
             }
-            let max_toks = if est_chars > 40_000 { 2048 } else { 4096 };
+            let max_toks = if est_chars > 52_000 { 2048 } else { 4096 };
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
@@ -399,11 +452,36 @@ impl AgentSession {
 
             telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
             let res = match kv
-                .complete_stream(&payload, Duration::from_secs(60), cancel.clone())
+                .complete_stream_with_progress(
+                    &payload,
+                    Duration::from_secs(60),
+                    cancel.clone(),
+                    |prog| {
+                        let secs = prog.elapsed_ms as f64 / 1000.0;
+                        if !prog.tool_name.is_empty() && prog.args_bytes >= 120 {
+                            telemetry.thinking(format!(
+                                "正在编写{} ({:.1} KB · {:.1}s)…",
+                                friendly_stream_tool_label(&prog.tool_name),
+                                prog.args_bytes as f64 / 1024.0,
+                                secs
+                            ));
+                        } else if prog.content_bytes >= 60 {
+                            telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
+                        }
+                    },
+                )
                 .await
             {
                 Ok(r) => r,
                 Err(e) => {
+                    if cancel.is_cancelled() {
+                        self.repair_interrupted_history();
+                        return AgentRunResult {
+                            reply: "已停止。".into(),
+                            calls,
+                            steps,
+                        };
+                    }
                     // Graceful degradation on text-only servers without a vision encoder:
                     // strip attached image_url parts from history and guide the model to use inspect_window.
                     let had_image = self.history.iter().any(|m| {
@@ -461,6 +539,7 @@ impl AgentSession {
                 kv.observe_usage("agent", &res.usage).await;
             }
             calls += 1;
+            telemetry.record_llm_call(cache_lane, calls, &res);
 
             if res.tool_calls.is_empty() {
                 let candidate = res.content.trim().to_string();
@@ -505,135 +584,83 @@ impl AgentSession {
             }));
 
             let mut pending_images: Vec<String> = Vec::new();
+            let batch_parallel = res.tool_calls.len() >= 2
+                && res
+                    .tool_calls
+                    .iter()
+                    .all(|tc| is_parallel_readonly_tool(&tc.name));
 
-            for tc in &res.tool_calls {
-                if cancel.is_cancelled() {
-                    self.reset();
-                    return AgentRunResult {
-                        reply: "已停止。".into(),
-                        calls,
-                        steps,
-                    };
-                }
-                let is_action_tool = matches!(
-                    tc.name.as_str(),
-                    "launch_app"
-                        | "window_action"
-                        | "act_control"
-                        | "send_keys"
-                        | "paste_text"
-                        | "scroll"
-                        | "click_point"
-                        | "drag_point"
-                        | "desktop_overlay"
-                        | "edit_file"
-                        | "write_file"
-                        | "open_file"
-                        | "run_command"
-                        | "delegate_worker"
-                );
-                if is_action_tool && !telemetry.gate_action(&cancel).await {
-                    self.reset();
-                    return AgentRunResult {
-                        reply: "已停止。".into(),
-                        calls,
-                        steps,
-                    };
-                }
-                let sig = format!("{}:{}", tc.name, tc.arguments);
-                steps.push(tc.name.clone());
-                let (mut out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
-                    Ok(args) => {
-                        let (act_kind, act_summary) = describe_agent_tool_step(&tc.name, &args);
-                        telemetry.emit(act_kind, act_summary, "");
-                        tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
-                        execute_agent_tool(
-                            backend,
-                            kv,
-                            cfg,
-                            &tc.name,
-                            &args,
-                            default_cwd.as_deref(),
-                            &open_doc_paths,
-                            cancel.clone(),
-                        )
-                        .await
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "agent tool call '{}' had malformed/truncated JSON arguments ({} bytes): {}",
-                            tc.name,
-                            tc.arguments.len(),
-                            e
-                        );
-                        (
-                            format!(
-                                "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
-                                tc.name, e
+            if batch_parallel {
+                let batch_n = res.tool_calls.len();
+                telemetry.observe(format!("并行读取 {} 项信息…", batch_n));
+                let futs = res.tool_calls.iter().map(|tc| {
+                    let cwd = default_cwd.as_deref();
+                    let open_docs = &open_doc_paths;
+                    let cancel_c = cancel.clone();
+                    async move {
+                        let t0 = Instant::now();
+                        let (out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
+                            Ok(args) => {
+                                tracing::info!(
+                                    "agent parallel tool call: {} args={}",
+                                    tc.name,
+                                    tc.arguments
+                                );
+                                execute_agent_tool(
+                                    backend, kv, cfg, &tc.name, &args, cwd, open_docs, cancel_c,
+                                )
+                                .await
+                            }
+                            Err(e) => (
+                                format!(
+                                    "error: tool '{}' arguments JSON was truncated or malformed ({}).",
+                                    tc.name, e
+                                ),
+                                None,
+                                true,
                             ),
-                            None,
-                            true,
+                        };
+                        (
+                            tc,
+                            out_text,
+                            img_opt,
+                            is_err,
+                            t0.elapsed().as_millis() as u64,
                         )
                     }
-                };
-                if is_action_tool && !is_err {
-                    telemetry.record_action();
+                });
+                let outcomes = join_all(futs).await;
+                for (tc, out_text, img_opt, is_err, tool_ms) in outcomes {
+                    steps.push(tc.name.clone());
+                    telemetry.record_tool_call(&tc.name, tool_ms, !is_err, batch_n);
+                    tracing::info!(
+                        "agent parallel tool result: {} ({}ms) err={} out={}",
+                        tc.name,
+                        tool_ms,
+                        is_err,
+                        out_text.chars().take(160).collect::<String>()
+                    );
+                    if is_err {
+                        consecutive_errors += 1;
+                    } else {
+                        consecutive_errors = 0;
+                    }
+                    self.history.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": out_text,
+                    }));
+                    if let Some(img) = img_opt {
+                        pending_images.push(img);
+                    }
                 }
-                if !is_err
-                    && !cfg.compact_enabled
-                    && matches!(
-                        tc.name.as_str(),
-                        "act_control"
-                            | "click_point"
-                            | "drag_point"
-                            | "send_keys"
-                            | "paste_text"
-                            | "scroll"
-                            | "window_action"
-                    )
-                {
-                    attach_ui_diff(backend, &mut last_ctrl_map, &mut out_text).await;
-                }
-                tracing::info!(
-                    "agent tool result: {} err={} out={}",
-                    tc.name,
-                    is_err,
-                    out_text.chars().take(160).collect::<String>()
-                );
-                if sig == last_sig && out_text == last_out {
-                    repeat_count += 1;
-                } else {
-                    last_sig = sig;
-                    repeat_count = 0;
-                }
-                if tc.name == last_tool_name && out_text == last_out && !out_text.is_empty() {
-                    same_out_streak += 1;
-                } else {
-                    last_tool_name = tc.name.clone();
-                    last_out = out_text.clone();
-                    same_out_streak = 0;
-                    same_out_nudged = false;
-                }
-                if repeat_count >= 2 {
-                    self.reset();
+                if cancel.is_cancelled() {
+                    self.repair_interrupted_history();
                     return AgentRunResult {
-                        reply: "多次重复同一操作且状态未变化，已停止本轮。".into(),
+                        reply: "已停止。".into(),
                         calls,
                         steps,
                     };
-                }
-                if is_err {
-                    consecutive_errors += 1;
-                } else {
-                    consecutive_errors = 0;
-                }
-                self.history.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": out_text,
-                }));
-                if let Some(img) = img_opt {
-                    pending_images.push(img);
                 }
                 if consecutive_errors >= 5 {
                     self.reset();
@@ -642,6 +669,149 @@ impl AgentSession {
                         calls,
                         steps,
                     };
+                }
+            } else {
+                for tc in &res.tool_calls {
+                    if cancel.is_cancelled() {
+                        self.repair_interrupted_history();
+                        return AgentRunResult {
+                            reply: "已停止。".into(),
+                            calls,
+                            steps,
+                        };
+                    }
+                    let is_action_tool = matches!(
+                        tc.name.as_str(),
+                        "launch_app"
+                            | "window_action"
+                            | "act_control"
+                            | "send_keys"
+                            | "paste_text"
+                            | "scroll"
+                            | "click_point"
+                            | "drag_point"
+                            | "desktop_overlay"
+                            | "edit_file"
+                            | "write_file"
+                            | "open_file"
+                            | "run_command"
+                            | "delegate_worker"
+                    );
+                    if is_action_tool && !telemetry.gate_action(&cancel).await {
+                        self.repair_interrupted_history();
+                        return AgentRunResult {
+                            reply: "已停止。".into(),
+                            calls,
+                            steps,
+                        };
+                    }
+                    let sig = format!("{}:{}", tc.name, tc.arguments);
+                    steps.push(tc.name.clone());
+                    let tool_t0 = Instant::now();
+                    let (mut out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
+                        Ok(args) => {
+                            let (act_kind, act_summary) = describe_agent_tool_step(&tc.name, &args);
+                            telemetry.emit(act_kind, act_summary, "");
+                            tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
+                            execute_agent_tool(
+                                backend,
+                                kv,
+                                cfg,
+                                &tc.name,
+                                &args,
+                                default_cwd.as_deref(),
+                                &open_doc_paths,
+                                cancel.clone(),
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "agent tool call '{}' had malformed/truncated JSON arguments ({} bytes): {}",
+                                tc.name,
+                                tc.arguments.len(),
+                                e
+                            );
+                            (
+                                format!(
+                                    "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
+                                    tc.name, e
+                                ),
+                                None,
+                                true,
+                            )
+                        }
+                    };
+                    let tool_ms = tool_t0.elapsed().as_millis() as u64;
+                    telemetry.record_tool_call(&tc.name, tool_ms, !is_err, 1);
+                    if is_action_tool && !is_err {
+                        telemetry.record_action();
+                    }
+                    if !is_err
+                        && !cfg.compact_enabled
+                        && matches!(
+                            tc.name.as_str(),
+                            "act_control"
+                                | "click_point"
+                                | "drag_point"
+                                | "send_keys"
+                                | "paste_text"
+                                | "scroll"
+                                | "window_action"
+                        )
+                    {
+                        attach_ui_diff(backend, &mut last_ctrl_map, &mut out_text).await;
+                    }
+                    tracing::info!(
+                        "agent tool result: {} ({}ms) err={} out={}",
+                        tc.name,
+                        tool_ms,
+                        is_err,
+                        out_text.chars().take(160).collect::<String>()
+                    );
+                    if sig == last_sig && out_text == last_out {
+                        repeat_count += 1;
+                    } else {
+                        last_sig = sig;
+                        repeat_count = 0;
+                    }
+                    if tc.name == last_tool_name && out_text == last_out && !out_text.is_empty() {
+                        same_out_streak += 1;
+                    } else {
+                        last_tool_name = tc.name.clone();
+                        last_out = out_text.clone();
+                        same_out_streak = 0;
+                        same_out_nudged = false;
+                    }
+                    if repeat_count >= 2 {
+                        self.reset();
+                        return AgentRunResult {
+                            reply: "多次重复同一操作且状态未变化，已停止本轮。".into(),
+                            calls,
+                            steps,
+                        };
+                    }
+                    if is_err {
+                        consecutive_errors += 1;
+                    } else {
+                        consecutive_errors = 0;
+                    }
+                    self.history.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": out_text,
+                    }));
+                    if let Some(img) = img_opt {
+                        pending_images.push(img);
+                    }
+                    if consecutive_errors >= 5 {
+                        self.reset();
+                        return AgentRunResult {
+                            reply: "连续多次桌面工具执行失败，已停止本轮。".into(),
+                            calls,
+                            steps,
+                        };
+                    }
                 }
             }
 
@@ -736,6 +906,7 @@ impl AgentSession {
                 .await
             {
                 calls += 1;
+                telemetry.record_llm_call("agent-summary", calls, &res);
                 let txt = res.content.trim().to_string();
                 if !txt.is_empty() {
                     final_reply = txt;
@@ -758,6 +929,60 @@ impl AgentSession {
     }
 }
 
+const IMAGE_BUDGET_EQUIV_CHARS: usize = 1_600;
+
+fn estimate_message_budget_chars(m: &Value) -> usize {
+    let mut total = 32usize;
+    if let Some(c) = m.get("content") {
+        if let Some(s) = c.as_str() {
+            total += s.len();
+        } else if let Some(arr) = c.as_array() {
+            for part in arr {
+                if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                    total += IMAGE_BUDGET_EQUIV_CHARS;
+                } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    total += t.len();
+                }
+            }
+        }
+    }
+    if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs {
+            if let Some(n) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
+                total += n.len() + 24;
+            }
+            if let Some(a) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                total += a.len();
+            }
+        }
+    }
+    total
+}
+
+fn estimate_history_budget_chars(history: &[Value]) -> usize {
+    history.iter().map(estimate_message_budget_chars).sum()
+}
+
+fn is_parallel_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows"
+    )
+}
+
+fn friendly_stream_tool_label(name: &str) -> &'static str {
+    match name {
+        "write_file" => "文件内容",
+        "edit_file" => "局部修改",
+        "run_command" => "终端脚本",
+        "delegate_worker" => "深度任务指令",
+        "read_file" => "读取参数",
+        "search_files" => "检索条件",
+        "preview_doc" => "文档预览",
+        _ => "工具参数",
+    }
+}
+
 fn compact_older_turn_payloads(history: &mut [Value], keep_tail: usize) {
     let cutoff = history.len().saturating_sub(keep_tail);
     for m in &mut history[..cutoff] {
@@ -766,6 +991,30 @@ fn compact_older_turn_payloads(history: &mut [Value], keep_tail: usize) {
                 if s.chars().count() > 500 {
                     let head: String = s.chars().take(500).collect();
                     m["content"] = Value::String(format!("{}...[earlier output compacted]", head));
+                }
+            }
+        } else if m["role"] == "user" {
+            if let Some(arr) = m["content"].as_array() {
+                if arr.iter().any(|p| p["type"] == "image_url") {
+                    let kept_text: Vec<&str> = arr
+                        .iter()
+                        .filter(|p| p["type"] == "text")
+                        .filter_map(|p| p["text"].as_str())
+                        .filter(|t| {
+                            !t.trim().is_empty()
+                                && *t != "Screenshot attached."
+                                && *t != "Here is the captured screenshot from the tool call above."
+                        })
+                        .collect();
+                    let replacement = if kept_text.is_empty() {
+                        "[Earlier preview image compacted]".to_string()
+                    } else {
+                        format!(
+                            "{}\n[Earlier preview image compacted]",
+                            kept_text.join("\n")
+                        )
+                    };
+                    m["content"] = Value::String(replacement);
                 }
             }
         } else if m["role"] == "assistant" {
@@ -1184,5 +1433,90 @@ mod tests {
         assert!(hint.contains("file=\"/tmp/draft.txt\""), "hint: {hint}");
         assert!(hint.contains("Other visible windows:"));
         assert!(hint.contains("w2(Calc:Calculator)"));
+    }
+
+    #[test]
+    fn budget_estimator_ignores_base64_image_bloat() {
+        let fake_b64 = format!("data:image/jpeg;base64,{}", "A".repeat(120_000));
+        let hist = vec![
+            json!({"role": "user", "content": "Generate a 5-slide presentation."}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": fake_b64}},
+                    {"type": "text", "text": "Here is the captured screenshot from the tool call above."}
+                ]
+            }),
+        ];
+        let est = estimate_history_budget_chars(&hist);
+        assert!(
+            est < 5_000,
+            "base64 image payload must count as fixed vision-token budget, got {est}"
+        );
+    }
+
+    #[test]
+    fn repair_interrupted_history_preserves_completed_steps_and_drops_dangling_call() {
+        let mut sess = AgentSession::new();
+        sess.history = vec![
+            json!({"role": "user", "content": "Analyze Q3 data"}),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok data"}),
+            json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "tool_calls": [
+                    {"id": "c2", "type": "function", "function": {"name": "write_file", "arguments": "{}"}},
+                    {"id": "c3", "type": "function", "function": {"name": "open_file", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "partial"}),
+        ];
+        sess.repair_interrupted_history();
+        assert_eq!(sess.history.len(), 3);
+        assert_eq!(sess.history[2]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn compact_older_turn_payloads_strips_old_images_and_keeps_tail() {
+        let mut hist = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,OLD"}},
+                    {"type": "text", "text": "Keep this note"}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "x".repeat(900)}),
+            json!({"role": "assistant", "content": "recent1"}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,NEW"}},
+                    {"type": "text", "text": "Latest preview"}
+                ]
+            }),
+        ];
+        compact_older_turn_payloads(&mut hist, 2);
+        let old_str = hist[0]["content"].as_str().unwrap_or("");
+        assert!(old_str.contains("Keep this note"));
+        assert!(old_str.contains("compacted"));
+        assert!(hist[1]["content"].as_str().unwrap().len() < 600);
+        assert!(hist[3]["content"].is_array(), "tail image must remain intact");
+    }
+
+    #[test]
+    fn parallel_readonly_tool_classifier_separates_mutating_tools() {
+        assert!(is_parallel_readonly_tool("read_file"));
+        assert!(is_parallel_readonly_tool("list_dir"));
+        assert!(is_parallel_readonly_tool("search_files"));
+        assert!(!is_parallel_readonly_tool("write_file"));
+        assert!(!is_parallel_readonly_tool("edit_file"));
+        assert!(!is_parallel_readonly_tool("run_command"));
+        assert!(!is_parallel_readonly_tool("click_point"));
     }
 }
