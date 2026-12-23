@@ -53,6 +53,7 @@ const CONTROLS: &[(&str, (&str, &[&str]))] = &[
     ("zoomIn", ("=", &["ctrl"])),
     ("zoomOut", ("-", &["ctrl"])),
     ("zoomReset", ("0", &["ctrl"])),
+    ("escape", ("escape", &[])),
 ];
 
 fn lookup_control(name: &str) -> Option<(String, Vec<String>)> {
@@ -107,7 +108,7 @@ ALWAYS emit `"multi"` as the FIRST field:
 Allowed ops:
 {{"multi":false,"op":"keys","ref":"w0","keys":["actionName",...]}} for single-target navigation, active tab, clipboard, undo/redo, refresh, or formatting in the focused window. Use closeTab ONLY for closing the SINGLE current active tab (if targeting specific, numbered, named, or multiple tabs, set "multi":true and use controls on w0 if focused, else delegate). Use 1-6 exact action names only: {}. NEVER approximate a missing action with a different key. For the top of a document start with documentStart before lineStart/selectToLineEnd; character formatting (bold/italic/underline) requires selection first; include save only if requested.
 {{"multi":false,"op":"open","ref":"<ref>"}} ONLY when the entire request is solely to open or switch to an app listed in state or defaults (use the exact key from state/defaults, e.g. "a1" from defaults.browser when the browser is not yet open — NEVER return the already-focused "w0" unless the user specifically asked for w0). Follow defaults unless overridden.
-{{"multi":false,"op":"window","ref":"w0","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing a listed window ("close" for one window, "closeAll" for all windows of an app; never use closeTab to close an entire app).
+{{"multi":false,"op":"window","ref":"w0","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing a listed window ("close" for one window, "closeAll" for all windows of an app; never use closeTab to close an entire app). Use "close"/"closeAll" ONLY when the user explicitly asks to close the application or window itself (e.g. "close browser", "close this window", "quit editor"). NEVER use window close to exit or close content INSIDE a window (such as a video, fullscreen player, webpage, tab, document, or popup inside a browser/app) — use controls on w0 (or keys:["escape"] / keys:["closeTab"]) instead.
 {{"multi":false,"op":"launch","name":"literal app name","alt":"optional English/official app name"}} ONLY when the ENTIRE request is solely to open one local desktop app missing from state, with NO task to perform inside it. Never use launch for websites, web services, or URLs.
 {{"multi":false,"op":"cancel"}} ONLY for explicit negations, cancellations, or "never mind" requests.
 {{"multi":false,"op":"ignore"}} ONLY for ambient third-party chatter clearly NOT addressed to the assistant. Never use ignore for short unclear fragments (use clarify) or real questions (use delegate).
@@ -218,6 +219,96 @@ fn open_target_is_plausible_noop(spoken: &str, w: &WindowInfo) -> bool {
         c.is_whitespace() || matches!(c, '-' | '–' | '—' | '|' | '(' | ')' | '[' | ']')
     }));
     meta.filter(|s| s.trim().chars().count() >= 2)
+        .any(|k| low.contains(&k.trim().to_lowercase()))
+}
+
+/// Structural safety guard for `op == "window"` with `action == Close | CloseAll`:
+/// when closing the currently active foreground window, require the spoken request
+/// to plausibly target the window or application itself (not in-window content such as
+/// a video, fullscreen player, webpage, tab, or dialog inside a browser/app).
+fn close_target_matches_window_or_app(spoken: &str, w: &WindowInfo) -> bool {
+    if !w.active {
+        return true;
+    }
+    let low = spoken.to_lowercase();
+    let generic_window_terms = [
+        "窗口",
+        "window",
+        "应用",
+        "程序",
+        "软件",
+        "app",
+        "全部",
+        "所有",
+        "all",
+    ];
+    if generic_window_terms.iter().any(|t| low.contains(t)) {
+        return true;
+    }
+    let role_alias: &[&str] = match w.role.as_deref().unwrap_or("") {
+        "browser" => &["browser", "浏览器"],
+        "editor" => &["editor", "编辑器"],
+        "terminal" => &["terminal", "终端", "命令行"],
+        _ => &[],
+    };
+    let folder_alias: &[&str] = if w.folder.is_some() {
+        &["文件管理器", "文件夹", "资源管理器", "files"]
+    } else {
+        &[]
+    };
+    // For multi-document / browser windows ("<page/doc title> — <App Name>"), match only
+    // the trailing app-name segment so an in-page title (e.g. a video title) never counts
+    // as naming the browser itself. For simple single-purpose windows (e.g. "计算器"),
+    // allow matching the window title directly.
+    let app_title_suffix: Option<&str> = if let Some((_, tail)) = w
+        .title
+        .rsplit_once(" — ")
+        .or_else(|| w.title.rsplit_once(" - "))
+    {
+        Some(tail.trim())
+    } else if w.role.as_deref() != Some("browser") {
+        Some(w.title.trim())
+    } else {
+        None
+    };
+
+    let mut candidates: Vec<&str> = [
+        Some(w.name.as_str()),
+        w.label.as_deref(),
+        w.uwp.as_deref(),
+        w.preferred_id.as_deref(),
+        w.selector.as_deref(),
+        w.role.as_deref(),
+        app_title_suffix,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(role_alias.iter().copied())
+    .chain(folder_alias.iter().copied())
+    .collect();
+
+    // Also include clean token segments of app identifiers like "firefox_firefox",
+    // "org.gnome.Nautilus", "gnome-calculator", "Mozilla Firefox".
+    let extra_sources = [Some(w.name.as_str()), w.label.as_deref(), app_title_suffix];
+    for src in extra_sources.into_iter().flatten() {
+        for tok in src.split(|c: char| {
+            c.is_whitespace() || matches!(c, '_' | '-' | '.' | '/' | '(' | ')')
+        }) {
+            let t = tok.trim();
+            if t.chars().count() >= 3
+                && !matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "org" | "com" | "net" | "gnome" | "exe" | "app" | "bin"
+                )
+            {
+                candidates.push(t);
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|s| s.trim().chars().count() >= 2)
         .any(|k| low.contains(&k.trim().to_lowercase()))
 }
 
@@ -697,6 +788,21 @@ pub async fn route_fast_with_rows(
                     others,
                 };
             }
+            if closing && target.active && !close_target_matches_window_or_app(spoken, &target) {
+                tracing::info!(
+                    "fast router blocked active window close for in-window phrasing {:?} on {:?}",
+                    spoken,
+                    target.name
+                );
+                if cfg.compact_enabled && folder.is_none() && !target.min {
+                    return FastOutcome::Controls { window: target };
+                }
+                return FastOutcome::Delegate {
+                    route: "delegate".into(),
+                    focused,
+                    others,
+                };
+            }
             if !telemetry.gate_action(&cancel).await {
                 return FastOutcome::Done {
                     route: "cancelled".into(),
@@ -926,5 +1032,79 @@ mod tests {
         assert!(is_absolute_folder_path("/tmp/demo"));
         assert!(!is_absolute_folder_path("/"));
         assert!(!is_absolute_folder_path("relative/dir"));
+    }
+
+    #[test]
+    fn active_window_close_guard_blocks_in_window_content_phrasings() {
+        let active_browser = WindowInfo {
+            name: "firefox_firefox".into(),
+            label: Some("Firefox".into()),
+            role: Some("browser".into()),
+            title: "十年前在学校偶然拍到的_哔哩哔哩_bilibili — Mozilla Firefox".into(),
+            active: true,
+            ..Default::default()
+        };
+        // In-window content requests must NOT close the whole browser window
+        assert!(!close_target_matches_window_or_app(
+            "帮我退出这个视频",
+            &active_browser
+        ));
+        assert!(!close_target_matches_window_or_app(
+            "退出全屏",
+            &active_browser
+        ));
+        assert!(!close_target_matches_window_or_app(
+            "关掉这个网页",
+            &active_browser
+        ));
+        assert!(!close_target_matches_window_or_app(
+            "关闭这个标签页",
+            &active_browser
+        ));
+        // Explicit window/app close requests stay fast
+        assert!(close_target_matches_window_or_app(
+            "关闭浏览器",
+            &active_browser
+        ));
+        assert!(close_target_matches_window_or_app(
+            "关掉 Firefox",
+            &active_browser
+        ));
+        assert!(close_target_matches_window_or_app(
+            "关闭当前窗口",
+            &active_browser
+        ));
+
+        let active_calc = WindowInfo {
+            name: "gnome-calculator".into(),
+            title: "计算器".into(),
+            active: true,
+            ..Default::default()
+        };
+        assert!(close_target_matches_window_or_app(
+            "关闭计算器",
+            &active_calc
+        ));
+
+        let active_files = WindowInfo {
+            name: "org.gnome.Nautilus".into(),
+            title: "文档".into(),
+            folder: Some("/home/user/Documents".into()),
+            active: true,
+            ..Default::default()
+        };
+        assert!(close_target_matches_window_or_app(
+            "关闭文件管理器",
+            &active_files
+        ));
+
+        let bg_browser = WindowInfo {
+            active: false,
+            ..active_browser
+        };
+        assert!(close_target_matches_window_or_app(
+            "关掉它",
+            &bg_browser
+        ));
     }
 }
