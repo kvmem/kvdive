@@ -2741,3 +2741,78 @@ async fn e2e_cross_route_session_turn_ledger_visible_to_agent() {
         turn3_agent_str
     );
 }
+
+#[tokio::test]
+async fn e2e_act_control_checkbox_never_double_toggles_when_48x32_unchanged() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"window_id":"100","key":"0/2","action":"click"}),
+        )]),
+        MockReply::Content("已勾选同步邮件通知。".into()),
+    ])
+    .await;
+
+    let make_cb_snap = |checked: bool| UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Form Page — Browser".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Edit".into(),
+                name: "Name".into(),
+                value: Some("Alice".into()),
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([100, 100, 400, 140]),
+            },
+            UiaElement {
+                key: "0/2".into(),
+                kind: "CheckBox".into(),
+                name: "同步邮件通知".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: true,
+                selected: checked,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([100, 180, 120, 200]),
+            },
+        ],
+    };
+
+    // mutate_on_action = false simulates a tiny 14x14px checkbox tick that does NOT alter the 48x32 frame!
+    // Snapshot 1 (Turn 1 pre-read): unchecked; Snapshot 2 (post-click verify): checked; Snapshot 3 (ui_diff): checked.
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Form Page — Browser")],
+        uia_snapshots: vec![make_cb_snap(false), make_cb_snap(true), make_cb_snap(true)].into(),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("勾选同步邮件通知").await;
+    assert_eq!(out.route, "delegate->agent");
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert_eq!(
+        actions.iter().filter(|a| a.contains("0/2")).count(),
+        1,
+        "checkbox click must NOT double-toggle via invoke fallback when selected state already flipped: {:?}",
+        actions
+    );
+}

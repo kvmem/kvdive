@@ -168,7 +168,7 @@ fn dispatch_keysym(
     }
     let _ = conn.flush();
     if !mod_kcs.is_empty() {
-        std::thread::sleep(Duration::from_millis(22));
+        std::thread::sleep(Duration::from_millis(24));
     }
     let _ = xtest_key(conn, main_kc, true);
     let _ = conn.flush();
@@ -176,7 +176,7 @@ fn dispatch_keysym(
     let _ = xtest_key(conn, main_kc, false);
     let _ = conn.flush();
     if !mod_kcs.is_empty() {
-        std::thread::sleep(Duration::from_millis(22));
+        std::thread::sleep(Duration::from_millis(24));
         for &mkc in mod_kcs.iter().rev() {
             let _ = xtest_key(conn, mkc, false);
         }
@@ -214,7 +214,7 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
             let Some(sym) = key_name_to_keysym(&key) else {
                 continue;
             };
-            if dispatch_keysym(conn, shift_kc, sym, &mods, 25) {
+            if dispatch_keysym(conn, shift_kc, sym, &mods, 18) {
                 dispatched += 1;
             }
         }

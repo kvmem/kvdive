@@ -28,7 +28,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import heapq
+import json
 import threading
 import time
 from typing import Any
@@ -36,6 +38,59 @@ from typing import Any
 
 VALID_PRIORITIES = ("interrupt", "interactive", "background")
 VALID_TENANTS = ("fast", "external", "background")
+
+
+def apply_header_cache_key(req: Any, headers: Any) -> str:
+    """Populate `req["prompt_cache_key"]` from `X-KV-Cache-Key` or a content-addressed
+    fingerprint of `(model, tools, system_prompt)` when omitted by an external client.
+
+    Allows unlabelled external clients (e.g. stock slow-brain workers or Web UIs that
+    do not send `prompt_cache_key`) to reuse their shared system+tools KV prefix across
+    invocations without modifying client code, while staying isolated in `tenant="external"`.
+    """
+    if not isinstance(req, dict):
+        return ""
+    if req.get("prompt_cache_key") or req.get("promptCacheKey"):
+        return str(req.get("prompt_cache_key") or req.get("promptCacheKey"))
+    kv_obj = req.get("kvmem")
+    if isinstance(kv_obj, dict) and kv_obj.get("conversation_id"):
+        return str(kv_obj["conversation_id"])
+    raw = None
+    if headers is not None:
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            raw = getter("X-KV-Cache-Key") or getter("x-kv-cache-key")
+    if isinstance(raw, str):
+        key = raw.strip()
+        if key and len(key.encode("utf-8")) <= 128:
+            req["prompt_cache_key"] = key
+            return key
+    # Content-addressed fallback for anonymous external clients with a substantial static
+    # system prompt or tool schema: lets repeated worker invocations reuse the warm KV prefix.
+    msgs = req.get("messages")
+    tools = req.get("tools")
+    sys_text = ""
+    if isinstance(msgs, list) and msgs:
+        first = msgs[0]
+        if isinstance(first, dict) and first.get("role") in ("system", "developer"):
+            c = first.get("content")
+            if isinstance(c, str):
+                sys_text = c
+            elif isinstance(c, list):
+                sys_text = json.dumps(c, ensure_ascii=False, sort_keys=True)
+    has_tools = isinstance(tools, list) and len(tools) > 0
+    if has_tools or len(sys_text) >= 512:
+        h = hashlib.sha256()
+        h.update(str(req.get("model") or "").encode("utf-8"))
+        h.update(b"\0")
+        h.update(sys_text.encode("utf-8"))
+        if has_tools:
+            h.update(b"\0")
+            h.update(json.dumps(tools, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        key = f"ext-{h.hexdigest()[:12]}"
+        req["prompt_cache_key"] = key
+        return key
+    return ""
 
 # Queue ordering tiers for PriorityFifoLock (lower number = higher priority):
 #   0 = interrupt (explicit barge-in)

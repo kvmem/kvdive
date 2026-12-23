@@ -73,7 +73,8 @@ HOOKS = [
         "            pin_spec = parse_strata_pin(req)\n",
         """            pin_spec = parse_strata_pin(req)
             # BEGIN KVDIVE_CODESIGN_PARSE
-            from serve.codesign import run_duplex_prefill
+            from serve.codesign import apply_header_cache_key, run_duplex_prefill
+            apply_header_cache_key(req, getattr(self, "headers", None))
             duplex_opts = svc.duplex.parse_options(req)
             # END KVDIVE_CODESIGN_PARSE
 """,

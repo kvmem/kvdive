@@ -208,6 +208,121 @@ try {
 } finally { $z.Dispose() }
 "#
         }
+        "ods" => {
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ns = {
+    "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+    "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+}
+with zipfile.ZipFile(p) as z:
+    root = ET.fromstring(z.read("content.xml"))
+for tbl in root.findall(".//table:table", ns):
+    name = tbl.attrib.get(f"{{{ns['table']}}}name", "Sheet1")
+    print(f"=== Sheet: {name} ===")
+    row_idx = 0
+    for tr in tbl.findall("table:table-row", ns):
+        if row_idx >= 150:
+            print("... [sheet truncated at 150 rows]")
+            break
+        row_rep = int(tr.attrib.get(f"{{{ns['table']}}}number-rows-repeated", "1"))
+        vals = []
+        for tc in tr.findall("table:table-cell", ns):
+            col_rep = int(tc.attrib.get(f"{{{ns['table']}}}number-columns-repeated", "1"))
+            txt = "".join(tc.itertext()).strip()
+            val = tc.attrib.get(f"{{{ns['office']}}}value")
+            formula = tc.attrib.get(f"{{{ns['table']}}}formula")
+            if formula:
+                disp = f"{formula} [{txt or val or ''}]".strip()
+            elif txt:
+                disp = txt
+            elif val is not None:
+                disp = val
+            else:
+                disp = ""
+            eff = min(col_rep, 16) if not disp else min(col_rep, 64)
+            vals.extend([disp] * eff)
+        while vals and not vals[-1]:
+            vals.pop()
+        if not vals:
+            continue
+        for _ in range(min(row_rep, 32)):
+            row_idx += 1
+            print(f"R{row_idx}\t" + "\t".join(vals))
+            if row_idx >= 150:
+                break
+"#
+        }
+        "odt" => {
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ns = {
+    "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+    "fo": "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+}
+sub_styles, sup_styles = set(), set()
+with zipfile.ZipFile(p) as z:
+    for xml_name in ("content.xml", "styles.xml"):
+        if xml_name not in z.namelist():
+            continue
+        r = ET.fromstring(z.read(xml_name))
+        for st in r.findall(".//style:style", ns):
+            sn = st.attrib.get(f"{{{ns['style']}}}name", "")
+            tp = st.find("style:text-properties", ns)
+            if tp is not None:
+                pos = (tp.attrib.get(f"{{{ns['fo']}}}text-position") or "").strip().lower()
+                if pos.startswith("sub") or pos.startswith("-"):
+                    sub_styles.add(sn)
+                elif pos.startswith("super") or (pos and pos[0].isdigit() and not pos.startswith("0%")):
+                    sup_styles.add(sn)
+    root = ET.fromstring(z.read("content.xml"))
+def render(el):
+    out = [el.text or ""]
+    for ch in el:
+        tag = ch.tag.split("}")[-1]
+        inner = render(ch)
+        if tag == "span":
+            sn = ch.attrib.get(f"{{{ns['text']}}}style-name", "")
+            if sn in sub_styles:
+                out.append(f"<sub>{inner}</sub>")
+            elif sn in sup_styles:
+                out.append(f"<sup>{inner}</sup>")
+            else:
+                out.append(inner)
+        else:
+            out.append(inner)
+        if ch.tail:
+            out.append(ch.tail)
+    return "".join(out)
+for para in root.findall(".//text:p", ns):
+    t = render(para).strip()
+    if t:
+        print(t)
+"#
+        }
+        "odp" => {
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ns = {
+    "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+}
+with zipfile.ZipFile(p) as z:
+    root = ET.fromstring(z.read("content.xml"))
+pages = root.findall(".//draw:page", ns)
+for idx, pg in enumerate(pages, 1):
+    print(f"=== Slide {idx}/{len(pages)} ===")
+    for para in pg.findall(".//text:p", ns):
+        t = "".join(para.itertext()).strip()
+        if t:
+            print(t)
+"#
+        }
         _ => return Err(format!("unsupported office extension '{}'", ext)),
     };
     let path_str = path.to_string_lossy().into_owned();
@@ -575,6 +690,121 @@ except ImportError:
                     print(txt)
 "#
         }
+        "ods" => {
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ns = {
+    "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+    "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+}
+with zipfile.ZipFile(p) as z:
+    root = ET.fromstring(z.read("content.xml"))
+for tbl in root.findall(".//table:table", ns):
+    name = tbl.attrib.get(f"{{{ns['table']}}}name", "Sheet1")
+    print(f"=== Sheet: {name} ===")
+    row_idx = 0
+    for tr in tbl.findall("table:table-row", ns):
+        if row_idx >= 150:
+            print("... [sheet truncated at 150 rows]")
+            break
+        row_rep = int(tr.attrib.get(f"{{{ns['table']}}}number-rows-repeated", "1"))
+        vals = []
+        for tc in tr.findall("table:table-cell", ns):
+            col_rep = int(tc.attrib.get(f"{{{ns['table']}}}number-columns-repeated", "1"))
+            txt = "".join(tc.itertext()).strip()
+            val = tc.attrib.get(f"{{{ns['office']}}}value")
+            formula = tc.attrib.get(f"{{{ns['table']}}}formula")
+            if formula:
+                disp = f"{formula} [{txt or val or ''}]".strip()
+            elif txt:
+                disp = txt
+            elif val is not None:
+                disp = val
+            else:
+                disp = ""
+            eff = min(col_rep, 16) if not disp else min(col_rep, 64)
+            vals.extend([disp] * eff)
+        while vals and not vals[-1]:
+            vals.pop()
+        if not vals:
+            continue
+        for _ in range(min(row_rep, 32)):
+            row_idx += 1
+            print(f"R{row_idx}\t" + "\t".join(vals))
+            if row_idx >= 150:
+                break
+"#
+        }
+        "odt" => {
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ns = {
+    "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+    "fo": "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+}
+sub_styles, sup_styles = set(), set()
+with zipfile.ZipFile(p) as z:
+    for xml_name in ("content.xml", "styles.xml"):
+        if xml_name not in z.namelist():
+            continue
+        r = ET.fromstring(z.read(xml_name))
+        for st in r.findall(".//style:style", ns):
+            sn = st.attrib.get(f"{{{ns['style']}}}name", "")
+            tp = st.find("style:text-properties", ns)
+            if tp is not None:
+                pos = (tp.attrib.get(f"{{{ns['fo']}}}text-position") or "").strip().lower()
+                if pos.startswith("sub") or pos.startswith("-"):
+                    sub_styles.add(sn)
+                elif pos.startswith("super") or (pos and pos[0].isdigit() and not pos.startswith("0%")):
+                    sup_styles.add(sn)
+    root = ET.fromstring(z.read("content.xml"))
+def render(el):
+    out = [el.text or ""]
+    for ch in el:
+        tag = ch.tag.split("}")[-1]
+        inner = render(ch)
+        if tag == "span":
+            sn = ch.attrib.get(f"{{{ns['text']}}}style-name", "")
+            if sn in sub_styles:
+                out.append(f"<sub>{inner}</sub>")
+            elif sn in sup_styles:
+                out.append(f"<sup>{inner}</sup>")
+            else:
+                out.append(inner)
+        else:
+            out.append(inner)
+        if ch.tail:
+            out.append(ch.tail)
+    return "".join(out)
+for para in root.findall(".//text:p", ns):
+    t = render(para).strip()
+    if t:
+        print(t)
+"#
+        }
+        "odp" => {
+            r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ns = {
+    "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+}
+with zipfile.ZipFile(p) as z:
+    root = ET.fromstring(z.read("content.xml"))
+pages = root.findall(".//draw:page", ns)
+for idx, pg in enumerate(pages, 1):
+    print(f"=== Slide {idx}/{len(pages)} ===")
+    for para in pg.findall(".//text:p", ns):
+        t = "".join(para.itertext()).strip()
+        if t:
+            print(t)
+"#
+        }
         _ => return Err(format!("unsupported office extension '{}'", ext)),
     };
     run_python_extract(py, script, &path_str)
@@ -675,7 +905,10 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let (text, format_label) = if matches!(ext.as_str(), "pdf" | "xlsx" | "docx" | "pptx") {
+    let (text, format_label) = if matches!(
+        ext.as_str(),
+        "pdf" | "xlsx" | "docx" | "pptx" | "ods" | "odt" | "odp"
+    ) {
         match extract_office_or_pdf_text(&path, &ext) {
             Ok(extracted) => (extracted, Some(ext.clone())),
             Err(e) => {
@@ -1988,6 +2221,68 @@ Write-Zip (Join-Path $env:D 'sample.pptx') @{
                 .unwrap_or(false),
             "expected jpeg preview data url"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn read_file_extracts_odf_ods_odt_subscripts_and_odp_slides() {
+        let dir = std::env::temp_dir().join(format!("kv-odf-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        let py = find_python_bin().expect("python3 available on linux/mac");
+        let mk_script = r#"
+import sys, zipfile
+from pathlib import Path
+d = Path(sys.argv[1])
+def wzip(p, mime, xml):
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("mimetype", mime)
+        z.writestr("content.xml", xml)
+wzip(d / "sheet.ods", "application/vnd.oasis.opendocument.spreadsheet", '''<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+ <office:body><office:spreadsheet><table:table table:name="Budget">
+  <table:table-row>
+   <table:table-cell office:value-type="string"><text:p>合计</text:p></table:table-cell>
+   <table:table-cell office:value-type="float" office:value="420" table:formula="of:=SUM([.B2:.B5])"><text:p>420</text:p></table:table-cell>
+  </table:table-row>
+ </table:table></office:spreadsheet></office:body>
+</office:document-content>''')
+wzip(d / "chem.odt", "application/vnd.oasis.opendocument.text", '''<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+ xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+ <office:automatic-styles><style:style style:name="Sub1" style:family="text"><style:text-properties fo:text-position="sub 58%"/></style:style></office:automatic-styles>
+ <office:body><office:text><text:p>水是 H<text:span text:style-name="Sub1">2</text:span>O</text:p></office:text></office:body>
+</office:document-content>''')
+wzip(d / "deck.odp", "application/vnd.oasis.opendocument.presentation", '''<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+ <office:body><office:presentation>
+  <draw:page draw:name="page1"><draw:frame><draw:text-box><text:p>封面标题</text:p></draw:text-box></draw:frame></draw:page>
+  <draw:page draw:name="page2"><draw:frame><draw:text-box><text:p>下季度目标</text:p></draw:text-box></draw:frame></draw:page>
+ </office:presentation></office:body>
+</office:document-content>''')
+"#;
+        run_python_extract(py, mk_script, &dir_s).expect("create ODF fixtures");
+
+        let (sout, serr) = tool_read_file(&json!({"path": "sheet.ods"}), Some(&dir_s));
+        assert!(!serr, "ods failed: {sout}");
+        assert!(sout.contains("Budget") && sout.contains("SUM") && sout.contains("420"), "ods: {sout}");
+
+        let (tout, terr) = tool_read_file(&json!({"path": "chem.odt"}), Some(&dir_s));
+        assert!(!terr, "odt failed: {tout}");
+        assert!(tout.contains("H<sub>2</sub>O"), "odt: {tout}");
+
+        let (pout, perr) = tool_read_file(&json!({"path": "deck.odp"}), Some(&dir_s));
+        assert!(!perr, "odp failed: {pout}");
+        assert!(pout.contains("Slide 2/2") && pout.contains("下季度目标"), "odp: {pout}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
