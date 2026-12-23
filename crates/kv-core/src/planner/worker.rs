@@ -299,7 +299,8 @@ pub fn extract_worker_summary(stdout_lines: &[String], stderr_lines: &[String]) 
 
 /// Execute an external slow-brain CLI agent inside an isolated workspace directory.
 /// Supports full-duplex cancellation (kills process group + interrupts local KVMem),
-/// bounded execution timeout, and automatic opening of created HTML/visual files.
+/// optional target directory override (`workdir_override`), bounded execution timeout,
+/// and automatic opening of created viewable deliverables.
 pub async fn run_worker(
     cfg: &WorkerConfig,
     task: &str,
@@ -307,8 +308,24 @@ pub async fn run_worker(
     kv: &KvMemClient,
     cancel: CancellationToken,
 ) -> WorkerOutcome {
+    run_worker_with_options(cfg, task, None, open_output, kv, cancel, None).await
+}
+
+pub async fn run_worker_with_options(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+) -> WorkerOutcome {
     let t0 = Instant::now();
-    let workdir = resolve_workdir(cfg);
+    let workdir = workdir_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_path)
+        .unwrap_or_else(|| resolve_workdir(cfg));
     if let Err(e) = std::fs::create_dir_all(&workdir) {
         return WorkerOutcome {
             ok: false,
@@ -410,23 +427,36 @@ pub async fn run_worker(
     let mut timed_out = false;
     let mut exit_code: Option<i32> = None;
 
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            cancelled = true;
-            kill_worker_tree(&mut child).await;
-            pg_guard.disarm();
-            let _ = kv.interrupt_server("all", "worker_barge_in").await;
-        }
-        _ = tokio::time::sleep(timeout) => {
-            timed_out = true;
-            kill_worker_tree(&mut child).await;
-            pg_guard.disarm();
-            let _ = kv.interrupt_server("all", "worker_timeout").await;
-        }
-        status = child.wait() => {
-            pg_guard.disarm();
-            if let Ok(st) = status {
-                exit_code = st.code();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    tick.tick().await; // consume immediate first tick
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                kill_worker_tree(&mut child).await;
+                pg_guard.disarm();
+                let _ = kv.interrupt_server("all", "worker_barge_in").await;
+                break;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                kill_worker_tree(&mut child).await;
+                pg_guard.disarm();
+                let _ = kv.interrupt_server("all", "worker_timeout").await;
+                break;
+            }
+            _ = tick.tick() => {
+                if let Some(cb) = on_progress {
+                    cb(t0.elapsed().as_millis() as u64);
+                }
+            }
+            status = child.wait() => {
+                pg_guard.disarm();
+                if let Ok(st) = status {
+                    exit_code = st.code();
+                }
+                break;
             }
         }
     }
@@ -630,5 +660,55 @@ mod tests {
             "grandchild pid {} should be killed when run_worker is dropped",
             pid
         );
+    }
+
+    #[tokio::test]
+    async fn worker_respects_workdir_override_and_diffs_target_dir() {
+        let base_dir = std::env::temp_dir().join(format!("kv-worker-base-{}", uuid::Uuid::new_v4()));
+        let task_dir = std::env::temp_dir().join(format!("kv-worker-over-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let (cmd, args) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Set-Content -Path summary.html -Value '<html>ok</html>'; Write-Output 'done'".into(),
+                ],
+            )
+        } else {
+            (
+                "sh".to_string(),
+                vec![
+                    "-c".into(),
+                    "printf '<html>ok</html>' > summary.html && echo done".into(),
+                ],
+            )
+        };
+        let cfg = WorkerConfig {
+            cmd,
+            args,
+            workdir: Some(base_dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+        };
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let out = run_worker_with_options(
+            &cfg,
+            "build summary",
+            Some(task_dir.to_str().unwrap()),
+            false,
+            &kv,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(out.ok, "unexpected failure: {:?}", out);
+        assert!(task_dir.join("summary.html").is_file());
+        assert!(!base_dir.join("summary.html").exists());
+        assert!(out.created_files.iter().any(|p| p.ends_with("summary.html")));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let _ = std::fs::remove_dir_all(&task_dir);
     }
 }

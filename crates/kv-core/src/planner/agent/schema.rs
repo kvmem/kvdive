@@ -24,7 +24,6 @@ Efficiency rules:
 - Prefer efficient batched input: combine sequential ASCII keystrokes or shortcuts into one send_keys(text=...) or send_keys(chords=...) call instead of clicking one button per turn, and use paste_text for Chinese or long text (followed by Ctrl+S if saving is requested); check objective post-action receipts (`screen_changed`, `ui_added`, `ui_changed`, `open_files`, `cwd_created`, `cwd_modified`, `active_title`, `stdout`, or `inspect_window`) before concluding.
 - If `ui_added` or `ui_changed` already confirms the new menu/state/selection, proceed or reply immediately without a redundant `inspect_window` call.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached screenshot directly without re-calling `screenshot`.
-- Prefer `list_dir`, `search_files`, and `read_file` (supports both plain text and `.pdf`/`.xlsx`/`.docx`/`.pptx` directly!) to inspect local files, `edit_file` for fast surgical updates to existing text/HTML/Markdown/script files, `write_file` to create new files without shell-escaping bugs, `fetch_url` for read-only public web/API lookups, `preview_doc` to visually inspect generated slides/PDFs/charts, and `open_file` to display finished deliverables in the default desktop app.
 - Stop immediately once the user's request is verified complete."#;
 
 pub fn agent_tools_schema(
@@ -242,7 +241,44 @@ pub fn agent_tools_schema(
             }
         }));
     }
-    if include_shell {
+    if include_worker || include_shell {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "open_file",
+                "description": "Open a local file or directory (HTML, PDF, .xlsx spreadsheet, .docx document, .pptx slides, PNG/JPG image, or folder) in the OS default desktop application and return the resulting active window title.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Existing local file or folder path (supports ~/ and relative paths)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        if include_vision {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "preview_doc",
+                    "description": "Render a specific page/slide of a local .pdf, .pptx, .docx, .xlsx, .odp, .odt, .ods, or image file (.png/.jpg) and attach it for visual layout inspection.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Path to the document or image file"},
+                            "page": {"type": "integer", "description": "1-indexed page or slide number to render (default 1)"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }));
+        }
+    }
+    // When an external slow-brain coding/office worker (`delegate_worker`) is configured,
+    // keep KV-Dive focused as a lean fast-brain desktop/voice/GUI runtime and delegate
+    // file/script/office workflows cleanly to the worker. Expose built-in file/shell tools
+    // only in standalone mode (`!include_worker && include_shell`).
+    if include_shell && !include_worker {
         let shell_hint = if cfg!(target_os = "windows") {
             "Run a guarded non-destructive local PowerShell command on Windows for fast local file organization, text/log processing, calculations, or local automation. Destructive deletes, formatting, system tampering, and remote download-exec pipes are blocked. Returns stdout, stderr, exit_code, cwd_created, cwd_modified, and open_files write-lock receipts."
         } else {
@@ -332,20 +368,6 @@ pub fn agent_tools_schema(
         tools.push(json!({
             "type": "function",
             "function": {
-                "name": "open_file",
-                "description": "Open a local file or directory (HTML, PDF, .xlsx spreadsheet, .docx document, .pptx slides, PNG/JPG image, or folder) in the OS default desktop application and return the resulting active window title.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Existing local file or folder path (supports ~/ and relative paths)"}
-                    },
-                    "required": ["path"]
-                }
-            }
-        }));
-        tools.push(json!({
-            "type": "function",
-            "function": {
                 "name": "fetch_url",
                 "description": "Perform a fast, read-only HTTP/HTTPS GET request to a public URL (follows redirects automatically, respects proxy, extracts clean readable text from HTML or returns raw JSON/XML). Use for web/paper/documentation research without shell quoting issues.",
                 "parameters": {
@@ -359,23 +381,6 @@ pub fn agent_tools_schema(
                 }
             }
         }));
-        if include_vision {
-            tools.push(json!({
-                "type": "function",
-                "function": {
-                    "name": "preview_doc",
-                    "description": "Render a specific page/slide of a local .pdf, .pptx, .docx, .xlsx, .odp, .odt, .ods, or image file (.png/.jpg) and attach it for visual layout inspection (check charts, Chinese text rendering, or slide overlap before finishing).",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string", "description": "Path to the document or image file"},
-                            "page": {"type": "integer", "description": "1-indexed page or slide number to render (default 1)"}
-                        },
-                        "required": ["path"]
-                    }
-                }
-            }));
-        }
         tools.push(json!({
             "type": "function",
             "function": {
@@ -398,12 +403,13 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "delegate_worker",
-                "description": "Delegate a heavy long-horizon autonomous task (multi-source research, multi-file office/data processing, building complete HTML/PDF/spreadsheet/document/slide reports or code projects in the workspace) to the configured local coding/research worker agent. When open_output is true, the highest-priority newly created deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) is automatically opened in the default desktop app.",
+                "description": "Delegate file/workspace analysis, batch file organization, scripting, SQLite/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent. Pass explicit `workdir` whenever the user names a target folder, and set `open_output=true` when the user wants the finished deliverable opened on screen.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "task": {"type": "string", "description": "Clear, self-contained task specification including input file paths, topic, language, desired output filenames, and required structure."},
-                        "open_output": {"type": "boolean", "description": "Automatically open generated viewable files (.html/.svg/.pdf) in the browser (default true)."}
+                        "task": {"type": "string", "description": "Self-contained task specification including exact input paths, URLs or live screen data, desired output filenames, formulas/format requirements, and constraints."},
+                        "workdir": {"type": "string", "description": "Optional target working directory path (e.g. directory named by the user); defaults to configured workspace."},
+                        "open_output": {"type": "boolean", "description": "Automatically open the highest-priority newly created viewable deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) in the default desktop app (default true)."}
                     },
                     "required": ["task"]
                 }

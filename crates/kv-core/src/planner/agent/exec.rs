@@ -5,7 +5,8 @@ use super::tools_io::{
 use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
 use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
-use crate::planner::worker::run_worker;
+use crate::planner::worker::run_worker_with_options;
+use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{DesktopBackend, EngineConfig, MouseButton, WindowAction, WindowInfo};
 use kv_client::KvMemClient;
@@ -173,6 +174,7 @@ pub(super) async fn execute_agent_tool(
     args: &Value,
     default_cwd: Option<&str>,
     open_doc_paths: &[String],
+    telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> (String, Option<String>, bool) {
     match name {
@@ -953,6 +955,13 @@ pub(super) async fn execute_agent_tool(
             (msg, None, false)
         }
         "list_dir" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -964,6 +973,13 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "search_files" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -975,6 +991,13 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "read_file" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -986,6 +1009,13 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "edit_file" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -997,7 +1027,7 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "preview_doc" => {
-            if !cfg.shell_actions || !cfg.visual_enabled {
+            if (!cfg.shell_actions && cfg.worker.is_none()) || !cfg.visual_enabled {
                 return (
                     "error: document visual preview is disabled by configuration".into(),
                     None,
@@ -1007,6 +1037,13 @@ pub(super) async fn execute_agent_tool(
             tool_preview_doc(args, default_cwd, cfg.visual_max_edge)
         }
         "write_file" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -1018,9 +1055,9 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "open_file" => {
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && cfg.worker.is_none() {
                 return (
-                    "error: local file tools are disabled by configuration".into(),
+                    "error: open_file is disabled by configuration".into(),
                     None,
                     true,
                 );
@@ -1029,6 +1066,13 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "fetch_url" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for web/file research".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: URL fetch tool is disabled by configuration".into(),
@@ -1040,6 +1084,13 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "run_command" => {
+            if cfg.worker.is_some() {
+                return (
+                    "error: external slow-brain worker is configured; use delegate_worker for shell/script execution".into(),
+                    None,
+                    true,
+                );
+            }
             if !cfg.shell_actions {
                 return (
                     "error: local shell execution is disabled by configuration".into(),
@@ -1160,7 +1211,23 @@ pub(super) async fn execute_agent_tool(
                 .get("open_output")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let outcome = run_worker(worker_cfg, task, open_output, kv, cancel).await;
+            let workdir_override = args
+                .get("workdir")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let progress_cb = |elapsed_ms: u64| {
+                telemetry.thinking(format!("后台慢脑执行中 ({}s)…", elapsed_ms / 1000));
+            };
+            let outcome = run_worker_with_options(
+                worker_cfg,
+                task,
+                workdir_override,
+                open_output,
+                kv,
+                cancel,
+                Some(&progress_cb),
+            )
+            .await;
             let is_err = !outcome.ok;
             (
                 serde_json::to_string(&outcome).unwrap_or_default(),
