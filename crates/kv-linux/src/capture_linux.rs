@@ -195,7 +195,18 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
                     || *t == atoms.net_wm_window_type_splash
             }) || (states.contains(&atoms.net_wm_state_skip_taskbar)
                 && title.trim().is_empty());
-            if !is_non_popup_shell
+            if is_non_popup_shell
+                && states.contains(&atoms.net_wm_state_above)
+                && !states.contains(&atoms.net_wm_state_hidden)
+                && r.width() >= 40
+                && r.height() >= 30
+                && r.width() < (sw * 3) / 4
+                && r.height() < (sh * 3) / 4
+            {
+                // Protect small always-on-top system/remote-desktop control bars from accidental
+                // desktop_overlay clicks (e.g. clicking a session Disconnect button when no ad exists).
+                protected.push([r.left, r.top, r.right, r.bottom]);
+            } else if !is_non_popup_shell
                 && states.contains(&atoms.net_wm_state_above)
                 && !states.contains(&atoms.net_wm_state_hidden)
                 && r.width() >= 40

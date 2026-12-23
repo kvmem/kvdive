@@ -12,6 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 static DRIVE_FOLDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z]:\\").unwrap());
 
+fn is_absolute_folder_path(p: &str) -> bool {
+    DRIVE_FOLDER_RE.is_match(p) || (p.starts_with('/') && p.len() > 1)
+}
+
 const CONTROLS: &[(&str, (&str, &[&str]))] = &[
     ("documentStart", ("home", &["ctrl"])),
     ("documentEnd", ("end", &["ctrl"])),
@@ -302,7 +306,7 @@ pub async fn route_fast_with_rows(
             && !w.min
             && w.folder
                 .as_deref()
-                .map(|p| DRIVE_FOLDER_RE.is_match(p))
+                .map(is_absolute_folder_path)
                 .unwrap_or(false)
     });
     if folder.is_some() && !cfg.folder_actions {
@@ -808,5 +812,9 @@ mod tests {
             "打开浏览器",
             &inactive_browser
         ));
+        assert!(is_absolute_folder_path(r"D:\workspace\demo"));
+        assert!(is_absolute_folder_path("/tmp/demo"));
+        assert!(!is_absolute_folder_path("/"));
+        assert!(!is_absolute_folder_path("relative/dir"));
     }
 }

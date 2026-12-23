@@ -190,19 +190,14 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
-    let has_non_ascii_lit = chords.iter().any(|(k, m)| {
-        m.is_empty()
-            && k.strip_prefix("\0lit:")
-                .map(|lit| {
-                    lit.chars().any(|c| {
-                        !matches!(c, '\n' | '\r' | '\t')
-                            && !(c.is_ascii() && (0x20..=0x7e).contains(&(c as u32)))
-                    })
-                })
-                .unwrap_or(false)
-    });
-    if has_non_ascii_lit {
-        return send_keys_with_unicode_sync(target, chords);
+    // Deliver literal text (`\0lit:...`) via X11 CLIPBOARD paste (splitting on Enter/Tab/trailing '=')
+    // so active CJK IMEs (ibus-libpinyin, fcitx) never mangle ASCII punctuation like '(' / ')' into
+    // full-width glyphs or hijack letters into candidate windows (matching Windows KEYEVENTF_UNICODE).
+    let has_literal = chords
+        .iter()
+        .any(|(k, m)| m.is_empty() && k.starts_with("\0lit:"));
+    if has_literal {
+        return send_keys_literal_sync(target, chords);
     }
     with_x11(|conn, _sn, root, _sw, _sh, atoms| {
         focus_window_x11(conn, atoms, root, win)?;
@@ -210,30 +205,6 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
         let mut dispatched = 0usize;
 
         for (raw_key, raw_mods) in chords {
-            // Explicit literal text sequence from agent `send_keys(text=...)` (matches input_win.rs)
-            if raw_mods.is_empty() {
-                if let Some(lit) = raw_key.strip_prefix("\0lit:") {
-                    for ch in lit.chars() {
-                        if ch == '\n' || ch == '\r' {
-                            if dispatch_keysym(conn, shift_kc, 0xff0d, &[], 18) {
-                                dispatched += 1;
-                            }
-                        } else if ch == '\t' {
-                            if dispatch_keysym(conn, shift_kc, 0xff09, &[], 18) {
-                                dispatched += 1;
-                            }
-                        } else if ch.is_ascii()
-                            && (0x20..=0x7e).contains(&(ch as u32))
-                            && dispatch_keysym(conn, shift_kc, ch as u32, &[], 14)
-                        {
-                            dispatched += 1;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-            }
-
             let (key, mods) = parse_chord(raw_key, raw_mods);
             let Some(sym) = key_name_to_keysym(&key) else {
                 continue;
@@ -247,44 +218,44 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
     .unwrap_or(false)
 }
 
-fn send_keys_with_unicode_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
+fn send_keys_literal_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
     let mut dispatched = 0usize;
     for (raw_key, raw_mods) in chords {
         if raw_mods.is_empty() {
             if let Some(lit) = raw_key.strip_prefix("\0lit:") {
-                let mut ascii_buf = String::new();
-                let mut uni_buf = String::new();
-                for ch in lit.chars() {
-                    if ch == '\n'
-                        || ch == '\r'
-                        || ch == '\t'
-                        || (ch.is_ascii() && (0x20..=0x7e).contains(&(ch as u32)))
-                    {
-                        if !uni_buf.is_empty() {
-                            if paste_text_sync(target, &uni_buf) {
-                                dispatched += uni_buf.chars().count();
-                            }
-                            uni_buf.clear();
+                let mut text_buf = String::new();
+                let flush_text = |buf: &mut String, count: &mut usize| {
+                    if !buf.is_empty() {
+                        if paste_text_sync(target, buf) {
+                            *count += buf.chars().count();
                         }
-                        ascii_buf.push(ch);
+                        buf.clear();
+                    }
+                };
+                let chars: Vec<char> = lit.chars().collect();
+                for (i, &ch) in chars.iter().enumerate() {
+                    if ch == '\n' || ch == '\r' {
+                        flush_text(&mut text_buf, &mut dispatched);
+                        if send_keys_sync(target, &[("enter".into(), vec![])]) {
+                            dispatched += 1;
+                        }
+                    } else if ch == '\t' {
+                        flush_text(&mut text_buf, &mut dispatched);
+                        if send_keys_sync(target, &[("tab".into(), vec![])]) {
+                            dispatched += 1;
+                        }
+                    } else if ch == '=' && i + 1 == chars.len() {
+                        // Trailing '=' (e.g. calculator evaluate) is sent as an explicit key press
+                        // after pasting the expression so apps evaluate immediately.
+                        flush_text(&mut text_buf, &mut dispatched);
+                        if send_keys_sync(target, &[("=".into(), vec![])]) {
+                            dispatched += 1;
+                        }
                     } else {
-                        if !ascii_buf.is_empty() {
-                            if send_keys_sync(target, &[(format!("\0lit:{}", ascii_buf), vec![])]) {
-                                dispatched += ascii_buf.chars().count();
-                            }
-                            ascii_buf.clear();
-                        }
-                        uni_buf.push(ch);
+                        text_buf.push(ch);
                     }
                 }
-                if !uni_buf.is_empty() && paste_text_sync(target, &uni_buf) {
-                    dispatched += uni_buf.chars().count();
-                }
-                if !ascii_buf.is_empty()
-                    && send_keys_sync(target, &[(format!("\0lit:{}", ascii_buf), vec![])])
-                {
-                    dispatched += ascii_buf.chars().count();
-                }
+                flush_text(&mut text_buf, &mut dispatched);
                 continue;
             }
         }
