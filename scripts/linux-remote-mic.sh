@@ -61,6 +61,7 @@ echo "[kvdive-mic] Virtual mic '${SOURCE_NAME}' ready on ${HOST} (${REMOTE_FIFO}
 echo "[kvdive-mic] Capture input: ${INPUT_DEV} -> ${HOST} (16 kHz mono PCM, auto-recover on stall). Press Ctrl+C to stop."
 
 exec python3 -u - "$HOST" "$REMOTE_FIFO" "$INPUT_DEV" << 'PY'
+import ctypes
 import math
 import os
 import platform
@@ -73,6 +74,62 @@ import time
 
 host, remote_fifo, input_dev = sys.argv[1], sys.argv[2], sys.argv[3]
 is_macos = platform.system() == "Darwin"
+
+# Track macOS system Default Input Device via CoreAudio so `:default` follows
+# Bluetooth reconnects and System Settings mic switches automatically instead of
+# getting pinned to a fallback/virtual device after a transient disconnect.
+_ca = None
+_cf = None
+if is_macos:
+    try:
+        _ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        _cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        _cf.CFStringGetCString.restype = ctypes.c_bool
+        _cf.CFRelease.argtypes = [ctypes.c_void_p]
+    except Exception:
+        _ca = None
+        _cf = None
+
+class _AudioObjectPropertyAddress(ctypes.Structure):
+    _fields_ = [("mSelector", ctypes.c_uint32), ("mScope", ctypes.c_uint32), ("mElement", ctypes.c_uint32)]
+
+def _fourcc(s):
+    return int.from_bytes(s.encode("ascii"), "big")
+
+_ADDR_DEFAULT_IN = _AudioObjectPropertyAddress(_fourcc("dIn "), _fourcc("glob"), 0)
+_ADDR_NAME = _AudioObjectPropertyAddress(_fourcc("lnam"), _fourcc("glob"), 0)
+
+def macos_default_input_id():
+    if _ca is None:
+        return None
+    try:
+        dev_id = ctypes.c_uint32(0)
+        size = ctypes.c_uint32(ctypes.sizeof(dev_id))
+        err = _ca.AudioObjectGetPropertyData(
+            1, ctypes.byref(_ADDR_DEFAULT_IN), 0, None, ctypes.byref(size), ctypes.byref(dev_id)
+        )
+        return int(dev_id.value) if err == 0 and dev_id.value != 0 else None
+    except Exception:
+        return None
+
+def macos_device_name(dev_id):
+    if _ca is None or _cf is None or not dev_id:
+        return ""
+    try:
+        cfstr = ctypes.c_void_p(0)
+        nsize = ctypes.c_uint32(ctypes.sizeof(cfstr))
+        err = _ca.AudioObjectGetPropertyData(
+            int(dev_id), ctypes.byref(_ADDR_NAME), 0, None, ctypes.byref(nsize), ctypes.byref(cfstr)
+        )
+        if err != 0 or not cfstr.value:
+            return ""
+        buf = ctypes.create_string_buffer(256)
+        ok = _cf.CFStringGetCString(cfstr, buf, 256, 0x08000100)  # UTF-8
+        _cf.CFRelease(cfstr)
+        return buf.value.decode("utf-8", errors="ignore") if ok else ""
+    except Exception:
+        return ""
 
 def build_capture_cmd():
     if is_macos:
@@ -128,11 +185,19 @@ def start_ssh():
 def start_cap():
     return subprocess.Popen(build_capture_cmd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
+track_default_dev = is_macos and input_dev == ":default" and _ca is not None
+active_dev_id = macos_default_input_id() if track_default_dev else None
+if track_default_dev and active_dev_id is not None:
+    dname = macos_device_name(active_dev_id) or f"id={active_dev_id}"
+    sys.stderr.write(f"[kvdive-mic] Active macOS default input: {dname} (id={active_dev_id})\n")
+    sys.stderr.flush()
+
 ssh_proc = start_ssh()
 cap_proc = start_cap()
 
 last_byte_t = time.monotonic()
 last_ui_t = time.monotonic()
+last_dev_check_t = time.monotonic()
 win_bytes = 0
 win_peak = 0
 win_sq = 0.0
@@ -148,6 +213,25 @@ try:
             ssh_proc = start_ssh()
             last_byte_t = time.monotonic()
 
+        now = time.monotonic()
+        if track_default_dev and now - last_dev_check_t >= 2.0:
+            last_dev_check_t = now
+            cur_dev_id = macos_default_input_id()
+            if cur_dev_id is not None and cur_dev_id != active_dev_id:
+                old_name = macos_device_name(active_dev_id) or f"id={active_dev_id}"
+                new_name = macos_device_name(cur_dev_id) or f"id={cur_dev_id}"
+                restarts += 1
+                sys.stderr.write(
+                    f"\r\n[kvdive-mic] macOS default input switched ({old_name} -> {new_name}), "
+                    f"restarting capture (#{restarts})\n"
+                )
+                sys.stderr.flush()
+                stop_proc(cap_proc)
+                active_dev_id = cur_dev_id
+                cap_proc = start_cap()
+                last_byte_t = time.monotonic()
+                continue
+
         r, _, _ = select.select([cap_proc.stdout], [], [], 0.25)
         now = time.monotonic()
         if not r:
@@ -160,6 +244,10 @@ try:
                     err_txt = cap_proc.stderr.read().decode(errors="ignore").strip().splitlines()[-1]
                 except Exception:
                     pass
+                if track_default_dev:
+                    active_dev_id = macos_default_input_id()
+                    dname = macos_device_name(active_dev_id) or f"id={active_dev_id}"
+                    err_txt = f"{err_txt}; active={dname}" if err_txt else f"active={dname}"
                 sys.stderr.write(
                     f"\r\n[kvdive-mic] Capture stalled (>2.5s), restarting (#{restarts})"
                     + (f": {err_txt}" if err_txt else "")
@@ -174,6 +262,8 @@ try:
             restarts += 1
             stop_proc(cap_proc)
             time.sleep(0.3)
+            if track_default_dev:
+                active_dev_id = macos_default_input_id()
             cap_proc = start_cap()
             last_byte_t = time.monotonic()
             continue
