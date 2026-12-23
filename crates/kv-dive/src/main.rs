@@ -486,10 +486,42 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
                 writeln!(out, "{}", json!({"ok": true}))?;
                 out.flush()?;
             }
+            "set_async_worker" => {
+                let enabled = req
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                engine.set_async_worker(enabled);
+                writeln!(out, "{}", json!({"ok": true, "async_worker": enabled}))?;
+                out.flush()?;
+            }
+            "worker_jobs" => {
+                let jobs = engine.worker_jobs().await;
+                writeln!(out, "{}", json!({"ok": true, "jobs": jobs}))?;
+                out.flush()?;
+            }
+            "await_workers" => {
+                let timeout_s = req
+                    .get("timeout_s")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(180)
+                    .clamp(1, 600);
+                let jobs = engine.await_workers(Duration::from_secs(timeout_s)).await;
+                writeln!(out, "{}", json!({"ok": true, "jobs": jobs}))?;
+                out.flush()?;
+            }
+            "cancel_workers" => {
+                let job_id = req.get("job_id").and_then(|v| v.as_str());
+                let cancelled = engine.cancel_workers(job_id).await;
+                writeln!(out, "{}", json!({"ok": true, "cancelled": cancelled}))?;
+                out.flush()?;
+            }
             "quit" => {
                 if let Some(h) = active_async.take() {
-                    let _ = engine.interrupt("quit").await;
+                    let _ = engine.stop_and_reset_all("quit").await;
                     h.abort();
+                } else {
+                    let _ = engine.stop_and_reset_all("quit").await;
                 }
                 writeln!(out, "{}", json!({"ok": true}))?;
                 out.flush()?;
@@ -585,11 +617,22 @@ async fn run_chat_mode(
                     continue;
                 }
                 if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
-                    let stop_ms = engine.stop_and_reset("chat_barge_in").await;
-                    if let Some(h) = active_task.take() {
-                        drain_or_abort(h, 150).await;
+                    let had_fg = active_task
+                        .as_ref()
+                        .map(|h| !h.is_finished())
+                        .unwrap_or(false);
+                    if had_fg {
+                        let stop_ms = engine.stop_and_reset("chat_barge_in").await;
+                        if let Some(h) = active_task.take() {
+                            drain_or_abort(h, 150).await;
+                        }
+                        println!("[打断 {}ms] 已停止当前操作", stop_ms);
+                    } else if engine.running_workers_count().await > 0 {
+                        let ids = engine.cancel_workers(None).await;
+                        println!("[已取消后台任务] {:?}", ids);
+                    } else {
+                        println!("[已停止] 当前无进行中任务");
                     }
-                    println!("[打断 {}ms] 已停止当前操作", stop_ms);
                     hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     continue;
                 }
@@ -614,11 +657,11 @@ async fn run_chat_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
-                        let stop_ms = engine.stop_and_reset("hotkey_stop").await;
+                        let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
                         }
-                        println!("[紧急停止 {}ms] 已中断当前操作", stop_ms);
+                        println!("[紧急停止 {}ms] 已中断前后台所有操作", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     }
                     HudSignal::Takeover => {
@@ -636,7 +679,7 @@ async fn run_chat_mode(
             }
         }
     }
-    let _ = engine.interrupt("chat_exit").await;
+    let _ = engine.stop_and_reset_all("chat_exit").await;
     hud.close();
     Ok(())
 }
@@ -724,11 +767,11 @@ async fn run_mic_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
-                        let stop_ms = engine.stop_and_reset("hotkey_stop").await;
+                        let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
                         }
-                        println!("[紧急停止 {}ms] 已中断当前操作", stop_ms);
+                        println!("[紧急停止 {}ms] 已中断前后台所有操作", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     }
                     HudSignal::Mute => {
@@ -854,6 +897,12 @@ async fn run_mic_mode(
                             }
                         } else {
                             let _ = active_task.take();
+                            if mode == TurnMode::Cancel && engine.running_workers_count().await > 0 {
+                                let ids = engine.cancel_workers(None).await;
+                                println!("[已取消后台任务] {:?}", ids);
+                                hud_state(&hud, "ready", "后台已取消", "等待下一条指令");
+                                continue;
+                            }
                         }
                         let eng = engine.clone();
                         let hud_c = hud.clone();
@@ -877,7 +926,7 @@ async fn run_mic_mode(
         }
     }
 
-    engine.pause().await;
+    let _ = engine.stop_and_reset_all("mic_exit").await;
     voice.close().await;
     hud.close();
     Ok(())
@@ -952,24 +1001,90 @@ async fn main() -> Result<()> {
         let headless = std::env::var("DIVE_HUD").as_deref() == Ok("0")
             || args.iter().any(|a| a == "--headless");
         let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
+        let async_w = std::env::var("DIVE_ASYNC_WORKER")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let cfg = cfg.with_async_worker(async_w);
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
         let sink = make_activity_sink(hud.clone());
         let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
+        wire_worker_completion_sink(&engine, hud.clone()).await;
         return run_chat_mode(engine, hud, sig_rx).await;
     }
 
     let headless =
         std::env::var("DIVE_HUD").as_deref() == Ok("0") || args.iter().any(|a| a == "--headless");
     let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
+    let async_w = std::env::var("DIVE_ASYNC_WORKER")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let cfg = cfg.with_async_worker(async_w);
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
     let sink = make_activity_sink(hud.clone());
     let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
+    wire_worker_completion_sink(&engine, hud.clone()).await;
 
     run_mic_mode(engine, hud, sig_rx, prefs.input_device).await
+}
+
+async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle) {
+    let eng_weak = Arc::downgrade(engine);
+    engine
+        .set_worker_completion_sink(Arc::new(move |ev| {
+            let secs = ev.outcome.elapsed_ms as f64 / 1000.0;
+            let status_tag = if ev.outcome.cancelled {
+                "已取消"
+            } else if ev.outcome.timed_out {
+                "已超时"
+            } else if ev.outcome.ok {
+                "已完成"
+            } else {
+                "执行异常"
+            };
+            let opened = ev
+                .outcome
+                .opened_file
+                .as_deref()
+                .map(|p| format!(" | 已打开 {}", p))
+                .unwrap_or_default();
+            let first_line = ev
+                .outcome
+                .summary
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let preview: String = first_line.chars().take(120).collect();
+            println!(
+                "[后台{} {} {:.1}s{}] {}",
+                status_tag, ev.job_id, secs, opened, preview
+            );
+            let hud_c = hud.clone();
+            let eng_opt = eng_weak.upgrade();
+            let label = format!("后台任务{}", status_tag);
+            let body = if !preview.is_empty() {
+                format!("{}：{}", ev.job_id, preview)
+            } else {
+                format!("{} ({:.1}s){}", ev.job_id, secs, opened)
+            };
+            let elapsed_ms = ev.outcome.elapsed_ms;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let busy = match eng_opt {
+                        Some(e) => e.is_busy().await,
+                        None => false,
+                    };
+                    if !busy {
+                        hud_c.finish_turn("ready", &label, &body, elapsed_ms);
+                    }
+                });
+            }
+        }))
+        .await;
 }
 
 fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {

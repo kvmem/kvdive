@@ -8,6 +8,7 @@ pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 
 use crate::planner::loop_engine::PrewarmedScreen;
+use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
 use exec::execute_agent_tool;
@@ -16,7 +17,7 @@ use kv_client::{KvMemClient, AGENT_SEED_USER};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{attach_ui_diff, has_substantive_controls_in_snap, snapshot_control_map};
@@ -141,15 +142,15 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Always pass the exact `workdir` if the user mentions a directory path, include every required input path, exact URL (read from the prompt or open browser window), exact output filename, formula/content requirement, and negative constraints verbatim inside `task`. Set `open_output=true` when the user wants the finished file opened on screen, or `false` when they only want files created/updated on disk."
+                "- Always pass the exact `workdir` if the user mentions a directory path, combine ALL file/office requirements of the turn into ONE single `delegate_worker` call (never split a single deliverable across multiple duplicate calls), and include every input path, exact URL, exact output filename, formula/format rule, and negative constraint verbatim inside `task`."
                     .into(),
             );
             lines.push(
-                "- If the user asks to open multiple verified URLs/PDFs in the browser (e.g. search a portal and open 3 matching PDFs), let `delegate_worker` find and verify the exact matching URLs and write any requested markdown/files first, then use the live browser (`Ctrl+T` + `paste_text(url, submit=true)`) or `open_file` to open ONLY those verified URLs — NEVER open distractor links."
+                "- Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view/display the generated file on screen."
                     .into(),
             );
             lines.push(
-                "- When `delegate_worker` succeeds and (if requested) already returned a non-null `opened_file`, conclude immediately with a concise verified summary."
+                "- Once `delegate_worker` returns `accepted: true` (background started) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Use `worker_jobs(action=\"status\"|\"cancel\")` when the user asks about or wants to cancel a running background job."
                     .into(),
             );
         } else if cfg.shell_actions {
@@ -268,6 +269,8 @@ impl AgentSession {
         others: &[WindowInfo],
         prewarm: Option<PrewarmedScreen>,
         is_steer: bool,
+        workers: &Arc<BackgroundWorkerManager>,
+        async_worker_enabled: bool,
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
@@ -338,6 +341,9 @@ impl AgentSession {
             .unwrap_or_default();
 
         let mut task_parts = Vec::new();
+        if let Some(bg_line) = workers.context_summary().await {
+            task_parts.push(bg_line);
+        }
         if is_steer && !self.history.is_empty() {
             task_parts.push(
                 "[USER STEER — you were interrupted mid-task; keep all completed work and tool observations above and adapt immediately to this updated instruction:]"
@@ -416,6 +422,10 @@ impl AgentSession {
         let mut retried_ctx_compact = false;
         let mut consecutive_errors = 0usize;
         let mut retried_no_tool = false;
+        let mut worker_deliverables_done = false;
+        let mut worker_async_started = false;
+        let mut worker_already_opened = false;
+        let mut post_worker_steps = 0usize;
         let mut final_reply = String::new();
 
         for _iter in 0..24 {
@@ -614,7 +624,16 @@ impl AgentSession {
                                     tc.arguments
                                 );
                                 execute_agent_tool(
-                                    backend, kv, cfg, &tc.name, &args, cwd, open_docs, telemetry,
+                                    backend,
+                                    kv,
+                                    cfg,
+                                    &tc.name,
+                                    &args,
+                                    cwd,
+                                    open_docs,
+                                    workers,
+                                    async_worker_enabled,
+                                    telemetry,
                                     cancel_c,
                                 )
                                 .await
@@ -716,43 +735,87 @@ impl AgentSession {
                     let sig = format!("{}:{}", tc.name, tc.arguments);
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
-                    let (mut out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
-                        Ok(args) => {
-                            let (act_kind, act_summary) = describe_agent_tool_step(&tc.name, &args);
-                            telemetry.emit(act_kind, act_summary, "");
-                            tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
-                            execute_agent_tool(
-                                backend,
-                                kv,
-                                cfg,
-                                &tc.name,
-                                &args,
-                                default_cwd.as_deref(),
-                                &open_doc_paths,
-                                telemetry,
-                                cancel.clone(),
-                            )
-                            .await
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "agent tool call '{}' had malformed/truncated JSON arguments ({} bytes): {}",
-                                tc.name,
-                                tc.arguments.len(),
-                                e
-                            );
-                            (
-                                format!(
-                                    "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
-                                    tc.name, e
-                                ),
-                                None,
-                                true,
-                            )
+                    let (mut out_text, img_opt, is_err) = if tc.name == "delegate_worker"
+                        && worker_deliverables_done
+                    {
+                        (
+                            "error: delegate_worker already succeeded and produced deliverables in this turn; do not call delegate_worker again — reply concisely with the verified summary now.".into(),
+                            None,
+                            true,
+                        )
+                    } else {
+                        match serde_json::from_str::<Value>(&tc.arguments) {
+                            Ok(args) => {
+                                let (act_kind, act_summary) =
+                                    describe_agent_tool_step(&tc.name, &args);
+                                telemetry.emit(act_kind, act_summary, "");
+                                tracing::info!(
+                                    "agent tool call: {} args={}",
+                                    tc.name,
+                                    tc.arguments
+                                );
+                                execute_agent_tool(
+                                    backend,
+                                    kv,
+                                    cfg,
+                                    &tc.name,
+                                    &args,
+                                    default_cwd.as_deref(),
+                                    &open_doc_paths,
+                                    workers,
+                                    async_worker_enabled,
+                                    telemetry,
+                                    cancel.clone(),
+                                )
+                                .await
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "agent tool call '{}' had malformed/truncated JSON arguments ({} bytes): {}",
+                                    tc.name,
+                                    tc.arguments.len(),
+                                    e
+                                );
+                                (
+                                    format!(
+                                        "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
+                                        tc.name, e
+                                    ),
+                                    None,
+                                    true,
+                                )
+                            }
                         }
                     };
                     let tool_ms = tool_t0.elapsed().as_millis() as u64;
                     telemetry.record_tool_call(&tc.name, tool_ms, !is_err, 1);
+                    if tc.name == "delegate_worker" && !is_err {
+                        if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
+                            if v.get("async").and_then(|x| x.as_bool()) == Some(true)
+                                && v.get("accepted").and_then(|x| x.as_bool()) == Some(true)
+                            {
+                                worker_async_started = true;
+                            } else if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                let has_files = v
+                                    .get("created_files")
+                                    .and_then(|x| x.as_array())
+                                    .map(|a| !a.is_empty())
+                                    .unwrap_or(false);
+                                if has_files {
+                                    worker_deliverables_done = true;
+                                }
+                                if v.get("opened_file")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| !s.is_empty())
+                                    .unwrap_or(false)
+                                {
+                                    worker_already_opened = true;
+                                }
+                            }
+                        }
+                    } else if worker_deliverables_done {
+                        post_worker_steps += 1;
+                    }
                     if is_action_tool && !is_err {
                         telemetry.record_action();
                     }
@@ -831,6 +894,16 @@ impl AgentSession {
                     .collect();
                 parts.push(json!({"type": "text", "text": "Here is the captured screenshot from the tool call above."}));
                 self.history.push(json!({"role": "user", "content": parts}));
+            }
+
+            if worker_async_started || worker_already_opened || post_worker_steps >= 3 {
+                tracing::info!(
+                    "agent concluding turn after worker delegation (async={}, already_opened={}, post_steps={})",
+                    worker_async_started,
+                    worker_already_opened,
+                    post_worker_steps
+                );
+                break;
             }
 
             if same_out_streak >= 4 {
@@ -1275,6 +1348,14 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
             )
         }
         "delegate_worker" => (ActivityKind::Action, "委派后台助手处理深度任务…".into()),
+        "worker_jobs" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            if act == "cancel" || act == "stop" {
+                (ActivityKind::Action, "取消后台慢脑任务".into())
+            } else {
+                (ActivityKind::Observe, "查询后台慢脑任务进度".into())
+            }
+        }
         _ => (ActivityKind::Action, format!("调用工具 · {}", name)),
     }
 }
@@ -1366,6 +1447,7 @@ mod tests {
         // so fast-brain GUI tools and slow-brain delegation stay cleanly separated.
         let split = names(true, true, true);
         assert!(split.iter().any(|n| n == "delegate_worker"));
+        assert!(split.iter().any(|n| n == "worker_jobs"));
         assert!(split.iter().any(|n| n == "screenshot"));
         assert!(split.iter().any(|n| n == "desktop_overlay"));
         assert!(split.iter().any(|n| n == "open_file"));

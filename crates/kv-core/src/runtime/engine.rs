@@ -4,6 +4,9 @@ use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
 use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
 };
+use crate::planner::worker::{
+    BackgroundJobInfo, BackgroundWorkerManager, WorkerCompletionSink,
+};
 use crate::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };
@@ -268,6 +271,8 @@ pub struct DesktopEngine {
     cfg: EngineConfig,
     tracker: Mutex<TurnTracker>,
     agent: Mutex<AgentSession>,
+    workers: Arc<BackgroundWorkerManager>,
+    async_worker: Arc<AtomicBool>,
     active_cancel: Mutex<Option<CancellationToken>>,
     active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
     soft_hold: Arc<AtomicBool>,
@@ -280,12 +285,15 @@ pub struct DesktopEngine {
 impl DesktopEngine {
     pub fn new(backend: Arc<dyn DesktopBackend>, cfg: EngineConfig) -> Self {
         let kv = KvMemClient::new(&cfg.kvmem_url, cfg.kvcache_enabled, true);
+        let async_worker = Arc::new(AtomicBool::new(cfg.async_worker));
         Self {
             backend,
             kv,
             cfg,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             agent: Mutex::new(AgentSession::new()),
+            workers: Arc::new(BackgroundWorkerManager::new()),
+            async_worker,
             active_cancel: Mutex::new(None),
             active_telemetry: Mutex::new(None),
             soft_hold: Arc::new(AtomicBool::new(false)),
@@ -299,6 +307,34 @@ impl DesktopEngine {
     pub fn with_activity_sink(mut self, sink: ActivitySink) -> Self {
         self.activity_sink = Some(sink);
         self
+    }
+
+    pub async fn set_worker_completion_sink(&self, sink: WorkerCompletionSink) {
+        self.workers.set_completion_sink(sink).await;
+    }
+
+    pub fn set_async_worker(&self, enabled: bool) {
+        self.async_worker.store(enabled, Ordering::Release);
+    }
+
+    pub fn async_worker_enabled(&self) -> bool {
+        self.async_worker.load(Ordering::Acquire)
+    }
+
+    pub async fn worker_jobs(&self) -> Vec<BackgroundJobInfo> {
+        self.workers.list_jobs().await
+    }
+
+    pub async fn running_workers_count(&self) -> usize {
+        self.workers.running_count().await
+    }
+
+    pub async fn await_workers(&self, timeout: Duration) -> Vec<BackgroundJobInfo> {
+        self.workers.await_all(timeout).await
+    }
+
+    pub async fn cancel_workers(&self, job_id: Option<&str>) -> Vec<String> {
+        self.workers.cancel_job(job_id, &self.kv).await
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -467,6 +503,14 @@ impl DesktopEngine {
     pub async fn stop_and_reset(&self, reason: &str) -> u64 {
         let ms = self.interrupt(reason).await;
         self.agent.lock().await.reset();
+        ms
+    }
+
+    /// Emergency stop or shutdown: stops foreground turn, clears history, AND cancels
+    /// all running background slow-brain worker jobs (zero orphan processes).
+    pub async fn stop_and_reset_all(&self, reason: &str) -> u64 {
+        let ms = self.stop_and_reset(reason).await;
+        let _ = self.workers.cancel_job(None, &self.kv).await;
         ms
     }
 
@@ -730,6 +774,8 @@ impl DesktopEngine {
                                 &others,
                                 None,
                                 is_steer,
+                                &self.workers,
+                                self.async_worker_enabled(),
                                 &telemetry,
                                 cancel.clone(),
                             )
@@ -791,6 +837,8 @@ impl DesktopEngine {
                         &others,
                         prewarmed,
                         is_steer,
+                        &self.workers,
+                        self.async_worker_enabled(),
                         &telemetry,
                         cancel.clone(),
                     )
