@@ -1683,6 +1683,7 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
     assert!(out.cached_tokens >= 1195);
 
     let _stop_ms = engine.interrupt("barge_in").await;
+    let _emergency_ms = engine.stop_and_reset_all("emergency_stop").await;
     let logged = calls.lock().unwrap();
     assert!(logged.iter().any(|(p, _)| p == "/v1/kv/capabilities"));
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
@@ -1692,9 +1693,12 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
         && b["kv_priority"] == "interactive"
         && b["prompt_cache_key"] == "dive-compact-live"));
-    assert!(logged
-        .iter()
-        .any(|(p, b)| p == "/v1/kv/interrupt" && b["reason"] == "barge_in"));
+    assert!(logged.iter().any(|(p, b)| p == "/v1/kv/interrupt"
+        && b["reason"] == "barge_in"
+        && b["scope"] == "fast"));
+    assert!(logged.iter().any(|(p, b)| p == "/v1/kv/interrupt"
+        && b["reason"] == "emergency_stop"
+        && b["scope"] == "all"));
 }
 
 #[tokio::test]
@@ -2603,4 +2607,137 @@ fn unit_has_gui_lock_file_detects_libreoffice_lock() {
     let _ = std::fs::remove_file(&lock);
     let _ = std::fs::remove_file(&doc);
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[tokio::test]
+async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        // Fast router mistakenly tries to approximate "第一个标签页" as documentStart
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["documentStart"]}"#.into()),
+        // Escalated unified agent inspects `[tab 1/2]` and clicks tab 1 directly
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"window_id":"100","key":"0/0/1","action":"click"}),
+        )]),
+        MockReply::Content("已切换到第 1 个标签页（Workspace App）。".into()),
+    ])
+    .await;
+
+    let tab_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Video Feed — Browser".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/0/1".into(),
+                kind: "TabItem".into(),
+                name: "Workspace App".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: true,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([40, 20, 220, 52]),
+            },
+            UiaElement {
+                key: "0/0/2".into(),
+                kind: "TabItem".into(),
+                name: "Video Feed".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: true,
+                selected: true,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([230, 20, 410, 52]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Video Feed — Browser")],
+        uia_snapshots: vec![tab_snap].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.compact_enabled = false;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+    let out = engine.run("帮我切到第一个标签页").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(out.reply.contains("第 1 个标签页"));
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        !actions.iter().any(|a| a.contains("home")),
+        "must NOT blind-fire Ctrl+Home for ordinal tab switch: {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a.contains("0/0/1")),
+        "expected grounded click/invoke on tab 0/0/1 in {:?}",
+        actions
+    );
+}
+
+#[tokio::test]
+async fn e2e_cross_route_session_turn_ledger_visible_to_agent() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: handled purely by fast reflex route (never enters AgentSession)
+        MockReply::Content(r#"{"multi":false,"op":"launch","name":"计算器","alt":"Calculator"}"#.into()),
+        // Turn 2: routed to agent — must see Turn 1 inside `[Recent session turns]`
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::Content("你刚才让我打开了计算器。".into()),
+        // Turn 3 after reset_session(): `[Recent session turns]` must be cleared
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::Content("当前会话还没有历史操作。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace — Firefox")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let t1 = engine.run("帮我打开计算器").await;
+    assert_eq!(t1.route, "launch");
+
+    let t2 = engine.run("我刚才让你打开了什么应用").await;
+    assert_eq!(t2.route, "delegate->agent");
+    assert!(t2.reply.contains("计算器"));
+
+    engine.reset_session().await;
+    let t3 = engine.run("刚才做了什么").await;
+    assert_eq!(t3.route, "delegate->agent");
+
+    let reqs = rec.lock().unwrap();
+    // Request 0 = turn 1 fast, Request 1 = turn 2 fast, Request 2 = turn 2 agent, Request 4 = turn 3 agent
+    assert_eq!(reqs.len(), 5);
+    let turn2_agent_str = reqs[2].body["messages"].to_string();
+    assert!(
+        turn2_agent_str.contains("[Recent session turns]") && turn2_agent_str.contains("打开计算器"),
+        "expected Turn 1 fast op in Turn 2 agent prompt, got: {}",
+        turn2_agent_str
+    );
+    let turn3_agent_str = reqs[4].body["messages"].to_string();
+    assert!(
+        !turn3_agent_str.contains("[Recent session turns]"),
+        "expected reset_session() to clear recent_turns ledger, got: {}",
+        turn3_agent_str
+    );
 }

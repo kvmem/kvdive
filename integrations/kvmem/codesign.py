@@ -3,11 +3,14 @@
 Provides four thin, backwards-compatible serving-layer primitives on top of
 KVMem's PolyStrata server without modifying the underlying inference binary:
 
-1. Preemptible Priority Admission (`kv_priority`: "interrupt" | "interactive" | "background"):
-   - `background` speculative prefills yield immediately if busy (`skipped_busy`)
-     and abort in milliseconds when an `interactive` or `interrupt` turn arrives.
-   - `interrupt` cancels active `background` and `interactive` turns before
-     acquiring the worker lock (true server-side barge-in / steer preemption).
+1. Multi-Tenant Isolation & Preemptible Priority Admission (`kv_priority`: "interrupt" | "interactive" | "background", optional `kv_tenant`: "fast" | "external" | "background"):
+   - Requests are isolated into 3 tenants: `fast` (explicit KV-Dive interactive/interrupt turns),
+     `background` (disposable speculative `prefill_only`), and `external` (unlabelled slow-brain
+     workers or Web UI sessions sharing the same GPU).
+   - `background` speculative prefills yield immediately if any `fast` or `external` tenant is
+     active (`skipped_busy`) and abort in milliseconds when higher-priority work arrives.
+   - `interrupt` cancels ONLY active `fast` and `background` turns before acquiring the worker
+     lock — it NEVER aborts in-flight `external` slow-brain turns.
 2. Zero-Decode Speculative Prefill (`prefill_only: true`):
    - Runs `engine.generate(ids, 0, {}, cancel, prefill_only=True)` (`GEN 0 prefill=1`)
      on a full `kvmem.Prompt` (preserving `prompt_cache_key` owner & query span)
@@ -16,9 +19,10 @@ KVMem's PolyStrata server without modifying the underlying inference binary:
    - Tracks pinned anchor lanes (`dive-fast`, `dive-compact`, `dive-agent`), counts
      cache hits vs unexpected `cached_tokens == 0` evictions, and exposes live
      diagnostics via `GET /v1/kv/capabilities`.
-4. Millisecond Server-Side Interrupt Endpoint (`POST /v1/kv/interrupt`):
-   - Immediately aborts in-flight generation (`scope`: "all" | "background")
-     without waiting for TCP socket teardown.
+4. Millisecond Scoped Server-Side Interrupt Endpoint (`POST /v1/kv/interrupt`):
+   - Immediately aborts in-flight generation (`scope`: "background" | "fast" | "all")
+     without waiting for TCP socket teardown; `scope="fast"` cancels fast-brain +
+     background turns while protecting concurrent `external` slow-brain sessions.
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ from typing import Any
 
 
 VALID_PRIORITIES = ("interrupt", "interactive", "background")
+VALID_TENANTS = ("fast", "external", "background")
 
 # Queue ordering tiers for PriorityFifoLock (lower number = higher priority):
 #   0 = interrupt (explicit barge-in)
@@ -138,6 +143,7 @@ class DuplexOptions:
     slot_key: str = ""
     reason: str = ""
     explicit: bool = False
+    tenant: str = "external"
 
 
 class CombinedEvent:
@@ -181,6 +187,7 @@ class DuplexCoordinator:
     FEATURES = [
         "priority_preempt",
         "priority_queue",
+        "tenant_isolation",
         "prefill_only",
         "server_interrupt",
         "pin_registry",
@@ -193,7 +200,8 @@ class DuplexCoordinator:
         self._fifo_lock: PriorityFifoLock | None = None
         self.bg_preempt = threading.Event()
         self._bg_cancels: set[threading.Event] = set()
-        self._interactive_cancels: set[threading.Event] = set()
+        self._fast_cancels: set[threading.Event] = set()
+        self._external_cancels: set[threading.Event] = set()
         self._pinned_slots: dict[str, dict[str, Any]] = {}
         self._stats: dict[str, int] = {
             "bg_prefills": 0,
@@ -202,6 +210,7 @@ class DuplexCoordinator:
             "interactive_prefills": 0,
             "interrupts": 0,
             "interrupt_cancelled_reqs": 0,
+            "external_protected_interrupts": 0,
             "pinned_hits": 0,
             "pinned_evictions": 0,
             "vision_preencodes": 0,
@@ -215,17 +224,18 @@ class DuplexCoordinator:
     def queue_priority_for(opts: DuplexOptions) -> int:
         if opts.priority == "interrupt":
             return PRIO_INTERRUPT
-        if opts.priority == "background":
+        if opts.priority == "background" or opts.tenant == "background":
             return PRIO_BACKGROUND
-        return PRIO_FAST_INTERACTIVE if opts.explicit else PRIO_EXTERNAL_DEFAULT
+        return PRIO_FAST_INTERACTIVE if opts.tenant == "fast" else PRIO_EXTERNAL_DEFAULT
 
     @staticmethod
     def parse_options(req: dict[str, Any], slot_key: str = "") -> DuplexOptions:
         if not isinstance(req, dict):
-            return DuplexOptions(slot_key=slot_key)
+            return DuplexOptions(slot_key=slot_key, tenant="external")
         raw_prio = req.get("kv_priority")
         explicit = any(
-            k in req for k in ("kv_priority", "prefill_only", "kv_pin", "kv_reason")
+            k in req
+            for k in ("kv_priority", "prefill_only", "kv_pin", "kv_reason", "kv_tenant")
         )
         if raw_prio is None:
             priority = "interactive"
@@ -241,6 +251,20 @@ class DuplexCoordinator:
         kv_pin = req.get("kv_pin", False)
         if not isinstance(kv_pin, bool):
             raise ValueError("kv_pin must be a boolean")
+        raw_tenant = req.get("kv_tenant")
+        if raw_tenant is None:
+            if priority == "background":
+                tenant = "background"
+            elif explicit:
+                tenant = "fast"
+            else:
+                tenant = "external"
+        else:
+            if not isinstance(raw_tenant, str) or raw_tenant.lower() not in VALID_TENANTS:
+                raise ValueError(
+                    f"kv_tenant must be one of {', '.join(VALID_TENANTS)}"
+                )
+            tenant = raw_tenant.lower()
         reason = str(req.get("kv_reason") or "")[:64]
         return DuplexOptions(
             priority=priority,
@@ -249,28 +273,44 @@ class DuplexCoordinator:
             slot_key=slot_key or str(req.get("prompt_cache_key") or ""),
             reason=reason,
             explicit=explicit,
+            tenant=tenant,
         )
 
     def has_interactive(self) -> bool:
         with self._lock:
-            return bool(self._interactive_cancels)
+            return bool(self._fast_cancels or self._external_cancels)
 
     def interrupt(self, scope: str = "all", reason: str = "api") -> dict[str, Any]:
-        """Cancel active background (and optionally interactive) in-flight requests."""
+        """Cancel active in-flight requests scoped by tenant.
+
+        - `scope="background"`: cancels only speculative `background` prefills.
+        - `scope="fast"`: cancels `fast` + `background` requests while protecting
+          concurrent `external` slow-brain / Web UI requests sharing the GPU.
+        - `scope="all"`: emergency global stop across all tenants.
+        """
         t0 = time.perf_counter()
-        scope_norm = "background" if scope == "background" else "all"
+        raw_scope = str(scope or "all").lower()
+        if raw_scope == "background":
+            scope_norm = "background"
+        elif raw_scope == "fast":
+            scope_norm = "fast"
+        else:
+            scope_norm = "all"
         to_cancel: list[threading.Event] = []
+        protected_external = 0
         with self._lock:
             self.bg_preempt.set()
             to_cancel.extend(self._bg_cancels)
-            if scope_norm == "all":
-                to_cancel.extend(self._interactive_cancels)
+            if scope_norm == "fast":
+                to_cancel.extend(self._fast_cancels)
+                protected_external = len(self._external_cancels)
+                if protected_external:
+                    self._stats["external_protected_interrupts"] += 1
+            elif scope_norm == "all":
+                to_cancel.extend(self._fast_cancels)
+                to_cancel.extend(self._external_cancels)
             self._stats["interrupts"] += 1
             self._stats["interrupt_cancelled_reqs"] += len(to_cancel)
-            if not self._interactive_cancels:
-                # Re-arm cleanly if nothing interactive holds the engine; callers
-                # already received the signal via their cancel Event.
-                pass
         for ev in to_cancel:
             ev.set()
         if not self.has_interactive():
@@ -282,47 +322,61 @@ class DuplexCoordinator:
             "scope": scope_norm,
             "reason": str(reason or "api")[:64],
             "cancelled": len(to_cancel),
+            "protected_external": protected_external,
             "elapsed_ms": elapsed_ms,
         }
 
     @contextmanager
     def admit(self, opts: DuplexOptions, cancel: threading.Event):
-        """Register request priority and preempt lower-priority work on entry."""
+        """Register request tenant & priority and preempt only lower/same-tenant work."""
         preempted_bg = 0
-        preempted_interactive = 0
+        preempted_fast = 0
+        protected_external = 0
         with self._lock:
             if opts.priority == "interrupt":
                 self.bg_preempt.set()
                 bg_list = [e for e in self._bg_cancels if e is not cancel]
-                inter_list = [e for e in self._interactive_cancels if e is not cancel]
+                fast_list = [e for e in self._fast_cancels if e is not cancel]
                 preempted_bg = len(bg_list)
-                preempted_interactive = len(inter_list)
+                preempted_fast = len(fast_list)
+                protected_external = len(self._external_cancels)
                 self._stats["interrupts"] += 1
-                self._stats["interrupt_cancelled_reqs"] += preempted_bg + preempted_interactive
+                self._stats["interrupt_cancelled_reqs"] += preempted_bg + preempted_fast
                 if preempted_bg:
                     self._stats["bg_preempted"] += preempted_bg
-                self._interactive_cancels.add(cancel)
+                if protected_external:
+                    self._stats["external_protected_interrupts"] += 1
+                if opts.tenant == "external":
+                    self._external_cancels.add(cancel)
+                else:
+                    self._fast_cancels.add(cancel)
             elif opts.priority == "interactive":
                 self.bg_preempt.set()
                 bg_list = [e for e in self._bg_cancels if e is not cancel]
-                inter_list = []
+                fast_list = []
                 preempted_bg = len(bg_list)
                 if preempted_bg:
                     self._stats["bg_preempted"] += preempted_bg
-                self._interactive_cancels.add(cancel)
+                if opts.tenant == "fast":
+                    self._fast_cancels.add(cancel)
+                else:
+                    self._external_cancels.add(cancel)
             else:
                 bg_list = []
-                inter_list = []
+                fast_list = []
                 self._bg_cancels.add(cancel)
         for ev in bg_list:
             ev.set()
-        for ev in inter_list:
+        for ev in fast_list:
             ev.set()
         meta = {
             "priority": opts.priority,
+            "tenant": opts.tenant,
             "slot_key": opts.slot_key,
             "preempted_bg": preempted_bg,
-            "preempted_interactive": preempted_interactive,
+            "preempted_fast": preempted_fast,
+            "preempted_interactive": preempted_fast,
+            "protected_external": protected_external,
         }
         prev_q_prio = None
         if self._fifo_lock is not None:
@@ -334,8 +388,9 @@ class DuplexCoordinator:
                 self._fifo_lock.set_thread_priority(prev_q_prio)
             with self._lock:
                 self._bg_cancels.discard(cancel)
-                self._interactive_cancels.discard(cancel)
-                if not self._interactive_cancels:
+                self._fast_cancels.discard(cancel)
+                self._external_cancels.discard(cancel)
+                if not self._fast_cancels and not self._external_cancels:
                     self.bg_preempt.clear()
 
     def record_slot_usage(
@@ -409,8 +464,10 @@ class DuplexCoordinator:
                 "features": feats,
                 "pinned_slots": sorted(self._pinned_slots.keys()),
                 "active": {
-                    "interactive": len(self._interactive_cancels),
+                    "fast": len(self._fast_cancels),
+                    "external": len(self._external_cancels),
                     "background": len(self._bg_cancels),
+                    "interactive": len(self._fast_cancels) + len(self._external_cancels),
                 },
                 "stats": stats,
                 "slots": {k: dict(v) for k, v in self._pinned_slots.items()},

@@ -16,6 +16,7 @@ use crate::types::{
 };
 use kv_client::{KvMemClient, ServerCapabilities};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -265,11 +266,30 @@ pub struct TurnOutcome {
     pub profile: TurnProfile,
 }
 
+const MAX_RECENT_TURNS: usize = 8;
+
+#[derive(Debug, Clone)]
+struct TurnLedgerEntry {
+    spoken: String,
+    route: String,
+    reply: String,
+}
+
+fn clip_ledger_text(s: &str, max_chars: usize) -> String {
+    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = clean.chars().take(max_chars).collect();
+    if clean.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
 pub struct DesktopEngine {
     backend: Arc<dyn DesktopBackend>,
     kv: KvMemClient,
     cfg: EngineConfig,
     tracker: Mutex<TurnTracker>,
+    recent_turns: Mutex<VecDeque<TurnLedgerEntry>>,
     agent: Mutex<AgentSession>,
     workers: Arc<BackgroundWorkerManager>,
     async_worker: Arc<AtomicBool>,
@@ -291,6 +311,7 @@ impl DesktopEngine {
             kv,
             cfg,
             tracker: Mutex::new(TurnTracker::new(30_000)),
+            recent_turns: Mutex::new(VecDeque::with_capacity(MAX_RECENT_TURNS)),
             agent: Mutex::new(AgentSession::new()),
             workers: Arc::new(BackgroundWorkerManager::new()),
             async_worker,
@@ -473,9 +494,37 @@ impl DesktopEngine {
         self.prewarmed_screen.lock().await.is_some()
     }
 
-    /// Millisecond barge-in / emergency stop: cancels local tasks AND triggers
-    /// KVMem's server-side `POST /v1/kv/interrupt` so generation stops immediately
-    /// with zero trailing OS actions dispatched.
+    async fn record_recent_turn(&self, spoken: &str, route: &str, reply: &str) {
+        let mut ledger = self.recent_turns.lock().await;
+        if ledger.len() >= MAX_RECENT_TURNS {
+            ledger.pop_front();
+        }
+        ledger.push_back(TurnLedgerEntry {
+            spoken: clip_ledger_text(spoken, 72),
+            route: route.to_string(),
+            reply: clip_ledger_text(reply, 96),
+        });
+    }
+
+    async fn format_recent_turns(&self) -> Option<String> {
+        let ledger = self.recent_turns.lock().await;
+        if ledger.is_empty() {
+            return None;
+        }
+        let skip = ledger.len().saturating_sub(6);
+        let mut lines = vec!["[Recent session turns]".to_string()];
+        for entry in ledger.iter().skip(skip) {
+            lines.push(format!(
+                "- User: \"{}\" -> [{}] {}",
+                entry.spoken, entry.route, entry.reply
+            ));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Millisecond barge-in / foreground interrupt: cancels KV-Dive's own active turn
+    /// and speculative prefill (`scope="fast"`) without aborting concurrent external
+    /// tenants sharing the GPU (such as slow-brain workers or an open Web UI session).
     pub async fn interrupt(&self, reason: &str) -> u64 {
         let t0 = Instant::now();
         self.set_soft_hold(false);
@@ -485,7 +534,7 @@ impl DesktopEngine {
         if let Some(tok) = self.active_cancel.lock().await.take() {
             tok.cancel();
         }
-        let _ = self.kv.interrupt_server("all", reason).await;
+        let _ = self.kv.interrupt_server("fast", reason).await;
         let receipts = self.active_actions_count().await;
         let mut tr = self.tracker.lock().await;
         tr.set_active_receipts(receipts);
@@ -497,26 +546,30 @@ impl DesktopEngine {
         let _ = self.interrupt("pause").await;
     }
 
-    /// Explicit user stop ("停"/"停止"/Alt+Shift+S): interrupts in-flight work AND clears
-    /// agent conversation history so the stopped task does not leak into future requests.
-    /// Use `interrupt(...)` for mid-task steer so completed steps & KV prefix stay intact.
+    /// Explicit user stop ("停"/"停止"): interrupts KV-Dive's foreground turn AND clears
+    /// agent conversation history & turn ledger so the stopped task does not leak into
+    /// future requests. Use `interrupt(...)` for mid-task steer to preserve context.
     pub async fn stop_and_reset(&self, reason: &str) -> u64 {
         let ms = self.interrupt(reason).await;
         self.agent.lock().await.reset();
+        self.recent_turns.lock().await.clear();
         ms
     }
 
-    /// Emergency stop or shutdown: stops foreground turn, clears history, AND cancels
-    /// all running background slow-brain worker jobs (zero orphan processes).
+    /// Global emergency stop or shutdown (`Alt+Shift+S` / quit): stops foreground turn,
+    /// clears history, cancels all running background slow-brain workers, AND broadcasts
+    /// `scope="all"` to KVMem to halt every in-flight generation immediately.
     pub async fn stop_and_reset_all(&self, reason: &str) -> u64 {
         let ms = self.stop_and_reset(reason).await;
         let _ = self.workers.cancel_job(None, &self.kv).await;
+        let _ = self.kv.interrupt_server("all", reason).await;
         ms
     }
 
     pub async fn reset_session(&self) {
         self.set_soft_hold(false);
         self.agent.lock().await.reset();
+        self.recent_turns.lock().await.clear();
         self.tracker.lock().await.clear();
         *self.prewarmed_screen.lock().await = None;
         self.kv.clear_screen_anchor().await;
@@ -613,7 +666,7 @@ impl DesktopEngine {
         let is_steer = classified.mode == TurnMode::Steer || was_active;
         self.kv.set_steering(is_steer).await;
         if was_active {
-            let _ = self.kv.interrupt_server("all", "steer_override").await;
+            let _ = self.kv.interrupt_server("fast", "steer_override").await;
         }
 
         // Auto-focus explicitly mentioned target window or step aside from self window,
@@ -761,6 +814,7 @@ impl DesktopEngine {
                             .filter(|w| !w.active && !w.min)
                             .take(5)
                             .collect();
+                        let recent_turns = self.format_recent_turns().await;
                         let mut agent = self.agent.lock().await;
                         let ares = agent
                             .run_turn(
@@ -773,6 +827,7 @@ impl DesktopEngine {
                                 focused.as_ref(),
                                 &others,
                                 None,
+                                recent_turns.as_deref(),
                                 is_steer,
                                 &self.workers,
                                 self.async_worker_enabled(),
@@ -824,6 +879,7 @@ impl DesktopEngine {
                     .as_ref()
                     .map(|p| p.agent_prefilled || p.prefilled_compact || p.vision_preencoded)
                     .unwrap_or(false);
+                let recent_turns = self.format_recent_turns().await;
                 let mut agent = self.agent.lock().await;
                 let ares = agent
                     .run_turn(
@@ -836,6 +892,7 @@ impl DesktopEngine {
                         focused.as_ref(),
                         &others,
                         prewarmed,
+                        recent_turns.as_deref(),
                         is_steer,
                         &self.workers,
                         self.async_worker_enabled(),
@@ -896,6 +953,13 @@ impl DesktopEngine {
         self.kv.set_steering(false).await;
         if !outcome.cancelled {
             self.tracker.lock().await.complete(&outcome.reply);
+            if !matches!(
+                outcome.route.as_str(),
+                "empty" | "backchannel" | "ignore" | "cancelled"
+            ) {
+                self.record_recent_turn(raw, &outcome.route, &outcome.reply)
+                    .await;
+            }
         }
         outcome
     }

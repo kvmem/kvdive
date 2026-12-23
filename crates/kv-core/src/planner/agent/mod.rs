@@ -268,6 +268,7 @@ impl AgentSession {
         focused: Option<&WindowInfo>,
         others: &[WindowInfo],
         prewarm: Option<PrewarmedScreen>,
+        recent_turns: Option<&str>,
         is_steer: bool,
         workers: &Arc<BackgroundWorkerManager>,
         async_worker_enabled: bool,
@@ -343,6 +344,9 @@ impl AgentSession {
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
             task_parts.push(bg_line);
+        }
+        if let Some(ledger) = recent_turns.filter(|s| !s.trim().is_empty()) {
+            task_parts.push(ledger.to_string());
         }
         if is_steer && !self.history.is_empty() {
             task_parts.push(

@@ -209,6 +209,82 @@ class DuplexCodesignTests(unittest.TestCase):
         self.assertTrue(lock.acquire(blocking=False))
         lock.release()
 
+    def test_fast_interrupt_preserves_external_tenant_while_cancelling_fast_and_bg(self):
+        coord = codesign.DuplexCoordinator()
+        ext_ev = threading.Event()
+        fast_ev = threading.Event()
+        bg_ev = threading.Event()
+        ext_opts = coord.parse_options({})  # unlabelled external caller (e.g. slow-brain Web UI / worker)
+        fast_opts = coord.parse_options({"kv_priority": "interactive", "prompt_cache_key": "dive-agent"})
+        bg_opts = coord.parse_options({"kv_priority": "background", "prefill_only": True})
+        self.assertEqual(ext_opts.tenant, "external")
+        self.assertEqual(fast_opts.tenant, "fast")
+        self.assertEqual(bg_opts.tenant, "background")
+
+        with coord.admit(ext_opts, ext_ev), coord.admit(fast_opts, fast_ev), coord.admit(bg_opts, bg_ev):
+            caps_mid = coord.capabilities_payload()
+            self.assertIn("tenant_isolation", caps_mid["features"])
+            self.assertEqual(caps_mid["active"]["external"], 1)
+            self.assertEqual(caps_mid["active"]["fast"], 1)
+            self.assertEqual(caps_mid["active"]["background"], 1)
+            self.assertEqual(caps_mid["active"]["interactive"], 2)
+
+            res = coord.interrupt(scope="fast", reason="steer_override")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["scope"], "fast")
+            self.assertEqual(res["cancelled"], 2)
+            self.assertEqual(res["protected_external"], 1)
+            self.assertTrue(fast_ev.is_set())
+            self.assertTrue(bg_ev.is_set())
+            self.assertFalse(ext_ev.is_set(), "fast-scoped interrupt must NEVER cancel external tenant")
+            self.assertTrue(coord.bg_preempt.is_set(), "bg_preempt stays set while external tenant is active")
+
+        caps_end = coord.capabilities_payload()
+        self.assertEqual(caps_end["stats"]["external_protected_interrupts"], 1)
+        self.assertFalse(coord.bg_preempt.is_set())
+
+    def test_priority_interrupt_preempts_fast_without_killing_external_tenant(self):
+        coord = codesign.DuplexCoordinator()
+        ext_ev = threading.Event()
+        fast_ev = threading.Event()
+        steer_ev = threading.Event()
+        ext_opts = coord.parse_options({})
+        fast_opts = coord.parse_options({"kv_priority": "interactive", "prompt_cache_key": "dive-fast"})
+        steer_opts = coord.parse_options({"kv_priority": "interrupt", "prompt_cache_key": "dive-agent"})
+
+        with coord.admit(ext_opts, ext_ev), coord.admit(fast_opts, fast_ev):
+            with coord.admit(steer_opts, steer_ev) as meta:
+                self.assertEqual(meta["tenant"], "fast")
+                self.assertEqual(meta["preempted_fast"], 1)
+                self.assertEqual(meta["protected_external"], 1)
+                self.assertTrue(fast_ev.is_set())
+                self.assertFalse(ext_ev.is_set(), "kv_priority=interrupt must NEVER abort external tenant")
+                self.assertFalse(steer_ev.is_set())
+
+    def test_scope_all_interrupt_cancels_all_tenants(self):
+        coord = codesign.DuplexCoordinator()
+        ext_ev = threading.Event()
+        fast_ev = threading.Event()
+        with coord.admit(coord.parse_options({}), ext_ev), coord.admit(
+            coord.parse_options({"kv_priority": "interactive"}), fast_ev
+        ):
+            res = coord.interrupt(scope="all", reason="emergency_stop")
+            self.assertEqual(res["scope"], "all")
+            self.assertEqual(res["cancelled"], 2)
+            self.assertTrue(ext_ev.is_set())
+            self.assertTrue(fast_ev.is_set())
+
+    def test_background_prefill_skips_when_external_tenant_active(self):
+        svc = FakeService(FakeEngine(delay_s=0.1))
+        ext_ev = threading.Event()
+        with svc.duplex.admit(svc.duplex.parse_options({}), ext_ev):
+            bg_opts = svc.duplex.parse_options(
+                {"kv_priority": "background", "prefill_only": True, "prompt_cache_key": "dive-agent-live"}
+            )
+            res = codesign.run_duplex_prefill(svc, [1] * 256, bg_opts, threading.Event())
+            self.assertEqual(res["status"], "skipped_busy")
+            self.assertEqual(svc.engine.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

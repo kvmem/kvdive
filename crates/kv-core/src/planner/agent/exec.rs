@@ -723,8 +723,12 @@ pub(super) async fn execute_agent_tool(
         }
         "paste_text" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
-            let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
-                return ("error: missing text".into(), None, true);
+            let Some(text) = args.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                return (
+                    "error: paste_text requires a non-empty `text` argument (e.g. paste_text(text=\"https://...\", submit=true))".into(),
+                    None,
+                    true,
+                );
             };
             let submit = args
                 .get("submit")

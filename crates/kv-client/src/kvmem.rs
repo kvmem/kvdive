@@ -46,6 +46,10 @@ pub struct ServerCapabilities {
     pub probed: bool,
     pub codesign_version: u32,
     pub priority_preempt: bool,
+    #[serde(default)]
+    pub priority_queue: bool,
+    #[serde(default)]
+    pub tenant_isolation: bool,
     pub prefill_only: bool,
     pub server_interrupt: bool,
     pub pin_registry: bool,
@@ -236,6 +240,8 @@ impl KvMemClient {
                         for f in feats.iter().filter_map(|x| x.as_str()) {
                             match f {
                                 "priority_preempt" => caps.priority_preempt = true,
+                                "priority_queue" => caps.priority_queue = true,
+                                "tenant_isolation" => caps.tenant_isolation = true,
                                 "prefill_only" => caps.prefill_only = true,
                                 "server_interrupt" => caps.server_interrupt = true,
                                 "pin_registry" => caps.pin_registry = true,

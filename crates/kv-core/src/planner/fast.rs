@@ -12,6 +12,24 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 static DRIVE_FOLDER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z]:\\").unwrap());
+static TAB_OR_WINDOW_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:标签页?|页签|窗口|\btabs?\b|\bwindows?\b)").unwrap());
+static ORDINAL_TAB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:第\s*[0-9一二三四五六七八九十百两首末]+|最后|最左|最右|最前|首个|头一|末一).{0,4}(?:标签页?|页签|tab)|(?:first|last|second|third|fourth|fifth|leftmost|rightmost|\d+(?:st|nd|rd|th)?)\s+tab|\btab\s*#?\s*\d+\b)",
+    )
+    .unwrap()
+});
+static RELATIVE_TAB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:下一个|上一个|后一个|前一个|左一个|右一个|左边|右边|相邻|next\s+tab|prev(?:ious)?\s+tab)")
+        .unwrap()
+});
+static DIRECTED_TAB_SWITCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:切到|切换到|转到|回到|跳到|换到|看|查看).{1,24}(?:标签页?|页签|tab)|(?:switch|go|jump|back)\s+to\s+.{1,24}\btab\b)",
+    )
+    .unwrap()
+});
 
 fn is_absolute_folder_path(p: &str) -> bool {
     DRIVE_FOLDER_RE.is_match(p) || (p.starts_with('/') && p.len() > 1)
@@ -86,11 +104,63 @@ fn is_edit_only(name: &str) -> bool {
     )
 }
 
+fn is_doc_cursor_key(name: &str) -> bool {
+    matches!(
+        name,
+        "documentStart"
+            | "documentEnd"
+            | "lineStart"
+            | "lineEnd"
+            | "selectToLineEnd"
+            | "selectToLineStart"
+    )
+}
+
 fn is_tab_op(name: &str) -> bool {
     matches!(
         name,
         "nextTab" | "previousTab" | "newTab" | "closeTab" | "reopenTab"
     )
+}
+
+/// Structural action-context compatibility guard for `op == "keys"`:
+/// escalates reflex shortcuts to grounded `controls`/`delegate` whenever:
+/// 1. Text-cursor or editing shortcuts (`documentStart/End`, `lineStart/End`, formatting)
+///    are emitted for a tab/window utterance (e.g. "切到第一个标签页" -> `documentStart`).
+/// 2. Ordinal/numbered or named specific tab targets are approximated with blind/relative
+///    shortcuts (`nextTab`, `previousTab`, `closeTab`, `documentStart`, etc.) instead of
+///    grounding against the live `[tab i/N]` list.
+fn keys_mismatch_context(spoken: &str, keys: &[&str]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    let mentions_tab_or_win = TAB_OR_WINDOW_RE.is_match(spoken);
+    if mentions_tab_or_win && keys.iter().any(|k| is_doc_cursor_key(k) || is_edit_only(k)) {
+        return true;
+    }
+    if ORDINAL_TAB_RE.is_match(spoken)
+        && keys.iter().any(|k| {
+            matches!(
+                *k,
+                "nextTab"
+                    | "previousTab"
+                    | "closeTab"
+                    | "documentStart"
+                    | "documentEnd"
+                    | "lineStart"
+                    | "lineEnd"
+            )
+        })
+    {
+        return true;
+    }
+    if DIRECTED_TAB_SWITCH_RE.is_match(spoken)
+        && !RELATIVE_TAB_RE.is_match(spoken)
+        && keys.iter().any(|k| matches!(*k, "nextTab" | "previousTab"))
+    {
+        return true;
+    }
+    false
 }
 
 pub fn build_fast_policy(cfg: &EngineConfig) -> String {
@@ -106,7 +176,7 @@ ALWAYS emit `"multi"` as the FIRST field:
 - `"multi":false` ONLY when ONE single atomic op below completes the ENTIRE utterance with nothing left to do.
 
 Allowed ops:
-{{"multi":false,"op":"keys","ref":"w0","keys":["actionName",...]}} for single-target navigation, active tab, clipboard, undo/redo, refresh, or formatting in the focused window. Use closeTab ONLY for closing the SINGLE current active tab (if targeting specific, numbered, named, or multiple tabs, set "multi":true and use controls on w0 if focused, else delegate). Use 1-6 exact action names only: {}. NEVER approximate a missing action with a different key. For the top of a document start with documentStart before lineStart/selectToLineEnd; character formatting (bold/italic/underline) requires selection first; include save only if requested.
+{{"multi":false,"op":"keys","ref":"w0","keys":["actionName",...]}} for single-target navigation, active tab, clipboard, undo/redo, refresh, or formatting in the focused window. Use closeTab ONLY for closing the SINGLE current active tab, and nextTab/previousTab ONLY for relative adjacent tab switches ("next tab" / "previous tab"). If targeting a numbered, ordinal, named, or multiple tabs (e.g. "first tab", "last tab", "the docs tab"), set "multi":true and use controls on w0 if focused, else delegate. `documentStart`/`documentEnd`/`lineStart`/`lineEnd` are strictly for text-cursor or page-scroll position, NEVER for switching tabs. Use 1-6 exact action names only: {}. NEVER approximate a missing action with a different key. For the top of a document start with documentStart before lineStart/selectToLineEnd; character formatting (bold/italic/underline) requires selection first; include save only if requested.
 {{"multi":false,"op":"open","ref":"<ref>"}} ONLY when the entire request is solely to open or switch to an app listed in state or defaults (use the exact key from state/defaults, e.g. "a1" from defaults.browser when the browser is not yet open — NEVER return the already-focused "w0" unless the user specifically asked for w0). Follow defaults unless overridden.
 {{"multi":false,"op":"window","ref":"w0"|"all","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing windows: use "ref":"w0","action":"close" for one window, "ref":"w0","action":"closeAll" for all windows of ONE specific app w0 (e.g. "close all browser windows"), and "ref":"all","action":"closeAll" (or "minimize") to close/minimize ALL open user windows across ALL apps on the desktop in one step (e.g. "close all windows", "关掉当前所有窗口", "把全部窗口都关掉"). Never use closeTab to close an entire app. Use "close"/"closeAll" ONLY when the user explicitly asks to close windows/apps themselves — NEVER to exit content INSIDE a window (video, fullscreen player, webpage, tab, document, popup); use controls on w0 (or keys:["escape"] / keys:["closeTab"]) instead.
 {{"multi":false,"op":"launch","name":"literal app name","alt":"optional English/official app name"}} ONLY when the ENTIRE request is solely to open one local desktop app missing from state, with NO task to perform inside it. Never use launch for websites, web services, or URLs.
@@ -671,15 +741,17 @@ pub async fn route_fast_with_rows(
         _ => {}
     }
 
-    // Never blind-fire navigation/search keys (back, forward, find, addressBar) or model-flagged
-    // multi-step key ops: upgrade to compact controls when enabled, else delegate to unified agent.
+    // Never blind-fire navigation/search keys (back, forward, find, addressBar), model-flagged
+    // multi-step key ops, or context-mismatched shortcuts (e.g. documentStart for an ordinal tab):
+    // upgrade to compact controls when enabled, else delegate to unified agent.
     if folder.is_none() && op == "keys" {
         if let Some(keys) = plan.get("keys").and_then(|v| v.as_array()) {
             let key_strs: Vec<&str> = keys.iter().filter_map(|k| k.as_str()).collect();
             let upgrade = is_multi
                 || key_strs
                     .iter()
-                    .any(|k| matches!(*k, "back" | "forward" | "find" | "addressBar"));
+                    .any(|k| matches!(*k, "back" | "forward" | "find" | "addressBar"))
+                || keys_mismatch_context(spoken, &key_strs);
             if upgrade {
                 if cfg.compact_enabled {
                     plan["op"] = Value::String("controls".into());
@@ -1211,5 +1283,50 @@ mod tests {
             "关掉它",
             &bg_browser
         ));
+    }
+
+    #[test]
+    fn keys_context_guard_blocks_ordinal_and_named_tab_approximations() {
+        // Document cursor keys must NEVER fire for tab/window utterances
+        assert!(keys_mismatch_context(
+            "帮我切到第一个标签页",
+            &["documentStart"]
+        ));
+        assert!(keys_mismatch_context(
+            "切到最后一个标签",
+            &["documentEnd"]
+        ));
+        // Ordinal or named tab targets must escalate to grounded `[tab i/N]` controls
+        assert!(keys_mismatch_context(
+            "帮我切到第一个标签页",
+            &["nextTab"]
+        ));
+        assert!(keys_mismatch_context(
+            "关闭第一个标签页",
+            &["closeTab"]
+        ));
+        assert!(keys_mismatch_context(
+            "Switch to the first tab",
+            &["previousTab"]
+        ));
+        assert!(keys_mismatch_context(
+            "切到文档那个标签页",
+            &["nextTab"]
+        ));
+        assert!(keys_mismatch_context(
+            "回到参考文档标签页",
+            &["previousTab"]
+        ));
+
+        // Legitimate relative tab ops and document navigation stay on the fast reflex path
+        assert!(!keys_mismatch_context("下一个标签页", &["nextTab"]));
+        assert!(!keys_mismatch_context("切到下一个标签页", &["nextTab"]));
+        assert!(!keys_mismatch_context("切到上一个标签页", &["previousTab"]));
+        assert!(!keys_mismatch_context("切换标签页", &["nextTab"]));
+        assert!(!keys_mismatch_context("新建标签页", &["newTab"]));
+        assert!(!keys_mismatch_context("关闭当前标签页", &["closeTab"]));
+        assert!(!keys_mismatch_context("回到文档顶部", &["documentStart"]));
+        assert!(!keys_mismatch_context("回到页面最上面", &["documentStart"]));
+        assert!(!keys_mismatch_context("滚动到页面底部", &["documentEnd"]));
     }
 }
