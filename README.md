@@ -30,8 +30,8 @@ kvdive/
 │   ├── kv-linux/       # Native Linux backend (pure-Rust x11rb/XTest, X11 capture/clipboard, AT-SPI2)
 │   ├── kv-audio/       # Cross-platform mic capture, Silero VAD, local ASR lifecycle
 │   └── kv-dive/        # Unified CLI & interactive voice daemon binary
-├── integrations/kvmem/ # Cross-repo KVMem co-design integration notes & protocol test shims
-├── benchmarks/         # Reproducible desktop eval suites (v1, v2, public-win-v1, linux-duplex-v1)
+├── integrations/kvmem/ # Cross-repo KVMem co-design adapter, patcher & protocol unit tests
+├── benchmarks/         # Reproducible desktop eval suites (v1, v2, public-win-v1, linux-duplex-v1, office-long-v1, daily-workflow-v1)
 ├── docs/               # Architecture overview & KVMem duplex protocol specification
 └── scripts/            # Windows (e2e-win.ps1) and Linux (e2e-linux.sh) verification scripts
 ```
@@ -133,14 +133,17 @@ Runtime controls (Windows & Linux X11):
 | `DIVE_HUD` | `1` | Show native floating HUD capsule (`0` runs headless; same as `--headless`) |
 | `DIVE_TAKEOVER` | `1` | Pause active turns on manual mouse click or scroll wheel (`0` disables) |
 | `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop (`0` routes straight into the unified tool-calling `agent` loop with Turn-1 `[Visible controls]` + post-action `ui_diff`) |
-| `DIVE_SHELL` | `1` | Enable guarded local `run_command` tool (with `shell_guard` safety checks and OS open-file lock receipts) |
+| `DIVE_SHELL` | `1` | Enable guarded local workspace/office tools (`list_dir`, `search_files`, `read_file` with zero-Python Windows `.NET` OOXML fallback, `edit_file`, `write_file`, `open_file`, `fetch_url`, `preview_doc` with Windows WinRT PDF fallback, and `run_command`) |
+| `DIVE_PYTHON` | auto | Optional explicit Python interpreter path for office extraction (automatically skips broken Windows Store `WindowsApps` stubs) |
 | `DIVE_WINDOW_REFINE` | `1` | Enable adaptive 520px 1:1 crop refinement for small/dense visual targets (`0` forces single-pass click) |
 | `DIVE_VISUAL_MAX_EDGE` | `1024` | Maximum image edge (px) for window screenshots sent to the multimodal model |
 | `DIVE_OVERLAY_MAX_EDGE` | `1024` | Maximum image edge (px) for full-screen desktop overlay screenshots |
-| `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / HTML / coding tasks (also configurable via `"worker"` in `settings.json`) |
+| `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / office / coding tasks (also configurable via `"worker"` in `settings.json`) |
 | `KVDIVE_WORKER_ARGS` | `[]` | JSON array of extra CLI arguments for `KVDIVE_WORKER_CMD` |
 | `KVDIVE_WORKER_WORKDIR` | `~/KV-Dive-Workspace` | Isolated workspace directory for delegated worker artifacts |
 | `KVDIVE_WORKER_TIMEOUT_SEC` | `240` | Hard timeout (seconds) for a delegated worker turn |
+| `DIVE_ASYNC_WORKER` | `1` (interactive) | Run delegated slow-brain worker jobs asynchronously in the background so fast voice/GUI control stays non-blocking (`0` forces synchronous wait) |
+| `DIVE_SHOW_WORKER_TERMINAL` | `1` (when worker configured) | Open a live foreground terminal window streaming slow-brain thoughts and tool steps (`0` hides it; also configurable via `"showTerminal"` in `settings.json`) |
 | `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
 
 ---
@@ -154,8 +157,8 @@ cargo test --workspace
 ```
 
 Includes:
-- 22 async mock-KVMem end-to-end engine tests (fast guardrails, folder safety, guarded local shell + file-lock receipts, unified `agent` `[Visible controls]` + `ui_diff`, CheckBox state projection, compact-to-agent ledger & live-screenshot handoff, adaptive 1/2-pass visual grounding, `soft_hold` + backchannel resume, `SpeechStart` prefill for both `compact` and `agent` lanes, KVMem eviction auto-reseed, and server-side barge-in cancellation).
-- Native Win32/COM/HUD/Sherpa integration tests (on Windows).
+- 24 async mock-KVMem end-to-end engine tests (fast guardrails, folder safety, guarded local shell + file-lock receipts, unified `agent` `[Visible controls]` + `ui_diff`, CheckBox state projection, compact-to-agent ledger & live-screenshot handoff, adaptive 1/2-pass visual grounding, `soft_hold` + backchannel resume, `SpeechStart` prefill for both `compact` and `agent` lanes, KVMem eviction auto-reseed, and server-side barge-in cancellation).
+- Native Win32/COM/HUD/Sherpa integration tests (on Windows) plus zero-Python `.NET` OOXML & WinRT PDF unit tests.
 - Automated static guards ensuring zero hardcoded app/website names in runtime sources and zero personal paths/secrets in repository files.
 
 ### Full End-to-End Verification
