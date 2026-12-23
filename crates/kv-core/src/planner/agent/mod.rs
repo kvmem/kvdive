@@ -429,7 +429,7 @@ impl AgentSession {
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
             }
-            let max_toks = if est_chars > 52_000 { 2048 } else { 4096 };
+            let max_toks = if est_chars > 72_000 { 2048 } else { 4096 };
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
@@ -895,6 +895,8 @@ impl AgentSession {
                 "model": cfg.model,
                 "temperature": 0,
                 "max_tokens": 512,
+                "tools": tools,
+                "tool_choice": "none",
                 "chat_template_kwargs": {"enable_thinking": false},
                 "messages": messages,
             });
