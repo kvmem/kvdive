@@ -173,11 +173,11 @@ try {
 } catch {}
 $out = @()
 foreach ($row in [WinEnumEval]::List()) {
-  $hwnd = [long]$row[0]; $pid = [int]$row[1]; $title = [string]$row[2]; $active = [bool]$row[3]; $min = [bool]$row[4]
+  $hwnd = [long]$row[0]; $wpid = [int]$row[1]; $title = [string]$row[2]; $active = [bool]$row[3]; $min = [bool]$row[4]
   $name = ''
-  try { $name = (Get-Process -Id $pid -ErrorAction Stop).ProcessName } catch {}
+  try { $name = (Get-Process -Id $wpid -ErrorAction Stop).ProcessName } catch {}
   $folder = if ($swMap.ContainsKey($hwnd)) { $swMap[$hwnd] } else { $null }
-  $out += [PSCustomObject]@{ id = "$hwnd"; pid = $pid; name = $name; title = $title; active = $active; min = $min; folder = $folder }
+  $out += [PSCustomObject]@{ id = "$hwnd"; pid = $wpid; name = $name; title = $title; active = $active; min = $min; folder = $folder }
 }
 ConvertTo-Json -InputObject @($out) -Compress
 `
