@@ -1,15 +1,21 @@
 #![cfg(windows)]
 
-use kv_core::types::{HaloTarget, HudEvent};
+use crate::hud_render::{state_accent, Canvas, Rgba};
+use kv_core::types::{ActivityEvent, ActivityKind, HaloTarget, HudEvent};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint,
-    FillRect, FrameRect, GetDC, GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
-    FW_NORMAL, LOGPIXELSX, PAINTSTRUCT, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT,
+    LOGPIXELSX, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -19,20 +25,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_TOPMOST,
-    KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WDA_EXCLUDEFROMCAPTURE,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
+    SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_UPDATE: u32 = WM_APP + 1;
 const WM_HUD_QUIT: u32 = WM_APP + 2;
 const WM_PHYSICAL_INPUT: u32 = WM_APP + 3;
+const WM_HALO_TRIGGER: u32 = WM_APP + 4;
+
+const TIMER_ANIM: usize = 101;
+const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
+const HALO_DURATION_MS: f32 = 760.0;
+const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
 
 const HK_STOP: i32 = 1;
 const HK_MUTE: i32 = 2;
@@ -45,15 +57,83 @@ pub enum HudSignal {
 }
 
 #[derive(Clone)]
+struct StepRow {
+    kind: ActivityKind,
+    elapsed_ms: u64,
+    summary: String,
+    done: bool,
+}
+
+#[derive(Clone)]
 struct HudVisualState {
     state: String,
     label: String,
     detail: String,
+    prompt: String,
+    reply: String,
+    turn_started: Option<Instant>,
+    final_elapsed_ms: Option<u64>,
+    finished_at: Option<Instant>,
+    steps: VecDeque<StepRow>,
+    headless: bool,
+    border_alpha: f32,
+}
+
+impl Default for HudVisualState {
+    fn default() -> Self {
+        Self {
+            state: "ready".into(),
+            label: "KV-Dive 就绪".into(),
+            detail: "等待语音指令…".into(),
+            prompt: String::new(),
+            reply: String::new(),
+            turn_started: None,
+            final_elapsed_ms: None,
+            finished_at: None,
+            steps: VecDeque::new(),
+            headless: false,
+            border_alpha: 0.0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HaloAnimState {
+    target: HaloTarget,
+    started_at: Instant,
+}
+
+struct HudRuntimeWindows {
+    hud: HWND,
+    halo: HWND,
+    edges: [HWND; 4],
+    edges_visible: bool,
+    halo_visible: bool,
+    anim_running: bool,
+    boot_at: Instant,
 }
 
 static GLOBAL_HUD_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
 static GLOBAL_HUD_STATE: OnceLock<Mutex<HudVisualState>> = OnceLock::new();
+static GLOBAL_HALO_STATE: OnceLock<Mutex<Option<HaloAnimState>>> = OnceLock::new();
 static GLOBAL_SIGNAL_TX: OnceLock<Mutex<Option<UnboundedSender<HudSignal>>>> = OnceLock::new();
+static GLOBAL_WINDOWS: OnceLock<Mutex<Option<HudRuntimeWindows>>> = OnceLock::new();
+
+unsafe impl Send for HudRuntimeWindows {}
+
+fn lock_state() -> std::sync::MutexGuard<'static, HudVisualState> {
+    GLOBAL_HUD_STATE
+        .get_or_init(|| Mutex::new(HudVisualState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_halo() -> std::sync::MutexGuard<'static, Option<HaloAnimState>> {
+    GLOBAL_HALO_STATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 && lp.0 != 0 && (wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN) {
@@ -136,25 +216,951 @@ fn sp(logical: f32, scale: f32) -> i32 {
     (logical * scale).round() as i32
 }
 
-fn state_dot_color(state: &str) -> COLORREF {
-    match state {
-        "listening" | "preview" => COLORREF(0x00FAA560), // RGB(96, 165, 250)
-        "transcribing" => COLORREF(0x0015CCFA),          // RGB(250, 204, 21)
-        "acting" => COLORREF(0x00FC84C0),                // RGB(192, 132, 252)
-        "confirm" | "takeover" => COLORREF(0x003C92FB),  // RGB(251, 146, 60)
-        "muted" => COLORREF(0x00B8A394),                 // RGB(148, 163, 184)
-        "error" => COLORREF(0x007171F8),                 // RGB(248, 113, 113)
-        _ => COLORREF(0x0080DE4A),                       // RGB(74, 222, 128)
+unsafe fn primary_work_area() -> RECT {
+    let mut work = RECT::default();
+    if SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut work as *mut RECT as *mut core::ffi::c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+    .is_ok()
+        && work.right > work.left
+        && work.bottom > work.top
+    {
+        work
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN).max(1280),
+            bottom: GetSystemMetrics(SM_CYSCREEN).max(720),
+        }
     }
+}
+
+/// Draw crisp grayscale anti-aliased text onto a premultiplied `Canvas` via a scratch DIB.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_canvas_text(
+    canvas: &mut Canvas,
+    scratch_dc: HDC,
+    scratch_pixels: &mut [u32],
+    font: HFONT,
+    rect: RECT,
+    text: &str,
+    color: Rgba,
+    flags: u32,
+) {
+    if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let x0 = rect.left.max(0).min(canvas.width);
+    let y0 = rect.top.max(0).min(canvas.height);
+    let x1 = rect.right.max(x0).min(canvas.width);
+    let y1 = rect.bottom.max(y0).min(canvas.height);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let w = canvas.width as usize;
+    for y in y0..y1 {
+        let row = (y as usize) * w;
+        scratch_pixels[row + x0 as usize..row + x1 as usize].fill(0);
+    }
+
+    let old_font = SelectObject(scratch_dc, font);
+    SetBkMode(scratch_dc, TRANSPARENT);
+    SetTextColor(scratch_dc, COLORREF(0x00FF_FFFF));
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut r = rect;
+    let _ = DrawTextW(
+        scratch_dc,
+        &mut wide,
+        &mut r,
+        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(flags),
+    );
+    SelectObject(scratch_dc, old_font);
+
+    canvas.composite_text_mask(scratch_pixels, x0, y0, x1, y1, color);
+}
+
+unsafe fn make_font(px_height: i32, weight: i32, face: &windows::core::PCWSTR) -> HFONT {
+    CreateFontW(
+        -px_height.max(10),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        4, // ANTIALIASED_QUALITY: exact grayscale AA coverage with zero RGB fringe
+        0,
+        *face,
+    )
+}
+
+/// Push a premultiplied-BGRA `Canvas` atomically to a layered HWND at `(dst_x, dst_y)`.
+unsafe fn present_canvas(hwnd: HWND, dst_x: i32, dst_y: i32, canvas: &Canvas) {
+    let w = canvas.width;
+    let h = canvas.height;
+    let screen_dc = GetDC(HWND::default());
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(dib) = CreateDIBSection(
+        mem_dc,
+        &bi,
+        DIB_RGB_COLORS,
+        &mut bits_ptr,
+        HANDLE::default(),
+        0,
+    ) else {
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return;
+    };
+    if !bits_ptr.is_null() {
+        let slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, canvas.pixels.len());
+        slice.copy_from_slice(&canvas.pixels);
+    }
+    let old_bmp = SelectObject(mem_dc, dib);
+    let pt_dst = POINT { x: dst_x, y: dst_y };
+    let pt_src = POINT { x: 0, y: 0 };
+    let size = SIZE { cx: w, cy: h };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        screen_dc,
+        Some(&pt_dst),
+        Some(&size),
+        mem_dc,
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    );
+    SelectObject(mem_dc, old_bmp);
+    let _ = DeleteObject(dib);
+    let _ = DeleteDC(mem_dc);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+}
+
+unsafe fn create_scratch_dib(screen_dc: HDC, w: i32, h: i32) -> Option<(HDC, HBITMAP, *mut u32)> {
+    let dc = CreateCompatibleDC(screen_dc);
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut ptr, HANDLE::default(), 0).ok()?;
+    if ptr.is_null() {
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(dc);
+        return None;
+    }
+    SelectObject(dc, bmp);
+    Some((dc, bmp, ptr as *mut u32))
+}
+
+fn is_active_work_state(state: &str) -> bool {
+    matches!(state, "thinking" | "acting")
+}
+
+fn is_animated_state(state: &str) -> bool {
+    matches!(
+        state,
+        "listening" | "preview" | "transcribing" | "thinking" | "acting"
+    )
+}
+
+unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
+    if st.headless || hwnd.0 as isize == 0 {
+        return;
+    }
+    let scale = hud_dpi_scale(hwnd);
+    let work = primary_work_area();
+    let accent = state_accent(&st.state);
+
+    let recently_finished = st
+        .finished_at
+        .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS))
+        .unwrap_or(false);
+    let has_feed = !st.steps.is_empty() || !st.prompt.is_empty() || !st.reply.is_empty();
+    let expanded = is_animated_state(&st.state) || (recently_finished && has_feed);
+
+    let card_w_dp: f32 = if expanded { 436.0 } else { 368.0 };
+    let pad_dp: f32 = 14.0;
+
+    let step_count = if expanded { st.steps.len().min(5) } else { 0 };
+    let show_prompt = expanded && !st.prompt.is_empty();
+    let show_reply = expanded && !st.reply.is_empty() && !is_active_work_state(&st.state);
+
+    let mut card_h_dp: f32 = if expanded { 50.0 } else { 62.0 };
+    if show_prompt {
+        card_h_dp += 30.0;
+    }
+    if step_count > 0 {
+        card_h_dp += 12.0 + (step_count as f32) * 28.0;
+    }
+    if show_reply {
+        let chars = st.reply.chars().count();
+        let lines = ((chars as f32 / 24.0).ceil() as i32).clamp(1, 3);
+        card_h_dp += 20.0 + (lines as f32) * 20.0;
+    }
+    if expanded && !show_prompt && step_count == 0 && !show_reply {
+        card_h_dp = 74.0;
+    }
+    card_h_dp += 10.0;
+
+    let total_w = sp(card_w_dp + pad_dp * 2.0, scale);
+    let total_h = sp(card_h_dp + pad_dp * 2.0 + 4.0, scale);
+    let card_x = sp(pad_dp, scale) as f32;
+    let card_y = sp(pad_dp, scale) as f32;
+    let card_w = sp(card_w_dp, scale) as f32;
+    let card_h = sp(card_h_dp, scale) as f32;
+
+    let mut canvas = Canvas::new(total_w, total_h);
+
+    // Smooth breathing wave (0.0..1.0) for dot aura & active accent
+    let pulse = if is_animated_state(&st.state) {
+        0.5 + 0.5 * (phase_sec * 3.8).sin()
+    } else {
+        0.25
+    };
+
+    let dot_cx = card_x + sp(24.0, scale) as f32;
+    let dot_cy = card_y + sp(if expanded { 25.0 } else { 31.0 }, scale) as f32;
+
+    canvas.draw_glass_card(
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        sp(16.0, scale) as f32,
+        sp(12.0, scale) as f32,
+        accent,
+        dot_cx,
+        dot_cy,
+        sp(140.0, scale) as f32,
+        0.14 + 0.08 * pulse,
+    );
+
+    canvas.draw_glow_dot(
+        dot_cx,
+        dot_cy,
+        sp(5.2, scale) as f32,
+        sp(13.0 + 4.0 * pulse, scale) as f32,
+        accent,
+        0.55 + 0.45 * pulse,
+    );
+
+    let screen_dc = GetDC(HWND::default());
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let Some((scratch_dc, scratch_bmp, scratch_ptr)) =
+        create_scratch_dib(screen_dc, total_w, total_h)
+    else {
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return;
+    };
+    let scratch_slice =
+        std::slice::from_raw_parts_mut(scratch_ptr, (total_w as usize) * (total_h as usize));
+
+    let yahei = w!("Microsoft YaHei UI");
+    let mono = w!("Consolas");
+    let f_title = make_font(sp(17.5, scale), 700, &yahei);
+    let f_sub = make_font(sp(13.5, scale), 400, &yahei);
+    let f_step = make_font(sp(14.0, scale), 400, &yahei);
+    let f_step_bold = make_font(sp(14.0, scale), 600, &yahei);
+    let f_mono = make_font(sp(12.5, scale), 600, &mono);
+    let f_hint = make_font(sp(12.0, scale), 400, &yahei);
+
+    let single_left = (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+    let single_right = (DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+    let wrap_left = (DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+
+    let inner_l = card_x as i32 + sp(16.0, scale);
+    let inner_r = (card_x + card_w) as i32 - sp(16.0, scale);
+    let text_l = card_x as i32 + sp(42.0, scale);
+
+    if !expanded {
+        // Sleek compact idle pill
+        let title_r = RECT {
+            left: text_l,
+            top: card_y as i32 + sp(10.0, scale),
+            right: inner_r,
+            bottom: card_y as i32 + sp(33.0, scale),
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_title,
+            title_r,
+            &st.label,
+            Rgba::new(248, 250, 252, 255),
+            single_left,
+        );
+        let sub_txt = if st.detail.is_empty() {
+            "等待语音指令 · Alt+Shift+M 静音"
+        } else {
+            &st.detail
+        };
+        let sub_r = RECT {
+            left: text_l,
+            top: card_y as i32 + sp(33.0, scale),
+            right: inner_r,
+            bottom: card_y as i32 + sp(54.0, scale),
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_sub,
+            sub_r,
+            sub_txt,
+            Rgba::new(148, 163, 184, 240),
+            single_left,
+        );
+    } else {
+        // Header row: Phase Title + Live Timer Pill + Right Hint
+        let header_top = card_y as i32 + sp(12.0, scale);
+        let header_bot = card_y as i32 + sp(38.0, scale);
+
+        let title_r = RECT {
+            left: text_l,
+            top: header_top,
+            right: text_l + sp(132.0, scale),
+            bottom: header_bot,
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_title,
+            title_r,
+            &st.label,
+            Rgba::new(248, 250, 252, 255),
+            single_left,
+        );
+
+        // Live elapsed timer pill
+        let elapsed_ms = if let Some(t0) = st.turn_started {
+            if is_active_work_state(&st.state)
+                || matches!(st.state.as_str(), "listening" | "preview" | "transcribing")
+            {
+                Some(t0.elapsed().as_millis() as u64)
+            } else {
+                st.final_elapsed_ms
+            }
+        } else {
+            st.final_elapsed_ms
+        };
+        if let Some(ms) = elapsed_ms {
+            let pill_x = text_l + sp(96.0, scale);
+            let pill_y = card_y as i32 + sp(15.0, scale);
+            let pill_w = sp(56.0, scale);
+            let pill_h = sp(21.0, scale);
+            canvas.fill_round_rect(
+                pill_x as f32,
+                pill_y as f32,
+                pill_w as f32,
+                pill_h as f32,
+                sp(10.0, scale) as f32,
+                accent.with_alpha(34),
+                Some(accent.with_alpha(95)),
+            );
+            let timer_str = format!("{:.1}s", ms as f64 / 1000.0);
+            let tr = RECT {
+                left: pill_x + sp(4.0, scale),
+                top: pill_y,
+                right: pill_x + pill_w - sp(4.0, scale),
+                bottom: pill_y + pill_h,
+            };
+            draw_canvas_text(
+                &mut canvas,
+                scratch_dc,
+                scratch_slice,
+                f_mono,
+                tr,
+                &timer_str,
+                accent.with_alpha(245),
+                (DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_NOPREFIX
+                    | windows::Win32::Graphics::Gdi::DT_CENTER)
+                    .0,
+            );
+        }
+
+        let hint_str = if is_active_work_state(&st.state) {
+            "Alt+Shift+S 停"
+        } else {
+            "Alt+Shift+M 静音"
+        };
+        let hint_r = RECT {
+            left: inner_r - sp(120.0, scale),
+            top: header_top,
+            right: inner_r,
+            bottom: header_bot,
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            hint_r,
+            hint_str,
+            Rgba::new(116, 132, 156, 220),
+            single_right,
+        );
+
+        let mut cursor_y = card_y as i32 + sp(46.0, scale);
+
+        // Prompt quote bar
+        if show_prompt {
+            let bh = sp(25.0, scale);
+            canvas.fill_round_rect(
+                inner_l as f32,
+                cursor_y as f32,
+                (inner_r - inner_l) as f32,
+                bh as f32,
+                sp(7.0, scale) as f32,
+                Rgba::new(255, 255, 255, 11),
+                None,
+            );
+            let pr = RECT {
+                left: inner_l + sp(10.0, scale),
+                top: cursor_y,
+                right: inner_r - sp(10.0, scale),
+                bottom: cursor_y + bh,
+            };
+            let qtxt = format!("“{}”", st.prompt);
+            draw_canvas_text(
+                &mut canvas,
+                scratch_dc,
+                scratch_slice,
+                f_sub,
+                pr,
+                &qtxt,
+                Rgba::new(186, 204, 224, 235),
+                single_left,
+            );
+            cursor_y += bh + sp(6.0, scale);
+        } else if step_count == 0 && !show_reply && !st.detail.is_empty() {
+            let dr = RECT {
+                left: text_l,
+                top: cursor_y - sp(4.0, scale),
+                right: inner_r,
+                bottom: cursor_y + sp(22.0, scale),
+            };
+            draw_canvas_text(
+                &mut canvas,
+                scratch_dc,
+                scratch_slice,
+                f_sub,
+                dr,
+                &st.detail,
+                Rgba::new(196, 210, 228, 240),
+                single_left,
+            );
+        }
+
+        // Hairline divider before live steps
+        if step_count > 0 {
+            canvas.fill_round_rect(
+                inner_l as f32,
+                cursor_y as f32,
+                (inner_r - inner_l) as f32,
+                sp(1.0, scale).max(1) as f32,
+                0.5,
+                Rgba::new(255, 255, 255, 18),
+                None,
+            );
+            cursor_y += sp(8.0, scale);
+
+            let skip = st.steps.len().saturating_sub(5);
+            for (idx, step) in st.steps.iter().skip(skip).enumerate() {
+                let row_h = sp(26.0, scale);
+                let is_current = !step.done && idx + 1 == step_count;
+
+                if is_current {
+                    // Subtle tinted active step pill + left accent bar
+                    canvas.fill_round_rect(
+                        inner_l as f32,
+                        cursor_y as f32,
+                        (inner_r - inner_l) as f32,
+                        row_h as f32,
+                        sp(7.0, scale) as f32,
+                        accent.with_alpha(26),
+                        Some(accent.with_alpha(52)),
+                    );
+                    canvas.fill_round_rect(
+                        inner_l as f32 + sp(1.0, scale) as f32,
+                        cursor_y as f32 + sp(5.0, scale) as f32,
+                        sp(3.0, scale).max(2) as f32,
+                        (row_h - sp(10.0, scale)) as f32,
+                        sp(2.0, scale) as f32,
+                        accent.with_alpha(230),
+                        None,
+                    );
+                }
+
+                // Step icon (emerald ✓ for done, glowing dot for current)
+                let icon_cx = inner_l as f32 + sp(14.0, scale) as f32;
+                let icon_cy = cursor_y as f32 + (row_h as f32) * 0.5;
+                if is_current {
+                    let s_col = match step.kind {
+                        ActivityKind::Thinking => Rgba::new(167, 139, 250, 255),
+                        ActivityKind::Observe => Rgba::new(56, 189, 248, 255),
+                        _ => accent,
+                    };
+                    canvas.draw_glow_dot(
+                        icon_cx,
+                        icon_cy,
+                        sp(3.2, scale) as f32,
+                        sp(7.0 + 2.0 * pulse, scale) as f32,
+                        s_col,
+                        0.75,
+                    );
+                } else {
+                    let check_r = RECT {
+                        left: inner_l + sp(6.0, scale),
+                        top: cursor_y,
+                        right: inner_l + sp(22.0, scale),
+                        bottom: cursor_y + row_h,
+                    };
+                    draw_canvas_text(
+                        &mut canvas,
+                        scratch_dc,
+                        scratch_slice,
+                        f_step_bold,
+                        check_r,
+                        "✓",
+                        Rgba::new(52, 211, 153, 225),
+                        single_left,
+                    );
+                }
+
+                // Step timestamp
+                let ts_str = format!("{:.1}s", step.elapsed_ms as f64 / 1000.0);
+                let ts_r = RECT {
+                    left: inner_l + sp(24.0, scale),
+                    top: cursor_y,
+                    right: inner_l + sp(62.0, scale),
+                    bottom: cursor_y + row_h,
+                };
+                draw_canvas_text(
+                    &mut canvas,
+                    scratch_dc,
+                    scratch_slice,
+                    f_mono,
+                    ts_r,
+                    &ts_str,
+                    if is_current {
+                        accent.with_alpha(225)
+                    } else {
+                        Rgba::new(100, 116, 139, 215)
+                    },
+                    single_left,
+                );
+
+                // Step summary text
+                let txt_r = RECT {
+                    left: inner_l + sp(66.0, scale),
+                    top: cursor_y,
+                    right: inner_r - sp(8.0, scale),
+                    bottom: cursor_y + row_h,
+                };
+                draw_canvas_text(
+                    &mut canvas,
+                    scratch_dc,
+                    scratch_slice,
+                    if is_current { f_step_bold } else { f_step },
+                    txt_r,
+                    &step.summary,
+                    if is_current {
+                        Rgba::new(248, 250, 252, 255)
+                    } else {
+                        Rgba::new(186, 198, 214, 215)
+                    },
+                    single_left,
+                );
+                cursor_y += row_h + sp(2.0, scale);
+            }
+        }
+
+        // Wrapped multi-line reply card when done / clarifying
+        if show_reply {
+            cursor_y += sp(4.0, scale);
+            let box_bot = (card_y + card_h) as i32 - sp(12.0, scale);
+            let box_h = (box_bot - cursor_y).max(sp(30.0, scale));
+            canvas.fill_round_rect(
+                inner_l as f32,
+                cursor_y as f32,
+                (inner_r - inner_l) as f32,
+                box_h as f32,
+                sp(9.0, scale) as f32,
+                accent.with_alpha(22),
+                Some(accent.with_alpha(64)),
+            );
+            let rr = RECT {
+                left: inner_l + sp(11.0, scale),
+                top: cursor_y + sp(6.0, scale),
+                right: inner_r - sp(11.0, scale),
+                bottom: cursor_y + box_h - sp(5.0, scale),
+            };
+            draw_canvas_text(
+                &mut canvas,
+                scratch_dc,
+                scratch_slice,
+                f_step,
+                rr,
+                &st.reply,
+                Rgba::new(236, 244, 252, 250),
+                wrap_left,
+            );
+        }
+    }
+
+    let _ = DeleteObject(f_title);
+    let _ = DeleteObject(f_sub);
+    let _ = DeleteObject(f_step);
+    let _ = DeleteObject(f_step_bold);
+    let _ = DeleteObject(f_mono);
+    let _ = DeleteObject(f_hint);
+    let _ = DeleteObject(scratch_bmp);
+    let _ = DeleteDC(scratch_dc);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+
+    let margin = sp(18.0, scale);
+    let pad = sp(pad_dp, scale);
+    let dst_x = (work.right - (card_w as i32) - margin - pad).max(work.left);
+    let dst_y = (work.top + margin - pad).max(0);
+    present_canvas(hwnd, dst_x, dst_y, &canvas);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
+
+unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
+    let elapsed = anim.started_at.elapsed().as_secs_f32() * 1000.0;
+    if elapsed >= HALO_DURATION_MS {
+        let _ = ShowWindow(halo_hwnd, SW_HIDE);
+        return false;
+    }
+    let scale = hud_dpi_scale(halo_hwnd);
+    let t = (elapsed / HALO_DURATION_MS).clamp(0.0, 1.0);
+    let ease_out = 1.0 - (1.0 - t).powi(3);
+    let fade = if t < 0.12 {
+        t / 0.12
+    } else {
+        (1.0 - ((t - 0.12) / 0.88)).powf(1.35)
+    }
+    .clamp(0.0, 1.0);
+
+    let tw = anim.target.width.unwrap_or(0).clamp(0, sp(420.0, scale));
+    let th = anim.target.height.unwrap_or(0).clamp(0, sp(160.0, scale));
+    let has_box = tw >= sp(28.0, scale) && th >= sp(20.0, scale);
+
+    let pad = sp(44.0, scale);
+    let label_h = if anim.target.label.trim().is_empty() {
+        0
+    } else {
+        sp(30.0, scale)
+    };
+    let label_w = if label_h > 0 {
+        sp(
+            (anim.target.label.chars().take(18).count() as f32 * 13.0 + 36.0).clamp(96.0, 230.0),
+            scale,
+        )
+    } else {
+        0
+    };
+
+    let win_w = (tw + pad * 2)
+        .max(label_w + sp(24.0, scale))
+        .max(sp(120.0, scale));
+    let win_h = (th + pad * 2 + label_h).max(sp(120.0, scale));
+
+    let cx = win_w as f32 * 0.5;
+    let cy = (win_h - label_h) as f32 * 0.5;
+
+    let mut canvas = Canvas::new(win_w, win_h);
+    let cyan = Rgba::new(56, 189, 248, 255);
+    let white = Rgba::new(248, 250, 252, 255);
+
+    // Optional UIA control rounded highlight box
+    if has_box {
+        let expand = ease_out * sp(5.0, scale) as f32;
+        let bw = tw as f32 + expand * 2.0;
+        let bh = th as f32 + expand * 2.0;
+        canvas.draw_target_box(
+            cx - bw * 0.5,
+            cy - bh * 0.5,
+            bw,
+            bh,
+            sp(8.0, scale) as f32,
+            sp(2.4, scale) as f32,
+            cyan.with_alpha((220.0 * fade) as u8),
+        );
+    }
+
+    // Double expanding ripple rings + pinpoint center glow
+    let r1 = sp(10.0, scale) as f32 + ease_out * sp(26.0, scale) as f32;
+    let r2 = sp(6.0, scale) as f32 + ease_out * sp(14.0, scale) as f32;
+    canvas.draw_ripple_ring(
+        cx,
+        cy,
+        r1,
+        sp(2.6, scale) as f32,
+        cyan.with_alpha((210.0 * fade) as u8),
+    );
+    canvas.draw_ripple_ring(
+        cx,
+        cy,
+        r2,
+        sp(1.8, scale) as f32,
+        white.with_alpha((175.0 * fade) as u8),
+    );
+    canvas.draw_glow_dot(
+        cx,
+        cy,
+        sp(3.8, scale) as f32,
+        sp(12.0, scale) as f32,
+        cyan.with_alpha((240.0 * fade) as u8),
+        fade,
+    );
+
+    // Crisp floating frosted tag pill right beneath the target
+    if label_h > 0 {
+        let pill_w = label_w as f32;
+        let pill_h = sp(24.0, scale) as f32;
+        let pill_x = cx - pill_w * 0.5;
+        let pill_y = (win_h - label_h + sp(2.0, scale)) as f32;
+        canvas.fill_round_rect(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            sp(11.0, scale) as f32,
+            Rgba::new(15, 20, 32, (226.0 * fade) as u8),
+            Some(cyan.with_alpha((145.0 * fade) as u8)),
+        );
+
+        let screen_dc = GetDC(HWND::default());
+        if !screen_dc.is_invalid() {
+            if let Some((sdc, sbmp, sptr)) = create_scratch_dib(screen_dc, win_w, win_h) {
+                let sslice =
+                    std::slice::from_raw_parts_mut(sptr, (win_w as usize) * (win_h as usize));
+                let yahei = w!("Microsoft YaHei UI");
+                let font = make_font(sp(13.0, scale), 600, &yahei);
+                let lbl: String = anim.target.label.chars().take(18).collect();
+                let r = RECT {
+                    left: pill_x as i32 + sp(8.0, scale),
+                    top: pill_y as i32,
+                    right: (pill_x + pill_w) as i32 - sp(8.0, scale),
+                    bottom: (pill_y + pill_h) as i32,
+                };
+                draw_canvas_text(
+                    &mut canvas,
+                    sdc,
+                    sslice,
+                    font,
+                    r,
+                    &lbl,
+                    Rgba::new(240, 248, 255, (250.0 * fade) as u8),
+                    (DT_VCENTER
+                        | DT_SINGLELINE
+                        | DT_NOPREFIX
+                        | DT_END_ELLIPSIS
+                        | windows::Win32::Graphics::Gdi::DT_CENTER)
+                        .0,
+                );
+                let _ = DeleteObject(font);
+                let _ = DeleteObject(sbmp);
+                let _ = DeleteDC(sdc);
+            }
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+        }
+    }
+
+    let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
+    let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
+    let dst_x = (anim.target.x - (cx as i32)).clamp(0, (sw - win_w).max(0));
+    let dst_y = (anim.target.y - (cy as i32)).clamp(0, (sh - win_h).max(0));
+    present_canvas(halo_hwnd, dst_x, dst_y, &canvas);
+    let _ = ShowWindow(halo_hwnd, SW_SHOWNOACTIVATE);
+    true
+}
+
+unsafe fn render_edge_aura(wins: &mut HudRuntimeWindows, state: &str, alpha: f32, phase_sec: f32) {
+    if alpha <= 0.015 {
+        if wins.edges_visible {
+            for &eh in &wins.edges {
+                let _ = ShowWindow(eh, SW_HIDE);
+            }
+            wins.edges_visible = false;
+        }
+        return;
+    }
+    let scale = hud_dpi_scale(wins.hud);
+    let work = primary_work_area();
+    let w = (work.right - work.left).max(64);
+    let h = (work.bottom - work.top).max(64);
+    let thick = sp(9.0, scale).max(6);
+    let accent = state_accent(state);
+    let breath = 0.65 + 0.35 * (phase_sec * 2.6).sin();
+    let inten = (alpha * breath).clamp(0.0, 1.0);
+
+    let specs: [(u8, i32, i32, i32, i32); 4] = [
+        (0, work.left, work.top, w, thick),
+        (1, work.left, work.bottom - thick, w, thick),
+        (
+            2,
+            work.left,
+            work.top + thick,
+            thick,
+            (h - thick * 2).max(1),
+        ),
+        (
+            3,
+            work.right - thick,
+            work.top + thick,
+            thick,
+            (h - thick * 2).max(1),
+        ),
+    ];
+    for (idx, (edge, x, y, cw, ch)) in specs.into_iter().enumerate() {
+        let mut c = Canvas::new(cw, ch);
+        c.draw_edge_aura(edge, accent, inten);
+        present_canvas(wins.edges[idx], x, y, &c);
+        if !wins.edges_visible {
+            let _ = ShowWindow(wins.edges[idx], SW_SHOWNOACTIVATE);
+        }
+    }
+    wins.edges_visible = true;
+}
+
+unsafe fn tick_visuals(hwnd: HWND) {
+    let mut st = lock_state();
+    let headless = st.headless;
+    if headless {
+        return;
+    }
+    let want_border = is_active_work_state(&st.state);
+    let target_alpha = if want_border { 1.0 } else { 0.0 };
+    if (st.border_alpha - target_alpha).abs() < 0.08 {
+        st.border_alpha = target_alpha;
+    } else if st.border_alpha < target_alpha {
+        st.border_alpha = (st.border_alpha + 0.14).min(1.0);
+    } else {
+        st.border_alpha = (st.border_alpha - 0.14).max(0.0);
+    }
+    let st_snap = st.clone();
+    drop(st);
+
+    let halo_snap = lock_halo().clone();
+
+    let mut wins_guard = GLOBAL_WINDOWS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(wins) = wins_guard.as_mut() else {
+        return;
+    };
+    let phase_sec = wins.boot_at.elapsed().as_secs_f32();
+
+    render_main_hud(hwnd, &st_snap, phase_sec);
+    render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+
+    let mut halo_active = false;
+    if let Some(ref ha) = halo_snap {
+        halo_active = render_halo(wins.halo, ha);
+        wins.halo_visible = halo_active;
+        if !halo_active {
+            *lock_halo() = None;
+        }
+    } else if wins.halo_visible {
+        let _ = ShowWindow(wins.halo, SW_HIDE);
+        wins.halo_visible = false;
+    }
+
+    let waiting_collapse = st_snap
+        .finished_at
+        .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS + 1))
+        .unwrap_or(false);
+    let need_timer = is_animated_state(&st_snap.state)
+        || halo_active
+        || st_snap.border_alpha > 0.015
+        || waiting_collapse;
+
+    if need_timer && !wins.anim_running {
+        let _ = SetTimer(hwnd, TIMER_ANIM, ANIM_INTERVAL_MS, None);
+        wins.anim_running = true;
+    } else if !need_timer && wins.anim_running {
+        let _ = KillTimer(hwnd, TIMER_ANIM);
+        wins.anim_running = false;
+    }
+}
+
+unsafe extern "system" fn passive_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wp, lp)
 }
 
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HUD_UPDATE => {
-            let _ = InvalidateRect(hwnd, None, true);
+        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_TIMER => {
+            tick_visuals(hwnd);
             LRESULT(0)
         }
         WM_HUD_QUIT => {
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+            if let Some(wins) = GLOBAL_WINDOWS
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = DestroyWindow(wins.halo);
+                for eh in wins.edges {
+                    let _ = DestroyWindow(eh);
+                }
+            }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -186,119 +1192,6 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             }
             LRESULT(0)
         }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let scale = hud_dpi_scale(hwnd);
-            let mut full = RECT::default();
-            if GetClientRect(hwnd, &mut full).is_err() || full.right <= 0 || full.bottom <= 0 {
-                full = RECT {
-                    left: 0,
-                    top: 0,
-                    right: sp(480.0, scale),
-                    bottom: sp(92.0, scale),
-                };
-            }
-            let bg = CreateSolidBrush(COLORREF(0x00201A18)); // RGB(24, 26, 32)
-            FillRect(hdc, &full, bg);
-            let _ = DeleteObject(bg);
-
-            let border = CreateSolidBrush(COLORREF(0x00665248)); // RGB(72, 82, 102)
-            FrameRect(hdc, &full, border);
-            let _ = DeleteObject(border);
-
-            let st = GLOBAL_HUD_STATE
-                .get()
-                .and_then(|m| m.lock().ok())
-                .map(|g| g.clone())
-                .unwrap_or(HudVisualState {
-                    state: "ready".into(),
-                    label: "KV-Dive".into(),
-                    detail: String::new(),
-                });
-
-            let dot_brush = CreateSolidBrush(state_dot_color(&st.state));
-            let old_b = SelectObject(hdc, dot_brush);
-            let _ = Ellipse(
-                hdc,
-                sp(18.0, scale),
-                sp(18.0, scale),
-                sp(36.0, scale),
-                sp(36.0, scale),
-            );
-            SelectObject(hdc, old_b);
-            let _ = DeleteObject(dot_brush);
-
-            SetBkMode(hdc, TRANSPARENT);
-            let title_font = CreateFontW(
-                -sp(24.0, scale),
-                0,
-                0,
-                0,
-                FW_BOLD.0 as i32,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w!("Microsoft YaHei UI"),
-            );
-            let detail_font = CreateFontW(
-                -sp(19.0, scale),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w!("Microsoft YaHei UI"),
-            );
-
-            let old_f = SelectObject(hdc, title_font);
-            let text_left = sp(48.0, scale);
-            let text_right = (full.right - sp(16.0, scale)).max(text_left + 1);
-            let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-
-            let mut title_w: Vec<u16> = st.label.encode_utf16().collect();
-            if !title_w.is_empty() {
-                SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                let mut r_title = RECT {
-                    left: text_left,
-                    top: sp(8.0, scale),
-                    right: text_right,
-                    bottom: sp(46.0, scale),
-                };
-                DrawTextW(hdc, &mut title_w, &mut r_title, flags);
-            }
-
-            let mut detail_w: Vec<u16> = st.detail.encode_utf16().collect();
-            if !detail_w.is_empty() {
-                SelectObject(hdc, detail_font);
-                SetTextColor(hdc, COLORREF(0x00EAE0DA));
-                let mut r_detail = RECT {
-                    left: text_left,
-                    top: sp(48.0, scale),
-                    right: text_right,
-                    bottom: full.bottom - sp(8.0, scale),
-                };
-                DrawTextW(hdc, &mut detail_w, &mut r_detail, flags);
-            }
-
-            SelectObject(hdc, old_f);
-            let _ = DeleteObject(title_font);
-            let _ = DeleteObject(detail_font);
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -317,20 +1210,14 @@ impl HudHandle {
         let hwnd_slot = Arc::new(Mutex::new(0isize));
         let slot_bg = hwnd_slot.clone();
 
-        *GLOBAL_HUD_STATE
-            .get_or_init(|| {
-                Mutex::new(HudVisualState {
-                    state: "ready".into(),
-                    label: "KV-Dive".into(),
-                    detail: "准备就绪".into(),
-                })
-            })
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = HudVisualState {
-            state: "ready".into(),
-            label: "KV-Dive".into(),
-            detail: "准备就绪".into(),
-        };
+        {
+            let mut st = lock_state();
+            *st = HudVisualState {
+                headless,
+                ..Default::default()
+            };
+        }
+        *lock_halo() = None;
         *GLOBAL_SIGNAL_TX
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -341,49 +1228,41 @@ impl HudHandle {
             .spawn(move || unsafe {
                 let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
-                let cls = w!("KvDiveHudClass");
-                let wc = WNDCLASSW {
+
+                let cls_hud = w!("KvDiveHudGlassClass");
+                let wc_hud = WNDCLASSW {
                     lpfnWndProc: Some(hud_wnd_proc),
                     hInstance: hinst.into(),
-                    lpszClassName: cls,
+                    lpszClassName: cls_hud,
                     ..Default::default()
                 };
-                let _ = RegisterClassW(&wc);
+                let _ = RegisterClassW(&wc_hud);
 
-                let mut work = RECT::default();
-                let work_ok = SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    Some(&mut work as *mut RECT as *mut core::ffi::c_void),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok();
-                let scale = hud_dpi_scale(HWND::default());
-                let w = sp(480.0, scale);
-                let h = sp(92.0, scale);
-                let margin = sp(18.0, scale);
-                let left = if work_ok {
-                    work.right - w - margin
-                } else {
-                    GetSystemMetrics(SM_CXSCREEN) - w - margin
+                let cls_aux = w!("KvDiveAuxGlassClass");
+                let wc_aux = WNDCLASSW {
+                    lpfnWndProc: Some(passive_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls_aux,
+                    ..Default::default()
                 };
-                let top = if work_ok { work.top + margin } else { margin };
+                let _ = RegisterClassW(&wc_aux);
 
                 let ex = WS_EX_NOACTIVATE
                     | WS_EX_LAYERED
                     | WS_EX_TOOLWINDOW
                     | WS_EX_TRANSPARENT
                     | WS_EX_TOPMOST;
-                let title = HSTRING::from("KV-Dive HUD");
+
+                let hud_title = HSTRING::from("KV-Dive HUD");
                 let Ok(hwnd) = CreateWindowExW(
                     ex,
-                    cls,
-                    &title,
+                    cls_hud,
+                    &hud_title,
                     WS_POPUP,
-                    left,
-                    top,
-                    w,
-                    h,
+                    0,
+                    0,
+                    1,
+                    1,
                     HWND::default(),
                     None,
                     hinst,
@@ -391,8 +1270,62 @@ impl HudHandle {
                 ) else {
                     return;
                 };
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 238, LWA_ALPHA);
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+                let halo_title = HSTRING::from("KV-Dive Halo");
+                let halo_hwnd = CreateWindowExW(
+                    ex,
+                    cls_aux,
+                    &halo_title,
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    HWND::default(),
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap_or_default();
+                if halo_hwnd.0 as isize != 0 {
+                    let _ = SetWindowDisplayAffinity(halo_hwnd, WDA_EXCLUDEFROMCAPTURE);
+                }
+
+                let edge_title = HSTRING::from("KV-Dive Aura");
+                let mut edges = [HWND::default(); 4];
+                for slot in &mut edges {
+                    if let Ok(eh) = CreateWindowExW(
+                        ex,
+                        cls_aux,
+                        &edge_title,
+                        WS_POPUP,
+                        0,
+                        0,
+                        1,
+                        1,
+                        HWND::default(),
+                        None,
+                        hinst,
+                        None,
+                    ) {
+                        let _ = SetWindowDisplayAffinity(eh, WDA_EXCLUDEFROMCAPTURE);
+                        *slot = eh;
+                    }
+                }
+
+                *GLOBAL_WINDOWS
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(HudRuntimeWindows {
+                    hud: hwnd,
+                    halo: halo_hwnd,
+                    edges,
+                    edges_visible: false,
+                    halo_visible: false,
+                    anim_running: false,
+                    boot_at: Instant::now(),
+                });
 
                 *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
                 *GLOBAL_HUD_HWND
@@ -401,16 +1334,7 @@ impl HudHandle {
                     .unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
 
                 if !headless {
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOPMOST,
-                        left,
-                        top,
-                        w,
-                        h,
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                    );
+                    tick_visuals(hwnd);
                 }
 
                 // Register Alt+Shift+S (stop) and Alt+Shift+M (mute)
@@ -449,42 +1373,131 @@ impl HudHandle {
         Self { hwnd: hwnd_slot }
     }
 
-    pub fn update(&self, ev: &HudEvent) {
-        if let Some(m) = GLOBAL_HUD_STATE.get() {
-            if let Ok(mut g) = m.lock() {
-                g.state = ev.state.clone();
-                g.label = ev.label.clone();
-                g.detail = ev.detail.clone();
-            }
-        }
+    fn notify(&self, msg: u32) {
         let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe {
-                let _ = PostMessageW(
-                    HWND(h as *mut core::ffi::c_void),
-                    WM_HUD_UPDATE,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
+                let _ = PostMessageW(HWND(h as *mut core::ffi::c_void), msg, WPARAM(0), LPARAM(0));
             }
         }
     }
 
-    pub fn emit_halo(&self, _halo: &HaloTarget) {
-        // Lightweight non-blocking hook point for future custom GDI halo flash
+    pub fn update(&self, ev: &HudEvent) {
+        {
+            let mut st = lock_state();
+            st.state = ev.state.clone();
+            st.label = ev.label.clone();
+            st.detail = ev.detail.clone();
+            if matches!(ev.state.as_str(), "listening" | "preview" | "transcribing") {
+                st.finished_at = None;
+                st.reply.clear();
+                if ev.state == "preview" {
+                    st.prompt = ev.detail.clone();
+                } else if ev.state == "listening" {
+                    st.prompt.clear();
+                    st.steps.clear();
+                    st.turn_started = Some(Instant::now());
+                    st.final_elapsed_ms = None;
+                }
+            } else if matches!(ev.state.as_str(), "muted" | "takeover") {
+                st.turn_started = None;
+                st.finished_at = None;
+                st.steps.clear();
+                st.prompt.clear();
+                st.reply.clear();
+            }
+        }
+        self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Start tracking a new assistant turn in the expanded live activity card.
+    pub fn begin_turn(&self, prompt: &str) {
+        {
+            let mut st = lock_state();
+            st.state = "thinking".into();
+            st.label = "思考中".into();
+            st.detail.clear();
+            st.prompt = prompt.trim().chars().take(48).collect();
+            st.reply.clear();
+            st.steps.clear();
+            st.turn_started = Some(Instant::now());
+            st.final_elapsed_ms = None;
+            st.finished_at = None;
+        }
+        self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Append a live step into the scrolling activity feed (auto-completing the prior step).
+    pub fn push_activity(&self, ev: &ActivityEvent) {
+        {
+            let mut st = lock_state();
+            if let Some(prev) = st.steps.back_mut() {
+                prev.done = true;
+            }
+            match ev.kind {
+                ActivityKind::Thinking => {
+                    st.state = "thinking".into();
+                    st.label = "思考中".into();
+                }
+                ActivityKind::Observe => {
+                    st.state = "thinking".into();
+                    st.label = "观察界面".into();
+                }
+                ActivityKind::Action => {
+                    st.state = "acting".into();
+                    st.label = "操作中".into();
+                }
+                ActivityKind::Done => {
+                    st.state = "ready".into();
+                    st.label = "已完成".into();
+                }
+                ActivityKind::Info => {}
+            }
+            st.steps.push_back(StepRow {
+                kind: ev.kind,
+                elapsed_ms: ev.elapsed_ms,
+                summary: ev.summary.clone(),
+                done: matches!(ev.kind, ActivityKind::Done),
+            });
+            while st.steps.len() > 8 {
+                st.steps.pop_front();
+            }
+        }
+        self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Mark the active turn complete, display the wrapped reply card, and schedule auto-collapse.
+    pub fn finish_turn(&self, state: &str, label: &str, reply: &str, elapsed_ms: u64) {
+        {
+            let mut st = lock_state();
+            for row in &mut st.steps {
+                row.done = true;
+            }
+            st.state = state.into();
+            st.label = label.into();
+            st.detail = if reply.is_empty() {
+                "等待语音指令…".into()
+            } else {
+                reply.chars().take(42).collect()
+            };
+            st.reply = reply.trim().chars().take(180).collect();
+            st.final_elapsed_ms = Some(elapsed_ms);
+            st.turn_started = None;
+            st.finished_at = Some(Instant::now());
+        }
+        self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Flash an anti-aliased expanding click-ripple ring + target box + label pill at `(x, y)`.
+    pub fn emit_halo(&self, halo: &HaloTarget) {
+        *lock_halo() = Some(HaloAnimState {
+            target: halo.clone(),
+            started_at: Instant::now(),
+        });
+        self.notify(WM_HALO_TRIGGER);
     }
 
     pub fn close(&self) {
-        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
-        if h != 0 {
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(h as *mut core::ffi::c_void),
-                    WM_HUD_QUIT,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-        }
+        self.notify(WM_HUD_QUIT);
     }
 }

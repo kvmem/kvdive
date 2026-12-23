@@ -119,27 +119,37 @@ mod windows_native_tests {
 
     #[tokio::test]
     async fn win_hud_starts_updates_without_stealing_focus_and_closes_cleanly() {
+        use kv_core::types::{ActivityEvent, ActivityKind, HaloTarget};
         let (tx, _rx) = mpsc::unbounded_channel();
-        // Visible non-activating HUD so WM_PAINT actually executes on Windows
+        // Visible non-activating glass HUD, animated click halo, and active edge aura
         let hud = HudHandle::start(false, false, tx);
         tokio::time::sleep(Duration::from_millis(120)).await;
-        hud.update(&HudEvent {
-            state: "acting".into(),
-            label: "集成测试".into(),
-            detail: "HUD 无抢焦测试".into(),
-            sound: false,
-            tts: String::new(),
-        });
+        hud.begin_turn("在浏览器里搜索并点击目标按钮");
         tokio::time::sleep(Duration::from_millis(80)).await;
-        // Regression test: empty detail / empty label must NEVER pass dangling Vec pointer to DrawTextW
-        hud.update(&HudEvent {
-            state: "listening".into(),
-            label: "正在聆听…".into(),
+        hud.push_activity(&ActivityEvent {
+            kind: ActivityKind::Observe,
+            elapsed_ms: 210,
+            summary: "扫描窗口控件（24 个）".into(),
             detail: String::new(),
-            sound: false,
-            tts: String::new(),
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
+        hud.push_activity(&ActivityEvent {
+            kind: ActivityKind::Action,
+            elapsed_ms: 680,
+            summary: "点击「搜索」".into(),
+            detail: String::new(),
+        });
+        hud.emit_halo(&HaloTarget {
+            x: 320,
+            y: 220,
+            width: Some(120),
+            height: Some(36),
+            label: "点击 · 搜索".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        hud.finish_turn("ready", "已完成", "已完成操作，当前页面已更新。", 1150);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Regression test: empty detail / empty label must NEVER fail DrawTextW
         hud.update(&HudEvent {
             state: "ready".into(),
             label: String::new(),

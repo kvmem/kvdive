@@ -3,7 +3,7 @@
 use crate::input_win::click_point_raw;
 use crate::windows_win::{id_to_hwnd, window_rect_dpi, window_title};
 use anyhow::{anyhow, Result};
-use kv_core::types::{UiaElement, UiaTreeSnapshot, WindowInfo};
+use kv_core::types::{HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
@@ -46,18 +46,18 @@ enum UiaCmd {
         hwnd: isize,
         key: String,
         select_only: bool,
-        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+        reply: tokio::sync::oneshot::Sender<Result<(bool, Option<HaloTarget>)>>,
     },
     SetValue {
         hwnd: isize,
         key: String,
         text: String,
-        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+        reply: tokio::sync::oneshot::Sender<Result<(bool, Option<HaloTarget>)>>,
     },
     Click {
         hwnd: isize,
         key: String,
-        reply: tokio::sync::oneshot::Sender<Result<bool>>,
+        reply: tokio::sync::oneshot::Sender<Result<(bool, Option<HaloTarget>)>>,
     },
 }
 
@@ -93,7 +93,7 @@ impl UiaWorker {
                             UiaCmd::Invoke { reply, .. }
                             | UiaCmd::SetValue { reply, .. }
                             | UiaCmd::Click { reply, .. } => {
-                                let _ = reply.send(Ok(false));
+                                let _ = reply.send(Ok((false, None)));
                             }
                         }
                         continue;
@@ -200,9 +200,14 @@ impl UiaWorker {
         rx.await.map_err(|_| anyhow!("UIA read canceled"))?
     }
 
-    pub async fn invoke(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool> {
+    pub async fn invoke(
+        &self,
+        target: &WindowInfo,
+        key: &str,
+        select_only: bool,
+    ) -> Result<(bool, Option<HaloTarget>)> {
         let Some(hwnd) = id_to_hwnd(&target.id) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -216,9 +221,14 @@ impl UiaWorker {
         rx.await.map_err(|_| anyhow!("UIA invoke canceled"))?
     }
 
-    pub async fn set_value(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+    pub async fn set_value(
+        &self,
+        target: &WindowInfo,
+        key: &str,
+        text: &str,
+    ) -> Result<(bool, Option<HaloTarget>)> {
         let Some(hwnd) = id_to_hwnd(&target.id) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -232,9 +242,13 @@ impl UiaWorker {
         rx.await.map_err(|_| anyhow!("UIA set_value canceled"))?
     }
 
-    pub async fn click(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+    pub async fn click(
+        &self,
+        target: &WindowInfo,
+        key: &str,
+    ) -> Result<(bool, Option<HaloTarget>)> {
         let Some(hwnd) = id_to_hwnd(&target.id) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -582,6 +596,35 @@ fn find_cached_or_walk(
     None
 }
 
+fn element_halo(el: &IUIAutomationElement, verb: &str) -> Option<HaloTarget> {
+    unsafe {
+        let r = el.CurrentBoundingRectangle().ok()?;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let name = el
+            .CurrentName()
+            .ok()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let short: String = name.trim().chars().take(14).collect();
+        let label = if short.is_empty() {
+            verb.to_string()
+        } else {
+            format!("{} · {}", verb, short)
+        };
+        Some(HaloTarget {
+            x: r.left + w / 2,
+            y: r.top + h / 2,
+            width: Some(w),
+            height: Some(h),
+            label,
+        })
+    }
+}
+
 fn invoke_sync(
     auto: &IUIAutomation,
     hwnd: HWND,
@@ -589,17 +632,18 @@ fn invoke_sync(
     select_only: bool,
     cache_hwnd: isize,
     cache: &HashMap<String, IUIAutomationElement>,
-) -> Result<bool> {
+) -> Result<(bool, Option<HaloTarget>)> {
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
-        return Ok(false);
+        return Ok((false, None));
     };
+    let halo = element_halo(&el, if select_only { "选择" } else { "点击" });
     unsafe {
         if select_only {
             if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                 UIA_SelectionItemPatternId,
             ) {
                 if sp.Select().is_ok() {
-                    return Ok(true);
+                    return Ok((true, halo));
                 }
             }
         }
@@ -608,24 +652,24 @@ fn invoke_sync(
                 el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
             {
                 if tp.Toggle().is_ok() {
-                    return Ok(true);
+                    return Ok((true, halo));
                 }
             }
         }
         if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
             if inv.Invoke().is_ok() {
-                return Ok(true);
+                return Ok((true, halo));
             }
         }
         if let Ok(sp) =
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
             if sp.Select().is_ok() {
-                return Ok(true);
+                return Ok((true, halo));
             }
         }
     }
-    Ok(false)
+    Ok((false, None))
 }
 
 fn set_value_sync(
@@ -635,21 +679,22 @@ fn set_value_sync(
     text: &str,
     cache_hwnd: isize,
     cache: &HashMap<String, IUIAutomationElement>,
-) -> Result<bool> {
+) -> Result<(bool, Option<HaloTarget>)> {
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
-        return Ok(false);
+        return Ok((false, None));
     };
+    let halo = element_halo(&el, "输入");
     unsafe {
         let _ = el.SetFocus();
         if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
             if !vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
                 && vp.SetValue(&BSTR::from(text)).is_ok()
             {
-                return Ok(true);
+                return Ok((true, halo));
             }
         }
     }
-    Ok(false)
+    Ok((false, None))
 }
 
 fn click_sync(
@@ -658,19 +703,21 @@ fn click_sync(
     key: &str,
     cache_hwnd: isize,
     cache: &HashMap<String, IUIAutomationElement>,
-) -> Result<bool> {
+) -> Result<(bool, Option<HaloTarget>)> {
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
-        return Ok(false);
+        return Ok((false, None));
     };
+    let halo = element_halo(&el, "点击");
     unsafe {
         let _ = el.SetFocus();
         if let Ok(r) = el.CurrentBoundingRectangle() {
             if r.right > r.left && r.bottom > r.top {
                 let cx = r.left + (r.right - r.left) / 2;
                 let cy = r.top + (r.bottom - r.top) / 2;
-                return Ok(click_point_raw(cx, cy));
+                let ok = click_point_raw(cx, cy);
+                return Ok((ok, if ok { halo } else { None }));
             }
         }
     }
-    Ok(false)
+    Ok((false, None))
 }

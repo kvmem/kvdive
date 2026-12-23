@@ -1,4 +1,6 @@
-use kv_core::types::{HaloTarget, HudEvent};
+#[cfg(target_os = "linux")]
+use kv_core::types::ActivityKind;
+use kv_core::types::{ActivityEvent, HaloTarget, HudEvent};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
@@ -244,8 +246,9 @@ for line in sys.stdin:
             "ready" => 0x10B981,        // emerald
             "listening" => 0x38BDF8,    // sky
             "preview" => 0x60A5FA,      // blue
-            "transcribing" => 0xA78BFA, // violet
-            "acting" => 0xF59E0B,       // amber
+            "transcribing" => 0xFBBF24, // amber
+            "thinking" => 0xA78BFA,     // violet
+            "acting" => 0x60A5FA,       // electric blue
             "takeover" | "muted" => 0x64748B,
             "error" => 0xEF4444, // rose
             _ => 0x22C55E,
@@ -719,10 +722,68 @@ for line in sys.stdin:
         }
 
         pub fn update(&self, ev: &HudEvent) {
-            self.acting.store(ev.state == "acting", Ordering::SeqCst);
+            self.acting.store(
+                matches!(ev.state.as_str(), "acting" | "thinking"),
+                Ordering::SeqCst,
+            );
             if let Some(tx) = &self.tx {
                 let _ = tx.send(HudCmd::State(ev.clone()));
             }
+        }
+
+        pub fn begin_turn(&self, prompt: &str) {
+            self.update(&HudEvent {
+                state: "thinking".into(),
+                label: "思考中".into(),
+                detail: prompt.to_string(),
+                sound: false,
+                tts: String::new(),
+            });
+        }
+
+        pub fn push_activity(&self, ev: &ActivityEvent) {
+            let state = match ev.kind {
+                ActivityKind::Action => "acting",
+                ActivityKind::Done => "ready",
+                _ => "thinking",
+            };
+            self.update(&HudEvent {
+                state: state.into(),
+                label: if state == "acting" {
+                    "操作中".into()
+                } else {
+                    "思考中".into()
+                },
+                detail: ev.summary.clone(),
+                sound: false,
+                tts: String::new(),
+            });
+        }
+
+        pub fn finish_turn(&self, state: &str, label: &str, reply: &str, elapsed_ms: u64) {
+            let done_label = if elapsed_ms > 0 && label == "已完成" {
+                format!("已完成 · {:.2}s", elapsed_ms as f64 / 1000.0)
+            } else {
+                label.to_string()
+            };
+            let clean: String = reply
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect();
+            self.update(&HudEvent {
+                state: state.into(),
+                label: done_label,
+                detail: if clean.is_empty() {
+                    "等待语音指令…".into()
+                } else {
+                    clean
+                },
+                sound: false,
+                tts: String::new(),
+            });
         }
 
         pub fn emit_halo(&self, halo: &HaloTarget) {
@@ -751,6 +812,9 @@ mod stub_hud {
             Self
         }
         pub fn update(&self, _ev: &HudEvent) {}
+        pub fn begin_turn(&self, _prompt: &str) {}
+        pub fn push_activity(&self, _ev: &ActivityEvent) {}
+        pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
         pub fn close(&self) {}
     }

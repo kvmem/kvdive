@@ -458,6 +458,7 @@ pub async fn route_fast_with_rows(
                     file_result: None,
                 };
             }
+            telemetry.observe("截取全屏，定位桌面弹窗…");
             telemetry.record_action();
             let reply = handle_desktop_overlay(
                 backend,
@@ -512,6 +513,20 @@ pub async fn route_fast_with_rows(
                             file_result: None,
                         };
                     }
+                    telemetry.action(match op.as_str() {
+                        "mkdir" => format!("新建文件夹 · {}", fop.name.as_deref().unwrap_or("")),
+                        "rename" => format!(
+                            "重命名 · {} → {}",
+                            fop.from.as_deref().unwrap_or(""),
+                            fop.to.as_deref().unwrap_or("")
+                        ),
+                        "copy" => format!(
+                            "复制文件 · {} → {}",
+                            fop.from.as_deref().unwrap_or(""),
+                            fop.dest.as_deref().or(fop.to.as_deref()).unwrap_or("")
+                        ),
+                        _ => format!("文件操作 · {}", op),
+                    });
                     telemetry.record_action();
                     if let Ok(reply) = backend.apply_folder(dir_path, &fop).await {
                         kv.schedule_keepalive(cfg.model.clone(), 450);
@@ -543,6 +558,7 @@ pub async fn route_fast_with_rows(
                         file_result: None,
                     };
                 }
+                telemetry.action(format!("打开应用 · {}", name));
                 telemetry.record_action();
                 if let Ok(Some(w)) = backend.launch_app(name, alt).await {
                     kv.schedule_keepalive(cfg.model.clone(), 450);
@@ -624,6 +640,7 @@ pub async fn route_fast_with_rows(
                     file_result: None,
                 };
             }
+            telemetry.action(format!("切换至 · {}", target.name));
             telemetry.record_action();
             let _ = backend.window_action(&target, WindowAction::Focus).await;
             if let Some(pref) = cfg.defaults.get("browser") {
@@ -647,6 +664,7 @@ pub async fn route_fast_with_rows(
                     file_result: None,
                 };
             }
+            telemetry.action(format!("启动应用 · {}", target.name));
             telemetry.record_action();
             if let Ok(Some(_)) = backend.launch_app(&target.name, Some(sel)).await {
                 kv.schedule_keepalive(cfg.model.clone(), 450);
@@ -687,6 +705,16 @@ pub async fn route_fast_with_rows(
                     file_result: None,
                 };
             }
+            let act_label = match act {
+                WindowAction::Minimize => "最小化",
+                WindowAction::Maximize => "最大化",
+                WindowAction::Restore => "还原",
+                WindowAction::Close => "关闭窗口",
+                WindowAction::CloseAll => "关闭全部窗口",
+                _ => "调整窗口",
+            };
+            let target_lbl = target.label.as_deref().unwrap_or(&target.name);
+            telemetry.action(format!("{} · {}", act_label, target_lbl));
             telemetry.record_action();
             let _ = backend.window_action(&target, act).await;
             let label = target.label.as_deref().unwrap_or(&target.name);
@@ -789,6 +817,7 @@ pub async fn route_fast_with_rows(
                             file_result: None,
                         };
                     }
+                    telemetry.action(format!("发送快捷键 · {}", names.join(" + ")));
                     telemetry.record_action();
                     let dispatched = backend
                         .send_keys(&before_win, &chords)

@@ -239,6 +239,7 @@ impl AgentSession {
         } else {
             if !cfg.compact_enabled && initial_snap.is_none() {
                 if let Some(f) = focused.filter(|w| w.folder.is_none() && !w.id.is_empty()) {
+                    telemetry.observe("读取前台窗口控件…");
                     if let Ok(snap) = backend.read_uia(f, 700, 42, false).await {
                         let has_ctrls = has_substantive_controls_in_snap(&snap);
                         if !has_ctrls
@@ -246,6 +247,7 @@ impl AgentSession {
                             && self.history.is_empty()
                             && include_vision
                         {
+                            telemetry.observe("截取窗口画面用于视觉识别…");
                             if let Ok(img) = backend.capture_window(f, cfg.visual_max_edge).await {
                                 if !img.is_empty() {
                                     turn1_image = Some(img);
@@ -367,6 +369,7 @@ impl AgentSession {
                 payload["prompt_cache_key"] = Value::String(k);
             }
 
+            telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
             let res = match kv
                 .complete_stream(&payload, Duration::from_secs(60), cancel.clone())
                 .await
@@ -503,6 +506,8 @@ impl AgentSession {
                 let sig = format!("{}:{}", tc.name, tc.arguments);
                 steps.push(tc.name.clone());
                 let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let (act_kind, act_summary) = describe_agent_tool_step(&tc.name, &args);
+                telemetry.emit(act_kind, act_summary, "");
                 tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
                 let (mut out_text, img_opt, is_err) = execute_agent_tool(
                     backend,
@@ -657,6 +662,195 @@ impl AgentSession {
             calls,
             steps,
         }
+    }
+}
+
+fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::ActivityKind, String) {
+    use crate::types::ActivityKind;
+    let clip = |s: &str, max: usize| -> String {
+        let mut out: String = s.chars().take(max).collect();
+        if s.chars().count() > max {
+            out.push('…');
+        }
+        out
+    };
+    match name {
+        "list_windows" => (ActivityKind::Observe, "查看打开的桌面窗口".into()),
+        "inspect_window" => {
+            if let Some(flt) = args
+                .get("filter")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                (
+                    ActivityKind::Observe,
+                    format!("检索窗口控件 · {}", clip(flt, 18)),
+                )
+            } else {
+                (ActivityKind::Observe, "读取窗口控件与文本".into())
+            }
+        }
+        "screenshot" => {
+            let full = args
+                .get("full_screen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (
+                ActivityKind::Observe,
+                if full {
+                    "截取全屏画面".into()
+                } else {
+                    "截取当前窗口画面".into()
+                },
+            )
+        }
+        "act_control" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("click");
+            let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = match act {
+                "fill" if !txt.is_empty() => format!("填写输入框 · 「{}」", clip(txt, 18)),
+                "select" => "切换选中项".into(),
+                _ => "点击界面控件".into(),
+            };
+            (ActivityKind::Action, desc)
+        }
+        "click_point" => {
+            let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0);
+            let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0);
+            let btn = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
+            let verb = match btn {
+                "right" => "右键点击",
+                "double" => "双击坐标",
+                _ => "视觉点击",
+            };
+            (ActivityKind::Action, format!("{} · ({}, {})", verb, x, y))
+        }
+        "drag_point" => {
+            let fx = args.get("from_x").and_then(|v| v.as_i64()).unwrap_or(0);
+            let fy = args.get("from_y").and_then(|v| v.as_i64()).unwrap_or(0);
+            let tx = args.get("to_x").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ty = args.get("to_y").and_then(|v| v.as_i64()).unwrap_or(0);
+            (
+                ActivityKind::Action,
+                format!("拖拽 · ({},{}) → ({},{})", fx, fy, tx, ty),
+            )
+        }
+        "desktop_overlay" => {
+            let req = args.get("request").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = if req.is_empty() {
+                "定位并处理桌面浮窗".into()
+            } else {
+                format!("处理桌面浮窗 · {}", clip(req, 18))
+            };
+            (ActivityKind::Action, desc)
+        }
+        "send_keys" => {
+            if let Some(t) = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                (
+                    ActivityKind::Action,
+                    format!("输入按键 · 「{}」", clip(t, 18)),
+                )
+            } else if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .take(3)
+                    .filter_map(|c| {
+                        let k = c.get("key")?.as_str()?;
+                        let mods: Vec<&str> = c
+                            .get("mods")
+                            .and_then(|m| m.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        if mods.is_empty() {
+                            Some(k.to_string())
+                        } else {
+                            Some(format!("{}+{}", mods.join("+"), k))
+                        }
+                    })
+                    .collect();
+                (
+                    ActivityKind::Action,
+                    if parts.is_empty() {
+                        "发送快捷键".into()
+                    } else {
+                        format!("快捷键 · {}", parts.join(" "))
+                    },
+                )
+            } else {
+                (ActivityKind::Action, "发送按键".into())
+            }
+        }
+        "paste_text" => {
+            let t = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (
+                ActivityKind::Action,
+                format!(
+                    "输入文本 · 「{}」{}",
+                    clip(t, 20),
+                    if submit { " 并回车" } else { "" }
+                ),
+            )
+        }
+        "scroll" => {
+            let dir = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("down");
+            (
+                ActivityKind::Action,
+                if dir == "up" {
+                    "向上滚动页面".into()
+                } else {
+                    "向下滚动页面".into()
+                },
+            )
+        }
+        "launch_app" => {
+            let app = args.get("name").and_then(|v| v.as_str()).unwrap_or("应用");
+            (
+                ActivityKind::Action,
+                format!("打开应用 · {}", clip(app, 20)),
+            )
+        }
+        "window_action" => {
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("focus");
+            let label = match act {
+                "focus" => "聚焦窗口",
+                "close" => "关闭窗口",
+                "closeAll" => "关闭全部窗口",
+                "minimize" => "最小化窗口",
+                "maximize" => "最大化窗口",
+                "restore" => "还原窗口",
+                _ => "调整窗口",
+            };
+            (ActivityKind::Action, label.into())
+        }
+        "run_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            (
+                ActivityKind::Action,
+                format!("执行命令 · {}", clip(cmd.trim(), 24)),
+            )
+        }
+        "delegate_worker" => (ActivityKind::Action, "委派后台助手处理深度任务…".into()),
+        _ => (ActivityKind::Action, format!("调用工具 · {}", name)),
     }
 }
 

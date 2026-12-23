@@ -216,6 +216,9 @@ pub fn protected_rects() -> Vec<[i32; 4]> {
             continue;
         }
         let title = window_title(h);
+        if matches!(title.trim(), "KV-Dive Halo" | "KV-Dive Aura") {
+            continue;
+        }
         if is_protected_overlay_title(&title) {
             if let Some(r) = window_rect_dpi(h) {
                 if r.right > r.left && r.bottom > r.top {
@@ -234,6 +237,9 @@ pub fn topmost_overlays(sw: i32, sh: i32) -> Vec<OverlayWindow> {
             continue;
         }
         let title = window_title(h);
+        if matches!(title.trim(), "KV-Dive Halo" | "KV-Dive Aura") {
+            continue;
+        }
         if is_protected_overlay_title(&title) {
             continue;
         }

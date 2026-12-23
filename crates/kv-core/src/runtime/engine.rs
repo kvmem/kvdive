@@ -7,7 +7,10 @@ use crate::planner::loop_engine::{
 use crate::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };
-use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
+use crate::types::{
+    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, WindowAction,
+    WindowInfo,
+};
 use kv_client::{KvMemClient, ServerCapabilities};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,16 +26,53 @@ pub struct TurnTelemetry {
     actions: std::sync::Mutex<Vec<u64>>,
     soft_hold: Arc<AtomicBool>,
     soft_hold_notify: Arc<Notify>,
+    sink: Option<ActivitySink>,
 }
 
 impl TurnTelemetry {
     pub fn new(soft_hold: Arc<AtomicBool>, soft_hold_notify: Arc<Notify>) -> Self {
+        Self::with_sink(soft_hold, soft_hold_notify, None)
+    }
+
+    pub fn with_sink(
+        soft_hold: Arc<AtomicBool>,
+        soft_hold_notify: Arc<Notify>,
+        sink: Option<ActivitySink>,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
             actions: std::sync::Mutex::new(Vec::new()),
             soft_hold,
             soft_hold_notify,
+            sink,
         }
+    }
+
+    pub fn emit(&self, kind: ActivityKind, summary: impl Into<String>, detail: impl Into<String>) {
+        if let Some(sink) = &self.sink {
+            sink(ActivityEvent {
+                kind,
+                elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+                summary: summary.into(),
+                detail: detail.into(),
+            });
+        }
+    }
+
+    pub fn thinking(&self, summary: impl Into<String>) {
+        self.emit(ActivityKind::Thinking, summary, "");
+    }
+
+    pub fn observe(&self, summary: impl Into<String>) {
+        self.emit(ActivityKind::Observe, summary, "");
+    }
+
+    pub fn action(&self, summary: impl Into<String>) {
+        self.emit(ActivityKind::Action, summary, "");
+    }
+
+    pub fn info(&self, summary: impl Into<String>) {
+        self.emit(ActivityKind::Info, summary, "");
     }
 
     /// Wait while soft-hold is active (user is speaking mid-turn; waiting to classify
@@ -134,6 +174,7 @@ pub struct DesktopEngine {
     soft_hold_notify: Arc<Notify>,
     prewarmed_screen: Arc<Mutex<Option<PrewarmedScreen>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    activity_sink: Option<ActivitySink>,
 }
 
 impl DesktopEngine {
@@ -151,7 +192,13 @@ impl DesktopEngine {
             soft_hold_notify: Arc::new(Notify::new()),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
+            activity_sink: None,
         }
+    }
+
+    pub fn with_activity_sink(mut self, sink: ActivitySink) -> Self {
+        self.activity_sink = Some(sink);
+        self
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -393,9 +440,10 @@ impl DesktopEngine {
 
         self.set_soft_hold(false);
         let cancel = CancellationToken::new();
-        let telemetry = Arc::new(TurnTelemetry::new(
+        let telemetry = Arc::new(TurnTelemetry::with_sink(
             self.soft_hold.clone(),
             self.soft_hold_notify.clone(),
+            self.activity_sink.clone(),
         ));
         let was_active = {
             let mut slot = self.active_cancel.lock().await;
@@ -420,6 +468,8 @@ impl DesktopEngine {
         if let Ok(rows) = self.backend.list_windows(false, false).await {
             if let Some(resolved) = resolve_target_window(&rows, raw, &self.cfg.defaults) {
                 if telemetry.gate_action(&cancel).await {
+                    let t = resolved.window.title.chars().take(24).collect::<String>();
+                    telemetry.action(format!("切换至窗口 · {}", t));
                     let _ = self
                         .backend
                         .window_action(&resolved.window, WindowAction::Focus)
@@ -430,6 +480,8 @@ impl DesktopEngine {
                 cached_rows = Some(rows);
             }
         }
+
+        telemetry.thinking("理解指令，规划执行路径…");
 
         let fast_text = if classified.mode == TurnMode::Followup {
             classified.prompt.as_str()

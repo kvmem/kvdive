@@ -1,4 +1,5 @@
 pub mod folder;
+pub mod hud_render;
 
 #[cfg(windows)]
 mod apps_win;
@@ -40,6 +41,9 @@ mod stub {
             Self
         }
         pub fn update(&self, _ev: &HudEvent) {}
+        pub fn begin_turn(&self, _prompt: &str) {}
+        pub fn push_activity(&self, _ev: &ActivityEvent) {}
+        pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
         pub fn close(&self) {}
     }
@@ -254,15 +258,33 @@ mod win_impl {
             key: &str,
             select_only: bool,
         ) -> Result<bool> {
-            self.uia.invoke(target, key, select_only).await
+            let (ok, halo) = self.uia.invoke(target, key, select_only).await?;
+            if ok {
+                if let (Some(hud), Some(h)) = (&self.hud, halo) {
+                    hud.emit_halo(&h);
+                }
+            }
+            Ok(ok)
         }
 
         async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
-            self.uia.set_value(target, key, text).await
+            let (ok, halo) = self.uia.set_value(target, key, text).await?;
+            if ok {
+                if let (Some(hud), Some(h)) = (&self.hud, halo) {
+                    hud.emit_halo(&h);
+                }
+            }
+            Ok(ok)
         }
 
         async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
-            self.uia.click(target, key).await
+            let (ok, halo) = self.uia.click(target, key).await?;
+            if ok {
+                if let (Some(hud), Some(h)) = (&self.hud, halo) {
+                    hud.emit_halo(&h);
+                }
+            }
+            Ok(ok)
         }
 
         async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String> {

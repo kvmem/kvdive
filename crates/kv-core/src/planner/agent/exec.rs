@@ -714,6 +714,25 @@ pub(super) async fn execute_agent_tool(
                 .click_window_relative_button(&w, x as i32, y as i32, button)
                 .await
                 .unwrap_or(false);
+            if ok {
+                if let Some(b) = w.bounds.as_deref() {
+                    let nums: Vec<i32> =
+                        b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                    if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+                        let hx = nums[0]
+                            + (((nums[2] - nums[0]) as f64) * (x as f64 / 1000.0)).round() as i32;
+                        let hy = nums[1]
+                            + (((nums[3] - nums[1]) as f64) * (y as f64 / 1000.0)).round() as i32;
+                        backend.emit_halo(&crate::types::HaloTarget {
+                            x: hx,
+                            y: hy,
+                            width: Some(36),
+                            height: Some(36),
+                            label: "视觉点击".into(),
+                        });
+                    }
+                }
+            }
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
             let mut visual_changed = false;

@@ -191,6 +191,27 @@ pub struct ShellCommandResult {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    Thinking,
+    Observe,
+    Action,
+    Done,
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityEvent {
+    pub kind: ActivityKind,
+    pub elapsed_ms: u64,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+pub type ActivitySink = std::sync::Arc<dyn Fn(ActivityEvent) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HudEvent {
     pub state: String,

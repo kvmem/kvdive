@@ -332,6 +332,10 @@ pub async fn run_compact_loop(
                 (pw.projector, pw.patch, None, pw.image_data_url)
             }
             _ => {
+                telemetry.observe(format!(
+                    "扫描窗口控件 · {}",
+                    window.title.chars().take(24).collect::<String>()
+                ));
                 let Ok(initial_snap) = backend.read_uia(window, 700, 42, false).await else {
                     return CompactOutcome::Delegate {
                         compact_calls,
@@ -343,6 +347,7 @@ pub async fn run_compact_loop(
                 };
                 let mut proj = SurfaceProjector::new();
                 let patch = proj.project(&initial_snap, false);
+                telemetry.observe(format!("已读取界面控件（{} 个）", patch.order.len()));
                 (proj, patch, None, None)
             }
         };
@@ -350,6 +355,7 @@ pub async fn run_compact_loop(
         let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
         let mut handoff_image = None;
         if vision_ok {
+            telemetry.observe("界面控件较少，截屏视觉定位…");
             let (reply_opt, live_img) = try_window_visual(
                 backend,
                 kv,
@@ -452,6 +458,7 @@ pub async fn run_compact_loop(
             payload["prompt_cache_key"] = Value::String(k);
         }
 
+        telemetry.thinking(format!("思考第 {} 步操作…", compact_calls + 1));
         let Ok(res) = kv
             .complete_stream(&payload, Duration::from_secs(18), cancel.clone())
             .await
@@ -616,6 +623,8 @@ pub async fn run_compact_loop(
                 is_final = *final_step;
                 expects_navigation = true;
                 if let Some(item) = projector.find_ref(*ref_id).cloned() {
+                    let short_lbl: String = item.label.chars().take(28).collect();
+                    telemetry.action(format!("点击「{}」", short_lbl));
                     let already_sel = item.label.contains("[selected]");
                     target_sig = Some((item.kind.clone(), item.label.clone()));
                     let ok = backend
@@ -661,6 +670,13 @@ pub async fn run_compact_loop(
                 expects_navigation = *submit || invoke.is_some();
                 filled_text = Some(text.clone());
                 if let Some(field) = projector.find_ref(*ref_id).cloned() {
+                    let clip_txt: String = text.chars().take(22).collect();
+                    let suffix = if *submit || invoke.is_some() {
+                        " 并提交"
+                    } else {
+                        ""
+                    };
+                    telemetry.action(format!("输入「{}」{}", clip_txt, suffix));
                     let typed = if field.kind == "Document" {
                         let _ = backend.click_uia(&before_win, &field.key).await;
                         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -720,6 +736,11 @@ pub async fn run_compact_loop(
                 final_step,
             } => {
                 is_final = *final_step;
+                telemetry.action(if direction == "down" {
+                    "向下滚动页面"
+                } else {
+                    "向上滚动页面"
+                });
                 let delta = if direction == "down" { -10 } else { 10 };
                 backend
                     .scroll_window(&before_win, delta)
@@ -728,6 +749,7 @@ pub async fn run_compact_loop(
             }
             CompactAction::Key { name, final_step } => {
                 is_final = *final_step;
+                telemetry.action(format!("快捷键 · {}", name));
                 fast_tab_key = matches!(name.as_str(), "closeTab" | "previousTab" | "nextTab");
                 expects_navigation =
                     fast_tab_key || matches!(name.as_str(), "newTab" | "back" | "forward");
@@ -1099,6 +1121,14 @@ async fn try_window_visual(
     if cfg.window_visual_refine {
         if let Some(wb) = win_bounds {
             if needs_crop_refinement(hit.box_norm, wb) {
+                telemetry.observe(format!(
+                    "放大局部精定位 · {}",
+                    if label.is_empty() {
+                        "目标控件"
+                    } else {
+                        label.as_str()
+                    }
+                ));
                 let (cx, cy) = map_point(coarse_pt, wb);
                 if let Ok(crop) = backend.crop_screen(cx, cy, 520).await {
                     if cancel.is_cancelled() {
@@ -1148,6 +1178,14 @@ async fn try_window_visual(
     if !telemetry.gate_action(&cancel).await {
         return (None, None);
     }
+    telemetry.action(format!(
+        "视觉点击 · {}",
+        if label.is_empty() {
+            "目标位置"
+        } else {
+            label.as_str()
+        }
+    ));
     telemetry.record_action();
     if !backend
         .click_window_relative(&before, final_pt[0], final_pt[1])

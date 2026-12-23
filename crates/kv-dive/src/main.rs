@@ -592,10 +592,14 @@ async fn run_chat_mode(
                 let eng = engine.clone();
                 let hud_c = hud.clone();
                 active_task = Some(tokio::spawn(async move {
-                    hud_state(&hud_c, "acting", "执行中", &line);
+                    hud_c.begin_turn(&line);
                     let res = eng.run(&line).await;
                     println!("{}", format_turn_banner(&res));
-                    hud_state(&hud_c, "ready", "KV-Dive 就绪", &res.reply);
+                    if res.cancelled {
+                        hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+                    } else {
+                        hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                    }
                 }));
             }
             Some(sig) = sig_rx.recv() => {
@@ -697,10 +701,14 @@ async fn run_mic_mode(
                     let hud_c = hud.clone();
                     active_task = Some(tokio::spawn(async move {
                         println!("[指令] {}", line);
-                        hud_state(&hud_c, "acting", "执行中", &line);
+                        hud_c.begin_turn(&line);
                         let res = eng.run(&line).await;
                         println!("{}", format_turn_banner(&res));
-                        hud_state(&hud_c, "ready", "KV-Dive 就绪", &res.reply);
+                        if res.cancelled {
+                            hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+                        } else {
+                            hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                        }
                     }));
                 }
             }
@@ -836,15 +844,17 @@ async fn run_mic_mode(
                         let eng = engine.clone();
                         let hud_c = hud.clone();
                         active_task = Some(tokio::spawn(async move {
-                            hud_state(&hud_c, "acting", "执行中", &text);
+                            hud_c.begin_turn(&text);
                             let res = eng.run(&text).await;
                             if !res.reply.is_empty() {
                                 println!("{}", format_turn_banner(&res));
-                                let done_label =
-                                    format!("已完成 · {:.2}s", res.elapsed_ms as f64 / 1000.0);
-                                hud_state(&hud_c, "ready", &done_label, &res.reply);
+                                if res.cancelled {
+                                    hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+                                } else {
+                                    hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                                }
                             } else {
-                                hud_state(&hud_c, "ready", "KV-Dive 就绪", "等待语音指令…");
+                                hud_c.finish_turn("ready", "KV-Dive 就绪", "", res.elapsed_ms);
                             }
                         }));
                     }
@@ -931,7 +941,8 @@ async fn main() -> Result<()> {
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
-        let engine = Arc::new(DesktopEngine::new(backend, cfg));
+        let sink = make_activity_sink(hud.clone());
+        let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
         return run_chat_mode(engine, hud, sig_rx).await;
     }
 
@@ -941,7 +952,27 @@ async fn main() -> Result<()> {
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
-    let engine = Arc::new(DesktopEngine::new(backend, cfg));
+    let sink = make_activity_sink(hud.clone());
+    let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
 
     run_mic_mode(engine, hud, sig_rx, prefs.input_device).await
+}
+
+fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {
+    Arc::new(move |ev: kv_core::types::ActivityEvent| {
+        let glyph = match ev.kind {
+            kv_core::types::ActivityKind::Action => "▸",
+            kv_core::types::ActivityKind::Observe => "·",
+            kv_core::types::ActivityKind::Thinking => "…",
+            kv_core::types::ActivityKind::Done => "✓",
+            kv_core::types::ActivityKind::Info => "•",
+        };
+        println!(
+            "  [{:.1}s] {} {}",
+            ev.elapsed_ms as f64 / 1000.0,
+            glyph,
+            ev.summary
+        );
+        hud.push_activity(&ev);
+    })
 }
