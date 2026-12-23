@@ -191,12 +191,13 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
     let mut last_shown = start_line.saturating_sub(1);
     let mut truncated = false;
     for idx in (start_line - 1)..total_lines.min(end_line) {
-        let line = format!("L{}: {}\n", idx + 1, all_lines[idx]);
-        if out.len() + line.len() > 16_000 {
+        let line = all_lines[idx];
+        if out.len() + line.len() + 1 > 16_000 {
             truncated = true;
             break;
         }
-        out.push_str(&line);
+        out.push_str(line);
+        out.push('\n');
         last_shown = idx + 1;
     }
     if last_shown < total_lines {
@@ -658,8 +659,9 @@ mod tests {
         assert!(!rerr, "read_file failed: {}", rout);
         let rv: Value = serde_json::from_str(&rout).unwrap();
         assert_eq!(rv["total_lines"], 4);
-        assert!(rv["content"].as_str().unwrap().contains("L2: line2"));
-        assert!(rv["content"].as_str().unwrap().contains("L4: line4"));
+        assert_eq!(rv["start_line"], 2);
+        assert_eq!(rv["end_line"], 4);
+        assert_eq!(rv["content"].as_str().unwrap(), "line2\nline3\nline4\n");
 
         // Binary rejection
         std::fs::write(dir.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();

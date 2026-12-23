@@ -267,7 +267,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a bounded range of UTF-8 text lines (CSV, Markdown, JSON, logs, HTML, code) with line numbers. Rejects binary files (use Python/CLI via run_command for PDF/office/image files).",
+                "description": "Read a bounded range of raw UTF-8 text lines (CSV, Markdown, JSON, logs, HTML, code) with start_line/end_line/total_lines metadata. Rejects binary files (use Python/CLI via run_command for PDF/office/image files).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -283,7 +283,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create, overwrite, or append UTF-8 text to a local file (automatically creating parent directories, with zero shell-escaping issues and write-lock awareness). Ideal for reports, Markdown, HTML, CSV, JSON, or Python generator scripts.",
+                "description": "Create, overwrite, or append UTF-8 text to a local file (automatically creating parent directories, with zero shell-escaping issues and write-lock awareness). Ideal for reports, Markdown, HTML, CSV, JSON, or Python generator scripts; for very long files (>120 lines), split cleanly with append=true.",
                 "parameters": {
                     "type": "object",
                     "properties": {
