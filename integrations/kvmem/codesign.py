@@ -24,12 +24,110 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import heapq
 import threading
 import time
 from typing import Any
 
 
 VALID_PRIORITIES = ("interrupt", "interactive", "background")
+
+# Queue ordering tiers for PriorityFifoLock (lower number = higher priority):
+#   0 = interrupt (explicit barge-in)
+#   1 = explicit interactive (KV-Dive fast brain / pinned latency-sensitive lane)
+#   2 = default external callers (unlabelled slow-brain workers sharing the GPU)
+#   3 = background (speculative prefill_only)
+PRIO_INTERRUPT = 0
+PRIO_FAST_INTERACTIVE = 1
+PRIO_EXTERNAL_DEFAULT = 2
+PRIO_BACKGROUND = 3
+
+
+class PriorityFifoLock:
+    """Drop-in replacement for `threading.Lock` with priority-ordered queue wakeup.
+
+    Never aborts an in-flight holder; simply lets latency-sensitive fast-brain
+    waiters (`prio <= 1`) jump ahead of queued external slow-brain turns (`prio == 2`)
+    when the current GPU turn finishes.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._locked = False
+        self._seq = 0
+        self._waiters: list[tuple[int, int]] = []
+        self._live: set[int] = set()
+        self._local = threading.local()
+        self.fastlane_jumps = 0
+
+    def get_thread_priority(self) -> int:
+        return int(getattr(self._local, "priority", PRIO_EXTERNAL_DEFAULT))
+
+    def set_thread_priority(self, prio: int) -> int:
+        prev = self.get_thread_priority()
+        self._local.priority = int(prio)
+        return prev
+
+    def _prune_head(self) -> None:
+        while self._waiters and self._waiters[0][1] not in self._live:
+            heapq.heappop(self._waiters)
+
+    def acquire(self, blocking: bool = True, timeout: float = -1.0) -> bool:
+        prio = self.get_thread_priority()
+        with self._cond:
+            self._prune_head()
+            if not self._locked and (not self._waiters or prio < self._waiters[0][0]):
+                self._locked = True
+                return True
+            if not blocking:
+                return False
+            # Count fast-brain jumps whenever an explicit interactive/interrupt turn
+            # queues ahead of at least one waiting default/background worker turn.
+            if prio <= PRIO_FAST_INTERACTIVE and any(
+                w_prio >= PRIO_EXTERNAL_DEFAULT and w_seq in self._live
+                for w_prio, w_seq in self._waiters
+            ):
+                self.fastlane_jumps += 1
+            self._seq += 1
+            my_seq = self._seq
+            self._live.add(my_seq)
+            heapq.heappush(self._waiters, (prio, my_seq))
+            deadline = None if timeout is None or timeout < 0 else (time.monotonic() + timeout)
+            try:
+                while True:
+                    self._prune_head()
+                    if not self._locked and self._waiters and self._waiters[0][1] == my_seq:
+                        heapq.heappop(self._waiters)
+                        self._live.discard(my_seq)
+                        self._locked = True
+                        return True
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            return False
+                        self._cond.wait(rem)
+                    else:
+                        self._cond.wait()
+            finally:
+                if my_seq in self._live:
+                    self._live.discard(my_seq)
+                    self._prune_head()
+                    if not self._locked and self._waiters:
+                        self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            if not self._locked:
+                raise RuntimeError("release unlocked PriorityFifoLock")
+            self._locked = False
+            self._prune_head()
+            self._cond.notify_all()
+
+    def __enter__(self) -> bool:
+        return self.acquire(True)
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.release()
 
 
 @dataclass(frozen=True)
@@ -82,6 +180,7 @@ class DuplexCoordinator:
     CODESIGN_VERSION = 1
     FEATURES = [
         "priority_preempt",
+        "priority_queue",
         "prefill_only",
         "server_interrupt",
         "pin_registry",
@@ -91,6 +190,7 @@ class DuplexCoordinator:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._vision_lock = threading.Lock()
+        self._fifo_lock: PriorityFifoLock | None = None
         self.bg_preempt = threading.Event()
         self._bg_cancels: set[threading.Event] = set()
         self._interactive_cancels: set[threading.Event] = set()
@@ -105,7 +205,19 @@ class DuplexCoordinator:
             "pinned_hits": 0,
             "pinned_evictions": 0,
             "vision_preencodes": 0,
+            "priority_fastlane_jumps": 0,
         }
+
+    def attach_fifo_lock(self, fifo_lock: PriorityFifoLock) -> None:
+        self._fifo_lock = fifo_lock
+
+    @staticmethod
+    def queue_priority_for(opts: DuplexOptions) -> int:
+        if opts.priority == "interrupt":
+            return PRIO_INTERRUPT
+        if opts.priority == "background":
+            return PRIO_BACKGROUND
+        return PRIO_FAST_INTERACTIVE if opts.explicit else PRIO_EXTERNAL_DEFAULT
 
     @staticmethod
     def parse_options(req: dict[str, Any], slot_key: str = "") -> DuplexOptions:
@@ -212,9 +324,14 @@ class DuplexCoordinator:
             "preempted_bg": preempted_bg,
             "preempted_interactive": preempted_interactive,
         }
+        prev_q_prio = None
+        if self._fifo_lock is not None:
+            prev_q_prio = self._fifo_lock.set_thread_priority(self.queue_priority_for(opts))
         try:
             yield meta
         finally:
+            if self._fifo_lock is not None and prev_q_prio is not None:
+                self._fifo_lock.set_thread_priority(prev_q_prio)
             with self._lock:
                 self._bg_cancels.discard(cancel)
                 self._interactive_cancels.discard(cancel)
@@ -284,6 +401,9 @@ class DuplexCoordinator:
             feats = list(self.FEATURES)
             if vision_preencode and "vision_preencode" not in feats:
                 feats.append("vision_preencode")
+            stats = dict(self._stats)
+            if self._fifo_lock is not None:
+                stats["priority_fastlane_jumps"] = int(self._fifo_lock.fastlane_jumps)
             return {
                 "codesign_version": self.CODESIGN_VERSION,
                 "features": feats,
@@ -292,7 +412,7 @@ class DuplexCoordinator:
                     "interactive": len(self._interactive_cancels),
                     "background": len(self._bg_cancels),
                 },
-                "stats": dict(self._stats),
+                "stats": stats,
                 "slots": {k: dict(v) for k, v in self._pinned_slots.items()},
             }
 

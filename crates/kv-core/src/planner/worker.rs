@@ -307,6 +307,7 @@ impl BackgroundWorkerManager {
     pub async fn cancel_job(&self, job_id: Option<&str>, kv: &KvMemClient) -> Vec<String> {
         let mut cancelled_ids = Vec::new();
         let mut handles = Vec::new();
+        let remaining_running;
         {
             let mut map = self.running.lock().await;
             let keys: Vec<String> = match job_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -328,9 +329,14 @@ impl BackgroundWorkerManager {
                     cancelled_ids.push(k);
                 }
             }
+            remaining_running = map.len();
         }
         if !cancelled_ids.is_empty() {
-            let _ = kv.interrupt_server("all", "bg_worker_cancel").await;
+            // Only broadcast global server interrupt when no sibling background jobs remain;
+            // killing the targeted job's process group closes only its own HTTP socket cleanly.
+            if remaining_running == 0 {
+                let _ = kv.interrupt_server("all", "bg_worker_cancel").await;
+            }
             for mut h in handles {
                 if tokio::time::timeout(Duration::from_millis(800), &mut h)
                     .await
@@ -1164,6 +1170,62 @@ mod tests {
         let cancelled = mgr.cancel_job(Some(&job.job_id), &kv).await;
         assert_eq!(cancelled, vec![job.job_id]);
         assert_eq!(mgr.running_count().await, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_worker_manager_targeted_cancel_preserves_sibling_job() {
+        let dir = std::env::temp_dir().join(format!("kv-bg-sib-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (keep_cmd, keep_args, cancel_cmd, cancel_args) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Milliseconds 500; Set-Content -Path kept.txt -Value ok".into(),
+                ],
+                "powershell".to_string(),
+                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep 30".into()],
+            )
+        } else {
+            (
+                "sh".to_string(),
+                vec!["-c".into(), "sleep 0.5 && echo ok > kept.txt".into()],
+                "sh".to_string(),
+                vec!["-c".into(), "sleep 30".into()],
+            )
+        };
+        let keep_cfg = WorkerConfig {
+            cmd: keep_cmd,
+            args: keep_args,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+        };
+        let cancel_cfg = WorkerConfig {
+            cmd: cancel_cmd,
+            args: cancel_args,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 30,
+            env: HashMap::new(),
+        };
+        let mgr = Arc::new(BackgroundWorkerManager::new());
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let j1 = mgr
+            .spawn_job(keep_cfg, "keep sibling".into(), None, false, kv.clone())
+            .await;
+        let j2 = mgr
+            .spawn_job(cancel_cfg, "cancel sleeper".into(), None, false, kv.clone())
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(mgr.running_count().await, 2);
+        let cancelled = mgr.cancel_job(Some(&j2.job_id), &kv).await;
+        assert_eq!(cancelled, vec![j2.job_id.clone()]);
+        assert_eq!(mgr.running_count().await, 1);
+        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        assert!(jobs.iter().any(|j| j.job_id == j1.job_id && j.status == "completed"));
+        assert!(dir.join("kept.txt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
