@@ -15,17 +15,292 @@ use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
-static SCRIPT_STYLE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>").unwrap());
-static BLOCK_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)</?(?:p|div|br|li|tr|h[1-6]|section|article|header|footer|pre|blockquote|hr)[^>]*>")
+static SCRIPT_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(?:script|style|noscript|svg)[^>]*>.*?</(?:script|style|noscript|svg)>")
         .unwrap()
+});
+static BLOCK_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)</?(?:p|div|br|li|tr|h[1-6]|section|article|header|footer|pre|blockquote|hr)[^>]*>",
+    )
+    .unwrap()
 });
 static ANY_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
 static MULTI_NL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 static MULTI_WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
 
 static TOOLCHAIN_SUMMARY: OnceLock<String> = OnceLock::new();
+static PYTHON_BIN: OnceLock<Option<String>> = OnceLock::new();
+
+fn hidden_cmd(bin: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+#[cfg(windows)]
+fn run_powershell_encoded(script: &str, envs: &[(&str, &str)]) -> Result<String, String> {
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let mut cmd = hidden_cmd("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn powershell: {}", e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(if !err.is_empty() {
+            err
+        } else if !stdout_err.is_empty() {
+            stdout_err
+        } else {
+            format!("powershell exited with {:?}", out.status.code())
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn extract_ooxml_via_dotnet(path: &Path, ext: &str) -> Result<String, String> {
+    let body = match ext {
+        "xlsx" => {
+            r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::OpenRead($env:KVDIVE_DOC_PATH)
+try {
+    $shared = New-Object System.Collections.Generic.List[string]
+    $ssEntry = $z.GetEntry('xl/sharedStrings.xml')
+    if ($null -ne $ssEntry) {
+        $sr = New-Object System.IO.StreamReader($ssEntry.Open(), [System.Text.Encoding]::UTF8)
+        [xml]$ssXml = $sr.ReadToEnd(); $sr.Close()
+        foreach ($si in $ssXml.SelectNodes("//*[local-name()='si']")) {
+            $txt = (($si.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '')
+            $shared.Add($txt)
+        }
+    }
+    $sheetNames = @()
+    $wbEntry = $z.GetEntry('xl/workbook.xml')
+    if ($null -ne $wbEntry) {
+        $sr = New-Object System.IO.StreamReader($wbEntry.Open(), [System.Text.Encoding]::UTF8)
+        [xml]$wbXml = $sr.ReadToEnd(); $sr.Close()
+        foreach ($sh in $wbXml.SelectNodes("//*[local-name()='sheet']")) {
+            $sheetNames += $sh.GetAttribute('name')
+        }
+    }
+    $sheets = $z.Entries | Where-Object { $_.FullName -match '^xl/worksheets/sheet\d+\.xml$' } | Sort-Object { [int]([regex]::Match($_.FullName, '\d+').Value) }
+    $sIdx = 0
+    foreach ($shEntry in $sheets) {
+        $label = if ($sIdx -lt $sheetNames.Count -and $sheetNames[$sIdx]) { $sheetNames[$sIdx] } else { $shEntry.FullName }
+        $sIdx++
+        Write-Output "=== Sheet: $label ==="
+        $sr = New-Object System.IO.StreamReader($shEntry.Open(), [System.Text.Encoding]::UTF8)
+        [xml]$sXml = $sr.ReadToEnd(); $sr.Close()
+        $rowCount = 0
+        foreach ($r in $sXml.SelectNodes("//*[local-name()='row']")) {
+            $rowCount++
+            if ($rowCount -gt 150) { Write-Output '... [sheet truncated at 150 rows]'; break }
+            $vals = @()
+            foreach ($c in $r.SelectNodes("./*[local-name()='c']")) {
+                $t = $c.GetAttribute('t')
+                $fNode = $c.SelectSingleNode("./*[local-name()='f']")
+                $vNode = $c.SelectSingleNode("./*[local-name()='v']")
+                $isNode = $c.SelectSingleNode("./*[local-name()='is']")
+                if ($null -ne $fNode -and $fNode.InnerText) {
+                    $vals += ('=' + $fNode.InnerText)
+                } elseif ($t -eq 'inlineStr' -and $null -ne $isNode) {
+                    $vals += (($isNode.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '')
+                } elseif ($null -ne $vNode) {
+                    $raw = $vNode.InnerText
+                    if ($t -eq 's') {
+                        $idx = 0
+                        if ([int]::TryParse($raw, [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) {
+                            $vals += $shared[$idx]
+                        } else { $vals += $raw }
+                    } else { $vals += $raw }
+                } else { $vals += '' }
+            }
+            if (($vals | Where-Object { $_ -ne '' }).Count -gt 0) {
+                Write-Output ($vals -join "`t")
+            }
+        }
+    }
+} finally { $z.Dispose() }
+"#
+        }
+        "docx" => {
+            r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::OpenRead($env:KVDIVE_DOC_PATH)
+try {
+    $entry = $z.GetEntry('word/document.xml')
+    if ($null -eq $entry) { throw 'word/document.xml not found' }
+    $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+    [xml]$x = $sr.ReadToEnd(); $sr.Close()
+    $body = $x.SelectSingleNode("//*[local-name()='body']")
+    if ($null -eq $body) { return }
+    $tblIdx = 0
+    foreach ($node in $body.ChildNodes) {
+        if ($node.LocalName -eq 'p') {
+            $txt = (($node.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '').Trim()
+            if ($txt) {
+                $stNode = $node.SelectSingleNode("./*[local-name()='pPr']/*[local-name()='pStyle']")
+                $st = if ($null -ne $stNode) { $stNode.GetAttribute('val', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main') } else { '' }
+                if ($st -and ($st -match 'Heading|Title|1|2|3')) { Write-Output "[$st] $txt" } else { Write-Output $txt }
+            }
+        } elseif ($node.LocalName -eq 'tbl') {
+            $tblIdx++
+            Write-Output "=== Table $tblIdx ==="
+            $rc = 0
+            foreach ($tr in $node.SelectNodes("./*[local-name()='tr']")) {
+                $rc++
+                if ($rc -gt 100) { break }
+                $cells = @()
+                foreach ($tc in $tr.SelectNodes("./*[local-name()='tc']")) {
+                    $ct = (($tc.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join ' ').Trim()
+                    $cells += ($ct -replace '\s+', ' ')
+                }
+                Write-Output ($cells -join "`t")
+            }
+        }
+    }
+} finally { $z.Dispose() }
+"#
+        }
+        "pptx" => {
+            r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [System.IO.Compression.ZipFile]::OpenRead($env:KVDIVE_DOC_PATH)
+try {
+    $slides = $z.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]([regex]::Match($_.FullName, '\d+').Value) }
+    $total = @($slides).Count
+    $idx = 0
+    foreach ($sEntry in $slides) {
+        $idx++
+        Write-Output "=== Slide $idx/$total ==="
+        $sr = New-Object System.IO.StreamReader($sEntry.Open(), [System.Text.Encoding]::UTF8)
+        [xml]$x = $sr.ReadToEnd(); $sr.Close()
+        foreach ($p in $x.SelectNodes("//*[local-name()='p']")) {
+            $txt = (($p.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '').Trim()
+            if ($txt) { Write-Output $txt }
+        }
+    }
+} finally { $z.Dispose() }
+"#
+        }
+        _ => return Err(format!("unsupported office extension '{}'", ext)),
+    };
+    let path_str = path.to_string_lossy().into_owned();
+    run_powershell_encoded(body, &[("KVDIVE_DOC_PATH", &path_str)])
+}
+
+#[cfg(windows)]
+fn render_pdf_page_winrt(
+    pdf_path: &Path,
+    png_dir: &Path,
+    png_name: &str,
+    page_1idx: u32,
+) -> Result<PathBuf, String> {
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+function Await-Op($op, $resType) {
+    $t = $asTaskGeneric.MakeGenericMethod($resType).Invoke($null, @($op))
+    $t.Wait()
+    return $t.Result
+}
+function Await-Act($act) {
+    $t = $asTaskAction.Invoke($null, @($act))
+    $t.Wait()
+}
+$sf = Await-Op ([Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]::GetFileFromPathAsync($env:KVDIVE_PDF_IN)) ([Windows.Storage.StorageFile])
+$pdoc = Await-Op ([Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
+$pgNum = [int]$env:KVDIVE_PDF_PAGE
+if ($pgNum -lt 1 -or $pgNum -gt $pdoc.PageCount) {
+    throw "page $pgNum out of range (PDF has $($pdoc.PageCount) pages)"
+}
+$page = $pdoc.GetPage([uint32]($pgNum - 1))
+$outFolder = Await-Op ([Windows.Storage.StorageFolder, Windows.Storage, ContentType=WindowsRuntime]::GetFolderFromPathAsync($env:KVDIVE_PNG_DIR)) ([Windows.Storage.StorageFolder])
+$outFile = Await-Op ($outFolder.CreateFileAsync($env:KVDIVE_PNG_NAME, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+$stream = Await-Op ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+try {
+    $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+    $opts.DestinationWidth = [uint32]1400
+    Await-Act ($page.RenderToStreamAsync($stream, $opts))
+} finally {
+    $stream.Dispose()
+    $page.Dispose()
+}
+"#;
+    let pdf_s = pdf_path.to_string_lossy().into_owned();
+    let dir_s = png_dir.to_string_lossy().into_owned();
+    let pg_s = page_1idx.to_string();
+    run_powershell_encoded(
+        script,
+        &[
+            ("KVDIVE_PDF_IN", &pdf_s),
+            ("KVDIVE_PNG_DIR", &dir_s),
+            ("KVDIVE_PNG_NAME", png_name),
+            ("KVDIVE_PDF_PAGE", &pg_s),
+        ],
+    )?;
+    let out_path = png_dir.join(png_name);
+    if !out_path.is_file() {
+        return Err(format!(
+            "WinRT PDF renderer did not create {}",
+            out_path.display()
+        ));
+    }
+    Ok(out_path)
+}
+
+fn find_libreoffice_bin() -> Option<String> {
+    if command_on_path("libreoffice") {
+        return Some("libreoffice".into());
+    }
+    if command_on_path("soffice") {
+        return Some("soffice".into());
+    }
+    #[cfg(windows)]
+    {
+        for p in [
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ] {
+            if Path::new(p).is_file() {
+                return Some(p.into());
+            }
+        }
+    }
+    None
+}
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -120,7 +395,10 @@ pub(crate) fn tool_list_dir(args: &Value, default_cwd: Option<&str>) -> (String,
         };
         rows.push((is_dir, name, size, ext));
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
     let total = rows.len();
     let truncated = total > max_entries;
     let entries: Vec<Value> = rows
@@ -151,7 +429,7 @@ fn extract_office_or_pdf_text(path: &Path, ext: &str) -> Result<String, String> 
     let path_str = path.to_string_lossy().into_owned();
     if ext == "pdf" {
         if command_on_path("pdftotext") {
-            if let Ok(out) = std::process::Command::new("pdftotext")
+            if let Ok(out) = hidden_cmd("pdftotext")
                 .args(["-layout", &path_str, "-"])
                 .output()
             {
@@ -163,7 +441,12 @@ fn extract_office_or_pdf_text(path: &Path, ext: &str) -> Result<String, String> 
                 }
             }
         }
-        let py = find_python_bin().ok_or_else(|| "neither pdftotext nor python3 found".to_string())?;
+        let Some(py) = find_python_bin() else {
+            return Err(
+                "neither pdftotext nor Python (pypdf/pdfplumber) is installed — use preview_doc to visually inspect PDF pages"
+                    .to_string(),
+            );
+        };
         let script = r#"
 import sys
 p = sys.argv[1]
@@ -183,9 +466,17 @@ except Exception:
         return run_python_extract(py, script, &path_str);
     }
 
-    let py = find_python_bin().ok_or_else(|| "python3 not found for office document extraction".to_string())?;
+    let Some(py) = find_python_bin() else {
+        #[cfg(windows)]
+        {
+            return extract_ooxml_via_dotnet(path, ext);
+        }
+        #[cfg(not(windows))]
+        return Err("python3 not found for office document extraction".to_string());
+    };
     let script = match ext {
-        "xlsx" => r#"
+        "xlsx" => {
+            r#"
 import sys, zipfile, xml.etree.ElementTree as ET
 p = sys.argv[1]
 try:
@@ -223,8 +514,10 @@ except ImportError:
                         vals.append("")
                 if any(vals):
                     print("\t".join(vals))
-"#,
-        "docx" => r#"
+"#
+        }
+        "docx" => {
+            r#"
 import sys, zipfile, xml.etree.ElementTree as ET
 p = sys.argv[1]
 try:
@@ -246,8 +539,10 @@ except ImportError:
             txt = "".join(t.text or "" for t in para.findall(".//{*}t")).strip()
             if txt:
                 print(txt)
-"#,
-        "pptx" => r#"
+"#
+        }
+        "pptx" => {
+            r#"
 import sys, zipfile, xml.etree.ElementTree as ET, re
 p = sys.argv[1]
 try:
@@ -278,24 +573,70 @@ except ImportError:
                 txt = "".join(t.text or "" for t in para.findall(".//{*}t")).strip()
                 if txt:
                     print(txt)
-"#,
+"#
+        }
         _ => return Err(format!("unsupported office extension '{}'", ext)),
     };
     run_python_extract(py, script, &path_str)
 }
 
+fn python_bin_works(bin: &str) -> bool {
+    hidden_cmd(bin)
+        .args(["-c", "import sys; print(sys.version_info[0])"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 fn find_python_bin() -> Option<&'static str> {
-    if command_on_path("python3") {
-        Some("python3")
-    } else if command_on_path("python") {
-        Some("python")
-    } else {
-        None
-    }
+    PYTHON_BIN
+        .get_or_init(|| {
+            if let Ok(env_py) = std::env::var("DIVE_PYTHON") {
+                let trimmed = env_py.trim();
+                if !trimmed.is_empty() && python_bin_works(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+            #[cfg(windows)]
+            let names: &[&str] = &["python", "python3"];
+            #[cfg(not(windows))]
+            let names: &[&str] = &["python3", "python"];
+
+            if let Some(paths) = std::env::var_os("PATH") {
+                #[cfg(windows)]
+                let exts: &[&str] = &[".exe", ".cmd", ".bat"];
+                #[cfg(not(windows))]
+                let exts: &[&str] = &[""];
+
+                for bin in names {
+                    for dir in std::env::split_paths(&paths) {
+                        #[cfg(windows)]
+                        {
+                            let dir_low = dir.to_string_lossy().to_ascii_lowercase();
+                            if dir_low.contains("\\microsoft\\windowsapps") {
+                                continue;
+                            }
+                        }
+                        for ext in exts {
+                            let cand = dir.join(format!("{}{}", bin, ext));
+                            if cand.is_file() {
+                                let s = cand.to_string_lossy().into_owned();
+                                if python_bin_works(&s) {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .as_deref()
 }
 
 fn run_python_extract(py: &str, script: &str, file_path: &str) -> Result<String, String> {
-    let out = std::process::Command::new(py)
+    let out = hidden_cmd(py)
+        .env("PYTHONIOENCODING", "utf-8")
         .args(["-c", script, file_path])
         .output()
         .map_err(|e| format!("failed to spawn {}: {}", py, e))?;
@@ -311,12 +652,19 @@ fn run_python_extract(py: &str, script: &str, file_path: &str) -> Result<String,
 }
 
 pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
-    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+    let Some(raw) = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
         return ("error: missing path".into(), true);
     };
     let path = resolve_user_path(raw, default_cwd);
     if is_protected_read_path(&path) {
-        return ("error: refused to read protected system/credential file".into(), true);
+        return (
+            "error: refused to read protected system/credential file".into(),
+            true,
+        );
     }
     if !path.is_file() {
         return (format!("error: file not found: {}", path.display()), true);
@@ -344,7 +692,10 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
         }
     } else {
         let Ok(bytes) = std::fs::read(&path) else {
-            return (format!("error: failed to read file: {}", path.display()), true);
+            return (
+                format!("error: failed to read file: {}", path.display()),
+                true,
+            );
         };
         let sample = &bytes[..bytes.len().min(4096)];
         if sample.contains(&0) {
@@ -412,16 +763,27 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
 }
 
 pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
-    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+    let Some(raw) = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
         return ("error: missing path".into(), true);
     };
-    let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+    let Some(old_text) = args
+        .get("old_text")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
         return ("error: missing or empty old_text".into(), true);
     };
     let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
         return ("error: missing new_text".into(), true);
     };
-    let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let path = resolve_user_path(raw, default_cwd);
     if is_protected_write_path(&path) {
         return (
@@ -450,7 +812,10 @@ pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String
     };
     if bytes[..bytes.len().min(4096)].contains(&0) {
         return (
-            format!("error: {} is a binary file and cannot be text-patched", path.display()),
+            format!(
+                "error: {} is a binary file and cannot be text-patched",
+                path.display()
+            ),
             true,
         );
     }
@@ -493,7 +858,10 @@ pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String
             .to_string(),
             false,
         ),
-        Err(e) => (format!("error: failed to write {}: {}", path.display(), e), true),
+        Err(e) => (
+            format!("error: failed to write {}: {}", path.display(), e),
+            true,
+        ),
     }
 }
 
@@ -637,7 +1005,11 @@ pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (Str
         .into_iter()
         .take(max_results)
         .map(|(_, p, size, lines)| {
-            let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().into_owned();
+            let rel = p
+                .strip_prefix(&root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .into_owned();
             let mut m = json!({
                 "path": p.to_string_lossy(),
                 "rel": rel,
@@ -664,7 +1036,10 @@ pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (Str
     )
 }
 
-fn encode_image_to_jpeg_data_url(img_path: &Path, max_edge: u32) -> Result<(String, u32, u32), String> {
+fn encode_image_to_jpeg_data_url(
+    img_path: &Path,
+    max_edge: u32,
+) -> Result<(String, u32, u32), String> {
     let reader = ImageReader::open(img_path)
         .map_err(|e| format!("failed to open image {}: {}", img_path.display(), e))?;
     let mut img = reader
@@ -689,10 +1064,18 @@ pub(crate) fn tool_preview_doc(
     default_cwd: Option<&str>,
     max_edge: u32,
 ) -> (String, Option<String>, bool) {
-    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+    let Some(raw) = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
         return ("error: missing path".into(), None, true);
     };
-    let page = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+    let page = args
+        .get("page")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .max(1) as u32;
     let path = resolve_user_path(raw, default_cwd);
     if !path.is_file() {
         return (
@@ -734,74 +1117,90 @@ pub(crate) fn tool_preview_doc(
             .unwrap_or(0)
     ));
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
-        return (format!("error: failed to create temp dir: {}", e), None, true);
+        return (
+            format!("error: failed to create temp dir: {}", e),
+            None,
+            true,
+        );
     }
 
     let pdf_path = if ext == "pdf" {
         path.clone()
-    } else if matches!(ext.as_str(), "pptx" | "docx" | "xlsx" | "odp" | "odt" | "ods") {
-        let lo_bin = if command_on_path("libreoffice") {
-            "libreoffice"
-        } else if command_on_path("soffice") {
-            "soffice"
-        } else {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return (
-                "error: libreoffice/soffice not found on PATH for office document preview".into(),
-                None,
-                true,
-            );
-        };
-        let lo_prof = tmp_dir.join("lo-profile");
-        let prof_uri = format!("file://{}", lo_prof.to_string_lossy().replace('\\', "/"));
-        let status = std::process::Command::new(lo_bin)
-            .args([
-                &format!("-env:UserInstallation={}", prof_uri),
-                "--headless",
-                "--norestore",
-                "--convert-to",
-                "pdf",
-                "--outdir",
-                &tmp_dir.to_string_lossy(),
-                &path.to_string_lossy(),
-            ])
-            .output();
-        match status {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return (
-                    format!("error: libreoffice conversion failed: {}", err),
-                    None,
-                    true,
-                );
+    } else if matches!(
+        ext.as_str(),
+        "pptx" | "docx" | "xlsx" | "odp" | "odt" | "ods"
+    ) {
+        if let Some(lo_bin) = find_libreoffice_bin() {
+            let lo_prof = tmp_dir.join("lo-profile");
+            let norm_prof = lo_prof.to_string_lossy().replace('\\', "/");
+            let prof_uri = if norm_prof.starts_with('/') {
+                format!("file://{}", norm_prof)
+            } else {
+                format!("file:///{}", norm_prof)
+            };
+            let status = hidden_cmd(&lo_bin)
+                .args([
+                    &format!("-env:UserInstallation={}", prof_uri),
+                    "--headless",
+                    "--norestore",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    &tmp_dir.to_string_lossy(),
+                    &path.to_string_lossy(),
+                ])
+                .output();
+            match status {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return (
+                        format!("error: libreoffice conversion failed: {}", err),
+                        None,
+                        true,
+                    );
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return (
+                        format!("error: failed to spawn {}: {}", lo_bin, e),
+                        None,
+                        true,
+                    );
+                }
             }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return (format!("error: failed to spawn {}: {}", lo_bin, e), None, true);
-            }
-        }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
-        let candidate = tmp_dir.join(format!("{}.pdf", stem));
-        if candidate.is_file() {
-            candidate
-        } else {
-            let found = std::fs::read_dir(&tmp_dir)
-                .ok()
-                .and_then(|mut rd| {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
+            let candidate = tmp_dir.join(format!("{}.pdf", stem));
+            if candidate.is_file() {
+                candidate
+            } else {
+                let found = std::fs::read_dir(&tmp_dir).ok().and_then(|mut rd| {
                     rd.find_map(|e| {
                         let p = e.ok()?.path();
                         (p.extension().and_then(|x| x.to_str()) == Some("pdf")).then_some(p)
                     })
                 });
-            match found {
-                Some(p) => p,
-                None => {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    return ("error: PDF output not found after libreoffice conversion".into(), None, true);
+                match found {
+                    Some(p) => p,
+                    None => {
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        return (
+                            "error: PDF output not found after libreoffice conversion".into(),
+                            None,
+                            true,
+                        );
+                    }
                 }
             }
+        } else {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return (
+                "error: libreoffice/soffice not found for headless office-to-PDF preview; use open_file + screenshot to visually inspect this document or install LibreOffice"
+                    .into(),
+                None,
+                true,
+            );
         }
     } else {
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -815,50 +1214,72 @@ pub(crate) fn tool_preview_doc(
         );
     };
 
-    if !command_on_path("pdftoppm") {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return ("error: pdftoppm not found on PATH".into(), None, true);
-    }
-
-    let prefix = tmp_dir.join("page");
-    let page_s = page.to_string();
-    let render = std::process::Command::new("pdftoppm")
-        .args([
-            "-png",
-            "-r",
-            "140",
-            "-f",
-            &page_s,
-            "-l",
-            &page_s,
-            &pdf_path.to_string_lossy(),
-            &prefix.to_string_lossy(),
-        ])
-        .output();
-    let png_path = match render {
-        Ok(o) if o.status.success() => std::fs::read_dir(&tmp_dir)
-            .ok()
-            .and_then(|mut rd| {
+    let png_path = if command_on_path("pdftoppm") {
+        let prefix = tmp_dir.join("page");
+        let page_s = page.to_string();
+        let render = hidden_cmd("pdftoppm")
+            .args([
+                "-png",
+                "-r",
+                "140",
+                "-f",
+                &page_s,
+                "-l",
+                &page_s,
+                &pdf_path.to_string_lossy(),
+                &prefix.to_string_lossy(),
+            ])
+            .output();
+        match render {
+            Ok(o) if o.status.success() => std::fs::read_dir(&tmp_dir).ok().and_then(|mut rd| {
                 rd.find_map(|e| {
                     let p = e.ok()?.path();
                     (p.extension().and_then(|x| x.to_str()) == Some("png")).then_some(p)
                 })
             }),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return (format!("error: pdftoppm failed: {}", err), None, true);
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return (format!("error: pdftoppm failed: {}", err), None, true);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return (
+                    format!("error: failed to spawn pdftoppm: {}", e),
+                    None,
+                    true,
+                );
+            }
         }
-        Err(e) => {
+    } else {
+        #[cfg(windows)]
+        {
+            match render_pdf_page_winrt(&pdf_path, &tmp_dir, "page.png", page) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return (
+                        format!("error: WinRT PDF preview failed: {}", e),
+                        None,
+                        true,
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return (format!("error: failed to spawn pdftoppm: {}", e), None, true);
+            return ("error: pdftoppm not found on PATH".into(), None, true);
         }
     };
 
     let Some(png) = png_path else {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return (
-            format!("error: page {} could not be rendered (check page count)", page),
+            format!(
+                "error: page {} could not be rendered (check page count)",
+                page
+            ),
             None,
             true,
         );
@@ -885,13 +1306,20 @@ pub(crate) fn tool_preview_doc(
 }
 
 pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
-    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+    let Some(raw) = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
         return ("error: missing path".into(), true);
     };
     let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
         return ("error: missing content".into(), true);
     };
-    let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+    let append = args
+        .get("append")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let path = resolve_user_path(raw, default_cwd);
     if is_protected_write_path(&path) {
         return (
@@ -934,7 +1362,9 @@ pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (Strin
     };
     match write_res {
         Ok(()) => {
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(content.len() as u64);
+            let size = std::fs::metadata(&path)
+                .map(|m| m.len())
+                .unwrap_or(content.len() as u64);
             let gui_lock = has_gui_lock_file(&path_str);
             (
                 json!({
@@ -950,7 +1380,10 @@ pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (Strin
                 false,
             )
         }
-        Err(e) => (format!("error: failed to write {}: {}", path.display(), e), true),
+        Err(e) => (
+            format!("error: failed to write {}: {}", path.display(), e),
+            true,
+        ),
     }
 }
 
@@ -959,7 +1392,11 @@ pub(crate) async fn tool_open_file(
     default_cwd: Option<&str>,
     backend: &dyn DesktopBackend,
 ) -> (String, bool) {
-    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+    let Some(raw) = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
         return ("error: missing path".into(), true);
     };
     let path = resolve_user_path(raw, default_cwd);
@@ -971,7 +1408,10 @@ pub(crate) async fn tool_open_file(
     }
     if !open_in_default_viewer(&path) {
         return (
-            format!("error: failed to launch default viewer for {}", path.display()),
+            format!(
+                "error: failed to launch default viewer for {}",
+                path.display()
+            ),
             true,
         );
     }
@@ -981,9 +1421,7 @@ pub(crate) async fn tool_open_file(
         .await
         .ok()
         .and_then(|wins| wins.into_iter().find(|w| w.active && !w.min));
-    let (active_title, active_app) = active
-        .map(|w| (w.title, w.name))
-        .unwrap_or_default();
+    let (active_title, active_app) = active.map(|w| (w.title, w.name)).unwrap_or_default();
     (
         json!({
             "ok": true,
@@ -997,7 +1435,10 @@ pub(crate) async fn tool_open_file(
 }
 
 fn is_disallowed_fetch_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let h = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if h.is_empty()
         || h == "localhost"
         || h.ends_with(".localhost")
@@ -1057,7 +1498,12 @@ async fn fetch_url_inner(
     allow_local_for_test: bool,
     cancel: CancellationToken,
 ) -> (String, bool) {
-    let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_url) = args
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return ("error: missing url".into(), true);
     };
     let parsed = match reqwest::Url::parse(raw_url) {
@@ -1105,7 +1551,9 @@ async fn fetch_url_inner(
         let status = resp.status().as_u16();
         let final_url = resp.url().to_string();
         if !allow_local_for_test && is_disallowed_fetch_host(resp.url().host_str().unwrap_or("")) {
-            return Err(anyhow::anyhow!("redirected to disallowed local/private host"));
+            return Err(anyhow::anyhow!(
+                "redirected to disallowed local/private host"
+            ));
         }
         let content_type = resp
             .headers()
@@ -1136,7 +1584,10 @@ async fn fetch_url_inner(
     };
 
     let ct_low = content_type.to_ascii_lowercase();
-    if ct_low.contains("application/pdf") || ct_low.starts_with("image/") || ct_low.contains("octet-stream") {
+    if ct_low.contains("application/pdf")
+        || ct_low.starts_with("image/")
+        || ct_low.contains("octet-stream")
+    {
         return (
             json!({
                 "ok": (200..400).contains(&status),
@@ -1154,7 +1605,9 @@ async fn fetch_url_inner(
     let raw_text = String::from_utf8_lossy(&body).into_owned();
     let is_html = ct_low.contains("text/html")
         || ct_low.contains("application/xhtml")
-        || (!ct_low.contains("xml") && !ct_low.contains("json") && raw_text.trim_start().starts_with("<!DOCTYPE"));
+        || (!ct_low.contains("xml")
+            && !ct_low.contains("json")
+            && raw_text.trim_start().starts_with("<!DOCTYPE"));
     let processed = if extract_text && is_html {
         html_to_readable_text(&raw_text)
     } else {
@@ -1207,31 +1660,40 @@ pub(crate) fn detect_office_toolchain() -> &'static str {
                 parts.push(format!("CLI=[{}]", cli_found.join(", ")));
             }
 
-            let py_bin = if command_on_path("python3") {
-                Some("python3")
-            } else if command_on_path("python") {
-                Some("python")
-            } else {
-                None
-            };
-            if let Some(py) = py_bin {
+            #[cfg(windows)]
+            {
+                parts.push("OOXML read_file=[native .NET ZipFile (.xlsx/.docx/.pptx)]".into());
+                if find_libreoffice_bin().is_some() && !cli_found.contains(&"libreoffice") {
+                    parts.push("Office preview=[LibreOffice]".into());
+                }
+                if !cli_found.contains(&"pdftoppm") {
+                    parts.push("PDF preview=[WinRT Windows.Data.Pdf]".into());
+                }
+            }
+
+            if let Some(py) = find_python_bin() {
                 let script = "import importlib.util as u; mods=['openpyxl','xlsxwriter','docx','pptx','pandas','matplotlib','pypdf','pdfplumber','reportlab','bs4','markdown','tabulate','PIL']; print(','.join(m for m in mods if u.find_spec(m)))";
-                if let Ok(out) = std::process::Command::new(py)
+                if let Ok(out) = hidden_cmd(py)
                     .args(["-c", script])
                     .output()
                 {
                     if out.status.success() {
                         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         if !s.is_empty() {
-                            parts.push(format!("Python({})=[{}]", py, s.replace(',', ", ")));
+                            parts.push(format!("Python=[{}]", s.replace(',', ", ")));
                         }
                     }
                 }
             }
 
+            #[cfg(windows)]
+            parts.push(
+                "CJK font=\"Microsoft YaHei\" (Windows built-in CJK font)".into(),
+            );
+
             #[cfg(not(windows))]
             if command_on_path("fc-list") {
-                if let Ok(out) = std::process::Command::new("fc-list")
+                if let Ok(out) = hidden_cmd("fc-list")
                     .args([":lang=zh", "family"])
                     .output()
                 {
@@ -1380,7 +1842,8 @@ mod tests {
         let img = image::RgbImage::from_pixel(32, 24, image::Rgb([30, 120, 210]));
         let png_p = dir.join("sample.png");
         img.save(&png_p).unwrap();
-        let (pout, pimg, perr) = tool_preview_doc(&json!({"path": "sample.png"}), Some(&dir_s), 512);
+        let (pout, pimg, perr) =
+            tool_preview_doc(&json!({"path": "sample.png"}), Some(&dir_s), 512);
         assert!(!perr, "preview_doc png failed: {}", pout);
         assert!(pimg.unwrap().starts_with("data:image/jpeg;base64,"));
 
@@ -1419,7 +1882,8 @@ mod tests {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf).await;
-                let body = "<html><body><h1>Demo Paper</h1><p>Full-duplex streaming.</p></body></html>";
+                let body =
+                    "<html><body><h1>Demo Paper</h1><p>Full-duplex streaming.</p></body></html>";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -1439,6 +1903,92 @@ mod tests {
         let v: Value = serde_json::from_str(&ok_out).unwrap();
         assert_eq!(v["status"], 200);
         assert!(v["text"].as_str().unwrap().contains("Demo Paper"));
-        assert!(v["text"].as_str().unwrap().contains("Full-duplex streaming."));
+        assert!(v["text"]
+            .as_str()
+            .unwrap()
+            .contains("Full-duplex streaming."));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_ooxml_read_winrt_pdf_preview_and_python_stub_filter() {
+        // 1. Never return broken Microsoft Store WindowsApps python stub
+        if let Some(py) = find_python_bin() {
+            assert!(
+                !py.to_ascii_lowercase().contains("\\microsoft\\windowsapps"),
+                "must skip WindowsApps Store stub, got {py}"
+            );
+        }
+
+        // 2. Toolchain summary includes Windows CJK font info
+        let tc = detect_office_toolchain();
+        assert!(tc.contains("Microsoft YaHei"), "unexpected toolchain: {tc}");
+
+        // 3. Create minimal valid .docx, .xlsx, .pptx, and .pdf via .NET / raw bytes
+        let dir = std::env::temp_dir().join(format!("kv-win-office-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        let mk_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Write-Zip($zipPath, $entries) {
+    $z = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+    try {
+        foreach ($k in $entries.Keys) {
+            $e = $z.CreateEntry($k)
+            $sw = New-Object System.IO.StreamWriter($e.Open(), [System.Text.Encoding]::UTF8)
+            $sw.Write($entries[$k])
+            $sw.Close()
+        }
+    } finally { $z.Dispose() }
+}
+Write-Zip (Join-Path $env:D 'sample.docx') @{
+    'word/document.xml' = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>季度汇报 286500</w:t></w:r></w:p></w:body></w:document>'
+}
+Write-Zip (Join-Path $env:D 'sample.xlsx') @{
+    'xl/workbook.xml' = '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sales" sheetId="1"/></sheets></workbook>'
+    'xl/sharedStrings.xml' = '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>总计</t></si></sst>'
+    'xl/worksheets/sheet1.xml' = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f>SUM(B2:B3)</f><v>420</v></c></row></sheetData></worksheet>'
+}
+Write-Zip (Join-Path $env:D 'sample.pptx') @{
+    'ppt/slides/slide1.xml' = '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Q3 Review Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>'
+}
+"#;
+        run_powershell_encoded(mk_script, &[("D", &dir_s)]).expect("create test OOXML files");
+
+        let (dout, derr) = tool_read_file(&json!({"path": "sample.docx"}), Some(&dir_s));
+        assert!(!derr, "docx read failed: {dout}");
+        assert!(dout.contains("季度汇报 286500"), "docx out: {dout}");
+
+        let (xout, xerr) = tool_read_file(&json!({"path": "sample.xlsx"}), Some(&dir_s));
+        assert!(!xerr, "xlsx read failed: {xout}");
+        assert!(
+            xout.contains("Sales") && xout.contains("总计") && xout.contains("=SUM(B2:B3)"),
+            "xlsx out: {xout}"
+        );
+
+        let (pout, perr) = tool_read_file(&json!({"path": "sample.pptx"}), Some(&dir_s));
+        assert!(!perr, "pptx read failed: {pout}");
+        assert!(
+            pout.contains("Slide 1/1") && pout.contains("Q3 Review Slide"),
+            "pptx out: {pout}"
+        );
+
+        // 4. Minimal valid 1-page PDF preview via native WinRT Windows.Data.Pdf
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 200]>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000056 00000 n \n0000000111 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n181\n%%EOF\n";
+        std::fs::write(dir.join("sample.pdf"), pdf_bytes).unwrap();
+        let (pv_out, pv_img, pv_err) =
+            tool_preview_doc(&json!({"path": "sample.pdf", "page": 1}), Some(&dir_s), 512);
+        assert!(!pv_err, "pdf preview failed: {pv_out}");
+        assert!(
+            pv_img
+                .as_deref()
+                .map(|s| s.starts_with("data:image/jpeg;base64,"))
+                .unwrap_or(false),
+            "expected jpeg preview data url"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

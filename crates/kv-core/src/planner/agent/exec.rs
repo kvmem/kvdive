@@ -111,14 +111,29 @@ fn snapshot_file(path: &str) -> FileSnap {
     }
 }
 
-/// Detect standard POSIX advisory GUI editor lock files (e.g. LibreOffice/OpenOffice
-/// `.~lock.<filename>#`) sitting next to `path`.
+/// Detect standard advisory GUI editor lock files sitting next to `path`:
+/// - LibreOffice/OpenOffice: `.~lock.<filename>#`
+/// - Desktop office suites: `~$<filename>` (or truncated `~$<tail>`)
 pub fn has_gui_lock_file(path: &str) -> bool {
     let p = std::path::Path::new(path);
     let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|s| s.to_str())) else {
         return false;
     };
-    parent.join(format!(".~lock.{}#", fname)).is_file()
+    if parent.join(format!(".~lock.{}#", fname)).is_file() {
+        return true;
+    }
+    if parent.join(format!("~${}", fname)).is_file() {
+        return true;
+    }
+    // Some desktop office suites replace the first 2 characters of longer filenames with `~$`.
+    let chars: Vec<char> = fname.chars().collect();
+    if chars.len() > 8 {
+        let tail: String = chars[2..].iter().collect();
+        if parent.join(format!("~${}", tail)).is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Probe whether another process holds an exclusive/write lock on `path` without
@@ -1362,7 +1377,10 @@ pub(super) async fn execute_agent_tool(
             let is_err = !outcome.ok;
             let mut obj = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
             if let Some(map) = obj.as_object_mut() {
-                map.insert("already_opened".into(), json!(outcome.opened_file.is_some()));
+                map.insert(
+                    "already_opened".into(),
+                    json!(outcome.opened_file.is_some()),
+                );
                 if outcome.ok && outcome.opened_file.is_some() {
                     map.insert("next_action".into(), json!("reply_now"));
                 } else if outcome.ok && !outcome.created_files.is_empty() {
@@ -1475,5 +1493,32 @@ mod tests {
             ..Default::default()
         };
         assert!(hud.is_self_window());
+    }
+
+    #[test]
+    fn gui_lock_file_detects_libreoffice_and_ms_office_locks() {
+        let dir = std::env::temp_dir().join(format!("kv-lock-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("Quarterly_Report.docx");
+        std::fs::write(&doc, b"dummy").unwrap();
+        let doc_s = doc.to_string_lossy().into_owned();
+        assert!(!has_gui_lock_file(&doc_s));
+
+        let lo_lock = dir.join(".~lock.Quarterly_Report.docx#");
+        std::fs::write(&lo_lock, b"lock").unwrap();
+        assert!(has_gui_lock_file(&doc_s));
+        let _ = std::fs::remove_file(&lo_lock);
+        assert!(!has_gui_lock_file(&doc_s));
+
+        let ms_lock = dir.join("~$Quarterly_Report.docx");
+        std::fs::write(&ms_lock, b"lock").unwrap();
+        assert!(has_gui_lock_file(&doc_s));
+        let _ = std::fs::remove_file(&ms_lock);
+
+        let ms_trunc = dir.join("~$arterly_Report.docx");
+        std::fs::write(&ms_trunc, b"lock").unwrap();
+        assert!(has_gui_lock_file(&doc_s));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

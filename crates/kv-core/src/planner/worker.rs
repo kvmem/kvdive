@@ -476,6 +476,30 @@ fn resolve_workdir(cfg: &WorkerConfig) -> PathBuf {
         .unwrap_or_else(|| home_dir().join("KV-Dive-Workspace"))
 }
 
+#[cfg(windows)]
+fn is_windows_batch_cmd(program: &std::ffi::OsStr) -> bool {
+    let low = program.to_string_lossy().to_ascii_lowercase();
+    if low.ends_with(".cmd") || low.ends_with(".bat") {
+        return true;
+    }
+    if low.contains('\\') || low.contains('/') || low.ends_with(".exe") {
+        return false;
+    }
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(format!("{}.exe", low)).is_file() {
+            return false;
+        }
+        if dir.join(format!("{}.cmd", low)).is_file() || dir.join(format!("{}.bat", low)).is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn snapshot_files(root: &Path, max_depth: usize) -> HashMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut out = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -702,8 +726,10 @@ pub fn parse_worker_stream_line(
                         if let Some(u) = v.get("usage") {
                             let inp = u.get("inputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
                             let out = u.get("outputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let cache =
-                                u.get("cacheReadTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let cache = u
+                                .get("cacheReadTokens")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
                             return Some(format!(
                                 "\x1b[90m   [本步结束 in={} out={} cache={}]\x1b[0m",
                                 inp, out, cache
@@ -721,7 +747,10 @@ pub fn parse_worker_stream_line(
                     if let Some(p) = progress {
                         p.set_stage(format!("思考: {}", clip_str(&one_line, 60)));
                     }
-                    return Some(format!("\x1b[90m💭 [思考] {}\x1b[0m", clip_str(&one_line, 360)));
+                    return Some(format!(
+                        "\x1b[90m💭 [思考] {}\x1b[0m",
+                        clip_str(&one_line, 360)
+                    ));
                 }
                 "tool_call" => {
                     let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("tool");
@@ -753,7 +782,10 @@ pub fn parse_worker_stream_line(
                     return Some(format!("\x1b[33m🔧 [工具] {}\x1b[0m", label));
                 }
                 "tool_result" => {
-                    let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("completed");
+                    let st = v
+                        .get("status")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("completed");
                     let res = v
                         .get("result")
                         .or_else(|| v.get("error"))
@@ -767,7 +799,10 @@ pub fn parse_worker_stream_line(
                         .collect::<Vec<_>>()
                         .join("\n   ");
                     if st == "error" || st == "failed" {
-                        return Some(format!("\x1b[31m✗ [失败]\x1b[0m {}", clip_str(&snippet, 260)));
+                        return Some(format!(
+                            "\x1b[31m✗ [失败]\x1b[0m {}",
+                            clip_str(&snippet, 260)
+                        ));
                     }
                     if snippet.is_empty() {
                         return Some("\x1b[32m✓ [完成]\x1b[0m".into());
@@ -899,19 +934,37 @@ impl LiveTerminalViewer {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             let log_s = log_path.to_string_lossy().replace('\'', "''");
+            let done_s = done_path.to_string_lossy().replace('\'', "''");
+            let title_s = title.replace('\'', "''");
             let ps = format!(
-                "$Host.UI.RawUI.WindowTitle = '{}'; Get-Content -Path '{}' -Wait -Encoding UTF8",
-                title.replace('\'', "''"),
-                log_s
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                 $Host.UI.RawUI.WindowTitle = '{}'; \
+                 $pos = 0; \
+                 while ($true) {{ \
+                   if (Test-Path '{}') {{ \
+                     $fs = [System.IO.File]::Open('{}', 'Open', 'Read', 'ReadWrite'); \
+                     try {{ \
+                       $fs.Seek($pos, 'Begin') | Out-Null; \
+                       $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8); \
+                       $chunk = $sr.ReadToEnd(); \
+                       $pos = $fs.Position; \
+                       if ($chunk) {{ [Console]::Write($chunk) }} \
+                     }} finally {{ $fs.Close() }} \
+                   }} \
+                   if (Test-Path '{}') {{ Start-Sleep -Milliseconds 350; break }} \
+                   Start-Sleep -Milliseconds 250 \
+                 }}; \
+                 Write-Host ''; Read-Host '按回车关闭此视窗'",
+                title_s, log_s, log_s, done_s
             );
+            // CREATE_NEW_CONSOLE (0x0000_0010) opens a dedicated visible console window
+            // without inheriting/redirecting stdio to null.
             let _ = std::process::Command::new("powershell")
                 .args(["-NoProfile", "-Command", &ps])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .creation_flags(0x0000_0010)
                 .spawn();
-            let _ = done_path;
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -972,7 +1025,10 @@ pub fn extract_worker_summary(stdout_lines: &[String], stderr_lines: &[String]) 
         }
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
             let ev_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-            if matches!(ev_type, "session" | "status" | "thinking" | "tool_call" | "tool_result") {
+            if matches!(
+                ev_type,
+                "session" | "status" | "thinking" | "tool_call" | "tool_result"
+            ) {
                 continue;
             }
             for key in ["result", "text", "content", "output", "message", "final"] {
@@ -1105,7 +1161,11 @@ async fn run_worker_detailed(
                 timed_out: false,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 workdir: default_dir.to_string_lossy().into_owned(),
-                summary: format!("Failed to prepare workspace {}: {}", default_dir.display(), e),
+                summary: format!(
+                    "Failed to prepare workspace {}: {}",
+                    default_dir.display(),
+                    e
+                ),
                 created_files: vec![],
                 opened_file: None,
             };
@@ -1132,11 +1192,22 @@ async fn run_worker_detailed(
     }
 
     let cmd_path = expand_path(&cfg.cmd);
-    let mut cmd = Command::new(if cfg.cmd.starts_with("~/") || cfg.cmd.starts_with("~\\") {
+    let program = if cfg.cmd.starts_with("~/") || cfg.cmd.starts_with("~\\") {
         cmd_path.as_os_str().to_os_string()
     } else {
         std::ffi::OsString::from(&cfg.cmd)
-    });
+    };
+    // On Windows, spawning `.cmd`/`.bat` shims (e.g. npm-global `dsh.cmd`) rejects raw
+    // CR/LF characters in arguments under Rust's CVE-2024-24576 guard; flatten newlines cleanly.
+    #[cfg(windows)]
+    if is_windows_batch_cmd(&program) {
+        for arg in &mut resolved_args {
+            if arg.contains('\n') || arg.contains('\r') {
+                *arg = arg.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            }
+        }
+    }
+    let mut cmd = Command::new(&program);
     cmd.args(&resolved_args)
         .current_dir(&workdir)
         .envs(&cfg.env)
@@ -1181,9 +1252,7 @@ async fn run_worker_detailed(
             let mut lines = Vec::new();
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(display) =
-                    parse_worker_stream_line(&line, progress_out.as_deref())
-                {
+                if let Some(display) = parse_worker_stream_line(&line, progress_out.as_deref()) {
                     if let Some(ref vw) = viewer_out {
                         vw.write_line(&display);
                     }
@@ -1466,8 +1535,10 @@ mod tests {
 
     #[tokio::test]
     async fn worker_respects_workdir_override_and_diffs_target_dir() {
-        let base_dir = std::env::temp_dir().join(format!("kv-worker-base-{}", uuid::Uuid::new_v4()));
-        let task_dir = std::env::temp_dir().join(format!("kv-worker-over-{}", uuid::Uuid::new_v4()));
+        let base_dir =
+            std::env::temp_dir().join(format!("kv-worker-base-{}", uuid::Uuid::new_v4()));
+        let task_dir =
+            std::env::temp_dir().join(format!("kv-worker-over-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base_dir).unwrap();
         std::fs::create_dir_all(&task_dir).unwrap();
         let (cmd, args) = if cfg!(windows) {
@@ -1476,7 +1547,8 @@ mod tests {
                 vec![
                     "-NoProfile".into(),
                     "-Command".into(),
-                    "Set-Content -Path summary.html -Value '<html>ok</html>'; Write-Output 'done'".into(),
+                    "Set-Content -Path summary.html -Value '<html>ok</html>'; Write-Output 'done'"
+                        .into(),
                 ],
             )
         } else {
@@ -1510,7 +1582,10 @@ mod tests {
         assert!(out.ok, "unexpected failure: {:?}", out);
         assert!(task_dir.join("summary.html").is_file());
         assert!(!base_dir.join("summary.html").exists());
-        assert!(out.created_files.iter().any(|p| p.ends_with("summary.html")));
+        assert!(out
+            .created_files
+            .iter()
+            .any(|p| p.ends_with("summary.html")));
         let _ = std::fs::remove_dir_all(&base_dir);
         let _ = std::fs::remove_dir_all(&task_dir);
     }
@@ -1549,7 +1624,10 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen_c = seen.clone();
         mgr.set_completion_sink(Arc::new(move |ev| {
-            seen_c.lock().unwrap().push(format!("{}:{}", ev.job_id, ev.outcome.ok));
+            seen_c
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}", ev.job_id, ev.outcome.ok));
         }))
         .await;
 
@@ -1567,8 +1645,13 @@ mod tests {
 
         let jobs = mgr.await_all(Duration::from_secs(5)).await;
         assert_eq!(mgr.running_count().await, 0);
-        assert!(jobs.iter().any(|j| j.job_id == job.job_id && j.status == "completed"));
-        assert!(seen.lock().unwrap().contains(&format!("{}:true", job.job_id)));
+        assert!(jobs
+            .iter()
+            .any(|j| j.job_id == job.job_id && j.status == "completed"));
+        assert!(seen
+            .lock()
+            .unwrap()
+            .contains(&format!("{}:true", job.job_id)));
         let ctx = mgr.context_summary().await.unwrap_or_default();
         assert!(ctx.contains(&job.job_id), "ctx={ctx}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1581,7 +1664,11 @@ mod tests {
         let (cmd, args) = if cfg!(windows) {
             (
                 "powershell".to_string(),
-                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep 30".into()],
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep 30".into(),
+                ],
             )
         } else {
             ("sh".to_string(), vec!["-c".into(), "sleep 30".into()])
@@ -1616,10 +1703,15 @@ mod tests {
                 vec![
                     "-NoProfile".into(),
                     "-Command".into(),
-                    "Start-Sleep -Milliseconds 500; Set-Content -Path kept.txt -Value ok".into(),
+                    "Start-Sleep -Milliseconds 500; Set-Content -Path kept.txt -Value ok; # {prompt}"
+                        .into(),
                 ],
                 "powershell".to_string(),
-                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep 30".into()],
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep 30; # {prompt}".into(),
+                ],
             )
         } else {
             (
@@ -1659,7 +1751,9 @@ mod tests {
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert_eq!(mgr.running_count().await, 1);
         let jobs = mgr.await_all(Duration::from_secs(5)).await;
-        assert!(jobs.iter().any(|j| j.job_id == j1.job_id && j.status == "completed"));
+        assert!(jobs
+            .iter()
+            .any(|j| j.job_id == j1.job_id && j.status == "completed"));
         assert!(dir.join("kept.txt").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1714,6 +1808,9 @@ mod tests {
         assert!(rendered.iter().any(|s| s.contains("a.py")));
         let (_stage, steps) = prog.snapshot();
         assert_eq!(steps, vec!["bash: ls -la".to_string()]);
-        assert_eq!(extract_worker_summary(&lines, &[]), "Final verified summary");
+        assert_eq!(
+            extract_worker_summary(&lines, &[]),
+            "Final verified summary"
+        );
     }
 }
