@@ -335,7 +335,8 @@ class TaskSpec:
 
 def has_window_matching(env: dict[str, str], needle: str) -> bool:
     try:
-        out = subprocess.check_output(["wmctrl", "-l"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=3)
+        # `-lx` includes WM_CLASS (e.g. gnome-calculator.Gnome-calculator) alongside localized titles
+        out = subprocess.check_output(["wmctrl", "-lx"], env=env, text=True, stderr=subprocess.DEVNULL, timeout=3)
         return needle.lower() in out.lower()
     except Exception:
         pass
@@ -1673,6 +1674,7 @@ def main() -> None:
                 "pinned_hits_delta": int(as_st.get("pinned_hits", 0)) - int(bs_st.get("pinned_hits", 0)),
                 "pinned_evictions_delta": int(as_st.get("pinned_evictions", 0)) - int(bs_st.get("pinned_evictions", 0)),
                 "interrupts_delta": int(as_st.get("interrupts", 0)) - int(bs_st.get("interrupts", 0)),
+                "priority_fastlane_jumps_delta": int(as_st.get("priority_fastlane_jumps", 0)) - int(bs_st.get("priority_fastlane_jumps", 0)),
             },
             "summary": {
                 "passed": passed_n,
