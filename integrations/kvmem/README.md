@@ -4,11 +4,12 @@
 
 ## Files
 
-- `codesign.py` — Standalone `DuplexCoordinator` + `run_duplex_prefill` implementing:
+- `codesign.py` — Standalone `DuplexCoordinator`, `run_duplex_prefill`, and `run_vision_preencode` implementing:
   - `kv_priority` (`interrupt` > `interactive` > `background`) preemptible admission
-  - Zero-decode `prefill_only: true` (`GEN 0 prefill=1`) preserving `kvmem.Prompt` boundaries
+  - Zero-decode `prefill_only: true` (`GEN 0 prefill=1`) preserving `kvmem.Prompt` boundaries (`dive-compact-live` & `dive-agent-live`)
   - Pinned anchor slot telemetry (`kv_pin: true`)
   - Millisecond server-side cancellation (`POST /v1/kv/interrupt`) and capability discovery (`GET /v1/kv/capabilities`)
+  - Optional lock-free CPU vision pre-encoding (`POST /v1/vision/preencode`) during `SpeechStart`
 - `apply_to_polystrata.py` — Idempotent 6-hook patcher (`--revert` supported) targeting an isolated copy of PolyStrata's `terminal/serve/server.py` without modifying upstream binaries (`strata-poly`).
 - `test_codesign.py` — Offline unit tests verifying priority preemption, `skipped_busy`, zero-decode prefill, millisecond interrupt, and slot eviction tracking.
 

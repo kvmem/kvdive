@@ -34,7 +34,8 @@ HOOKS = [
         """            # BEGIN KVDIVE_CODESIGN_GET
             if path == "/v1/kv/capabilities":
                 if self._authorized():
-                    self._json(200, svc.duplex.capabilities_payload())
+                    has_vis = getattr(svc, "vision", None) is not None
+                    self._json(200, svc.duplex.capabilities_payload(vision_preencode=has_vis))
                 return
             # END KVDIVE_CODESIGN_GET
             if path == "/metrics":
@@ -51,6 +52,15 @@ HOOKS = [
                     scope = body_obj.get("scope", "all") if isinstance(body_obj, dict) else "all"
                     reason = body_obj.get("reason", "api") if isinstance(body_obj, dict) else "api"
                     self._json(200, svc.duplex.interrupt(scope=scope, reason=reason))
+                return
+            if path == "/v1/vision/preencode":
+                if self._authorized():
+                    from serve.codesign import run_vision_preencode
+                    raw_body = self._body()
+                    body_obj = json.loads(raw_body or b"{}") if raw_body else {}
+                    img = body_obj.get("image_url", "") if isinstance(body_obj, dict) else ""
+                    res = run_vision_preencode(svc, img)
+                    self._json(200 if res.get("ok") else 400, res)
                 return
             # END KVDIVE_CODESIGN_POST
             if path == "/unload":                            # give the GPU back now (between requests)

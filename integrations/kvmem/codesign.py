@@ -90,6 +90,7 @@ class DuplexCoordinator:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._vision_lock = threading.Lock()
         self.bg_preempt = threading.Event()
         self._bg_cancels: set[threading.Event] = set()
         self._interactive_cancels: set[threading.Event] = set()
@@ -103,6 +104,7 @@ class DuplexCoordinator:
             "interrupt_cancelled_reqs": 0,
             "pinned_hits": 0,
             "pinned_evictions": 0,
+            "vision_preencodes": 0,
         }
 
     @staticmethod
@@ -273,11 +275,18 @@ class DuplexCoordinator:
             else:
                 self._stats["interactive_prefills"] += 1
 
-    def capabilities_payload(self) -> dict[str, Any]:
+    def note_vision_preencode(self) -> None:
         with self._lock:
+            self._stats["vision_preencodes"] += 1
+
+    def capabilities_payload(self, *, vision_preencode: bool = False) -> dict[str, Any]:
+        with self._lock:
+            feats = list(self.FEATURES)
+            if vision_preencode and "vision_preencode" not in feats:
+                feats.append("vision_preencode")
             return {
                 "codesign_version": self.CODESIGN_VERSION,
-                "features": list(self.FEATURES),
+                "features": feats,
                 "pinned_slots": sorted(self._pinned_slots.keys()),
                 "active": {
                     "interactive": len(self._interactive_cancels),
@@ -388,3 +397,58 @@ def run_duplex_prefill(
             }
         finally:
             svc.fifo.release()
+
+
+def run_vision_preencode(
+    svc: Any,
+    image_url: str,
+    cancel: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Speculatively encode an image into VisionShm during SpeechStart.
+
+    When the vision encoder runs on CPU (`cpu_only` or `on_cpu`), this executes
+    without acquiring `svc.fifo` so image encoding overlaps with GPU text work.
+    On GPU-resident vision encoders, it acquires `svc.fifo` non-blockingly and
+    yields immediately if an interactive turn is active or waiting.
+    """
+    v = getattr(svc, "vision", None)
+    if v is None or not isinstance(image_url, str) or not image_url.strip():
+        return {"ok": False, "error": "vision unavailable or empty image_url"}
+    t0 = time.perf_counter()
+    duplex: DuplexCoordinator = svc.duplex
+    on_cpu = bool(getattr(v, "cpu_only", False) or getattr(v, "on_cpu", False))
+    vision_up = getattr(svc, "_vision_up", None)
+    with duplex._vision_lock:
+        if on_cpu:
+            if callable(vision_up):
+                vision_up()
+            res = v.encode(image_url)
+            if hasattr(svc, "last_image_at"):
+                svc.last_image_at = time.time()
+        else:
+            if (
+                duplex.bg_preempt.is_set()
+                or duplex.has_interactive()
+                or (cancel is not None and cancel.is_set())
+            ):
+                return {"ok": True, "preempted": True, "elapsed_ms": 0.0, "on_cpu": False}
+            if not svc.fifo.acquire(blocking=False):
+                return {"ok": True, "preempted": True, "elapsed_ms": 0.0, "on_cpu": False}
+            try:
+                if callable(vision_up):
+                    vision_up()
+                res = v.encode(image_url)
+                if hasattr(svc, "last_image_at"):
+                    svc.last_image_at = time.time()
+            finally:
+                svc.fifo.release()
+    duplex.note_vision_preencode()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    n_tok = int(res[1]) if isinstance(res, tuple) and len(res) >= 2 else 0
+    return {
+        "ok": True,
+        "preempted": False,
+        "tokens": n_tok,
+        "elapsed_ms": elapsed_ms,
+        "on_cpu": on_cpu,
+    }

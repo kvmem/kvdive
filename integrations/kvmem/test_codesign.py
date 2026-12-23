@@ -117,6 +117,51 @@ class DuplexCodesignTests(unittest.TestCase):
         self.assertEqual(caps["stats"]["pinned_hits"], 1)
         self.assertEqual(caps["stats"]["pinned_evictions"], 1)
 
+    def test_vision_preencode_runs_lock_free_on_cpu(self):
+        class FakeVision:
+            cpu_only = True
+
+            def __init__(self):
+                self.calls = []
+
+            def encode(self, url):
+                self.calls.append(url)
+                return ("shm", 512)
+
+        svc = FakeService(FakeEngine())
+        svc.vision = FakeVision()
+        svc.fifo.acquire()
+        try:
+            res = codesign.run_vision_preencode(svc, "data:image/png;base64,AAA")
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["preempted"])
+            self.assertTrue(res["on_cpu"])
+            self.assertEqual(res["tokens"], 512)
+            caps = svc.duplex.capabilities_payload(vision_preencode=True)
+            self.assertIn("vision_preencode", caps["features"])
+            self.assertEqual(caps["stats"]["vision_preencodes"], 1)
+        finally:
+            svc.fifo.release()
+
+    def test_vision_preencode_yields_when_gpu_busy(self):
+        class FakeGpuVision:
+            cpu_only = False
+            on_cpu = False
+
+            def encode(self, url):
+                raise AssertionError("GPU vision should not run while fifo is held")
+
+        svc = FakeService(FakeEngine())
+        svc.vision = FakeGpuVision()
+        svc.fifo.acquire()
+        try:
+            res = codesign.run_vision_preencode(svc, "data:image/png;base64,AAA")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["preempted"])
+            self.assertFalse(res["on_cpu"])
+        finally:
+            svc.fifo.release()
+
 
 if __name__ == "__main__":
     unittest.main()

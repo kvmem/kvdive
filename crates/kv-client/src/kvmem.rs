@@ -13,6 +13,7 @@ pub const LANE_FAST: &str = "dive-fast";
 pub const LANE_COMPACT: &str = "dive-compact";
 pub const LANE_COMPACT_LIVE: &str = "dive-compact-live";
 pub const LANE_AGENT: &str = "dive-agent";
+pub const LANE_AGENT_LIVE: &str = "dive-agent-live";
 pub const LANE_REVIEW: &str = "dive-review";
 pub const LANE_SPEC: &str = "dive-spec";
 pub const LANE_STEER: &str = "dive-steer";
@@ -49,6 +50,8 @@ pub struct ServerCapabilities {
     pub server_interrupt: bool,
     pub pin_registry: bool,
     #[serde(default)]
+    pub vision_preencode: bool,
+    #[serde(default)]
     pub vision_available: Option<bool>,
 }
 
@@ -80,6 +83,7 @@ pub struct TurnKvStats {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub first_ttft_ms: u64,
+    pub evictions: usize,
     pub speculative_hit: bool,
     pub codesign_active: bool,
 }
@@ -98,6 +102,15 @@ pub struct ScreenAnchorInfo {
     pub window_id: String,
     pub window_title: String,
     pub screen_user_msg: String,
+    pub prompt_tokens: u64,
+    pub prefilled_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentAnchorInfo {
+    pub window_id: String,
+    pub window_title: String,
+    pub context_msg: String,
     pub prompt_tokens: u64,
     pub prefilled_at: Instant,
 }
@@ -147,6 +160,7 @@ struct CacheState {
     caps: ServerCapabilities,
     turn_stats: TurnKvStats,
     screen_anchor: Option<ScreenAnchorInfo>,
+    agent_anchor: Option<AgentAnchorInfo>,
 }
 
 #[derive(Clone)]
@@ -217,9 +231,27 @@ impl KvMemClient {
                                 "prefill_only" => caps.prefill_only = true,
                                 "server_interrupt" => caps.server_interrupt = true,
                                 "pin_registry" => caps.pin_registry = true,
+                                "vision_preencode" => caps.vision_preencode = true,
                                 _ => {}
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Fallback: probe `/metrics` for KVMem duplex deployments exposing
+        // `engine.duplex_protocol` / `engine.vision_preencode` without `/v1/kv/capabilities`.
+        if caps.codesign_version == 0 {
+            if let Ok(resp) = self
+                .http
+                .get(format!("{}/metrics", self.base_url))
+                .timeout(Duration::from_millis(1500))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        apply_metrics_capabilities(&v, &mut caps);
                     }
                 }
             }
@@ -356,6 +388,7 @@ impl KvMemClient {
             "compact" => LANE_COMPACT,
             "compact-live" => LANE_COMPACT_LIVE,
             "agent" => LANE_AGENT,
+            "agent-live" => LANE_AGENT_LIVE,
             "review" => LANE_REVIEW,
             "spec" => LANE_SPEC,
             "steer" => LANE_STEER,
@@ -402,11 +435,19 @@ impl KvMemClient {
                 lane,
                 usage.prompt_tokens
             );
+            st.turn_stats.evictions += 1;
             st.needs_reseed.insert(lane.to_string());
             st.seed_age.insert(lane.to_string(), 99);
         } else if usage.cached_tokens > 0 {
             st.needs_reseed.remove(lane);
         }
+    }
+
+    pub async fn is_lane_warmed(&self, lane: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.state.lock().await.seeds.contains_key(lane)
     }
 
     pub async fn anchored_messages(
@@ -483,7 +524,15 @@ impl KvMemClient {
             .send();
         let resp = tokio::select! {
             _ = token.cancelled() => return Ok(PrefillResult { status: "cancelled".into(), preempted: true, ..Default::default() }),
-            r = req => r.context("KVMem prefill_only HTTP error")?,
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if e.is_timeout() && caps.server_interrupt {
+                        let _ = self.interrupt_server("background", "prefill_timeout").await;
+                    }
+                    return Err(e).context("KVMem prefill_only HTTP error");
+                }
+            },
         };
         if !resp.status().is_success() {
             return Err(anyhow!("KVMem prefill_only HTTP {}", resp.status()));
@@ -555,6 +604,178 @@ impl KvMemClient {
         self.state.lock().await.screen_anchor = None;
     }
 
+    /// Background zero-decode prefill (`kv_priority: "background", prefill_only: true`)
+    /// warming the unified `agent` lane (`dive-agent-live`) with `[Desktop context]`
+    /// and `[Visible controls]` while the user is still speaking.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prefill_agent_anchor(
+        &self,
+        model: &str,
+        sys_prompt: &str,
+        tools: Value,
+        window_id: &str,
+        window_title: &str,
+        context_msg: String,
+    ) -> Result<PrefillResult> {
+        let caps = self.probe_capabilities().await;
+        if !self.enabled || !caps.prefill_only {
+            return Ok(PrefillResult {
+                status: "unsupported".into(),
+                ..Default::default()
+            });
+        }
+        let token = CancellationToken::new();
+        {
+            let mut st = self.state.lock().await;
+            if let Some(old) = st.bg_cancel.replace(token.clone()) {
+                old.cancel();
+            }
+        }
+        let msgs = self
+            .anchored_messages(
+                "agent",
+                sys_prompt,
+                vec![
+                    json!({"role": "user", "content": &context_msg}),
+                    json!({"role": "assistant", "content": "Ready."}),
+                    json!({"role": "user", "content": "waiting"}),
+                ],
+            )
+            .await;
+        let payload = json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": 0,
+            "temperature": 0,
+            "tools": tools,
+            "prompt_cache_key": LANE_AGENT_LIVE,
+            "kv_priority": KvPriority::Background.as_str(),
+            "prefill_only": true,
+            "kv_pin": true,
+            "kv_reason": "speech_start_agent_prefill",
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": msgs,
+        });
+        let req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .header("authorization", "Bearer local")
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(12))
+            .json(&payload)
+            .send();
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Ok(PrefillResult { status: "cancelled".into(), preempted: true, ..Default::default() }),
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if e.is_timeout() && caps.server_interrupt {
+                        let _ = self.interrupt_server("background", "prefill_timeout").await;
+                    }
+                    return Err(e).context("KVMem agent prefill_only HTTP error");
+                }
+            },
+        };
+        if !resp.status().is_success() {
+            return Err(anyhow!("KVMem agent prefill_only HTTP {}", resp.status()));
+        }
+        let body: Value = tokio::select! {
+            _ = token.cancelled() => return Ok(PrefillResult { status: "cancelled".into(), preempted: true, ..Default::default() }),
+            b = resp.json() => b.context("KVMem agent prefill_only JSON")?,
+        };
+        let dp = &body["kv_duplex"];
+        let status = dp["status"].as_str().unwrap_or("prefilled").to_string();
+        let prompt_tokens = dp["prompt_tokens"]
+            .as_u64()
+            .or_else(|| body["usage"]["prompt_tokens"].as_u64())
+            .unwrap_or(0);
+        let cached_tokens = dp["cached_tokens"]
+            .as_u64()
+            .or_else(|| body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .unwrap_or(0);
+        let prefill_ms = dp["prefill_ms"].as_f64().unwrap_or(0.0).round() as u64;
+        let preempted = dp["preempted"].as_bool().unwrap_or(false);
+
+        if status == "prefilled" && prompt_tokens >= 512 {
+            let mut st = self.state.lock().await;
+            st.agent_anchor = Some(AgentAnchorInfo {
+                window_id: window_id.to_string(),
+                window_title: window_title.to_string(),
+                context_msg,
+                prompt_tokens,
+                prefilled_at: Instant::now(),
+            });
+        }
+        Ok(PrefillResult {
+            status,
+            prompt_tokens,
+            cached_tokens,
+            prefill_ms,
+            preempted,
+        })
+    }
+
+    pub async fn take_agent_anchor(
+        &self,
+        window_id: &str,
+        window_title: &str,
+        max_age: Duration,
+    ) -> Option<AgentAnchorInfo> {
+        let mut st = self.state.lock().await;
+        let matches = st.agent_anchor.as_ref().map(|a| {
+            a.window_id == window_id
+                && a.window_title == window_title
+                && a.prefilled_at.elapsed() <= max_age
+        })?;
+        if matches {
+            st.agent_anchor.clone()
+        } else {
+            if st
+                .agent_anchor
+                .as_ref()
+                .map(|a| a.prefilled_at.elapsed() > max_age)
+                .unwrap_or(false)
+            {
+                st.agent_anchor = None;
+            }
+            None
+        }
+    }
+
+    pub async fn clear_agent_anchor(&self) {
+        self.state.lock().await.agent_anchor = None;
+    }
+
+    /// Speculatively pre-encode a screenshot into KVMem VisionShm during SpeechStart
+    /// (`POST /v1/vision/preencode`). Degrades cleanly when the server lacks support.
+    pub async fn preencode_vision(
+        &self,
+        image_data_url: &str,
+        cancel: CancellationToken,
+    ) -> Result<bool> {
+        let caps = self.probe_capabilities().await;
+        if !self.enabled || !caps.vision_preencode || image_data_url.is_empty() {
+            return Ok(false);
+        }
+        let req = self
+            .http
+            .post(format!("{}/v1/vision/preencode", self.base_url))
+            .header("authorization", "Bearer local")
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(12))
+            .json(&json!({"image_url": image_data_url}))
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Ok(false),
+            r = req => r.context("KVMem vision preencode HTTP error")?,
+        };
+        if !resp.status().is_success() {
+            return Ok(false);
+        }
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        Ok(body["ok"].as_bool().unwrap_or(false) && !body["preempted"].as_bool().unwrap_or(false))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn warm_lane(
         &self,
@@ -605,7 +826,7 @@ impl KvMemClient {
             payload["tools"] = t;
         }
         let res = self
-            .complete_json_raw(&payload, Duration::from_secs(25), cancel)
+            .complete_json_raw(&payload, Duration::from_secs(60), cancel)
             .await?;
         let reply = res.content.trim().to_string();
         if reply.is_empty() {
@@ -776,7 +997,10 @@ impl KvMemClient {
         }
         if p.get("kv_pin").is_none() {
             if let Some(k) = p.get("prompt_cache_key").and_then(|v| v.as_str()) {
-                if matches!(k, LANE_FAST | LANE_COMPACT | LANE_COMPACT_LIVE | LANE_AGENT) {
+                if matches!(
+                    k,
+                    LANE_FAST | LANE_COMPACT | LANE_COMPACT_LIVE | LANE_AGENT | LANE_AGENT_LIVE
+                ) {
                     p["kv_pin"] = Value::Bool(true);
                 }
             }
@@ -995,6 +1219,36 @@ fn parse_tool_calls(v: &Value) -> Vec<ToolCall> {
         .collect()
 }
 
+fn apply_metrics_capabilities(v: &Value, caps: &mut ServerCapabilities) {
+    let Some(eng) = v.get("engine") else {
+        return;
+    };
+    if let Some(dp) = eng.get("duplex_protocol").and_then(|x| x.as_u64()) {
+        if dp >= 1 {
+            caps.codesign_version = dp as u32;
+            caps.priority_preempt = true;
+            caps.prefill_only = true;
+            caps.pin_registry = true;
+            caps.probed = true;
+        }
+    }
+    if eng
+        .get("vision_preencode")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0)
+        >= 1
+    {
+        caps.vision_preencode = true;
+        caps.probed = true;
+    }
+    if caps.vision_available.is_none() {
+        if let Some(img) = eng.get("images").and_then(|x| x.as_bool()) {
+            caps.vision_available = Some(img);
+            caps.probed = true;
+        }
+    }
+}
+
 pub fn strip_json_fence(raw: &str) -> &str {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix("```") {
@@ -1053,5 +1307,25 @@ mod tests {
             ..Default::default()
         };
         assert!(enabled.vision_supported());
+    }
+
+    #[test]
+    fn parses_metrics_duplex_fallback_capabilities() {
+        let metrics = json!({
+            "engine": {
+                "images": true,
+                "duplex_protocol": 1,
+                "vision_preencode": 1
+            }
+        });
+        let mut caps = ServerCapabilities::default();
+        apply_metrics_capabilities(&metrics, &mut caps);
+        assert!(caps.has_codesign());
+        assert_eq!(caps.codesign_version, 1);
+        assert!(caps.priority_preempt);
+        assert!(caps.prefill_only);
+        assert!(caps.pin_registry);
+        assert!(caps.vision_preencode);
+        assert_eq!(caps.vision_available, Some(true));
     }
 }

@@ -18,9 +18,10 @@ Response (`200 OK`):
     "prefill_only",
     "server_interrupt",
     "pin_registry",
-    "duplex_telemetry"
+    "duplex_telemetry",
+    "vision_preencode"
   ],
-  "pinned_slots": ["dive-fast", "dive-compact", "dive-compact-live", "dive-agent"],
+  "pinned_slots": ["dive-fast", "dive-compact", "dive-compact-live", "dive-agent", "dive-agent-live"],
   "active": {"interactive": 0, "background": 0},
   "stats": {
     "bg_prefills": 8,
@@ -75,7 +76,28 @@ Response (`200 OK`):
 ```
 
 - `scope`: `"all"` (cancels both `background` and `interactive` turns) or `"background"` (cancels speculative prefills only).
-- Triggered automatically by `DesktopEngine::interrupt()` on voice barge-in, `Alt+Shift+S`, manual mouse/wheel takeover, and mid-flight steer overrides.
+- Triggered automatically by `DesktopEngine::interrupt()` on voice barge-in, `Alt+Shift+S`, manual mouse/wheel takeover, mid-flight steer overrides, and client-side `prefill_only` timeout cleanup (`scope: "background"`, `reason: "prefill_timeout"`).
+
+---
+
+## 3.5. Optional Speculative Vision Pre-Encode (`POST /v1/vision/preencode`)
+
+Advertised via `"vision_preencode"` in `/v1/kv/capabilities` when a vision encoder is attached. Allows `SpeechStart` on weak-UIA windows (such as custom-drawn canvases) to pre-encode a window screenshot into VisionShm before transcription finishes.
+
+Request:
+
+```json
+{"image_url": "data:image/png;base64,..."}
+```
+
+Response (`200 OK`):
+
+```json
+{"ok": true, "preempted": false, "tokens": 512, "elapsed_ms": 1840.2, "on_cpu": true}
+```
+
+- When `strata-vision` runs on CPU (`--vision-device cpu`), encoding runs **lock-free** without acquiring the text inference lock (`svc.fifo`), overlapping CPU image encoding with GPU KV prefill and preserving full GPU expert cache residency.
+- When `strata-vision` runs on GPU, it attempts a non-blocking acquire and returns `{"ok": true, "preempted": true}` immediately if an interactive turn is active.
 
 ---
 
