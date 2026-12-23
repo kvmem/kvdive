@@ -146,11 +146,11 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view/display the generated file on screen."
+                "- Set `open_output=true` whenever the user asks to open, view, show, or display the generated result (e.g. \"打开\", \"在浏览器里打开\", \"给我看\"); keep `open_output=false` only when the user did NOT ask to open it."
                     .into(),
             );
             lines.push(
-                "- Once `delegate_worker` returns `accepted: true` (background started) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Use `worker_jobs(action=\"status\"|\"cancel\")` when the user asks about or wants to cancel a running background job."
+                "- Once `delegate_worker` returns `accepted: true` (background started) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Use `worker_jobs(action=\"status\"|\"cancel\")` when the user asks about or wants to cancel a running background job. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
                     .into(),
             );
         } else if cfg.shell_actions {
