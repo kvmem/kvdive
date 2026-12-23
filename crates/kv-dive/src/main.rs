@@ -1004,7 +1004,10 @@ async fn main() -> Result<()> {
         let async_w = std::env::var("DIVE_ASYNC_WORKER")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let cfg = cfg.with_async_worker(async_w);
+        let show_term = std::env::var("DIVE_WORKER_TERMINAL")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let cfg = cfg.with_async_worker(async_w).with_worker_terminal(show_term);
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
@@ -1020,7 +1023,10 @@ async fn main() -> Result<()> {
     let async_w = std::env::var("DIVE_ASYNC_WORKER")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let cfg = cfg.with_async_worker(async_w);
+    let show_term = std::env::var("DIVE_WORKER_TERMINAL")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let cfg = cfg.with_async_worker(async_w).with_worker_terminal(show_term);
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));

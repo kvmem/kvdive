@@ -108,7 +108,7 @@ ALWAYS emit `"multi"` as the FIRST field:
 Allowed ops:
 {{"multi":false,"op":"keys","ref":"w0","keys":["actionName",...]}} for single-target navigation, active tab, clipboard, undo/redo, refresh, or formatting in the focused window. Use closeTab ONLY for closing the SINGLE current active tab (if targeting specific, numbered, named, or multiple tabs, set "multi":true and use controls on w0 if focused, else delegate). Use 1-6 exact action names only: {}. NEVER approximate a missing action with a different key. For the top of a document start with documentStart before lineStart/selectToLineEnd; character formatting (bold/italic/underline) requires selection first; include save only if requested.
 {{"multi":false,"op":"open","ref":"<ref>"}} ONLY when the entire request is solely to open or switch to an app listed in state or defaults (use the exact key from state/defaults, e.g. "a1" from defaults.browser when the browser is not yet open — NEVER return the already-focused "w0" unless the user specifically asked for w0). Follow defaults unless overridden.
-{{"multi":false,"op":"window","ref":"w0","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing a listed window ("close" for one window, "closeAll" for all windows of an app; never use closeTab to close an entire app). Use "close"/"closeAll" ONLY when the user explicitly asks to close the application or window itself (e.g. "close browser", "close this window", "quit editor"). NEVER use window close to exit or close content INSIDE a window (such as a video, fullscreen player, webpage, tab, document, or popup inside a browser/app) — use controls on w0 (or keys:["escape"] / keys:["closeTab"]) instead.
+{{"multi":false,"op":"window","ref":"w0"|"all","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"}} for changing or closing windows: use "ref":"w0","action":"close" for one window, "ref":"w0","action":"closeAll" for all windows of ONE specific app w0 (e.g. "close all browser windows"), and "ref":"all","action":"closeAll" (or "minimize") to close/minimize ALL open user windows across ALL apps on the desktop in one step (e.g. "close all windows", "关掉当前所有窗口", "把全部窗口都关掉"). Never use closeTab to close an entire app. Use "close"/"closeAll" ONLY when the user explicitly asks to close windows/apps themselves — NEVER to exit content INSIDE a window (video, fullscreen player, webpage, tab, document, popup); use controls on w0 (or keys:["escape"] / keys:["closeTab"]) instead.
 {{"multi":false,"op":"launch","name":"literal app name","alt":"optional English/official app name"}} ONLY when the ENTIRE request is solely to open one local desktop app missing from state, with NO task to perform inside it. Never use launch for websites, web services, or URLs.
 {{"multi":false,"op":"cancel"}} ONLY for explicit negations, cancellations, or "never mind" requests.
 {{"multi":false,"op":"ignore"}} ONLY for ambient third-party chatter clearly NOT addressed to the assistant. Never use ignore for short unclear fragments (use clarify) or real questions (use delegate).
@@ -696,6 +696,110 @@ pub async fn route_fast_with_rows(
 
     let op = plan.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let ref_key = plan.get("ref").and_then(|v| v.as_str()).unwrap_or("");
+
+    // Desktop-wide batch window operation across ALL open user apps (e.g. "关掉所有窗口" / "全部最小化")
+    if op == "window" && ref_key.eq_ignore_ascii_case("all") {
+        let act_str = plan.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let batch_act = match act_str {
+            "close" | "closeAll" => Some(WindowAction::Close),
+            "minimize" | "minimizeAll" => Some(WindowAction::Minimize),
+            _ => None,
+        };
+        if let Some(act) = batch_act {
+            let targets: Vec<WindowInfo> = rows
+                .iter()
+                .filter(|w| !w.id.is_empty() && !w.is_self_window())
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                kv.schedule_keepalive(cfg.model.clone(), 450);
+                return FastOutcome::Done {
+                    route: "window".into(),
+                    reply: "当前桌面没有可操作的普通应用窗口。".into(),
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            if !telemetry.gate_action(&cancel).await {
+                return FastOutcome::Done {
+                    route: "cancelled".into(),
+                    reply: "已停止。".into(),
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            let is_close = act == WindowAction::Close;
+            telemetry.action(if is_close {
+                format!("关闭全部桌面窗口（{} 个）", targets.len())
+            } else {
+                format!("最小化全部桌面窗口（{} 个）", targets.len())
+            });
+            telemetry.record_action();
+
+            let mut app_names: Vec<String> = Vec::new();
+            let mut seen_apps: HashSet<String> = HashSet::new();
+            for w in &targets {
+                let lbl = w.label.as_deref().unwrap_or(&w.name).to_string();
+                if seen_apps.insert(lbl.to_lowercase()) {
+                    app_names.push(lbl);
+                }
+                let _ = backend.window_action(w, act).await;
+            }
+            let summary_apps = if app_names.len() <= 4 {
+                app_names.join("、")
+            } else {
+                format!("{} 等", app_names[..4].join("、"))
+            };
+            if is_close {
+                let target_ids: HashSet<String> = targets.iter().map(|w| w.id.clone()).collect();
+                let mut remaining = targets.len();
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let after = backend.list_windows(false, false).await.unwrap_or_default();
+                    remaining = after
+                        .iter()
+                        .filter(|w| target_ids.contains(&w.id) && !w.is_self_window())
+                        .count();
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                kv.schedule_keepalive(cfg.model.clone(), 450);
+                let reply = if remaining == 0 {
+                    format!(
+                        "已一次性关闭全部 {} 个桌面窗口（{}）。",
+                        targets.len(),
+                        summary_apps
+                    )
+                } else {
+                    format!(
+                        "已向全部 {} 个桌面窗口发送关闭请求（{}），还剩 {} 个窗口未关闭（可能有未保存提示）。",
+                        targets.len(),
+                        summary_apps,
+                        remaining
+                    )
+                };
+                return FastOutcome::Done {
+                    route: "window".into(),
+                    reply,
+                    verify: None,
+                    file_result: None,
+                };
+            }
+            kv.schedule_keepalive(cfg.model.clone(), 450);
+            return FastOutcome::Done {
+                route: "window".into(),
+                reply: format!(
+                    "已最小化全部 {} 个桌面窗口（{}）。",
+                    targets.len(),
+                    summary_apps
+                ),
+                verify: None,
+                file_result: None,
+            };
+        }
+    }
+
     let Some(target) = refs.get(ref_key).cloned() else {
         return FastOutcome::Delegate {
             route: "delegate".into(),

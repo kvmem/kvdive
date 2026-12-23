@@ -262,6 +262,67 @@ pub(super) async fn execute_agent_tool(
                 "closeAll" => WindowAction::CloseAll,
                 _ => return ("error: invalid action".into(), None, true),
             };
+            if wid.map(|s| s.eq_ignore_ascii_case("all")).unwrap_or(false)
+                && matches!(
+                    act,
+                    WindowAction::Close | WindowAction::CloseAll | WindowAction::Minimize
+                )
+            {
+                let exclude: std::collections::HashSet<String> = args
+                    .get("exclude_window_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let single_act = if act == WindowAction::Minimize {
+                    WindowAction::Minimize
+                } else {
+                    WindowAction::Close
+                };
+                let rows = backend.list_windows(false, false).await.unwrap_or_default();
+                let targets: Vec<WindowInfo> = rows
+                    .into_iter()
+                    .filter(|w| {
+                        !w.id.is_empty() && !w.is_self_window() && !exclude.contains(&w.id)
+                    })
+                    .collect();
+                let mut acted = Vec::new();
+                for w in &targets {
+                    if backend.window_action(w, single_act).await.unwrap_or(false) {
+                        acted.push(w.title.clone());
+                    }
+                }
+                let remaining = if single_act == WindowAction::Close && !targets.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    let target_ids: std::collections::HashSet<String> =
+                        targets.iter().map(|w| w.id.clone()).collect();
+                    backend
+                        .list_windows(false, false)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|w| target_ids.contains(&w.id) && !w.is_self_window())
+                        .count()
+                } else {
+                    0
+                };
+                return (
+                    json!({
+                        "ok": true,
+                        "action": act_s,
+                        "targeted": targets.len(),
+                        "acted_count": acted.len(),
+                        "remaining_count": remaining,
+                        "windows": acted,
+                    })
+                    .to_string(),
+                    None,
+                    false,
+                );
+            }
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };

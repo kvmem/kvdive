@@ -71,12 +71,17 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "window_action",
-                "description": "Focus, minimize, maximize, restore, close, or closeAll windows for a listed window_id.",
+                "description": "Focus, minimize, maximize, restore, close, or closeAll windows. Pass window_id=\"all\" with action=\"close\" or \"minimize\" (and optional exclude_window_ids) to close/minimize ALL open non-assistant desktop windows across all apps in one call.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "window_id": {"type": "string"},
-                        "action": {"type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close", "closeAll"]}
+                        "window_id": {"type": "string", "description": "Window id from list_windows, or \"all\" for all open user desktop windows across all apps"},
+                        "action": {"type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close", "closeAll"]},
+                        "exclude_window_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional window IDs to keep open when window_id is \"all\""
+                        }
                     },
                     "required": ["window_id", "action"]
                 }

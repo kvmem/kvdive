@@ -78,6 +78,8 @@ impl WindowInfo {
         t == "KV-Dive"
             || t == "KV-Dive HUD"
             || t == "KV-Dive Halo"
+            || t.starts_with("KV-Dive 慢脑")
+            || t.starts_with("KV-Dive Worker")
             || t.contains("KV-Dive.cmd")
             || t.contains("kv-dive.exe")
             || exe_low.ends_with("/kv-dive")
@@ -264,6 +266,8 @@ pub struct WorkerConfig {
     pub timeout_sec: u64,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    #[serde(default, rename = "showTerminal")]
+    pub show_terminal: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -347,6 +351,7 @@ impl EngineConfig {
                     workdir,
                     timeout_sec,
                     env: HashMap::new(),
+                    show_terminal: false,
                 }
             });
         Self {
@@ -384,6 +389,13 @@ impl EngineConfig {
 
     pub fn with_async_worker(mut self, enabled: bool) -> Self {
         self.async_worker = enabled;
+        self
+    }
+
+    pub fn with_worker_terminal(mut self, enabled: bool) -> Self {
+        if let Some(ref mut w) = self.worker {
+            w.show_terminal = enabled;
+        }
         self
     }
 }

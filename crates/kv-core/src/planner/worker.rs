@@ -6,6 +6,7 @@ use kv_client::KvMemClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,55 @@ pub struct BackgroundJobInfo {
     pub created_files: Vec<String>,
     pub opened_file: Option<String>,
     pub summary: String,
+    #[serde(default)]
+    pub live_stage: String,
+    #[serde(default)]
+    pub recent_steps: Vec<String>,
+}
+
+/// Thread-safe live execution progress updated in real time as the external worker
+/// streams NDJSON events or stdout lines.
+#[derive(Debug, Default)]
+pub struct WorkerLiveProgress {
+    stage: std::sync::Mutex<String>,
+    steps: std::sync::Mutex<VecDeque<String>>,
+}
+
+impl WorkerLiveProgress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_stage(&self, stage: String) {
+        if stage.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.stage.lock() {
+            *g = stage;
+        }
+    }
+
+    pub fn push_step(&self, step: String) {
+        if step.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.steps.lock() {
+            if g.len() >= 6 {
+                g.pop_front();
+            }
+            g.push_back(step);
+        }
+    }
+
+    pub fn snapshot(&self) -> (String, Vec<String>) {
+        let stage = self.stage.lock().map(|g| g.clone()).unwrap_or_default();
+        let steps = self
+            .steps
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        (stage, steps)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +106,7 @@ struct RunningJob {
     workdir: String,
     started_at: Instant,
     cancel: CancellationToken,
+    progress: Arc<WorkerLiveProgress>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -125,6 +176,8 @@ impl BackgroundWorkerManager {
             .into_owned();
         let cancel = CancellationToken::new();
         let cancel_run = cancel.clone();
+        let progress = Arc::new(WorkerLiveProgress::new());
+        let progress_run = Arc::clone(&progress);
         let mgr = Arc::clone(self);
         let job_id_bg = job_id.clone();
         let preview_bg = preview.clone();
@@ -140,13 +193,14 @@ impl BackgroundWorkerManager {
                     workdir: resolved_dir.clone(),
                     started_at: Instant::now(),
                     cancel,
+                    progress,
                     handle: None,
                 },
             );
         }
 
         let handle = tokio::spawn(async move {
-            let outcome = run_worker_with_options(
+            let outcome = run_worker_detailed(
                 &cfg,
                 &task,
                 workdir_override.as_deref(),
@@ -154,6 +208,8 @@ impl BackgroundWorkerManager {
                 &kv,
                 cancel_run,
                 None,
+                Some(progress_run.clone()),
+                Some(job_id_bg.as_str()),
             )
             .await;
             let status = if outcome.cancelled {
@@ -166,6 +222,7 @@ impl BackgroundWorkerManager {
                 "failed"
             }
             .to_string();
+            let (live_stage, recent_steps) = progress_run.snapshot();
             let info = BackgroundJobInfo {
                 job_id: job_id_bg.clone(),
                 task_preview: preview_bg.clone(),
@@ -179,6 +236,8 @@ impl BackgroundWorkerManager {
                 created_files: outcome.created_files.clone(),
                 opened_file: outcome.opened_file.clone(),
                 summary: outcome.summary.chars().take(600).collect(),
+                live_stage,
+                recent_steps,
             };
             {
                 let mut map = mgr.running.lock().await;
@@ -220,6 +279,8 @@ impl BackgroundWorkerManager {
             created_files: vec![],
             opened_file: None,
             summary: String::new(),
+            live_stage: "已启动，正在初始化…".into(),
+            recent_steps: vec![],
         }
     }
 
@@ -230,6 +291,7 @@ impl BackgroundWorkerManager {
             let mut running_vec: Vec<&RunningJob> = map.values().collect();
             running_vec.sort_by_key(|a| a.started_at);
             for j in running_vec {
+                let (live_stage, recent_steps) = j.progress.snapshot();
                 out.push(BackgroundJobInfo {
                     job_id: j.job_id.clone(),
                     task_preview: j.task_preview.clone(),
@@ -239,6 +301,8 @@ impl BackgroundWorkerManager {
                     created_files: vec![],
                     opened_file: None,
                     summary: String::new(),
+                    live_stage,
+                    recent_steps,
                 });
             }
         }
@@ -258,11 +322,18 @@ impl BackgroundWorkerManager {
         {
             let map = self.running.lock().await;
             for j in map.values() {
+                let (stage, _) = j.progress.snapshot();
+                let stage_tag = if stage.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | stage: {}", stage)
+                };
                 parts.push(format!(
-                    "[{} running {}s in {}: \"{}\"]",
+                    "[{} running {}s in {}{}: \"{}\"]",
                     j.job_id,
                     j.started_at.elapsed().as_secs(),
                     j.workdir,
+                    stage_tag,
                     j.task_preview
                 ));
             }
@@ -592,15 +663,318 @@ async fn kill_worker_tree(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+fn clip_str(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Format one raw stdout line from a worker (either generic NDJSON event stream or plain text)
+/// into an optional human-readable terminal display line, updating live stage/steps in real time.
+pub fn parse_worker_stream_line(
+    raw: &str,
+    progress: Option<&WorkerLiveProgress>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let ev_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            match ev_type {
+                "session" => return None,
+                "status" => {
+                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
+                    if phase == "step_start" {
+                        let step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0);
+                        if let Some(p) = progress {
+                            p.set_stage(format!("正在执行第 {} 步…", step));
+                        }
+                        return Some(format!(
+                            "\x1b[36m── 第 {} 步 ──────────────────────────────────────────────\x1b[0m",
+                            step
+                        ));
+                    }
+                    if phase == "step_end" {
+                        if let Some(u) = v.get("usage") {
+                            let inp = u.get("inputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let out = u.get("outputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let cache =
+                                u.get("cacheReadTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                            return Some(format!(
+                                "\x1b[90m   [本步结束 in={} out={} cache={}]\x1b[0m",
+                                inp, out, cache
+                            ));
+                        }
+                    }
+                    return None;
+                }
+                "thinking" => {
+                    let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    if txt.is_empty() {
+                        return None;
+                    }
+                    let one_line = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if let Some(p) = progress {
+                        p.set_stage(format!("思考: {}", clip_str(&one_line, 60)));
+                    }
+                    return Some(format!("\x1b[90m💭 [思考] {}\x1b[0m", clip_str(&one_line, 360)));
+                }
+                "tool_call" => {
+                    let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("tool");
+                    let detail = v
+                        .pointer("/input/command")
+                        .or_else(|| v.pointer("/input/path"))
+                        .or_else(|| v.pointer("/input/file_path"))
+                        .or_else(|| v.pointer("/input/pattern"))
+                        .or_else(|| v.pointer("/input/description"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let desc = v
+                        .pointer("/input/description")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let label = if !detail.is_empty() {
+                        format!("{}: {}", tool, clip_str(detail, 140))
+                    } else if !desc.is_empty() {
+                        format!("{}: {}", tool, clip_str(desc, 140))
+                    } else {
+                        tool.to_string()
+                    };
+                    if let Some(p) = progress {
+                        p.set_stage(format!("执行 {}", clip_str(&label, 72)));
+                        p.push_step(clip_str(&label, 84));
+                    }
+                    return Some(format!("\x1b[33m🔧 [工具] {}\x1b[0m", label));
+                }
+                "tool_result" => {
+                    let st = v.get("status").and_then(|x| x.as_str()).unwrap_or("completed");
+                    let res = v
+                        .get("result")
+                        .or_else(|| v.get("error"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let snippet = res
+                        .lines()
+                        .take(4)
+                        .map(|l| clip_str(l.trim_end(), 120))
+                        .collect::<Vec<_>>()
+                        .join("\n   ");
+                    if st == "error" || st == "failed" {
+                        return Some(format!("\x1b[31m✗ [失败]\x1b[0m {}", clip_str(&snippet, 260)));
+                    }
+                    if snippet.is_empty() {
+                        return Some("\x1b[32m✓ [完成]\x1b[0m".into());
+                    }
+                    return Some(format!("\x1b[32m✓ [结果]\x1b[0m {}", snippet));
+                }
+                "text" => {
+                    let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    if txt.is_empty() {
+                        return None;
+                    }
+                    if let Some(p) = progress {
+                        p.set_stage("整理回复与交付结果…".into());
+                    }
+                    return Some(format!("\x1b[1;37m💬 {}\x1b[0m", txt));
+                }
+                "final" => {
+                    return None;
+                }
+                "error" => {
+                    let msg = v
+                        .get("message")
+                        .or_else(|| v.get("error"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(trimmed);
+                    if let Some(p) = progress {
+                        p.set_stage(format!("异常: {}", clip_str(msg, 60)));
+                    }
+                    return Some(format!("\x1b[31m⚠ [异常] {}\x1b[0m", clip_str(msg, 240)));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(p) = progress {
+        p.set_stage(clip_str(trimmed, 72));
+    }
+    Some(trimmed.to_string())
+}
+
+/// Optional foreground terminal window that streams live slow-brain thoughts and tool calls
+/// so the user can watch the coding/office agent work in real time on desktop.
+struct LiveTerminalViewer {
+    log_path: PathBuf,
+    done_path: PathBuf,
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+impl LiveTerminalViewer {
+    fn open(job_label: &str, workdir: &str, task: &str) -> Option<Arc<Self>> {
+        let ts_ms = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let short = format!("{}-{:x}", std::process::id(), ts_ms & 0xffff_ffff);
+        let tmp = std::env::temp_dir();
+        let log_path = tmp.join(format!("kvdive-worker-{}-{}.log", job_label, short));
+        let done_path = tmp.join(format!("kvdive-worker-{}-{}.done", job_label, short));
+        let mut f = std::fs::File::create(&log_path).ok()?;
+        let _ = writeln!(
+            f,
+            "\x1b[1;36m╔══════════════════════════════════════════════════════════════╗\x1b[0m"
+        );
+        let _ = writeln!(
+            f,
+            "\x1b[1;36m║  KV-Dive 慢脑实时执行视窗 · {:<33}║\x1b[0m",
+            job_label
+        );
+        let _ = writeln!(
+            f,
+            "\x1b[1;36m╚══════════════════════════════════════════════════════════════╝\x1b[0m"
+        );
+        let _ = writeln!(f, "\x1b[90m工作目录: {}\x1b[0m", workdir);
+        let _ = writeln!(f, "\x1b[90m任务要求: {}\x1b[0m", clip_str(task.trim(), 220));
+        let _ = writeln!(
+            f,
+            "\x1b[90m────────────────────────────────────────────────────────────────\x1b[0m"
+        );
+        let _ = f.flush();
+
+        let title = format!("KV-Dive 慢脑实况 · {}", job_label);
+        Self::spawn_terminal(&title, &log_path, &done_path);
+
+        Some(Arc::new(Self {
+            log_path,
+            done_path,
+            file: std::sync::Mutex::new(f),
+        }))
+    }
+
+    fn spawn_terminal(title: &str, log_path: &Path, done_path: &Path) {
+        #[cfg(target_os = "linux")]
+        {
+            let log_s = log_path.to_string_lossy().replace('\'', "'\\''");
+            let done_s = done_path.to_string_lossy().replace('\'', "'\\''");
+            let script = format!(
+                "tail -n +1 -f '{}' & tp=$!; while [ ! -f '{}' ]; do sleep 0.25; done; sleep 0.35; kill $tp 2>/dev/null || true; echo ''; read -r -p '按回车关闭此视窗...' _",
+                log_s, done_s
+            );
+            let try_gnome = std::process::Command::new("gnome-terminal")
+                .args([
+                    "--title",
+                    title,
+                    "--geometry=106x30+780+60",
+                    "--",
+                    "bash",
+                    "-c",
+                    &script,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if try_gnome.is_ok() {
+                return;
+            }
+            for (term, flag) in [("xfce4-terminal", "-e"), ("konsole", "-e"), ("xterm", "-e")] {
+                if std::process::Command::new(term)
+                    .args(["-T", title, flag, &format!("bash -c \"{}\"", script)])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let log_s = log_path.to_string_lossy().replace('\'', "''");
+            let ps = format!(
+                "$Host.UI.RawUI.WindowTitle = '{}'; Get-Content -Path '{}' -Wait -Encoding UTF8",
+                title.replace('\'', "''"),
+                log_s
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            let _ = done_path;
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (title, log_path, done_path);
+        }
+    }
+
+    fn write_line(&self, line: &str) {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
+        }
+    }
+
+    fn finish(&self, outcome: &WorkerOutcome) {
+        let secs = outcome.elapsed_ms as f64 / 1000.0;
+        let banner = if outcome.cancelled {
+            format!("\x1b[33m═══ 任务已取消 ({:.1}s) ═══\x1b[0m", secs)
+        } else if outcome.timed_out {
+            format!("\x1b[31m═══ 任务超时中止 ({:.1}s) ═══\x1b[0m", secs)
+        } else if outcome.ok {
+            format!("\x1b[1;32m═══ 任务完成 ({:.1}s) ═══\x1b[0m", secs)
+        } else {
+            format!(
+                "\x1b[1;31m═══ 任务执行异常 ({:.1}s, exit={:?}) ═══\x1b[0m",
+                secs, outcome.exit_code
+            )
+        };
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "\n{}", banner);
+            if !outcome.created_files.is_empty() {
+                let _ = writeln!(
+                    f,
+                    "\x1b[36m产出文件:\x1b[0m {}",
+                    outcome.created_files.join(", ")
+                );
+            }
+            if let Some(ref opened) = outcome.opened_file {
+                let _ = writeln!(f, "\x1b[36m已打开:\x1b[0m {}", opened);
+            }
+            if !outcome.summary.trim().is_empty() {
+                let _ = writeln!(f, "\n{}", clip_str(outcome.summary.trim(), 1200));
+            }
+            let _ = f.flush();
+        }
+        let _ = std::fs::write(&self.done_path, b"done");
+        let _ = &self.log_path;
+    }
+}
+
 /// Extract a clean human-readable summary from either JSON/NDJSON or plain-text worker output.
 pub fn extract_worker_summary(stdout_lines: &[String], stderr_lines: &[String]) -> String {
-    // Check from the last stdout line backwards for structured JSON result payloads
+    // Pass 1: prefer explicit final/result JSON events (skipping thinking/status/tool frames)
     for line in stdout_lines.iter().rev() {
         let trimmed = line.trim();
         if !trimmed.starts_with('{') {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let ev_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if matches!(ev_type, "session" | "status" | "thinking" | "tool_call" | "tool_result") {
+                continue;
+            }
             for key in ["result", "text", "content", "output", "message", "final"] {
                 if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
                     let s = s.trim();
@@ -621,12 +995,13 @@ pub fn extract_worker_summary(stdout_lines: &[String], stderr_lines: &[String]) 
             }
         }
     }
-    let joined_out: String = stdout_lines
+    // Pass 2: if NDJSON ended early without final/text (e.g. truncated), synthesize from last non-status events
+    let plain_lines: Vec<&str> = stdout_lines
         .iter()
         .map(|s| s.trim_end())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+        .filter(|s| !s.is_empty() && !s.trim_start().starts_with('{'))
+        .collect();
+    let joined_out = plain_lines.join("\n");
     if !joined_out.is_empty() {
         let chars: Vec<char> = joined_out.chars().collect();
         if chars.len() > 2400 {
@@ -670,6 +1045,32 @@ pub async fn run_worker_with_options(
     kv: &KvMemClient,
     cancel: CancellationToken,
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+) -> WorkerOutcome {
+    run_worker_detailed(
+        cfg,
+        task,
+        workdir_override,
+        open_output,
+        kv,
+        cancel,
+        on_progress,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_detailed(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    live_progress: Option<Arc<WorkerLiveProgress>>,
+    job_label: Option<&str>,
 ) -> WorkerOutcome {
     let t0 = Instant::now();
     let explicit_override = workdir_override
@@ -767,11 +1168,26 @@ pub async fn run_worker_with_options(
     };
     let mut pg_guard = PgKillGuard(child.id());
 
+    let viewer = if cfg.show_terminal {
+        LiveTerminalViewer::open(job_label.unwrap_or("sync"), &workdir_str, task)
+    } else {
+        None
+    };
+
+    let viewer_out = viewer.clone();
+    let progress_out = live_progress.clone();
     let out_task = child.stdout.take().map(|out| {
         tokio::spawn(async move {
             let mut lines = Vec::new();
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
+                if let Some(display) =
+                    parse_worker_stream_line(&line, progress_out.as_deref())
+                {
+                    if let Some(ref vw) = viewer_out {
+                        vw.write_line(&display);
+                    }
+                }
                 if lines.len() >= 400 {
                     lines.remove(0);
                 }
@@ -780,11 +1196,18 @@ pub async fn run_worker_with_options(
             lines
         })
     });
+    let viewer_err = viewer.clone();
     let err_task = child.stderr.take().map(|err| {
         tokio::spawn(async move {
             let mut lines = Vec::new();
             let mut reader = BufReader::new(err).lines();
             while let Ok(Some(line)) = reader.next_line().await {
+                let t = line.trim();
+                if !t.is_empty() && !t.contains("all_proxy names a SOCKS proxy") {
+                    if let Some(ref vw) = viewer_err {
+                        vw.write_line(&format!("\x1b[31m[stderr] {}\x1b[0m", clip_str(t, 220)));
+                    }
+                }
                 if lines.len() >= 200 {
                     lines.remove(0);
                 }
@@ -895,7 +1318,7 @@ pub async fn run_worker_with_options(
         }
     };
 
-    WorkerOutcome {
+    let outcome = WorkerOutcome {
         ok,
         exit_code,
         cancelled,
@@ -905,7 +1328,11 @@ pub async fn run_worker_with_options(
         summary,
         created_files,
         opened_file,
+    };
+    if let Some(ref vw) = viewer {
+        vw.finish(&outcome);
     }
+    outcome
 }
 
 #[cfg(test)]
@@ -941,6 +1368,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 15,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker(&cfg, "build report", false, &kv, CancellationToken::new()).await;
@@ -972,6 +1400,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let cancel = CancellationToken::new();
@@ -1000,6 +1429,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let handle = tokio::spawn(async move {
             let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -1064,6 +1494,7 @@ mod tests {
             workdir: Some(base_dir.to_string_lossy().into_owned()),
             timeout_sec: 15,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker_with_options(
@@ -1112,6 +1543,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 15,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1160,6 +1592,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -1202,6 +1635,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 15,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let cancel_cfg = WorkerConfig {
             cmd: cancel_cmd,
@@ -1209,6 +1643,7 @@ mod tests {
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -1238,6 +1673,7 @@ mod tests {
             workdir: None,
             timeout_sec: 15,
             env: HashMap::new(),
+            show_terminal: false,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker_with_options(
@@ -1253,5 +1689,31 @@ mod tests {
         assert!(!out.ok);
         assert!(out.summary.contains("does not exist"));
         assert!(!ghost.exists(), "must not silently create mistyped workdir");
+    }
+
+    #[test]
+    fn ndjson_stream_parser_tracks_live_stage_and_extracts_final_summary() {
+        let prog = WorkerLiveProgress::new();
+        let lines = vec![
+            r#"{"type":"session","sessionId":"s1","cwd":"/tmp"}"#.to_string(),
+            r#"{"type":"status","phase":"step_start","turn":1,"step":1}"#.to_string(),
+            r#"{"type":"thinking","text":"Inspecting directory layout first."}"#.to_string(),
+            r#"{"type":"tool_call","tool":"bash","input":{"command":"ls -la"}}"#.to_string(),
+            r#"{"type":"tool_result","status":"completed","result":"a.py\nb.py\n"}"#.to_string(),
+            r#"{"type":"text","text":"All done."}"#.to_string(),
+            r#"{"type":"final","text":"Final verified summary"}"#.to_string(),
+        ];
+        let mut rendered = Vec::new();
+        for l in &lines {
+            if let Some(d) = parse_worker_stream_line(l, Some(&prog)) {
+                rendered.push(d);
+            }
+        }
+        assert!(rendered.iter().any(|s| s.contains("第 1 步")));
+        assert!(rendered.iter().any(|s| s.contains("bash: ls -la")));
+        assert!(rendered.iter().any(|s| s.contains("a.py")));
+        let (_stage, steps) = prog.snapshot();
+        assert_eq!(steps, vec!["bash: ls -la".to_string()]);
+        assert_eq!(extract_worker_summary(&lines, &[]), "Final verified summary");
     }
 }
