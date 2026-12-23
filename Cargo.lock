@@ -800,6 +800,7 @@ dependencies = [
  "base64 0.22.1",
  "kv-client",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
