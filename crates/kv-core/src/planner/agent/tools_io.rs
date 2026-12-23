@@ -4,13 +4,15 @@
 use super::exec::{has_gui_lock_file, is_file_write_locked};
 use crate::planner::worker::{expand_path, open_in_default_viewer};
 use crate::types::DesktopBackend;
+use base64::Engine;
+use image::ImageReader;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 static SCRIPT_STYLE_RE: LazyLock<Regex> =
@@ -145,6 +147,169 @@ pub(crate) fn tool_list_dir(args: &Value, default_cwd: Option<&str>) -> (String,
     )
 }
 
+fn extract_office_or_pdf_text(path: &Path, ext: &str) -> Result<String, String> {
+    let path_str = path.to_string_lossy().into_owned();
+    if ext == "pdf" {
+        if command_on_path("pdftotext") {
+            if let Ok(out) = std::process::Command::new("pdftotext")
+                .args(["-layout", &path_str, "-"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !s.trim().is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+        let py = find_python_bin().ok_or_else(|| "neither pdftotext nor python3 found".to_string())?;
+        let script = r#"
+import sys
+p = sys.argv[1]
+try:
+    from pypdf import PdfReader
+    r = PdfReader(p)
+    for i, pg in enumerate(r.pages, 1):
+        print(f"=== Page {i}/{len(r.pages)} ===")
+        print(pg.extract_text() or "")
+except Exception:
+    import pdfplumber
+    with pdfplumber.open(p) as pdf:
+        for i, pg in enumerate(pdf.pages, 1):
+            print(f"=== Page {i}/{len(pdf.pages)} ===")
+            print(pg.extract_text() or "")
+"#;
+        return run_python_extract(py, script, &path_str);
+    }
+
+    let py = find_python_bin().ok_or_else(|| "python3 not found for office document extraction".to_string())?;
+    let script = match ext {
+        "xlsx" => r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+try:
+    import openpyxl
+    wb = openpyxl.load_workbook(p, data_only=False)
+    for ws in wb.worksheets:
+        print(f"=== Sheet: {ws.title} (rows={ws.max_row}, cols={ws.max_column}) ===")
+        for idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+            if idx > 150:
+                print("... [sheet truncated at 150 rows]")
+                break
+            if any(v is not None for v in row):
+                print("\t".join("" if v is None else str(v) for v in row))
+except ImportError:
+    with zipfile.ZipFile(p) as z:
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall(".//{*}si"):
+                shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
+        for name in sorted(n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")):
+            print(f"=== {name} ===")
+            root = ET.fromstring(z.read(name))
+            for r in root.findall(".//{*}row")[:150]:
+                vals = []
+                for c in r.findall("{*}c"):
+                    t = c.attrib.get("t", "")
+                    f_el = c.find("{*}f")
+                    v_el = c.find("{*}v")
+                    if f_el is not None and f_el.text:
+                        vals.append("=" + f_el.text)
+                    elif v_el is not None and v_el.text is not None:
+                        vals.append(shared[int(v_el.text)] if t == "s" and int(v_el.text) < len(shared) else v_el.text)
+                    else:
+                        vals.append("")
+                if any(vals):
+                    print("\t".join(vals))
+"#,
+        "docx" => r#"
+import sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+try:
+    import docx
+    d = docx.Document(p)
+    for para in d.paragraphs:
+        t = para.text.strip()
+        if t:
+            st = para.style.name if para.style else ""
+            print(f"[{st}] {t}" if st and "Heading" in st else t)
+    for ti, tbl in enumerate(d.tables, 1):
+        print(f"=== Table {ti} ===")
+        for row in tbl.rows[:100]:
+            print("\t".join(c.text.strip().replace("\n", " ") for c in row.cells))
+except ImportError:
+    with zipfile.ZipFile(p) as z:
+        root = ET.fromstring(z.read("word/document.xml"))
+        for para in root.findall(".//{*}p"):
+            txt = "".join(t.text or "" for t in para.findall(".//{*}t")).strip()
+            if txt:
+                print(txt)
+"#,
+        "pptx" => r#"
+import sys, zipfile, xml.etree.ElementTree as ET, re
+p = sys.argv[1]
+try:
+    from pptx import Presentation
+    prs = Presentation(p)
+    for idx, slide in enumerate(prs.slides, 1):
+        print(f"=== Slide {idx}/{len(prs.slides)} ===")
+        for sh in slide.shapes:
+            if sh.has_text_frame:
+                for para in sh.text_frame.paragraphs:
+                    t = para.text.strip()
+                    if t:
+                        print(t)
+            if sh.has_table:
+                print("[Table]")
+                for row in sh.table.rows:
+                    print("\t".join(c.text.strip().replace("\n", " ") for c in row.cells))
+except ImportError:
+    with zipfile.ZipFile(p) as z:
+        slides = sorted(
+            [n for n in z.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)],
+            key=lambda s: int(re.search(r"(\d+)", s).group(1))
+        )
+        for idx, sname in enumerate(slides, 1):
+            print(f"=== Slide {idx}/{len(slides)} ===")
+            root = ET.fromstring(z.read(sname))
+            for para in root.findall(".//{*}p"):
+                txt = "".join(t.text or "" for t in para.findall(".//{*}t")).strip()
+                if txt:
+                    print(txt)
+"#,
+        _ => return Err(format!("unsupported office extension '{}'", ext)),
+    };
+    run_python_extract(py, script, &path_str)
+}
+
+fn find_python_bin() -> Option<&'static str> {
+    if command_on_path("python3") {
+        Some("python3")
+    } else if command_on_path("python") {
+        Some("python")
+    } else {
+        None
+    }
+}
+
+fn run_python_extract(py: &str, script: &str, file_path: &str) -> Result<String, String> {
+    let out = std::process::Command::new(py)
+        .args(["-c", script, file_path])
+        .output()
+        .map_err(|e| format!("failed to spawn {}: {}", py, e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("{} exited with {:?}", py, out.status.code())
+        } else {
+            err
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
     let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
         return ("error: missing path".into(), true);
@@ -156,21 +321,45 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
     if !path.is_file() {
         return (format!("error: file not found: {}", path.display()), true);
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return (format!("error: failed to read file: {}", path.display()), true);
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (text, format_label) = if matches!(ext.as_str(), "pdf" | "xlsx" | "docx" | "pptx") {
+        match extract_office_or_pdf_text(&path, &ext) {
+            Ok(extracted) => (extracted, Some(ext.clone())),
+            Err(e) => {
+                return (
+                    format!(
+                        "error: failed to extract {} document {}: {}",
+                        ext,
+                        path.display(),
+                        e
+                    ),
+                    true,
+                );
+            }
+        }
+    } else {
+        let Ok(bytes) = std::fs::read(&path) else {
+            return (format!("error: failed to read file: {}", path.display()), true);
+        };
+        let sample = &bytes[..bytes.len().min(4096)];
+        if sample.contains(&0) {
+            return (
+                format!(
+                    "error: {} appears to be a binary file ({} bytes) — use preview_doc for images/PDFs/office previews or Python via run_command to inspect it.",
+                    path.display(),
+                    bytes.len()
+                ),
+                true,
+            );
+        }
+        (String::from_utf8_lossy(&bytes).into_owned(), None)
     };
-    let sample = &bytes[..bytes.len().min(4096)];
-    if sample.contains(&0) {
-        return (
-            format!(
-                "error: {} appears to be a binary file ({} bytes, e.g. PDF/office/image) — use Python/CLI libraries via run_command to inspect or extract its contents.",
-                path.display(),
-                bytes.len()
-            ),
-            true,
-        );
-    }
-    let text = String::from_utf8_lossy(&bytes);
+
     let all_lines: Vec<&str> = text.lines().collect();
     let total_lines = all_lines.len();
     let start_line = args
@@ -203,19 +392,492 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
     if last_shown < total_lines {
         truncated = true;
     }
+    let mut obj = json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "total_lines": total_lines,
+        "start_line": start_line,
+        "end_line": last_shown,
+        "truncated": truncated,
+        "content": out,
+    });
+    if let Some(fmt) = format_label {
+        obj["format"] = Value::String(fmt);
+    }
+    (obj.to_string(), false)
+}
+
+pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
+    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        return ("error: missing path".into(), true);
+    };
+    let Some(old_text) = args.get("old_text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return ("error: missing or empty old_text".into(), true);
+    };
+    let Some(new_text) = args.get("new_text").and_then(|v| v.as_str()) else {
+        return ("error: missing new_text".into(), true);
+    };
+    let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let path = resolve_user_path(raw, default_cwd);
+    if is_protected_write_path(&path) {
+        return (
+            format!("error: refused to edit protected path: {}", path.display()),
+            true,
+        );
+    }
+    if !path.is_file() {
+        return (format!("error: file not found: {}", path.display()), true);
+    }
+    let path_str = path.to_string_lossy().into_owned();
+    if is_file_write_locked(&path_str) {
+        return (
+            json!({
+                "ok": false,
+                "path": path_str,
+                "write_locked_by_app": true,
+                "error": "file is exclusively locked by a running GUI application"
+            })
+            .to_string(),
+            true,
+        );
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (format!("error: failed to read {}", path.display()), true);
+    };
+    if bytes[..bytes.len().min(4096)].contains(&0) {
+        return (
+            format!("error: {} is a binary file and cannot be text-patched", path.display()),
+            true,
+        );
+    }
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    let count = content.matches(old_text).count();
+    if count == 0 {
+        return (
+            format!(
+                "error: old_text not found in {}; call read_file first to verify exact text",
+                path.display()
+            ),
+            true,
+        );
+    }
+    if count > 1 && !replace_all {
+        return (
+            format!(
+                "error: old_text matched {} occurrences in {}; include more surrounding context or pass replace_all=true",
+                count,
+                path.display()
+            ),
+            true,
+        );
+    }
+    let updated = if replace_all {
+        content.replace(old_text, new_text)
+    } else {
+        content.replacen(old_text, new_text, 1)
+    };
+    match std::fs::write(&path, updated.as_bytes()) {
+        Ok(()) => (
+            json!({
+                "ok": true,
+                "path": path_str,
+                "replacements": if replace_all { count } else { 1 },
+                "bytes_before": bytes.len(),
+                "bytes_after": updated.len(),
+                "gui_lock_file": has_gui_lock_file(&path_str),
+            })
+            .to_string(),
+            false,
+        ),
+        Err(e) => (format!("error: failed to write {}: {}", path.display(), e), true),
+    }
+}
+
+fn name_matches_pattern(name: &str, pat: &str) -> bool {
+    let low_name = name.to_ascii_lowercase();
+    let low_pat = pat.trim().to_ascii_lowercase();
+    if low_pat.is_empty() || low_pat == "*" {
+        return true;
+    }
+    if !low_pat.contains('*') {
+        return low_name.contains(&low_pat);
+    }
+    let parts: Vec<&str> = low_pat.split('*').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    let mut cursor = 0usize;
+    for part in parts {
+        let Some(pos) = low_name[cursor..].find(part) else {
+            return false;
+        };
+        cursor += pos + part.len();
+    }
+    true
+}
+
+pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
+    let raw_root = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let root = resolve_user_path(raw_root, default_cwd);
+    if !root.is_dir() {
+        return (
+            format!("error: search directory does not exist: {}", root.display()),
+            true,
+        );
+    }
+    let name_pat = args
+        .get("name_pattern")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let content_pat = args
+        .get("content_pattern")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let max_results = args
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(1, 60) as usize;
+
+    let content_re = content_pat.and_then(|p| Regex::new(&format!("(?i){}", p)).ok());
+    let content_low = content_pat.map(|p| p.to_lowercase());
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+    let mut hits: Vec<(SystemTime, PathBuf, u64, Vec<Value>)> = Vec::new();
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 4000;
+    const MAX_DEPTH: usize = 6;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= MAX_VISITED {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "__pycache__" | ".git" | "venv" | ".venv"
+                )
+            {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            if let Some(np) = name_pat {
+                if !name_matches_pattern(&name, np) {
+                    continue;
+                }
+            }
+            let mut matched_lines = Vec::new();
+            if content_pat.is_some() {
+                if meta.len() > 2 * 1024 * 1024 || is_protected_read_path(&p) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&p) else {
+                    continue;
+                };
+                if bytes[..bytes.len().min(2048)].contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                for (i, line) in text.lines().enumerate() {
+                    let is_match = if let Some(ref re) = content_re {
+                        re.is_match(line)
+                    } else if let Some(ref low) = content_low {
+                        line.to_lowercase().contains(low)
+                    } else {
+                        false
+                    };
+                    if is_match {
+                        let snippet: String = line.trim().chars().take(160).collect();
+                        matched_lines.push(json!({"line": i + 1, "text": snippet}));
+                        if matched_lines.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if matched_lines.is_empty() {
+                    continue;
+                }
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            hits.push((mtime, p, meta.len(), matched_lines));
+        }
+    }
+
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total_hits = hits.len();
+    let truncated = total_hits > max_results || visited >= MAX_VISITED;
+    let results: Vec<Value> = hits
+        .into_iter()
+        .take(max_results)
+        .map(|(_, p, size, lines)| {
+            let rel = p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().into_owned();
+            let mut m = json!({
+                "path": p.to_string_lossy(),
+                "rel": rel,
+                "size": size,
+            });
+            if !lines.is_empty() {
+                m["matches"] = Value::Array(lines);
+            }
+            m
+        })
+        .collect();
+
     (
         json!({
             "ok": true,
-            "path": path.to_string_lossy(),
-            "total_lines": total_lines,
-            "start_line": start_line,
-            "end_line": last_shown,
+            "root": root.to_string_lossy(),
+            "scanned_files": visited,
+            "total_matches": total_hits,
             "truncated": truncated,
-            "content": out,
+            "results": results,
         })
         .to_string(),
         false,
     )
+}
+
+fn encode_image_to_jpeg_data_url(img_path: &Path, max_edge: u32) -> Result<(String, u32, u32), String> {
+    let reader = ImageReader::open(img_path)
+        .map_err(|e| format!("failed to open image {}: {}", img_path.display(), e))?;
+    let mut img = reader
+        .decode()
+        .map_err(|e| format!("failed to decode image {}: {}", img_path.display(), e))?;
+    let (w, h) = (img.width(), img.height());
+    if w > max_edge || h > max_edge {
+        img = img.thumbnail(max_edge, max_edge);
+    }
+    let (rw, rh) = (img.width(), img.height());
+    let rgb = img.to_rgb8();
+    let mut buf = Cursor::new(Vec::new());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 86);
+    enc.encode_image(&rgb)
+        .map_err(|e| format!("jpeg encode failed: {}", e))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+    Ok((format!("data:image/jpeg;base64,{}", b64), rw, rh))
+}
+
+pub(crate) fn tool_preview_doc(
+    args: &Value,
+    default_cwd: Option<&str>,
+    max_edge: u32,
+) -> (String, Option<String>, bool) {
+    let Some(raw) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+        return ("error: missing path".into(), None, true);
+    };
+    let page = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as u32;
+    let path = resolve_user_path(raw, default_cwd);
+    if !path.is_file() {
+        return (
+            format!("error: file not found: {}", path.display()),
+            None,
+            true,
+        );
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        return match encode_image_to_jpeg_data_url(&path, max_edge) {
+            Ok((url, w, h)) => (
+                json!({
+                    "ok": true,
+                    "path": path.to_string_lossy(),
+                    "page": 1,
+                    "width": w,
+                    "height": h,
+                })
+                .to_string(),
+                Some(url),
+                false,
+            ),
+            Err(e) => (format!("error: {}", e), None, true),
+        };
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "kvdive-preview-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        return (format!("error: failed to create temp dir: {}", e), None, true);
+    }
+
+    let pdf_path = if ext == "pdf" {
+        path.clone()
+    } else if matches!(ext.as_str(), "pptx" | "docx" | "xlsx" | "odp" | "odt" | "ods") {
+        let lo_bin = if command_on_path("libreoffice") {
+            "libreoffice"
+        } else if command_on_path("soffice") {
+            "soffice"
+        } else {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return (
+                "error: libreoffice/soffice not found on PATH for office document preview".into(),
+                None,
+                true,
+            );
+        };
+        let lo_prof = tmp_dir.join("lo-profile");
+        let prof_uri = format!("file://{}", lo_prof.to_string_lossy().replace('\\', "/"));
+        let status = std::process::Command::new(lo_bin)
+            .args([
+                &format!("-env:UserInstallation={}", prof_uri),
+                "--headless",
+                "--norestore",
+                "--convert-to",
+                "pdf",
+                "--outdir",
+                &tmp_dir.to_string_lossy(),
+                &path.to_string_lossy(),
+            ])
+            .output();
+        match status {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return (
+                    format!("error: libreoffice conversion failed: {}", err),
+                    None,
+                    true,
+                );
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return (format!("error: failed to spawn {}: {}", lo_bin, e), None, true);
+            }
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("doc");
+        let candidate = tmp_dir.join(format!("{}.pdf", stem));
+        if candidate.is_file() {
+            candidate
+        } else {
+            let found = std::fs::read_dir(&tmp_dir)
+                .ok()
+                .and_then(|mut rd| {
+                    rd.find_map(|e| {
+                        let p = e.ok()?.path();
+                        (p.extension().and_then(|x| x.to_str()) == Some("pdf")).then_some(p)
+                    })
+                });
+            match found {
+                Some(p) => p,
+                None => {
+                    let _ = std::fs::remove_dir_all(&tmp_dir);
+                    return ("error: PDF output not found after libreoffice conversion".into(), None, true);
+                }
+            }
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (
+            format!(
+                "error: preview_doc supports pdf, pptx, docx, xlsx, odp, odt, ods, png, jpg (got '{}')",
+                ext
+            ),
+            None,
+            true,
+        );
+    };
+
+    if !command_on_path("pdftoppm") {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return ("error: pdftoppm not found on PATH".into(), None, true);
+    }
+
+    let prefix = tmp_dir.join("page");
+    let page_s = page.to_string();
+    let render = std::process::Command::new("pdftoppm")
+        .args([
+            "-png",
+            "-r",
+            "140",
+            "-f",
+            &page_s,
+            "-l",
+            &page_s,
+            &pdf_path.to_string_lossy(),
+            &prefix.to_string_lossy(),
+        ])
+        .output();
+    let png_path = match render {
+        Ok(o) if o.status.success() => std::fs::read_dir(&tmp_dir)
+            .ok()
+            .and_then(|mut rd| {
+                rd.find_map(|e| {
+                    let p = e.ok()?.path();
+                    (p.extension().and_then(|x| x.to_str()) == Some("png")).then_some(p)
+                })
+            }),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return (format!("error: pdftoppm failed: {}", err), None, true);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return (format!("error: failed to spawn pdftoppm: {}", e), None, true);
+        }
+    };
+
+    let Some(png) = png_path else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return (
+            format!("error: page {} could not be rendered (check page count)", page),
+            None,
+            true,
+        );
+    };
+
+    let res = encode_image_to_jpeg_data_url(&png, max_edge);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    match res {
+        Ok((url, w, h)) => (
+            json!({
+                "ok": true,
+                "path": path.to_string_lossy(),
+                "page": page,
+                "width": w,
+                "height": h,
+                "note": "Rendered document page attached below for visual layout inspection."
+            })
+            .to_string(),
+            Some(url),
+            false,
+        ),
+        Err(e) => (format!("error: {}", e), None, true),
+    }
 }
 
 pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
@@ -681,6 +1343,42 @@ mod tests {
         assert!(is_protected_write_path(Path::new("/etc/hosts")));
         let (_, perr) = tool_read_file(&json!({"path": "/etc/passwd"}), None);
         assert!(perr);
+
+        // Surgical edit_file
+        let (eout, eerr) = tool_edit_file(
+            &json!({"path": "sub/notes.txt", "old_text": "line2", "new_text": "line2-edited"}),
+            Some(&dir_s),
+        );
+        assert!(!eerr, "edit_file failed: {}", eout);
+        let ev: Value = serde_json::from_str(&eout).unwrap();
+        assert_eq!(ev["replacements"], 1);
+        let after_edit = std::fs::read_to_string(dir.join("sub/notes.txt")).unwrap();
+        assert!(after_edit.contains("line2-edited"));
+
+        // Ambiguous edit_file rejected cleanly
+        let (_, dup_err) = tool_edit_file(
+            &json!({"path": "sub/notes.txt", "old_text": "line", "new_text": "row"}),
+            Some(&dir_s),
+        );
+        assert!(dup_err);
+
+        // Recursive search_files by filename and content
+        let (sout, serr) = tool_search_files(
+            &json!({"path": ".", "name_pattern": "*.txt", "content_pattern": "line2-edited"}),
+            Some(&dir_s),
+        );
+        assert!(!serr, "search_files failed: {}", sout);
+        let sv: Value = serde_json::from_str(&sout).unwrap();
+        assert_eq!(sv["total_matches"], 1);
+        assert_eq!(sv["results"][0]["matches"][0]["line"], 2);
+
+        // preview_doc on PNG image
+        let img = image::RgbImage::from_pixel(32, 24, image::Rgb([30, 120, 210]));
+        let png_p = dir.join("sample.png");
+        img.save(&png_p).unwrap();
+        let (pout, pimg, perr) = tool_preview_doc(&json!({"path": "sample.png"}), Some(&dir_s), 512);
+        assert!(!perr, "preview_doc png failed: {}", pout);
+        assert!(pimg.unwrap().starts_with("data:image/jpeg;base64,"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

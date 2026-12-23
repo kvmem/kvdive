@@ -24,7 +24,7 @@ Efficiency rules:
 - Prefer efficient batched input: combine sequential ASCII keystrokes or shortcuts into one send_keys(text=...) or send_keys(chords=...) call instead of clicking one button per turn, and use paste_text for Chinese or long text (followed by Ctrl+S if saving is requested); check objective post-action receipts (`screen_changed`, `ui_added`, `ui_changed`, `open_files`, `cwd_created`, `cwd_modified`, `active_title`, `stdout`, or `inspect_window`) before concluding.
 - If `ui_added` or `ui_changed` already confirms the new menu/state/selection, proceed or reply immediately without a redundant `inspect_window` call.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached screenshot directly without re-calling `screenshot`.
-- Prefer `list_dir` and `read_file` to inspect local text/CSV/Markdown/JSON/code files directly, `write_file` to create clean reports/scripts/HTML/Markdown without shell-escaping bugs, `fetch_url` for fast read-only public web/API lookups, and `open_file` to display finished reports, PDFs, spreadsheets, slides, or images in the user's default desktop app.
+- Prefer `list_dir`, `search_files`, and `read_file` (supports both plain text and `.pdf`/`.xlsx`/`.docx`/`.pptx` directly!) to inspect local files, `edit_file` for fast surgical updates to existing text/HTML/Markdown/script files, `write_file` to create new files without shell-escaping bugs, `fetch_url` for read-only public web/API lookups, `preview_doc` to visually inspect generated slides/PDFs/charts, and `open_file` to display finished deliverables in the default desktop app.
 - Stop immediately once the user's request is verified complete."#;
 
 pub fn agent_tools_schema(
@@ -266,8 +266,25 @@ pub fn agent_tools_schema(
         tools.push(json!({
             "type": "function",
             "function": {
+                "name": "search_files",
+                "description": "Recursively search a local directory by filename pattern and/or UTF-8 text content (sorted by most recently modified first). Replaces slow multi-step shell find/grep chains.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Root directory to search (supports ~/ and relative paths; defaults to active folder or home)"},
+                        "name_pattern": {"type": "string", "description": "Optional case-insensitive filename substring or wildcard (e.g. '*.md', 'budget', '*.pdf')"},
+                        "content_pattern": {"type": "string", "description": "Optional case-insensitive text substring or regex to match inside UTF-8 files"},
+                        "max_results": {"type": "integer", "description": "Maximum files to return (1..60, default 20)"}
+                    },
+                    "required": []
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
                 "name": "read_file",
-                "description": "Read a bounded range of raw UTF-8 text lines (CSV, Markdown, JSON, logs, HTML, code) with start_line/end_line/total_lines metadata. Rejects binary files (use Python/CLI via run_command for PDF/office/image files).",
+                "description": "Read raw UTF-8 text files (CSV, Markdown, JSON, logs, HTML, code) OR natively extract structured text/sheets/slides/tables from .pdf, .xlsx, .docx, and .pptx documents with start_line/end_line/total_lines metadata.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -276,6 +293,23 @@ pub fn agent_tools_schema(
                         "end_line": {"type": "integer", "description": "1-indexed inclusive end line (up to 300 lines per call)"}
                     },
                     "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Perform a surgical exact search-and-replace edit on an existing UTF-8 text file (Markdown, HTML, CSV, JSON, scripts, reports) without rewriting the whole file. Fails safely if old_text is missing or ambiguous (unless replace_all=true).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Existing text file path (supports ~/ and relative paths)"},
+                        "old_text": {"type": "string", "description": "Exact existing text snippet to replace"},
+                        "new_text": {"type": "string", "description": "Replacement text"},
+                        "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)"}
+                    },
+                    "required": ["path", "old_text", "new_text"]
                 }
             }
         }));
@@ -325,6 +359,23 @@ pub fn agent_tools_schema(
                 }
             }
         }));
+        if include_vision {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "preview_doc",
+                    "description": "Render a specific page/slide of a local .pdf, .pptx, .docx, .xlsx, .odp, .odt, .ods, or image file (.png/.jpg) and attach it for visual layout inspection (check charts, Chinese text rendering, or slide overlap before finishing).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Path to the document or image file"},
+                            "page": {"type": "integer", "description": "1-indexed page or slide number to render (default 1)"}
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }));
+        }
         tools.push(json!({
             "type": "function",
             "function": {

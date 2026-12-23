@@ -1,5 +1,6 @@
 use super::tools_io::{
-    tool_fetch_url, tool_list_dir, tool_open_file, tool_read_file, tool_write_file,
+    tool_edit_file, tool_fetch_url, tool_list_dir, tool_open_file, tool_preview_doc,
+    tool_read_file, tool_search_files, tool_write_file,
 };
 use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
 use crate::grounding::overlay::handle_desktop_overlay;
@@ -962,6 +963,17 @@ pub(super) async fn execute_agent_tool(
             let (out, is_err) = tool_list_dir(args, default_cwd);
             (out, None, is_err)
         }
+        "search_files" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_search_files(args, default_cwd);
+            (out, None, is_err)
+        }
         "read_file" => {
             if !cfg.shell_actions {
                 return (
@@ -972,6 +984,27 @@ pub(super) async fn execute_agent_tool(
             }
             let (out, is_err) = tool_read_file(args, default_cwd);
             (out, None, is_err)
+        }
+        "edit_file" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_edit_file(args, default_cwd);
+            (out, None, is_err)
+        }
+        "preview_doc" => {
+            if !cfg.shell_actions || !cfg.visual_enabled {
+                return (
+                    "error: document visual preview is disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            tool_preview_doc(args, default_cwd, cfg.visual_max_edge)
         }
         "write_file" => {
             if !cfg.shell_actions {
