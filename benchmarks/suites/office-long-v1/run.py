@@ -1135,6 +1135,9 @@ def main() -> None:
     ap.add_argument("--bin", default=str(REPO / "target" / "release" / "kv-dive"), help="Path to kv-dive binary")
     ap.add_argument("--tasks", default="", help="Comma-separated task IDs (e.g. O01,O05,O10)")
     ap.add_argument("--pause-ms", type=int, default=600, help="Pause between tasks (ms)")
+    ap.add_argument("--use-worker", action="store_true", help="Enable configured slow-brain delegate_worker from user settings")
+    ap.add_argument("--worker-settings", default="", help="Optional settings.json path to load worker config from (defaults to ~/.config/kv-dive/settings.json)")
+    ap.add_argument("--turn-timeout", type=float, default=0.0, help="Per-turn timeout in seconds (default 240s standalone, 300s with --use-worker)")
     args = ap.parse_args()
 
     if args.compare:
@@ -1190,21 +1193,53 @@ def main() -> None:
         if not bin_path.is_file():
             raise SystemExit(f"kv-dive binary not found: {bin_path}")
 
+        cfg_obj: dict = {"allowDesktopApps": True, "allowSystemInput": True, "defaultApps": {}}
+        if args.use_worker:
+            src_candidates = (
+                [Path(args.worker_settings).expanduser()]
+                if args.worker_settings
+                else [
+                    Path.home() / ".config" / "kv-dive" / "settings.json",
+                    Path.home() / "KV-Dive.settings.json",
+                ]
+            )
+            worker_cfg = None
+            for cand in src_candidates:
+                if cand.is_file():
+                    try:
+                        loaded = json.loads(cand.read_text(encoding="utf-8"))
+                        if isinstance(loaded.get("worker"), dict):
+                            worker_cfg = loaded["worker"]
+                            break
+                    except Exception:
+                        pass
+            if not worker_cfg:
+                raise SystemExit("--use-worker requested, but no 'worker' block found in settings.json")
+            cfg_obj["worker"] = worker_cfg
         cfg_path = sandbox / "settings.json"
-        cfg_path.write_text(
-            json.dumps({"allowDesktopApps": True, "allowSystemInput": True, "defaultApps": {}}),
-            encoding="utf-8",
-        )
+        cfg_path.write_text(json.dumps(cfg_obj, ensure_ascii=False), encoding="utf-8")
+        turn_timeout_s = args.turn_timeout if args.turn_timeout > 0 else (300.0 if args.use_worker else 240.0)
         eval_env = dict(env)
         eval_env["KVDIVE_SETTINGS"] = str(cfg_path)
+
+        def fetch_kvmem_caps() -> dict:
+            try:
+                import urllib.request
+                with urllib.request.urlopen("http://127.0.0.1:18200/v1/kv/capabilities", timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except Exception:
+                return {}
+
+        kv_caps_before = fetch_kvmem_caps()
 
         eval_cli = EvalClient(bin_path, eval_env)
         results = []
         try:
             caps = eval_cli.send({"cmd": "capabilities"}).get("capabilities", {})
             warm_ms = eval_cli.send({"cmd": "warm"}).get("warmup_ms", 0)
+            mode_tag = "fast+worker" if args.use_worker else "standalone"
             print(
-                f"=== office-long-v1 [{args.label}] | {len(tasks)} tasks | warm={warm_ms}ms | "
+                f"=== office-long-v1 [{args.label}] ({mode_tag}) | {len(tasks)} tasks | warm={warm_ms}ms | "
                 f"codesign={caps.get('codesign_version', 0)} | vision={caps.get('vision_available')} ==="
             )
             for t in tasks:
@@ -1221,7 +1256,7 @@ def main() -> None:
                     turn_outs: list[dict] = []
                     t0 = time.time()
                     for prompt in prompts:
-                        resp = eval_cli.send({"cmd": "run", "spoken": prompt}, timeout_s=240.0)
+                        resp = eval_cli.send({"cmd": "run", "spoken": prompt}, timeout_s=turn_timeout_s)
                         turn_outs.append(resp.get("outcome", resp))
                         time.sleep(0.3)
                     wall_ms = int(round((time.time() - t0) * 1000))
@@ -1307,13 +1342,24 @@ def main() -> None:
                 if r["pass"]:
                     e["passed"] += 1
 
+        kv_caps_after = fetch_kvmem_caps()
+        bs_st = kv_caps_before.get("stats") or {}
+        as_st = kv_caps_after.get("stats") or {}
+        kv_duplex_delta = {
+            "pinned_hits_delta": int(as_st.get("pinned_hits", 0)) - int(bs_st.get("pinned_hits", 0)),
+            "pinned_evictions_delta": int(as_st.get("pinned_evictions", 0)) - int(bs_st.get("pinned_evictions", 0)),
+            "bg_prefills_delta": int(as_st.get("bg_prefills", 0)) - int(bs_st.get("bg_prefills", 0)),
+            "slots_after": kv_caps_after.get("slots") or {},
+        }
         report = {
             "suite": "office-long-v1",
             "version": 1,
             "label": args.label,
+            "mode": "fast+worker" if args.use_worker else "standalone",
             "git_commit": git_head_short(),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "kvmem_capabilities": caps,
+            "kvmem_duplex_delta": kv_duplex_delta,
             "summary": {
                 "passed": passed_n,
                 "total": total_n,

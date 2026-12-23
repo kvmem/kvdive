@@ -126,7 +126,33 @@ impl AgentSession {
                     .into(),
             );
         }
-        if cfg.shell_actions {
+        if cfg.worker.is_some() {
+            lines.push(String::new());
+            lines.push(
+                "Fast-brain / slow-brain separation (external coding & office worker `delegate_worker` is active):"
+                    .into(),
+            );
+            lines.push(
+                "- YOU are the fast desktop/voice/GUI brain: use GUI tools (`inspect_window`, `act_control`, `click_point`, `drag_point`, `send_keys`, `paste_text`, `scroll`, `screenshot`, `window_action`, `launch_app`, `open_file`, `preview_doc`) for live window interaction, browser navigation/tab control, and visual screen tasks."
+                    .into(),
+            );
+            lines.push(
+                "- DELEGATE ALL file-system analysis, recursive search, batch archival, log/SQLite processing, Python/shell scripting, web-to-report research, and office document generation/editing (`.xlsx`, `.docx`, `.pptx`, `.pdf`, `.html`, `.md`, `.csv`, charts) to `delegate_worker(task=..., workdir=..., open_output=...)` in ONE clear, self-contained call."
+                    .into(),
+            );
+            lines.push(
+                "- Always pass the exact `workdir` if the user mentions a directory path, include every required input path, exact URL (read from the prompt or open browser window), exact output filename, formula/content requirement, and negative constraints verbatim inside `task`. Set `open_output=true` when the user wants the finished file opened on screen, or `false` when they only want files created/updated on disk."
+                    .into(),
+            );
+            lines.push(
+                "- If the user asks to open multiple verified URLs/PDFs in the browser (e.g. search a portal and open 3 matching PDFs), let `delegate_worker` find and verify the exact matching URLs and write any requested markdown/files first, then use the live browser (`Ctrl+T` + `paste_text(url, submit=true)`) or `open_file` to open ONLY those verified URLs — NEVER open distractor links."
+                    .into(),
+            );
+            lines.push(
+                "- When `delegate_worker` succeeds and (if requested) already returned a non-null `opened_file`, conclude immediately with a concise verified summary."
+                    .into(),
+            );
+        } else if cfg.shell_actions {
             lines.push(String::new());
             lines.push(
                 "Guarded local workspace & office tools (`list_dir`, `search_files`, `read_file`, `edit_file`, `write_file`, `open_file`, `fetch_url`, `preview_doc`, `run_command`) are available for multi-step office automation, data analysis, document generation, and web research:"
@@ -146,25 +172,6 @@ impl AgentSession {
             );
             lines.push(
                 "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and you successfully update it on disk via `run_command` or `write_file` (`open_files` reports `changed: true`), NEVER send `Ctrl+S` or save from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
-                    .into(),
-            );
-        }
-        if cfg.worker.is_some() {
-            lines.push(String::new());
-            lines.push(
-                "External long-horizon worker (`delegate_worker`) is available for heavy autonomous research, multi-file office pipelines (reading/merging multiple documents or tables, building complete HTML/PDF/spreadsheet/document/slide reports or charts), and workspace code projects:"
-                    .into(),
-            );
-            lines.push(
-                "- When the user asks for a deep research report, multi-page HTML/PDF briefing, or complex multi-file office deliverable that requires many autonomous steps, you may call `delegate_worker(task=..., open_output=true)` with explicit input paths, output filenames, language, and requirements (or execute directly using `read_file`/`write_file`/`run_command`/`open_file` when ~3-12 crisp steps suffice)."
-                    .into(),
-            );
-            lines.push(
-                "- When `delegate_worker` returns a non-null `opened_file`, that file is ALREADY opened in the user's default desktop app — stop and reply concisely with the verified summary and file paths immediately without redundantly launching or clicking the app."
-                    .into(),
-            );
-            lines.push(
-                "- Keep using fast native GUI tools for live desktop/browser clicking, tab management, short app control, and screen reading."
                     .into(),
             );
         }
@@ -607,7 +614,8 @@ impl AgentSession {
                                     tc.arguments
                                 );
                                 execute_agent_tool(
-                                    backend, kv, cfg, &tc.name, &args, cwd, open_docs, cancel_c,
+                                    backend, kv, cfg, &tc.name, &args, cwd, open_docs, telemetry,
+                                    cancel_c,
                                 )
                                 .await
                             }
@@ -721,6 +729,7 @@ impl AgentSession {
                                 &args,
                                 default_cwd.as_deref(),
                                 &open_doc_paths,
+                                telemetry,
                                 cancel.clone(),
                             )
                             .await
@@ -1339,19 +1348,35 @@ mod tests {
         assert!(!min.iter().any(|n| n == "desktop_overlay"));
         assert!(!min.iter().any(|n| n == "run_command"));
 
-        let full = names(true, true, true);
-        assert!(full.iter().any(|n| n == "delegate_worker"));
-        assert!(full.iter().any(|n| n == "screenshot"));
-        assert!(full.iter().any(|n| n == "desktop_overlay"));
-        assert!(full.iter().any(|n| n == "run_command"));
-        assert!(full.iter().any(|n| n == "list_dir"));
-        assert!(full.iter().any(|n| n == "search_files"));
-        assert!(full.iter().any(|n| n == "read_file"));
-        assert!(full.iter().any(|n| n == "edit_file"));
-        assert!(full.iter().any(|n| n == "write_file"));
-        assert!(full.iter().any(|n| n == "open_file"));
-        assert!(full.iter().any(|n| n == "fetch_url"));
-        assert!(full.iter().any(|n| n == "preview_doc"));
+        let standalone = names(false, true, true);
+        assert!(!standalone.iter().any(|n| n == "delegate_worker"));
+        assert!(standalone.iter().any(|n| n == "screenshot"));
+        assert!(standalone.iter().any(|n| n == "desktop_overlay"));
+        assert!(standalone.iter().any(|n| n == "run_command"));
+        assert!(standalone.iter().any(|n| n == "list_dir"));
+        assert!(standalone.iter().any(|n| n == "search_files"));
+        assert!(standalone.iter().any(|n| n == "read_file"));
+        assert!(standalone.iter().any(|n| n == "edit_file"));
+        assert!(standalone.iter().any(|n| n == "write_file"));
+        assert!(standalone.iter().any(|n| n == "open_file"));
+        assert!(standalone.iter().any(|n| n == "fetch_url"));
+        assert!(standalone.iter().any(|n| n == "preview_doc"));
+
+        // When external slow-brain worker is active, KV-Dive drops overlapping coding/file tools
+        // so fast-brain GUI tools and slow-brain delegation stay cleanly separated.
+        let split = names(true, true, true);
+        assert!(split.iter().any(|n| n == "delegate_worker"));
+        assert!(split.iter().any(|n| n == "screenshot"));
+        assert!(split.iter().any(|n| n == "desktop_overlay"));
+        assert!(split.iter().any(|n| n == "open_file"));
+        assert!(split.iter().any(|n| n == "preview_doc"));
+        assert!(!split.iter().any(|n| n == "run_command"));
+        assert!(!split.iter().any(|n| n == "list_dir"));
+        assert!(!split.iter().any(|n| n == "search_files"));
+        assert!(!split.iter().any(|n| n == "read_file"));
+        assert!(!split.iter().any(|n| n == "edit_file"));
+        assert!(!split.iter().any(|n| n == "write_file"));
+        assert!(!split.iter().any(|n| n == "fetch_url"));
     }
 
     #[test]
