@@ -489,6 +489,7 @@ pub async fn route_fast_with_rows(
     };
     kv.touch_lane("fast", res.usage.cached_tokens > 0).await;
     kv.observe_usage("fast", &res.usage).await;
+    telemetry.record_llm_call("fast", 0, &res);
 
     let Ok(mut plan) = serde_json::from_str::<Value>(strip_json_fence(&res.content)) else {
         return FastOutcome::Delegate {

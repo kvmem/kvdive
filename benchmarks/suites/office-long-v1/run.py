@@ -1234,6 +1234,15 @@ def main() -> None:
                     pt = sum(int(o.get("prompt_tokens", 0)) for o in turn_outs)
                     ct = sum(int(o.get("cached_tokens", 0)) for o in turn_outs)
                     all_steps = [s for o in turn_outs for s in o.get("steps", [])]
+                    profs = [o.get("profile") or {} for o in turn_outs]
+                    prefill_ms = sum(int(p.get("prefill_total_ms", 0)) for p in profs)
+                    decode_ms = sum(int(p.get("decode_total_ms", 0)) for p in profs)
+                    tool_ms = sum(int(p.get("tool_total_ms", 0)) for p in profs)
+                    llm_ms = sum(int(p.get("llm_total_ms", 0)) for p in profs)
+                    comp_toks = sum(int(p.get("completion_tokens", 0)) for p in profs)
+                    dec_tok_s = round(comp_toks / (decode_ms / 1000.0), 1) if decode_ms > 0 and comp_toks > 0 else 0.0
+                    llm_calls_prof = [c for p in profs for c in (p.get("llm_calls") or [])]
+                    tool_calls_prof = [c for p in profs for c in (p.get("tool_calls") or [])]
                     rec = {
                         "id": t.id,
                         "track": t.track,
@@ -1249,15 +1258,31 @@ def main() -> None:
                         "agent_calls": sum(int(o.get("agent_calls", 0)) for o in turn_outs),
                         "prompt_tokens": pt,
                         "cached_tokens": ct,
+                        "completion_tokens": comp_toks,
                         "kv_hit_rate": (ct / pt) if pt > 0 else 0.0,
+                        "profile": {
+                            "llm_ms": llm_ms,
+                            "prefill_ms": prefill_ms,
+                            "decode_ms": decode_ms,
+                            "tool_ms": tool_ms,
+                            "overhead_ms": max(0, wall_ms - llm_ms - tool_ms),
+                            "decode_tok_s": dec_tok_s,
+                            "llm_calls": llm_calls_prof,
+                            "tool_calls": tool_calls_prof,
+                        },
                         "reply": str(turn_outs[-1].get("reply", ""))[:240] if turn_outs else "",
                         "verify_detail": detail,
                     }
                     results.append(rec)
                     status = "PASS" if passed else "FAIL"
+                    prof_s = (
+                        f" pre={prefill_ms/1000:4.1f}s dec={decode_ms/1000:4.1f}s({dec_tok_s:4.0f}t/s) tool={tool_ms/1000:4.1f}s"
+                        if llm_ms > 0
+                        else ""
+                    )
                     print(
                         f"  [{status}] {t.id} ({t.track:16s}/{t.tier}, {len(prompts)}t) {wall_ms/1000:5.1f}s "
-                        f"steps={rec['step_count']:2d} kv={rec['kv_hit_rate']*100:4.1f}% | {detail[:80]}"
+                        f"steps={rec['step_count']:2d} kv={rec['kv_hit_rate']*100:4.1f}%{prof_s} | {detail[:64]}"
                     )
                 finally:
                     ctx.cleanup()
@@ -1300,6 +1325,10 @@ def main() -> None:
                 "median_ttfa_ms": int(round(statistics.median(ttfas))) if ttfas else 0,
                 "mean_steps": round(statistics.mean([r["step_count"] for r in results]), 2) if results else 0.0,
                 "overall_kv_hit_rate": (tot_ct / tot_pt) if tot_pt > 0 else 0.0,
+                "total_prefill_ms": sum(int((r.get("profile") or {}).get("prefill_ms", 0)) for r in results),
+                "total_decode_ms": sum(int((r.get("profile") or {}).get("decode_ms", 0)) for r in results),
+                "total_tool_ms": sum(int((r.get("profile") or {}).get("tool_ms", 0)) for r in results),
+                "total_completion_tokens": sum(int(r.get("completion_tokens", 0)) for r in results),
                 "by_track": by_track,
                 "by_tier": by_tier,
             },

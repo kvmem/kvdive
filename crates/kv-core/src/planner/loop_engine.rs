@@ -488,6 +488,7 @@ pub async fn run_compact_loop(
             kv.observe_usage("compact", &res.usage).await;
         }
         compact_calls += 1;
+        telemetry.record_llm_call(cache_lane, compact_calls, &res);
 
         let raw_content = res.content.trim().to_string();
         tracing::info!("compact step {}: {}", compact_calls, raw_content);

@@ -508,6 +508,15 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
     Ok(())
 }
 
+async fn drain_or_abort(mut handle: tokio::task::JoinHandle<()>, wait_ms: u64) {
+    if tokio::time::timeout(Duration::from_millis(wait_ms), &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+    }
+}
+
 fn format_turn_banner(res: &kv_core::runtime::engine::TurnOutcome) -> String {
     let hit = if res.prompt_tokens > 0 {
         format!(
@@ -576,9 +585,9 @@ async fn run_chat_mode(
                     continue;
                 }
                 if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
-                    let stop_ms = engine.interrupt("chat_barge_in").await;
+                    let stop_ms = engine.stop_and_reset("chat_barge_in").await;
                     if let Some(h) = active_task.take() {
-                        h.abort();
+                        drain_or_abort(h, 150).await;
                     }
                     println!("[打断 {}ms] 已停止当前操作", stop_ms);
                     hud_state(&hud, "ready", "已停止", "等待下一条指令");
@@ -586,8 +595,8 @@ async fn run_chat_mode(
                 }
                 if let Some(h) = active_task.take() {
                     let stop_ms = engine.interrupt("chat_steer").await;
-                    h.abort();
-                    println!("[改口 {}ms] 切换至新指令：{}", stop_ms, line);
+                    drain_or_abort(h, 200).await;
+                    println!("[改口 {}ms] 保留进度并切换至新指令：{}", stop_ms, line);
                 }
                 let eng = engine.clone();
                 let hud_c = hud.clone();
@@ -605,9 +614,9 @@ async fn run_chat_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
-                        let stop_ms = engine.interrupt("hotkey_stop").await;
+                        let stop_ms = engine.stop_and_reset("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
-                            h.abort();
+                            drain_or_abort(h, 150).await;
                         }
                         println!("[紧急停止 {}ms] 已中断当前操作", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
@@ -616,7 +625,7 @@ async fn run_chat_mode(
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
-                                h.abort();
+                                drain_or_abort(h, 150).await;
                             }
                             println!("[接管 {}ms] 检测到手动鼠标操作，已暂停助手", stop_ms);
                             hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
@@ -695,7 +704,7 @@ async fn run_mic_mode(
                     // Direct typed command fallback
                     if let Some(h) = active_task.take() {
                         let _ = engine.interrupt("typed_steer").await;
-                        h.abort();
+                        drain_or_abort(h, 200).await;
                     }
                     let eng = engine.clone();
                     let hud_c = hud.clone();
@@ -715,9 +724,9 @@ async fn run_mic_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
-                        let stop_ms = engine.interrupt("hotkey_stop").await;
+                        let stop_ms = engine.stop_and_reset("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
-                            h.abort();
+                            drain_or_abort(h, 150).await;
                         }
                         println!("[紧急停止 {}ms] 已中断当前操作", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
@@ -737,7 +746,7 @@ async fn run_mic_mode(
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
-                                h.abort();
+                                drain_or_abort(h, 150).await;
                             }
                             println!("[接管 {}ms] 检测到手动键鼠操作，已暂停助手", stop_ms);
                             hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
@@ -772,8 +781,9 @@ async fn run_mic_mode(
                         if is_busy {
                             match engine.on_preview_text(&txt).await {
                                 PreviewAction::Cancel => {
+                                    let _ = engine.stop_and_reset("preview_cancel").await;
                                     if let Some(h) = active_task.take() {
-                                        h.abort();
+                                        drain_or_abort(h, 150).await;
                                     }
                                     println!("[语音急停] {}", txt);
                                     hud_state(&hud, "ready", "已停止", "等待下一条指令");
@@ -829,14 +839,18 @@ async fn run_mic_mode(
                             text
                         );
                         if is_busy {
-                            let stop_ms = engine.interrupt("voice_steer").await;
-                            if let Some(h) = active_task.take() {
-                                h.abort();
-                            }
                             if mode == TurnMode::Cancel {
+                                let stop_ms = engine.stop_and_reset("voice_cancel").await;
+                                if let Some(h) = active_task.take() {
+                                    drain_or_abort(h, 150).await;
+                                }
                                 println!("[已停止 {}ms]", stop_ms);
                                 hud_state(&hud, "ready", "已停止", "等待下一条指令");
                                 continue;
+                            }
+                            let _stop_ms = engine.interrupt("voice_steer").await;
+                            if let Some(h) = active_task.take() {
+                                drain_or_abort(h, 200).await;
                             }
                         } else {
                             let _ = active_task.take();
