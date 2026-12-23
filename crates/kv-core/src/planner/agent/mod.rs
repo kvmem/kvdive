@@ -372,7 +372,7 @@ impl AgentSession {
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "tools": tools,
                 "chat_template_kwargs": {"enable_thinking": false},
                 "messages": messages,
@@ -524,21 +524,40 @@ impl AgentSession {
                 }
                 let sig = format!("{}:{}", tc.name, tc.arguments);
                 steps.push(tc.name.clone());
-                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                let (act_kind, act_summary) = describe_agent_tool_step(&tc.name, &args);
-                telemetry.emit(act_kind, act_summary, "");
-                tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
-                let (mut out_text, img_opt, is_err) = execute_agent_tool(
-                    backend,
-                    kv,
-                    cfg,
-                    &tc.name,
-                    &args,
-                    default_cwd.as_deref(),
-                    &open_doc_paths,
-                    cancel.clone(),
-                )
-                .await;
+                let (mut out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
+                    Ok(args) => {
+                        let (act_kind, act_summary) = describe_agent_tool_step(&tc.name, &args);
+                        telemetry.emit(act_kind, act_summary, "");
+                        tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
+                        execute_agent_tool(
+                            backend,
+                            kv,
+                            cfg,
+                            &tc.name,
+                            &args,
+                            default_cwd.as_deref(),
+                            &open_doc_paths,
+                            cancel.clone(),
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "agent tool call '{}' had malformed/truncated JSON arguments ({} bytes): {}",
+                            tc.name,
+                            tc.arguments.len(),
+                            e
+                        );
+                        (
+                            format!(
+                                "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
+                                tc.name, e
+                            ),
+                            None,
+                            true,
+                        )
+                    }
+                };
                 if is_action_tool && !is_err {
                     telemetry.record_action();
                 }
