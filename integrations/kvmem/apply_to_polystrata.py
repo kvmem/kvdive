@@ -23,8 +23,10 @@ HOOKS = [
         "        self.real_requests_pending = 0\n",
         """        self.real_requests_pending = 0
         # BEGIN KVDIVE_CODESIGN_INIT
-        from serve.codesign import DuplexCoordinator
+        from serve.codesign import DuplexCoordinator, PriorityFifoLock
+        self.fifo = PriorityFifoLock()
         self.duplex = DuplexCoordinator()
+        self.duplex.attach_fifo_lock(self.fifo)
         # END KVDIVE_CODESIGN_INIT
 """,
     ),

@@ -437,9 +437,13 @@ pub(super) async fn execute_agent_tool(
         }
         "act_control" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
-            let Some(key) = args.get("key").and_then(|v| v.as_str()) else {
+            let Some(raw_key) = args.get("key").and_then(|v| v.as_str()) else {
                 return ("error: missing key".into(), None, true);
             };
+            let key = normalize_control_key(raw_key);
+            if key.is_empty() {
+                return ("error: missing key".into(), None, true);
+            }
             let act = args
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -462,8 +466,31 @@ pub(super) async fn execute_agent_tool(
                 w.clone()
             };
             let mut fell_back_to_click = false;
+            let mut fell_back_to_invoke = false;
             let ok = match act {
-                "click" => backend.click_uia(&w, key).await.unwrap_or(false),
+                "click" => {
+                    let r = backend.click_uia(&w, key).await.unwrap_or(false);
+                    if !r {
+                        fell_back_to_invoke = true;
+                        backend.invoke_uia(&w, key, false).await.unwrap_or(false)
+                    } else if cfg.verify_enabled {
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        let unchanged = backend
+                            .list_windows(true, true)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                            .map(|aw| assess_change(&before_win, &aw).verdict == Verdict::Unchanged)
+                            .unwrap_or(false);
+                        if unchanged {
+                            fell_back_to_invoke = true;
+                            let _ = backend.invoke_uia(&w, key, false).await;
+                        }
+                        true
+                    } else {
+                        true
+                    }
+                }
                 "invoke" => {
                     let r = backend.invoke_uia(&w, key, false).await.unwrap_or(false);
                     if !r {
@@ -559,6 +586,7 @@ pub(super) async fn execute_agent_tool(
                     "screen_changed": screen_changed,
                     "verify": verify_str,
                     "click_fallback": fell_back_to_click,
+                    "invoke_fallback": fell_back_to_invoke,
                 })
                 .to_string(),
                 None,
@@ -1316,9 +1344,27 @@ pub(super) async fn execute_agent_tool(
     }
 }
 
+/// Strip optional `[...]` display brackets copied from `inspect_window` output (e.g. `"[0/1/1]"` -> `"0/1/1"`).
+fn normalize_control_key(raw: &str) -> &str {
+    let s = raw.trim();
+    if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
+        s[1..s.len() - 1].trim()
+    } else {
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_control_key_strips_display_brackets() {
+        assert_eq!(normalize_control_key("[0/1/1]"), "0/1/1");
+        assert_eq!(normalize_control_key("  [ 0/2 ]  "), "0/2");
+        assert_eq!(normalize_control_key("0/1/1"), "0/1/1");
+        assert_eq!(normalize_control_key("[]"), "");
+    }
 
     #[test]
     fn normalize_chords_folds_standalone_modifier_into_following_key() {

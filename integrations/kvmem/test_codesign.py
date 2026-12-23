@@ -162,6 +162,53 @@ class DuplexCodesignTests(unittest.TestCase):
         finally:
             svc.fifo.release()
 
+    def test_priority_fifo_lock_interactive_jumps_ahead_of_default_waiter(self):
+        lock = codesign.PriorityFifoLock()
+        coord = codesign.DuplexCoordinator()
+        coord.attach_fifo_lock(lock)
+        order = []
+        started = threading.Event()
+
+        lock.acquire()
+
+        def external_worker():
+            opts = coord.parse_options({})
+            with coord.admit(opts, threading.Event()):
+                started.set()
+                with lock:
+                    order.append("external")
+
+        def fast_brain():
+            started.wait(timeout=1.0)
+            time.sleep(0.03)
+            opts = coord.parse_options({"kv_priority": "interactive", "kv_pin": True})
+            with coord.admit(opts, threading.Event()):
+                with lock:
+                    order.append("fast_brain")
+
+        t_ext = threading.Thread(target=external_worker)
+        t_fast = threading.Thread(target=fast_brain)
+        t_ext.start()
+        t_fast.start()
+        time.sleep(0.09)
+        lock.release()
+        t_ext.join(timeout=2.0)
+        t_fast.join(timeout=2.0)
+
+        self.assertEqual(order, ["fast_brain", "external"])
+        self.assertGreaterEqual(coord.capabilities_payload()["stats"]["priority_fastlane_jumps"], 1)
+
+    def test_priority_fifo_lock_timeout_and_nonblocking(self):
+        lock = codesign.PriorityFifoLock()
+        self.assertTrue(lock.acquire(blocking=False))
+        self.assertFalse(lock.acquire(blocking=False))
+        t0 = time.perf_counter()
+        self.assertFalse(lock.acquire(timeout=0.04))
+        self.assertGreaterEqual(time.perf_counter() - t0, 0.03)
+        lock.release()
+        self.assertTrue(lock.acquire(blocking=False))
+        lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()
