@@ -133,6 +133,57 @@ pub fn split_exec_args(exec_cmd: &str) -> Vec<String> {
         .collect()
 }
 
+fn split_ascii_tokens(s: &str) -> Vec<&str> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Match a normalized query against an alias/id without false mid-word ASCII hits
+/// (e.g. preventing a 3-letter acronym from matching inside `"spreadsheet"`).
+fn score_alias_match(haystack: &str, query: &str) -> i32 {
+    if haystack == query {
+        return 110;
+    }
+    let is_ascii_q = query.is_ascii();
+    if is_ascii_q {
+        let h_tokens = split_ascii_tokens(haystack);
+        let q_tokens = split_ascii_tokens(query);
+        if q_tokens.is_empty() {
+            return 0;
+        }
+        if q_tokens.len() == 1 {
+            let qt = q_tokens[0];
+            if h_tokens.contains(&qt) {
+                return 95;
+            }
+            // Prefix match on a word boundary requires >= 4 chars (e.g. "calc" -> "calculator",
+            // "fire" -> "firefox") so short 2-3 char acronyms never hijack unrelated apps.
+            if qt.len() >= 4 && h_tokens.iter().any(|ht| ht.starts_with(qt)) {
+                return 80;
+            }
+            return 0;
+        }
+        // Multi-word ASCII query (e.g. "visual studio code"): require every token to match a word.
+        if q_tokens
+            .iter()
+            .all(|qt| h_tokens.iter().any(|ht| *ht == *qt || (qt.len() >= 4 && ht.starts_with(qt))))
+        {
+            return 90;
+        }
+        return 0;
+    }
+    // Non-ASCII / CJK queries have no word spaces; allow prefix or substring matching.
+    if haystack.starts_with(query) || (haystack.chars().count() >= 2 && query.starts_with(haystack))
+    {
+        return 90;
+    }
+    if haystack.contains(query) || (haystack.chars().count() >= 2 && query.contains(haystack)) {
+        return 70;
+    }
+    0
+}
+
 pub fn score_desktop_app(rec: &DesktopAppRecord, query: &str) -> i32 {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -142,18 +193,15 @@ pub fn score_desktop_app(rec: &DesktopAppRecord, query: &str) -> i32 {
     let id_l = rec.id.to_lowercase();
     if id_l == q {
         best = best.max(120);
-    } else if id_l.contains(&q) {
-        best = best.max(70);
+    } else {
+        let id_score = score_alias_match(&id_l, &q);
+        if id_score > 0 {
+            best = best.max(id_score.min(100));
+        }
     }
     for alias in &rec.aliases {
         let a = alias.to_lowercase();
-        if a == q {
-            best = best.max(110);
-        } else if a.starts_with(&q) || q.starts_with(&a) && a.len() >= 3 {
-            best = best.max(85);
-        } else if a.contains(&q) || (a.len() >= 3 && q.contains(&a)) {
-            best = best.max(60);
-        }
+        best = best.max(score_alias_match(&a, &q));
     }
     best
 }
