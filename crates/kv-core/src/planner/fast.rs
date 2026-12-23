@@ -1114,16 +1114,40 @@ pub async fn route_fast_with_rows(
                             file_result: None,
                         };
                     }
-                    let settle_ms = if names.contains(&"save") { 380 } else { 240 };
-                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                    let after = backend
-                        .list_windows(true, cfg.verify_enabled)
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
+                    let mut after: Option<WindowInfo> = None;
+                    let mut check_opt = None;
+                    if names.contains(&"save") {
+                        tokio::time::sleep(Duration::from_millis(340)).await;
+                        after = backend
+                            .list_windows(true, cfg.verify_enabled)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
+                        if let Some(ref aw) = after {
+                            check_opt = Some(assess_change(&before_win, aw));
+                        }
+                    } else {
+                        // Adaptive settle polling: return as soon as title/frame/clipboard confirms
+                        // the shortcut took effect instead of sleeping a full 240 ms blindly.
+                        for step_ms in [70u64, 85, 85] {
+                            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                            after = backend
+                                .list_windows(true, cfg.verify_enabled)
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
+                            if let Some(ref aw) = after {
+                                let ck = assess_change(&before_win, aw);
+                                let done = ck.verdict == Verdict::Confirmed;
+                                check_opt = Some(ck);
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     kv.schedule_keepalive(cfg.model.clone(), 450);
-                    if let Some(after_win) = after {
-                        let check = assess_change(&before_win, &after_win);
+                    if let (Some(after_win), Some(check)) = (after, check_opt) {
                         let vstr = format!(
                             "{}/{}",
                             match check.verdict {

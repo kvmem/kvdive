@@ -181,6 +181,25 @@ fn snapshot_dir(dir: &str) -> std::collections::BTreeMap<String, (bool, u64, u12
     out
 }
 
+/// Convert double-escaped literal `\n` / `\r\n` sequences emitted by LLMs inside
+/// `send_keys(text=...)` (e.g. `"=SUM(B2:B5)\\n"`) into real Enter newlines while
+/// leaving Windows drive paths like `C:\notes\a.txt` untouched.
+pub(crate) fn unescape_send_keys_text(text: &str) -> String {
+    if !text.contains("\\n") && !text.contains("\\r") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let looks_win_path =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    if looks_win_path {
+        if let Some(stem) = text.strip_suffix("\\n") {
+            return format!("{}\n", stem);
+        }
+        return text.to_string();
+    }
+    text.replace("\\r\\n", "\n").replace("\\n", "\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -190,6 +209,7 @@ pub(super) async fn execute_agent_tool(
     args: &Value,
     default_cwd: Option<&str>,
     open_doc_paths: &[String],
+    last_ctrl_map: &std::collections::BTreeMap<String, String>,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -529,7 +549,7 @@ pub(super) async fn execute_agent_tool(
             };
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let before_win = if cfg.verify_enabled && matches!(act, "invoke" | "click") {
                 backend
@@ -541,25 +561,67 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
+            let ctrl_row_before = last_ctrl_map.get(key).map(|s| s.as_str()).unwrap_or("");
+            let is_toggle_ctrl = ctrl_row_before.contains(" CheckBox ")
+                || ctrl_row_before.contains(" RadioButton ");
+            let prev_toggle_checked = if ctrl_row_before.contains("[checked]")
+                || ctrl_row_before.contains("[selected]")
+            {
+                Some(true)
+            } else if ctrl_row_before.contains("[unchecked]") || is_toggle_ctrl {
+                Some(false)
+            } else {
+                None
+            };
             let mut fell_back_to_click = false;
             let mut fell_back_to_invoke = false;
+            let mut verified_after: Option<WindowInfo> = None;
             let ok = match act {
                 "click" => {
                     let r = backend.click_uia(&w, key).await.unwrap_or(false);
                     if !r {
                         fell_back_to_invoke = true;
                         backend.invoke_uia(&w, key, false).await.unwrap_or(false)
-                    } else if cfg.verify_enabled {
-                        tokio::time::sleep(Duration::from_millis(160)).await;
-                        let unchanged = backend
-                            .list_windows(true, true)
+                    } else if is_toggle_ctrl {
+                        // A 14x14 px checkbox tick rarely trips a coarse 48x32 luma diff;
+                        // verify the control's actual accessibility selected/checked state
+                        // instead of double-toggling it back off with a blind fallback.
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        let toggled_ok = backend
+                            .read_uia(&w, 360, 28, false)
                             .await
                             .ok()
-                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
-                            .map(|aw| assess_change(&before_win, &aw).verdict == Verdict::Unchanged)
-                            .unwrap_or(false);
-                        if unchanged {
+                            .and_then(|snap| {
+                                snap.elements
+                                    .into_iter()
+                                    .find(|e| e.key == key)
+                                    .map(|e| Some(e.selected) != prev_toggle_checked)
+                            })
+                            .unwrap_or(true);
+                        if !toggled_ok {
                             fell_back_to_invoke = true;
+                            let _ = backend.invoke_uia(&w, key, false).await;
+                        }
+                        true
+                    } else if cfg.verify_enabled {
+                        let mut changed = false;
+                        for wait_ms in [70u64, 90] {
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            verified_after = backend
+                                .list_windows(true, true)
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_iter().find(|x| x.active && !x.min));
+                            if let Some(ref aw) = verified_after {
+                                if assess_change(&before_win, aw).verdict != Verdict::Unchanged {
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !changed {
+                            fell_back_to_invoke = true;
+                            verified_after = None;
                             let _ = backend.invoke_uia(&w, key, false).await;
                         }
                         true
@@ -572,17 +634,43 @@ pub(super) async fn execute_agent_tool(
                     if !r {
                         fell_back_to_click = true;
                         backend.click_uia(&w, key).await.unwrap_or(false)
-                    } else if cfg.verify_enabled {
-                        tokio::time::sleep(Duration::from_millis(160)).await;
-                        let unchanged = backend
-                            .list_windows(true, true)
+                    } else if is_toggle_ctrl {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                        let toggled_ok = backend
+                            .read_uia(&w, 360, 28, false)
                             .await
                             .ok()
-                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
-                            .map(|aw| assess_change(&before_win, &aw).verdict == Verdict::Unchanged)
-                            .unwrap_or(false);
-                        if unchanged {
+                            .and_then(|snap| {
+                                snap.elements
+                                    .into_iter()
+                                    .find(|e| e.key == key)
+                                    .map(|e| Some(e.selected) != prev_toggle_checked)
+                            })
+                            .unwrap_or(true);
+                        if !toggled_ok {
                             fell_back_to_click = true;
+                            let _ = backend.click_uia(&w, key).await;
+                        }
+                        true
+                    } else if cfg.verify_enabled {
+                        let mut changed = false;
+                        for wait_ms in [70u64, 90] {
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            verified_after = backend
+                                .list_windows(true, true)
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_iter().find(|x| x.active && !x.min));
+                            if let Some(ref aw) = verified_after {
+                                if assess_change(&before_win, aw).verdict != Verdict::Unchanged {
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !changed {
+                            fell_back_to_click = true;
+                            verified_after = None;
                             let _ = backend.click_uia(&w, key).await;
                         }
                         true
@@ -601,15 +689,15 @@ pub(super) async fn execute_agent_tool(
                         true
                     } else {
                         let _ = backend.click_uia(&w, key).await;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        tokio::time::sleep(Duration::from_millis(45)).await;
                         let _ = backend
                             .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
                             .await;
-                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        tokio::time::sleep(Duration::from_millis(35)).await;
                         backend.paste_text(&w, text).await.unwrap_or(false)
                     };
                     if typed && submit {
-                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        tokio::time::sleep(Duration::from_millis(55)).await;
                         let _ = backend.send_keys(&w, &[("enter".into(), vec![])]).await;
                     }
                     typed
@@ -626,15 +714,20 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let after_win = backend
-                .list_windows(
-                    true,
-                    cfg.verify_enabled && matches!(act, "invoke" | "click"),
-                )
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().find(|x| x.active && !x.min));
+            let after_win = if let Some(aw) = verified_after {
+                Some(aw)
+            } else {
+                let settle_ms = if act == "fill" { 80 } else { 120 };
+                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                backend
+                    .list_windows(
+                        true,
+                        cfg.verify_enabled && matches!(act, "invoke" | "click"),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+            };
             let after_title = after_win
                 .as_ref()
                 .map(|x| x.title.clone())
@@ -676,12 +769,13 @@ pub(super) async fn execute_agent_tool(
             };
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let mut chords: Vec<(String, Vec<String>)> = Vec::new();
             if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
                 // Pass text as one unicode literal chunk prefixed with `\0lit:` so input_win bypasses IME
-                chords.push((format!("\0lit:{}", text), vec![]));
+                let normalized = unescape_send_keys_text(text);
+                chords.push((format!("\0lit:{}", normalized), vec![]));
             }
             if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
                 for c in arr {
@@ -707,14 +801,31 @@ pub(super) async fn execute_agent_tool(
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
             let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
-            tokio::time::sleep(Duration::from_millis(if is_save { 380 } else { 240 })).await;
-            let after_title = backend
-                .list_windows(true, false)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().find(|x| x.active))
-                .map(|x| x.title)
-                .unwrap_or_default();
+            let mut after_title = w.title.clone();
+            if is_save {
+                tokio::time::sleep(Duration::from_millis(320)).await;
+                after_title = backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active))
+                    .map(|x| x.title)
+                    .unwrap_or_default();
+            } else {
+                for wait_ms in [55u64, 80, 105] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    after_title = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active))
+                        .map(|x| x.title)
+                        .unwrap_or_default();
+                    if after_title != w.title && !is_transient_nav_title(&after_title) {
+                        break;
+                    }
+                }
+            }
             (
                 json!({"ok": ok, "sent": chords.len(), "before_title": w.title, "active_title": after_title}).to_string(),
                 None,
@@ -739,14 +850,16 @@ pub(super) async fn execute_agent_tool(
             };
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            // If window frame (not an Edit/Document) currently holds focus, click its primary Document/Edit first
-            let has_text_focus = matches!(
-                w.control.as_deref(),
-                Some("ControlType.Edit") | Some("ControlType.Document")
-            );
-            if !has_text_focus {
+            // Only auto-click a primary Document/Edit when the OS explicitly reports that
+            // focus is on a non-editable window frame (`w.control.is_some()` and not Edit/Document).
+            // When `w.control` is `None` (e.g. Linux X11), trust the live keyboard focus placed by
+            // `Ctrl+T` / `Ctrl+L` / `act_control` so we never steal focus away from an address bar or cell.
+            let known_non_text_focus = w.control.as_deref().is_some_and(|c| {
+                !matches!(c, "ControlType.Edit" | "ControlType.Document")
+            });
+            if known_non_text_focus {
                 if let Ok(snap) = backend.read_uia(&w, 120, 12, false).await {
                     if let Some(doc) = snap
                         .elements
@@ -759,25 +872,38 @@ pub(super) async fn execute_agent_tool(
                         })
                     {
                         let _ = backend.click_uia(&w, &doc.key).await;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
                     }
                 }
             }
             let ok = backend.paste_text(&w, text).await.unwrap_or(false);
+            let mut after_title = w.title.clone();
             if ok && submit {
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 let _ = backend.send_keys(&w, &[("enter".into(), vec![])]).await;
-                tokio::time::sleep(Duration::from_millis(750)).await;
+                for wait_ms in [70u64, 110, 160, 220] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    after_title = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active))
+                        .map(|x| x.title)
+                        .unwrap_or_default();
+                    if after_title != w.title && !is_transient_nav_title(&after_title) {
+                        break;
+                    }
+                }
             } else {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                after_title = backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active))
+                    .map(|x| x.title)
+                    .unwrap_or_default();
             }
-            let after_title = backend
-                .list_windows(true, false)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().find(|x| x.active))
-                .map(|x| x.title)
-                .unwrap_or_default();
             (
                 json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(),
                 None,
@@ -800,7 +926,7 @@ pub(super) async fn execute_agent_tool(
             };
             let delta = if dir == "up" { lines } else { -lines };
             let ok = backend.scroll_window(&w, delta).await.unwrap_or(false);
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            tokio::time::sleep(Duration::from_millis(110)).await;
             (json!({"ok": ok}).to_string(), None, !ok)
         }
         "screenshot" => {
@@ -1524,5 +1650,19 @@ mod tests {
         assert!(has_gui_lock_file(&doc_s));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unescape_send_keys_text_handles_escaped_newlines_without_breaking_win_paths() {
+        assert_eq!(unescape_send_keys_text("=SUM(B2:B5)\\n"), "=SUM(B2:B5)\n");
+        assert_eq!(unescape_send_keys_text("\\n新行\\n"), "\n新行\n");
+        assert_eq!(
+            unescape_send_keys_text(r"C:\notes\new_file.txt"),
+            r"C:\notes\new_file.txt"
+        );
+        assert_eq!(
+            unescape_send_keys_text("C:\\notes\\new.txt\\n"),
+            "C:\\notes\\new.txt\n"
+        );
     }
 }

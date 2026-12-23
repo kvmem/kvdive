@@ -287,7 +287,7 @@ pub(super) async fn attach_ui_diff(
     }) else {
         return;
     };
-    let Ok(snap) = backend.read_uia(&active_win, 500, 42, false).await else {
+    let Ok(snap) = backend.read_uia(&active_win, 360, 28, false).await else {
         return;
     };
     let cur_rows = project_control_rows(&snap);

@@ -172,7 +172,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and you successfully update it on disk via `run_command` or `write_file` (`open_files` reports `changed: true`), NEVER send `Ctrl+S` or save from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
+                "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and `write_locked_by_app` is false (advisory lock files like `.~lock.*#` on Linux/POSIX do NOT block disk writes), prefer clean atomic structured disk edits (preserving existing formula functions like `=SUM(...)`), IMMEDIATELY verify the saved file via `read_file`, and NEVER send `Ctrl+S` from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
                     .into(),
             );
         }
@@ -309,12 +309,13 @@ impl AgentSession {
         } else if let Some(cached_ctx) = prewarm.as_ref().and_then(|p| p.agent_context.clone()) {
             cached_ctx
         } else {
-            if !cfg.compact_enabled && initial_snap.is_none() {
+            if handoff.is_none() && turn1_image.is_none() && initial_snap.is_none() {
                 if let Some(f) = focused.filter(|w| w.folder.is_none() && !w.id.is_empty()) {
                     telemetry.observe("读取前台窗口控件…");
-                    if let Ok(snap) = backend.read_uia(f, 700, 42, false).await {
+                    if let Ok(snap) = backend.read_uia(f, 360, 28, false).await {
                         let has_ctrls = has_substantive_controls_in_snap(&snap);
-                        if !has_ctrls
+                        if !cfg.compact_enabled
+                            && !has_ctrls
                             && turn1_image.is_none()
                             && self.history.is_empty()
                             && include_vision
@@ -619,6 +620,7 @@ impl AgentSession {
                 let futs = res.tool_calls.iter().map(|tc| {
                     let cwd = default_cwd.as_deref();
                     let open_docs = &open_doc_paths;
+                    let ctrl_map_ref = &last_ctrl_map;
                     let cancel_c = cancel.clone();
                     async move {
                         let t0 = Instant::now();
@@ -637,6 +639,7 @@ impl AgentSession {
                                     &args,
                                     cwd,
                                     open_docs,
+                                    ctrl_map_ref,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -704,7 +707,8 @@ impl AgentSession {
                     };
                 }
             } else {
-                for tc in &res.tool_calls {
+                let batch_len = res.tool_calls.len();
+                for (tc_idx, tc) in res.tool_calls.iter().enumerate() {
                     if cancel.is_cancelled() {
                         self.repair_interrupted_history();
                         return AgentRunResult {
@@ -768,6 +772,7 @@ impl AgentSession {
                                     &args,
                                     default_cwd.as_deref(),
                                     &open_doc_paths,
+                                    &last_ctrl_map,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -832,8 +837,19 @@ impl AgentSession {
                     if is_action_tool && !is_err {
                         telemetry.record_action();
                     }
+                    let is_last_in_batch = tc_idx + 1 == batch_len;
+                    let is_closing_window_action = tc.name == "window_action"
+                        && serde_json::from_str::<Value>(&tc.arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("action")
+                                    .and_then(|a| a.as_str())
+                                    .map(|s| matches!(s, "close" | "closeAll" | "minimize"))
+                            })
+                            .unwrap_or(false);
                     if !is_err
-                        && !cfg.compact_enabled
+                        && is_last_in_batch
+                        && !is_closing_window_action
                         && matches!(
                             tc.name.as_str(),
                             "act_control"
@@ -844,6 +860,11 @@ impl AgentSession {
                                 | "scroll"
                                 | "window_action"
                         )
+                        && (!last_ctrl_map.is_empty()
+                            || matches!(
+                                tc.name.as_str(),
+                                "scroll" | "click_point" | "act_control" | "window_action"
+                            ))
                     {
                         attach_ui_diff(backend, &mut last_ctrl_map, &mut out_text).await;
                     }

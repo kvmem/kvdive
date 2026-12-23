@@ -285,6 +285,45 @@ class DuplexCodesignTests(unittest.TestCase):
             self.assertEqual(res["status"], "skipped_busy")
             self.assertEqual(svc.engine.calls, [])
 
+    def test_header_cache_key_injects_only_when_missing_and_keeps_external_tenant(self):
+        req = {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi"}]}
+        applied = codesign.apply_header_cache_key(req, {"X-KV-Cache-Key": "ext-worker"})
+        self.assertEqual(applied, "ext-worker")
+        self.assertEqual(req["prompt_cache_key"], "ext-worker")
+        opts = codesign.DuplexCoordinator.parse_options(req)
+        self.assertEqual(opts.tenant, "external")
+        self.assertEqual(opts.slot_key, "ext-worker")
+        self.assertFalse(opts.explicit)
+
+        # Must never override an explicit prompt_cache_key in request body
+        req2 = {"prompt_cache_key": "dive-agent"}
+        applied2 = codesign.apply_header_cache_key(req2, {"X-KV-Cache-Key": "ext-worker"})
+        self.assertEqual(applied2, "dive-agent")
+        self.assertEqual(req2["prompt_cache_key"], "dive-agent")
+
+        # Content-addressed fallback for anonymous external clients with tools/long system prompt
+        req3 = {
+            "model": "qwen4-35b-a3b",
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "messages": [
+                {"role": "system", "content": "You are a coding worker."},
+                {"role": "user", "content": "task 1"},
+            ],
+        }
+        req4 = {
+            "model": "qwen4-35b-a3b",
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+            "messages": [
+                {"role": "system", "content": "You are a coding worker."},
+                {"role": "user", "content": "task 2"},
+            ],
+        }
+        k3 = codesign.apply_header_cache_key(req3, {})
+        k4 = codesign.apply_header_cache_key(req4, {})
+        self.assertTrue(k3.startswith("ext-"))
+        self.assertEqual(k3, k4)
+        self.assertEqual(codesign.DuplexCoordinator.parse_options(req3).tenant, "external")
+
 
 if __name__ == "__main__":
     unittest.main()
