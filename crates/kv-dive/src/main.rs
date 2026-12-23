@@ -5,8 +5,10 @@ use kv_audio::vad::{find_sherpa_lib, SherpaLib};
 use kv_audio::{VoiceEvent, VoicePipeline};
 use kv_client::KvMemClient;
 use kv_core::prefs::load_preferences;
-use kv_core::runtime::engine::DesktopEngine;
-use kv_core::runtime::intent::{TurnMode, TurnTracker};
+use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
+use kv_core::runtime::intent::{
+    is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
+};
 use kv_core::types::{EngineConfig, HudEvent};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal, LinuxDesktopBackend as PlatformBackend};
@@ -16,7 +18,7 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 fn find_audio_dir() -> PathBuf {
@@ -160,11 +162,12 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
         "  KVMem Co-Design: {}",
         if caps.has_codesign() {
             format!(
-                "ACTIVE (v{}, prefill_only={}, interrupt={}, priority={})",
+                "ACTIVE (v{}, prefill_only={}, interrupt={}, priority={}, vision_preencode={})",
                 caps.codesign_version,
                 caps.prefill_only,
                 caps.server_interrupt,
-                caps.priority_preempt
+                caps.priority_preempt,
+                caps.vision_preencode
             )
         } else {
             "STOCK (standard OpenAI fallback)".to_string()
@@ -200,6 +203,14 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
         if qwen_ok { "OK" } else { "MISSING" }
     );
     println!("  Audio input devices: {}", inputs.len());
+    println!(
+        "  Guarded Local Shell: {}",
+        if cfg.shell_actions {
+            "ENABLED (DIVE_SHELL=1)"
+        } else {
+            "DISABLED"
+        }
+    );
     println!(
         "  Slow-Brain Worker: {}",
         match &cfg.worker {
@@ -237,6 +248,7 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
     let mut out = io::stdout().lock();
     let mut active_async: Option<tokio::task::JoinHandle<kv_core::runtime::engine::TurnOutcome>> =
         None;
+    let mut turn_counter = 0u64;
     while let Some(line) = rx.recv().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -256,22 +268,68 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
             }
             "warm" => {
                 let ms = engine.warm().await;
-                writeln!(out, "{}", json!({"ok": true, "warmup_ms": ms}))?;
-                out.flush()?;
-            }
-            "speech_start" => {
-                let started = engine.on_speech_start().await;
-                let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
-                let prefilled = if started && wait {
-                    engine.await_speech_prefill().await
-                } else {
-                    false
-                };
+                let caps = engine.capabilities().await;
                 writeln!(
                     out,
                     "{}",
-                    json!({"ok": true, "started": started, "prefilled": prefilled})
+                    json!({
+                        "ok": true,
+                        "warmup_ms": ms,
+                        "duplex": caps.has_codesign(),
+                        "capabilities": caps
+                    })
                 )?;
+                out.flush()?;
+            }
+            "speech_start" => {
+                let is_active = active_async
+                    .as_ref()
+                    .map(|h| !h.is_finished())
+                    .unwrap_or(false);
+                if is_active {
+                    engine.set_soft_hold(true);
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"ok": true, "action": "soft_hold", "started": false, "prefilled": false})
+                    )?;
+                } else {
+                    let t0 = Instant::now();
+                    let started = engine.on_speech_start().await;
+                    let wait = req
+                        .get("wait")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| {
+                            req.get("async")
+                                .and_then(|v| v.as_bool())
+                                .map(|a| !a)
+                                .unwrap_or(false)
+                        });
+                    let prefilled = if started && wait {
+                        engine.await_speech_prefill().await
+                    } else {
+                        false
+                    };
+                    let prefill_ms = t0.elapsed().as_millis() as u64;
+                    let action = if prefilled {
+                        "prewarmed"
+                    } else if started {
+                        "prewarm_spawned"
+                    } else {
+                        "skipped"
+                    };
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "action": action,
+                            "started": started,
+                            "prefilled": prefilled,
+                            "info": {"prefilled": prefilled, "prefill_ms": prefill_ms}
+                        })
+                    )?;
+                }
                 out.flush()?;
             }
             "run" => {
@@ -284,7 +342,7 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
                 writeln!(out, "{}", json!({"ok": true, "outcome": outcome}))?;
                 out.flush()?;
             }
-            "run_async" => {
+            "run_async" | "start" => {
                 if let Some(h) = active_async.take() {
                     let _ = engine.interrupt("steer_async").await;
                     h.abort();
@@ -294,12 +352,59 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                turn_counter += 1;
                 let eng = engine.clone();
                 active_async = Some(tokio::spawn(async move { eng.run(&spoken).await }));
-                writeln!(out, "{}", json!({"ok": true, "started": true}))?;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"ok": true, "started": true, "turn_id": turn_counter})
+                )?;
                 out.flush()?;
             }
-            "await_run" => {
+            "preview" => {
+                let txt = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let is_active = active_async
+                    .as_ref()
+                    .map(|h| !h.is_finished())
+                    .unwrap_or(false);
+                let t0 = Instant::now();
+                let actions_before = engine.active_actions_count().await;
+                let action = if !is_active {
+                    "idle"
+                } else if is_fast_cancel_text(txt) {
+                    let _ = engine.interrupt("eval_preview_cancel").await;
+                    if let Some(h) = active_async.take() {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+                    }
+                    "cancelled"
+                } else if is_backchannel_text(txt) {
+                    engine.set_soft_hold(false);
+                    "backchannel"
+                } else if is_steer_prefix_text(txt) {
+                    let _ = engine.interrupt("eval_preview_steer").await;
+                    if let Some(h) = active_async.take() {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
+                    }
+                    "steer_cancelled"
+                } else {
+                    engine.set_soft_hold(true);
+                    "hold"
+                };
+                let barge_in_ms = t0.elapsed().as_millis() as u64;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "action": action,
+                        "barge_in_ms": barge_in_ms,
+                        "actions_before": actions_before
+                    })
+                )?;
+                out.flush()?;
+            }
+            "await_run" | "wait" => {
                 if let Some(h) = active_async.take() {
                     match h.await {
                         Ok(outcome) => {
@@ -309,21 +414,53 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
                             writeln!(out, "{}", json!({"ok": true, "aborted": true}))?;
                         }
                     }
+                } else if cmd == "wait" {
+                    writeln!(out, "{}", json!({"ok": true, "outcome": Value::Null}))?;
                 } else {
                     writeln!(out, "{}", json!({"ok": false, "error": "no active run"}))?;
                 }
                 out.flush()?;
             }
-            "interrupt" => {
-                let reason = req
-                    .get("reason")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("barge_in");
+            "interrupt" | "takeover" => {
+                let reason = req.get("reason").and_then(|v| v.as_str()).unwrap_or(cmd);
+                let t0 = Instant::now();
+                let actions_before = engine.active_actions_count().await;
                 let stop_ms = engine.interrupt(reason).await;
-                if let Some(h) = active_async.take() {
-                    h.abort();
-                }
-                writeln!(out, "{}", json!({"ok": true, "stop_ms": stop_ms}))?;
+                let outcome = if let Some(h) = active_async.take() {
+                    match tokio::time::timeout(Duration::from_millis(600), h).await {
+                        Ok(Ok(o)) => Some(o),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let barge_in_ms = t0.elapsed().as_millis() as u64;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "kind": cmd,
+                        "stop_ms": stop_ms,
+                        "barge_in_ms": barge_in_ms,
+                        "actions_before": actions_before,
+                        "outcome": outcome
+                    })
+                )?;
+                out.flush()?;
+            }
+            "metrics" => {
+                let caps = engine.capabilities().await;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "duplex": caps.has_codesign(),
+                        "capabilities": caps,
+                        "lanes": {}
+                    })
+                )?;
                 out.flush()?;
             }
             "pause" => {
@@ -618,14 +755,18 @@ async fn run_mic_mode(
                             .map(|h| !h.is_finished())
                             .unwrap_or(false);
                         if is_busy {
-                            let mode = TurnTracker::new(0).classify(&txt).mode;
-                            if mode == TurnMode::Cancel {
-                                let stop_ms = engine.interrupt("voice_preview_stop").await;
-                                if let Some(h) = active_task.take() {
-                                    h.abort();
+                            match engine.on_preview_text(&txt).await {
+                                PreviewAction::Cancel => {
+                                    if let Some(h) = active_task.take() {
+                                        h.abort();
+                                    }
+                                    println!("[语音急停] {}", txt);
+                                    hud_state(&hud, "ready", "已停止", "等待下一条指令");
                                 }
-                                println!("[语音急停 {}ms] {}", stop_ms, txt);
-                                hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                                PreviewAction::SoftHold => {
+                                    hud_state(&hud, "listening", "等待确认", &txt);
+                                }
+                                PreviewAction::Resume | PreviewAction::Ignore => {}
                             }
                         } else {
                             hud_state(&hud, "preview", "识别预览", &txt);
@@ -645,7 +786,9 @@ async fn run_mic_mode(
                             .as_ref()
                             .map(|h| !h.is_finished())
                             .unwrap_or(false);
-                        if !is_busy {
+                        if is_busy {
+                            engine.set_soft_hold(false);
+                        } else {
                             hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
                         }
                     }
@@ -661,6 +804,7 @@ async fn run_mic_mode(
                             .unwrap_or(false);
                         if is_busy && mode == TurnMode::Backchannel {
                             // Ignore brief filler ("嗯"/"好"/"ok") while a task is running.
+                            engine.set_soft_hold(false);
                             continue;
                         }
                         println!(
@@ -744,6 +888,7 @@ async fn main() -> Result<()> {
         eval_cfg.allow_system_input = true;
         eval_cfg.folder_actions = true;
         eval_cfg.overlay_actions = true;
+        eval_cfg.shell_actions = true;
         let backend = Arc::new(PlatformBackend::new(None));
         let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
         return run_eval_server(engine).await;
