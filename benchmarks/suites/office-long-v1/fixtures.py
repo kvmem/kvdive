@@ -92,7 +92,9 @@ def write_xlsx_stdlib(path: Path, sheets: list[tuple[str, list[list[object]]]]) 
                 if val is None or val == "":
                     continue
                 ref = f"{_col_letter(c_idx)}{r_idx}"
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if isinstance(val, tuple) and len(val) == 2 and isinstance(val[0], str) and val[0].startswith("="):
+                    cells.append(f'<c r="{ref}"><f>{_xml_esc(val[0][1:])}</f><v>{val[1]}</v></c>')
+                elif isinstance(val, (int, float)) and not isinstance(val, bool):
                     cells.append(f'<c r="{ref}"><v>{val}</v></c>')
                 elif isinstance(val, str) and val.startswith("="):
                     cells.append(f'<c r="{ref}"><f>{_xml_esc(val[1:])}</f></c>')
@@ -295,13 +297,33 @@ def write_pptx_stdlib(
 
 
 def write_pdf_from_html(path: Path, html: str, lo_profile: Path) -> None:
-    """Render a real UTF-8 PDF via headless LibreOffice (or minimal ASCII PDF fallback)."""
+    """Render a real UTF-8 PDF via headless LibreOffice DOCX->PDF (or minimal ASCII PDF fallback)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lo_bin = shutil.which("libreoffice") or shutil.which("soffice")
     if lo_bin:
         with tempfile.TemporaryDirectory(prefix="kvdive-pdfgen-") as td:
-            html_p = Path(td) / (path.stem + ".html")
-            html_p.write_text(html, encoding="utf-8")
+            # Strip <head>/<style>/<script> blocks and convert HTML blocks to clean DOCX paragraphs
+            # (LibreOffice writer_web_pdf_Export on Linux can drop paragraphs/CJK in minimal HTML,
+            # whereas DOCX -> PDF via writer_pdf_Export preserves UTF-8 CJK & layout deterministically.)
+            body = re.sub(r"<(head|style|script)[^>]*>.*?</\1>", "", html, flags=re.I | re.S)
+            paragraphs: list[tuple[str | None, str]] = []
+            for m in re.finditer(r"<(h1|h2|h3|p|li|tr)[^>]*>(.*?)</\1>", body, flags=re.I | re.S):
+                tag = m.group(1).lower()
+                inner = re.sub(r"<t[dh][^>]*>", " | ", m.group(2), flags=re.I)
+                txt = re.sub(r"<[^>]+>", " ", inner)
+                txt = re.sub(r"\s+", " ", txt).strip(" |")
+                if not txt:
+                    continue
+                style = "Heading1" if tag == "h1" else ("Heading2" if tag in ("h2", "h3") else None)
+                paragraphs.append((style, txt))
+            if not paragraphs:
+                plain_body = re.sub(r"<[^>]+>", "\n", body)
+                for ln in plain_body.splitlines():
+                    ln = ln.strip()
+                    if ln:
+                        paragraphs.append((None, ln))
+            docx_p = Path(td) / (path.stem + ".docx")
+            write_docx_stdlib(docx_p, paragraphs or [(None, "Document")])
             prof_uri = "file://" + str(lo_profile).replace("\\", "/")
             r = subprocess.run(
                 [
@@ -313,7 +335,7 @@ def write_pdf_from_html(path: Path, html: str, lo_profile: Path) -> None:
                     "pdf",
                     "--outdir",
                     td,
-                    str(html_p),
+                    str(docx_p),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
