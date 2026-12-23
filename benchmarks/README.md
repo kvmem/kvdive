@@ -4,6 +4,7 @@ Reproducible real-desktop evaluation suites measuring end-to-end correctness (in
 
 ## Layout
 
+- `suites/linux-daily-v1/` — **24-task everyday general-application Linux Computer Use suite** (`C01`–`C24`) across 6 real-application tracks: LibreOffice Calc (`C01`–`C04`), LibreOffice Writer/Impress (`C05`–`C08`), Nautilus/Files/Log processing (`C09`–`C12`), Firefox forms/long-scroll/context-menu/multi-tab (`C13`–`C16`), 0-AT-SPI2 visual grid/chart/drag-slider/tiny-popup (`C17`–`C20`), and cross-app workflows (`C21`–`C24`), with built-in `--fixture-smoke`, Wilson 95% CI, and exact McNemar paired comparison.
 - `suites/linux-duplex-v1/` — **16-task Linux desktop & full-duplex co-design suite** (`L01`–`L16`) covering fast guardrails, real XDG app lifecycle + `gedit` Chinese UTF-8 save, 2D GTK3 card grid & multi-tab control, `SpeechStart` speculative prefill, millisecond barge-in stop, and mid-flight steer redirect.
 - `suites/v1/` — **17-task Windows desktop baseline suite** covering fast routing, Explorer folder transactions, multi-step UIA control, and browser workflows.
 - `suites/v2/` — **35-task Windows desktop & full-duplex suite** (`E01`–`E35`) expanding `v1` with 2D card grids, long-page search, cross-app flows, zero-UIA canvas/form controls, and live mid-flight barge-in / steer / backchannel / manual-takeover tasks.
