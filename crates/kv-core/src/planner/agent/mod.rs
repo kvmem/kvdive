@@ -91,7 +91,7 @@ impl AgentSession {
         if cfg.shell_actions {
             lines.push(String::new());
             lines.push(
-                "Guarded local workspace & office tools (`list_dir`, `read_file`, `write_file`, `open_file`, `fetch_url`, `run_command`) are available for multi-step office automation, data analysis, document generation, and web research:"
+                "Guarded local workspace & office tools (`list_dir`, `search_files`, `read_file`, `edit_file`, `write_file`, `open_file`, `fetch_url`, `preview_doc`, `run_command`) are available for multi-step office automation, data analysis, document generation, and web research:"
                     .into(),
             );
             let tc = tools_io::detect_office_toolchain();
@@ -99,7 +99,7 @@ impl AgentSession {
                 lines.push(format!("- Installed local office/data toolchain: {}.", tc));
             }
             lines.push(
-                "- Use `list_dir` / `read_file` / `write_file` for clean direct file inspection and writing (e.g. writing a Python script via `write_file` then executing it via `run_command` to build `.xlsx`/`.docx`/`.pptx`/`.pdf`/charts), `fetch_url` for fast read-only public web/API fetches, and `open_file` to display the finished deliverable to the user."
+                "- Use `list_dir` / `search_files` / `read_file` (natively extracts `.pdf`/`.xlsx`/`.docx`/`.pptx` as well as plain text!) for fast inspection, `edit_file` for surgical multi-turn updates to existing text/HTML/Markdown/scripts, `write_file` for creating clean new files, `fetch_url` for public web/API lookups, `preview_doc` to visually check generated slides/PDFs/charts, and `open_file` to display the finished deliverable."
                     .into(),
             );
             lines.push(
@@ -526,6 +526,7 @@ impl AgentSession {
                         | "click_point"
                         | "drag_point"
                         | "desktop_overlay"
+                        | "edit_file"
                         | "write_file"
                         | "open_file"
                         | "run_command"
@@ -970,13 +971,33 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             (ActivityKind::Observe, format!("浏览目录 · {}", clip(p, 24)))
         }
+        "search_files" => {
+            let q = args
+                .get("content_pattern")
+                .or_else(|| args.get("name_pattern"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            (ActivityKind::Observe, format!("检索文件 · {}", clip(q, 22)))
+        }
         "read_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             (ActivityKind::Observe, format!("读取文件 · {}", clip(p, 24)))
         }
+        "edit_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Action, format!("修改文件 · {}", clip(p, 24)))
+        }
         "write_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             (ActivityKind::Action, format!("写入文件 · {}", clip(p, 24)))
+        }
+        "preview_doc" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let pg = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1);
+            (
+                ActivityKind::Observe,
+                format!("视觉预览 · {} 第{}页", clip(p, 16), pg),
+            )
         }
         "open_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -1073,10 +1094,13 @@ mod tests {
         assert!(full.iter().any(|n| n == "desktop_overlay"));
         assert!(full.iter().any(|n| n == "run_command"));
         assert!(full.iter().any(|n| n == "list_dir"));
+        assert!(full.iter().any(|n| n == "search_files"));
         assert!(full.iter().any(|n| n == "read_file"));
+        assert!(full.iter().any(|n| n == "edit_file"));
         assert!(full.iter().any(|n| n == "write_file"));
         assert!(full.iter().any(|n| n == "open_file"));
         assert!(full.iter().any(|n| n == "fetch_url"));
+        assert!(full.iter().any(|n| n == "preview_doc"));
     }
 
     #[test]
