@@ -262,9 +262,24 @@ impl EngineConfig {
         allow_system_input: bool,
     ) -> Self {
         let env_on = |k: &str| std::env::var(k).map(|v| v != "0").unwrap_or(true);
-        let model = std::env::var("DIVE_MODEL").unwrap_or_else(|_| "qwen4-35b-a3b".to_string());
-        let kvmem_url = std::env::var("DIVE_KVMEM_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:18200".to_string());
+        let model = std::env::var("KVMEM_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DIVE_MODEL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "qwen4-35b-a3b".to_string());
+        let kvmem_url = std::env::var("KVMEM_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DIVE_KVMEM_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:18200".to_string());
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())

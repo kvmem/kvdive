@@ -402,11 +402,14 @@ impl A11yWorker {
     }
 
     fn call(&self, payload: Value) -> Result<Value> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(WorkerProc::spawn()?);
         }
-        let res = guard.as_mut().unwrap().request(&payload);
+        let res = match guard.as_mut() {
+            Some(worker) => worker.request(&payload),
+            None => Err(anyhow!("AT-SPI2 worker unavailable")),
+        };
         if res.is_err() {
             *guard = None;
             if let Ok(mut w) = WorkerProc::spawn() {

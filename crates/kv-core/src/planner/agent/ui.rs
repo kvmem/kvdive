@@ -1,0 +1,329 @@
+use super::exec::is_file_write_locked;
+use crate::types::{DesktopBackend, UiaTreeSnapshot, WindowInfo};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::LazyLock;
+
+pub(super) static FRAME_CHROME_BTN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:system|close(?:\s+\d+\s+tabs?|\s+tab)?|minimize|maximize|restore|关闭(?:\s*\d+\s*个?标签页?|\s*标签页?)?|最小化|最大化|还原)$",
+    )
+    .unwrap()
+});
+
+pub fn format_context_hint(focused: Option<&WindowInfo>, others: &[WindowInfo]) -> String {
+    let mut parts = Vec::new();
+    if let Some(f) = focused {
+        let mut s = format!(
+            "[Focused window: id={} pid={} app={} title=\"{}\"",
+            f.id,
+            f.pid,
+            f.uwp.as_deref().unwrap_or(&f.name),
+            f.title.chars().take(90).collect::<String>()
+        );
+        if let Some(dir) = &f.folder {
+            s.push_str(&format!(" folder=\"{}\"", dir));
+        }
+        if let Some(fp) = &f.doc_path {
+            s.push_str(&format!(" file=\"{}\"", fp));
+            if is_file_write_locked(fp) {
+                s.push_str(" locked=true");
+            }
+        }
+        s.push(']');
+        parts.push(s);
+    }
+    if !others.is_empty() {
+        let names: Vec<String> = others
+            .iter()
+            .take(4)
+            .map(|w| {
+                let mut item = format!(
+                    "{}({}:{}",
+                    w.id,
+                    w.uwp.as_deref().unwrap_or(&w.name),
+                    w.title.chars().take(30).collect::<String>()
+                );
+                if let Some(fp) = &w.doc_path {
+                    item.push_str(&format!(" file=\"{}\"", fp));
+                    if is_file_write_locked(fp) {
+                        item.push_str(" locked=true");
+                    }
+                }
+                item.push(')');
+                item
+            })
+            .collect();
+        parts.push(format!("[Other visible windows: {}]", names.join(", ")));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("[Desktop context]\n{}", parts.join("\n"))
+    }
+}
+
+pub fn format_agent_prewarm_context(
+    focused: Option<&WindowInfo>,
+    others: &[WindowInfo],
+    snap: Option<&UiaTreeSnapshot>,
+) -> String {
+    let base = format_context_hint(focused, others);
+    let Some(s) = snap else {
+        return base;
+    };
+    let ctrls = format_visible_controls(s, 64);
+    if ctrls.is_empty() {
+        return base;
+    }
+    if base.is_empty() {
+        format!("[Visible controls]\n{}", ctrls)
+    } else {
+        format!("{}\n[Visible controls]\n{}", base, ctrls)
+    }
+}
+
+pub(super) fn has_substantive_controls_in_snap(snap: &UiaTreeSnapshot) -> bool {
+    let mut interactive = 0usize;
+    for el in &snap.elements {
+        if !el.enabled || el.password {
+            continue;
+        }
+        let n = el.name.trim();
+        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(n) {
+            continue;
+        }
+        let is_ctrl = el.invoke_pattern
+            || el.select_pattern
+            || el.value_writable
+            || matches!(
+                el.kind.as_str(),
+                "Button"
+                    | "Hyperlink"
+                    | "Edit"
+                    | "Document"
+                    | "TabItem"
+                    | "MenuItem"
+                    | "CheckBox"
+                    | "RadioButton"
+            );
+        if is_ctrl && (!n.is_empty() || el.value_writable) {
+            interactive += 1;
+            if interactive >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Format interactive accessibility controls into compact reading-order lines with exact `[key]`
+/// IDs, `[tab i/N]` indices, checkbox/selection states, and normalized `@(x,y)` 0..1000 positions.
+pub fn format_visible_controls(snap: &UiaTreeSnapshot, max_items: usize) -> String {
+    let rows = project_control_rows(snap);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let total = rows.len();
+    let mut lines: Vec<String> = rows
+        .into_iter()
+        .take(max_items)
+        .map(|(_, line)| line)
+        .collect();
+    if total > max_items || snap.truncated {
+        lines.push("...(more controls; call inspect_window(filter=...) or scroll)".into());
+    }
+    lines.join("\n")
+}
+
+pub(super) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, String)> {
+    let win_rect: Option<[i32; 4]> = snap
+        .bounds
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1]);
+
+    let has_doc = snap.elements.iter().any(|e| e.inside_doc);
+    let tab_total = snap
+        .elements
+        .iter()
+        .filter(|e| !e.inside_doc && e.enabled && e.kind == "TabItem" && !e.name.trim().is_empty())
+        .count();
+    let mut tab_idx = 0usize;
+    let mut frame_top: Vec<(String, String)> = Vec::new();
+    type SurfaceControlRow = (Option<(i32, i32)>, usize, String, String);
+    let mut surface_items: Vec<SurfaceControlRow> = Vec::new();
+    let mut frame_rest: Vec<(String, String)> = Vec::new();
+
+    for el in &snap.elements {
+        if !el.enabled || el.password {
+            continue;
+        }
+        let is_interactive = el.invoke_pattern
+            || el.select_pattern
+            || el.value_writable
+            || matches!(
+                el.kind.as_str(),
+                "Button"
+                    | "Hyperlink"
+                    | "Edit"
+                    | "Document"
+                    | "TabItem"
+                    | "MenuItem"
+                    | "CheckBox"
+                    | "RadioButton"
+            );
+        if !is_interactive {
+            continue;
+        }
+        let n = el.name.trim();
+        let v = el.value.as_deref().unwrap_or("").trim();
+        if n.is_empty() && v.is_empty() && !el.value_writable {
+            continue;
+        }
+        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(n) {
+            continue;
+        }
+        let mut tag = String::new();
+        if !el.inside_doc && el.kind == "TabItem" {
+            tab_idx += 1;
+            tag = if el.selected {
+                format!(" [tab {}/{} selected]", tab_idx, tab_total.max(tab_idx))
+            } else {
+                format!(" [tab {}/{}]", tab_idx, tab_total.max(tab_idx))
+            };
+        } else if el.kind == "TabItem" && el.selected {
+            tag = " [selected]".into();
+        } else if el.kind == "CheckBox" {
+            tag = if el.selected {
+                " [checked]".into()
+            } else {
+                " [unchecked]".into()
+            };
+        } else if el.kind == "RadioButton" && el.selected {
+            tag = " [selected]".into();
+        }
+
+        let name_clip: String = n.chars().take(84).collect();
+        let val_clip: String = v.chars().take(84).collect();
+        let is_surface = el.inside_doc || (!has_doc && el.kind != "TabItem");
+        let mut norm_xy: Option<(i32, i32)> = None;
+        let pos_tag = if is_surface {
+            if let (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b])) = (win_rect, el.bounds)
+            {
+                let cx = ((el_l + el_r) / 2 - wl) * 1000 / (wr - wl);
+                let cy = ((el_t + el_b) / 2 - wt) * 1000 / (wb - wt);
+                if (0..=1000).contains(&cx) && (0..=1000).contains(&cy) {
+                    norm_xy = Some((cx, cy));
+                    format!(" @({},{})", cx, cy)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let row = if !val_clip.is_empty() && val_clip != name_clip {
+            format!(
+                "[{}] {}{} \"{}\" value=\"{}\"{}",
+                el.key, el.kind, tag, name_clip, val_clip, pos_tag
+            )
+        } else {
+            format!(
+                "[{}] {}{} \"{}\"{}",
+                el.key, el.kind, tag, name_clip, pos_tag
+            )
+        };
+
+        if is_surface {
+            let ord = surface_items.len();
+            surface_items.push((norm_xy, ord, el.key.clone(), row));
+        } else if el.kind == "TabItem" || el.kind == "Edit" {
+            frame_top.push((el.key.clone(), row));
+        } else if frame_rest.len() < 16 {
+            frame_rest.push((el.key.clone(), row));
+        }
+    }
+
+    surface_items.sort_by_key(|(xy, ord, _, _)| match xy {
+        Some((cx, cy)) => (0u8, *cy / 45, *cx, *ord),
+        None => (1u8, 0, 0, *ord),
+    });
+
+    frame_top
+        .into_iter()
+        .take(24)
+        .chain(surface_items.into_iter().map(|(_, _, k, r)| (k, r)))
+        .chain(frame_rest)
+        .collect()
+}
+
+pub(super) fn snapshot_control_map(
+    snap: &UiaTreeSnapshot,
+) -> std::collections::BTreeMap<String, String> {
+    project_control_rows(snap).into_iter().collect()
+}
+
+pub(super) async fn attach_ui_diff(
+    backend: &dyn DesktopBackend,
+    last_ctrl_map: &mut std::collections::BTreeMap<String, String>,
+    out_text: &mut String,
+) {
+    let Ok(mut parsed) = serde_json::from_str::<Value>(out_text) else {
+        return;
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return;
+    };
+    let Some(active_win) = backend.list_windows(true, false).await.ok().and_then(|v| {
+        v.into_iter()
+            .find(|w| w.active && !w.min && w.folder.is_none() && !w.id.is_empty())
+    }) else {
+        return;
+    };
+    let Ok(snap) = backend.read_uia(&active_win, 500, 42, false).await else {
+        return;
+    };
+    let cur_rows = project_control_rows(&snap);
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut next_map = std::collections::BTreeMap::new();
+    for (k, row) in cur_rows {
+        match last_ctrl_map.get(&k) {
+            None if added.len() < 20 => {
+                added.push(row.clone());
+            }
+            Some(prev) if prev != &row && changed.len() < 12 => {
+                changed.push(row.clone());
+            }
+            _ => {}
+        }
+        next_map.insert(k, row);
+    }
+    *last_ctrl_map = next_map;
+    if !added.is_empty() {
+        obj.insert("ui_added".into(), json!(added));
+    }
+    if !changed.is_empty() {
+        obj.insert("ui_changed".into(), json!(changed));
+    }
+    *out_text = parsed.to_string();
+}
+
+pub(super) async fn resolve_window_arg(
+    backend: &dyn DesktopBackend,
+    window_id: Option<&str>,
+) -> Option<WindowInfo> {
+    let rows = backend.list_windows(false, false).await.ok()?;
+    if let Some(id) = window_id.filter(|s| !s.is_empty()) {
+        rows.into_iter().find(|w| w.id == id)
+    } else {
+        rows.into_iter().find(|w| w.active && !w.min)
+    }
+}

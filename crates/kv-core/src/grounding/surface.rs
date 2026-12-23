@@ -263,31 +263,32 @@ impl SurfaceProjector {
         // Sort surface controls in adaptive 2D visual reading order: cluster consecutive controls
         // whose vertical center y lies within 45/1000 of the row anchor into one visual row,
         // then sort each visual row left-to-right by x (eliminates fixed-bucket boundary splits).
-        let mut with_xy: Vec<_> = Vec::new();
+        let mut with_xy: Vec<((i32, i32), usize, _)> = Vec::new();
         let mut without_xy: Vec<_> = Vec::new();
-        for entry in inner_items {
-            if entry.0.is_some() {
-                with_xy.push(entry);
+        for (opt_xy, ord, item) in inner_items {
+            if let Some(xy) = opt_xy {
+                with_xy.push((xy, ord, item));
             } else {
-                without_xy.push(entry);
+                without_xy.push((None, ord, item));
             }
         }
-        with_xy.sort_by_key(|(xy, ord, _)| {
-            let (cx, cy) = xy.unwrap();
-            (cy, cx, *ord)
-        });
+        with_xy.sort_by_key(|&((cx, cy), ord, _)| (cy, cx, ord));
         let mut sorted_inner = Vec::with_capacity(with_xy.len() + without_xy.len());
         let mut i = 0usize;
         while i < with_xy.len() {
-            let row_y = with_xy[i].0.unwrap().1;
+            let row_y = with_xy[i].0 .1;
             let mut j = i + 1;
-            while j < with_xy.len() && (with_xy[j].0.unwrap().1 - row_y).abs() <= 45 {
+            while j < with_xy.len() && (with_xy[j].0 .1 - row_y).abs() <= 45 {
                 j += 1;
             }
-            with_xy[i..j].sort_by_key(|(xy, ord, _)| (xy.unwrap().0, *ord));
+            with_xy[i..j].sort_by_key(|&((cx, _), ord, _)| (cx, ord));
             i = j;
         }
-        sorted_inner.extend(with_xy);
+        sorted_inner.extend(
+            with_xy
+                .into_iter()
+                .map(|(xy, ord, item)| (Some(xy), ord, item)),
+        );
         sorted_inner.extend(without_xy);
         let inner_items = sorted_inner;
 

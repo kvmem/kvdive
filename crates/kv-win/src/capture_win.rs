@@ -6,10 +6,12 @@ use crate::windows_win::{
 };
 use anyhow::{anyhow, Result};
 use base64::Engine;
-use image::imageops::FilterType;
-use image::{ImageFormat, RgbImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{crop_imm, FilterType};
+use image::RgbImage;
 use kv_core::types::{CropCapture, OverlayWindow, Rect, ScreenCapture, WindowInfo};
-use std::io::Cursor;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -24,13 +26,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST,
 };
 
-pub fn capture_region_png_data_url(
-    sx: i32,
-    sy: i32,
+struct CachedRegion {
+    captured_at: Instant,
+    ox: i32,
+    oy: i32,
     sw: i32,
     sh: i32,
-    max_edge: u32,
-) -> Result<String> {
+    img: RgbImage,
+}
+
+static LAST_CAPTURED_REGION: OnceLock<Mutex<Option<CachedRegion>>> = OnceLock::new();
+
+fn capture_region_rgb(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<RgbImage> {
     if sw <= 0 || sh <= 0 {
         return Err(anyhow!("Invalid capture size {}x{}", sw, sh));
     }
@@ -92,24 +99,41 @@ pub fn capture_region_png_data_url(
         rgb.push(px[1]);
         rgb.push(px[0]);
     }
-    let img = RgbImage::from_raw(sw as u32, sh as u32, rgb)
-        .ok_or_else(|| anyhow!("Failed to construct RgbImage"))?;
+    RgbImage::from_raw(sw as u32, sh as u32, rgb)
+        .ok_or_else(|| anyhow!("Failed to construct RgbImage"))
+}
 
-    let final_img = if max_edge > 0 && (sw as u32).max(sh as u32) > max_edge {
-        let scale = max_edge as f64 / (sw as u32).max(sh as u32) as f64;
-        let nw = ((sw as f64 * scale).round() as u32).max(1);
-        let nh = ((sh as f64 * scale).round() as u32).max(1);
+fn encode_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) -> Result<String> {
+    let (w, h) = img.dimensions();
+    let final_img = if max_edge > 0 && w.max(h) > max_edge {
+        let scale = max_edge as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
         image::imageops::resize(&img, nw, nh, FilterType::Triangle)
     } else {
         img
     };
 
-    let mut png_bytes = Cursor::new(Vec::new());
-    final_img.write_to(&mut png_bytes, ImageFormat::Png)?;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode_image(&final_img)?;
     Ok(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner())
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
     ))
+}
+
+fn store_cached_region(ox: i32, oy: i32, sw: i32, sh: i32, img: RgbImage) {
+    let cache = LAST_CAPTURED_REGION.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedRegion {
+        captured_at: Instant::now(),
+        ox,
+        oy,
+        sw,
+        sh,
+        img,
+    });
 }
 
 pub fn sample_region_luma(sx: i32, sy: i32, sw: i32, sh: i32, gw: i32, gh: i32) -> Option<Vec<u8>> {
@@ -249,7 +273,11 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     let top = r.top.max(0);
     let right = r.right.min(sw);
     let bottom = r.bottom.min(sh);
-    capture_region_png_data_url(left, top, right - left, bottom - top, max_edge)
+    let w = right - left;
+    let h = bottom - top;
+    let img = capture_region_rgb(left, top, w, h)?;
+    store_cached_region(left, top, w, h, img.clone());
+    encode_jpeg_data_url(img, max_edge, 85)
 }
 
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
@@ -257,7 +285,9 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
     if sw < 64 || sh < 64 {
         return Err(anyhow!("Screen metrics unavailable"));
     }
-    let image_data_url = capture_region_png_data_url(0, 0, sw, sh, max_edge)?;
+    let img = capture_region_rgb(0, 0, sw, sh)?;
+    store_cached_region(0, 0, sw, sh, img.clone());
+    let image_data_url = encode_jpeg_data_url(img, max_edge, 85)?;
     let protected = protected_rects();
     let overlays = topmost_overlays(sw, sh);
     Ok(ScreenCapture {
@@ -281,7 +311,33 @@ pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
     let ct = (y - half).min(sh - sz).max(0);
     let cw = sz.min(sw - cl);
     let ch = sz.min(sh - ct);
-    let image_data_url = capture_region_png_data_url(cl, ct, cw, ch, 0)?;
+    let cached_sub = {
+        let cache = LAST_CAPTURED_REGION.get_or_init(|| Mutex::new(None));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|c| {
+            if c.captured_at.elapsed() > Duration::from_millis(2500) {
+                return None;
+            }
+            if cl < c.ox || ct < c.oy || cl + cw > c.ox + c.sw || ct + ch > c.oy + c.sh {
+                return None;
+            }
+            Some(
+                crop_imm(
+                    &c.img,
+                    (cl - c.ox) as u32,
+                    (ct - c.oy) as u32,
+                    cw as u32,
+                    ch as u32,
+                )
+                .to_image(),
+            )
+        })
+    };
+    let img = match cached_sub {
+        Some(sub) => sub,
+        None => capture_region_rgb(cl, ct, cw, ch)?,
+    };
+    let image_data_url = encode_jpeg_data_url(img, 0, 92)?;
     Ok(CropCapture {
         crop_bounds: [cl, ct, cl + cw, ct + ch],
         image_data_url,

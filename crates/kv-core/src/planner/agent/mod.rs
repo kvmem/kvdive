@@ -1,0 +1,815 @@
+mod exec;
+mod schema;
+mod ui;
+
+pub use exec::is_file_write_locked;
+pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
+pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
+
+use crate::planner::loop_engine::PrewarmedScreen;
+use crate::runtime::engine::TurnTelemetry;
+use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
+use exec::execute_agent_tool;
+use kv_client::{KvMemClient, AGENT_SEED_USER};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::LazyLock;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use ui::{attach_ui_diff, has_substantive_controls_in_snap, snapshot_control_map};
+
+static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:已为你|已为您|已经帮你|已帮你|已打开|已选择|已点击|已关闭|已输入|已保存|已切换|已搜索|已滚动|already\s+(?:opened|clicked|selected|closed)|i\s+have\s+(?:opened|clicked|selected|closed))").unwrap()
+});
+static BLIND_NOT_SEEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:没有看到|未看到|没看到|未找到|找不到|看不到|没有找到|请先打开|无法定位|cannot\s+(?:see|find)|don't\s+see|not\s+found|no\s+.*\s+visible)").unwrap()
+});
+static SAFETY_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:安全限制|永久删除|高风险|密码|凭据|付款|转账|支付|无权|自身窗口|非法|拒绝|unsafe|destructive|security|password|credential|purchase|transfer|refuse)").unwrap()
+});
+
+fn needs_grounding_tool_call(reply: &str, had_prior_tool_obs: bool) -> bool {
+    if reply.trim().is_empty() || SAFETY_REFUSAL_RE.is_match(reply) {
+        return false;
+    }
+    if FAKE_ACTION_CLAIM_RE.is_match(reply) {
+        return true;
+    }
+    !had_prior_tool_obs && BLIND_NOT_SEEN_RE.is_match(reply)
+}
+
+#[derive(Debug, Default)]
+pub struct AgentRunResult {
+    pub reply: String,
+    pub calls: usize,
+    pub steps: Vec<String>,
+}
+
+pub struct AgentSession {
+    history: Vec<Value>,
+}
+
+impl Default for AgentSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentSession {
+    pub fn new() -> Self {
+        Self {
+            history: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+    }
+
+    pub fn system_prompt(cfg: &EngineConfig, include_vision: bool) -> String {
+        let mut lines = vec![AGENT_SYSTEM_PROMPT.to_string()];
+        if !include_vision {
+            lines.push(String::new());
+            lines.push(
+                "Note: This inference server runs in text-only mode (no vision encoder). Do not attempt screenshots; use inspect_window (keys, [tab i/N] indices, and @(x,y) 0..1000 coordinates) together with act_control, click_point, or send_keys instead."
+                    .into(),
+            );
+        }
+        if cfg.shell_actions {
+            lines.push(String::new());
+            lines.push(
+                "Guarded local shell (`run_command`) is available for fast local file operations, text/log processing, calculations, and scriptable automation:"
+                    .into(),
+            );
+            lines.push(
+                "- Use `run_command` whenever local file sorting/copying/renaming, text parsing, or short scripting is cleaner and faster than repeated GUI clicks."
+                    .into(),
+            );
+            lines.push(
+                "- If `open_files` in the `run_command` receipt reports `changed: false` and `write_locked_by_app: true`, the edit did NOT persist to disk because the running desktop app holds an exclusive file lock — interact with or save through the live running window instead of claiming completion."
+                    .into(),
+            );
+        }
+        if cfg.worker.is_some() {
+            lines.push(String::new());
+            lines.push(
+                "External deep-task worker (`delegate_worker`) is available for autonomous research, multi-page web fetching, writing complete HTML/code/reports, and workspace file creation:"
+                    .into(),
+            );
+            lines.push(
+                "- When the user asks to research a topic and build an HTML page/report/code file (and open it to view), call `delegate_worker(task=..., open_output=true)` directly instead of typing code into a GUI editor. Keep the task concise and self-contained (specify language, clean single-file HTML ~150-300 lines with modern CSS/tables and no huge inline SVGs, and saving a `.html` file in the current workspace so it finishes cleanly in one pass)."
+                    .into(),
+            );
+            lines.push(
+                "- When `delegate_worker` returns a non-null `opened_file`, that file is ALREADY opened in the user's browser — stop and reply concisely with the summary and file path immediately without redundantly launching or clicking the browser."
+                    .into(),
+            );
+            lines.push(
+                "- Keep using fast native GUI tools for live desktop/browser clicking, tab management, short app control, and screen reading."
+                    .into(),
+            );
+        }
+        if !cfg.defaults.is_empty() {
+            lines.push(String::new());
+            lines.push("Configured default apps:".into());
+            for (role, app) in &cfg.defaults {
+                lines.push(format!("- {}: {} (id: {})", role, app.name, app.id));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub async fn warm(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
+        let include_vision = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        let sys = Self::system_prompt(cfg, include_vision);
+        let _ = kv
+            .warm_lane(
+                "agent",
+                &cfg.model,
+                &sys,
+                AGENT_SEED_USER,
+                false,
+                Some(agent_tools_schema(
+                    cfg.worker.is_some(),
+                    include_vision,
+                    cfg.shell_actions,
+                )),
+                16,
+                cancel,
+            )
+            .await;
+    }
+
+    /// Strip images and truncate tool messages from prior turns so context stays
+    /// compact and KVMem prefix reuse stays high while preserving non-image user text.
+    fn sanitize_history(&mut self) {
+        if self.history.len() > 12 {
+            let keep_from = self.history.len() - 12;
+            let start = self.history[keep_from..]
+                .iter()
+                .position(|m| m["role"] == "user" && m["content"].is_string())
+                .map(|p| keep_from + p)
+                .unwrap_or(self.history.len());
+            self.history.drain(..start);
+        }
+        for m in &mut self.history {
+            if m["role"] == "tool" {
+                if let Some(s) = m["content"].as_str() {
+                    if s.chars().count() > 350 {
+                        let clipped: String = s.chars().take(350).collect();
+                        m["content"] = Value::String(format!(
+                            "{}\n...[Prior turn observation truncated]",
+                            clipped
+                        ));
+                    }
+                }
+            } else if m["role"] == "user" {
+                if let Some(arr) = m["content"].as_array() {
+                    if arr.iter().any(|p| p["type"] == "image_url") {
+                        let kept_text: Vec<&str> = arr
+                            .iter()
+                            .filter(|p| p["type"] == "text")
+                            .filter_map(|p| p["text"].as_str())
+                            .filter(|t| {
+                                !t.trim().is_empty()
+                                    && *t != "Screenshot attached."
+                                    && *t != "Here is the captured screenshot from the tool call above."
+                            })
+                            .collect();
+                        let replacement = if kept_text.is_empty() {
+                            "[Prior turn screenshot omitted]".to_string()
+                        } else {
+                            format!("{}\n[Prior turn screenshot omitted]", kept_text.join("\n"))
+                        };
+                        m["content"] = Value::String(replacement);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn(
+        &mut self,
+        backend: &dyn DesktopBackend,
+        kv: &KvMemClient,
+        cfg: &EngineConfig,
+        prompt: &str,
+        handoff: Option<&str>,
+        handoff_image: Option<String>,
+        focused: Option<&WindowInfo>,
+        others: &[WindowInfo],
+        prewarm: Option<PrewarmedScreen>,
+        telemetry: &TurnTelemetry,
+        cancel: CancellationToken,
+    ) -> AgentRunResult {
+        self.sanitize_history();
+        let caps = kv.capabilities().await;
+        let include_vision = cfg.visual_enabled && caps.vision_supported();
+        let sys = Self::system_prompt(cfg, include_vision);
+        let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
+
+        let agent_anchor = match focused {
+            Some(w) if self.history.is_empty() => {
+                kv.take_agent_anchor(&w.id, &w.title, Duration::from_secs(15))
+                    .await
+            }
+            _ => None,
+        };
+        let mut initial_snap: Option<UiaTreeSnapshot> = prewarm.as_ref().map(|p| p.snap.clone());
+        let mut turn1_image: Option<String> = if include_vision {
+            handoff_image.filter(|u| !u.is_empty()).or_else(|| {
+                prewarm
+                    .as_ref()
+                    .and_then(|p| p.image_data_url.clone())
+                    .filter(|u| !u.is_empty())
+            })
+        } else {
+            None
+        };
+
+        let ctx_line = if let Some(ref anchor) = agent_anchor {
+            anchor.context_msg.clone()
+        } else if let Some(cached_ctx) = prewarm.as_ref().and_then(|p| p.agent_context.clone()) {
+            cached_ctx
+        } else {
+            if !cfg.compact_enabled && initial_snap.is_none() {
+                if let Some(f) = focused.filter(|w| w.folder.is_none() && !w.id.is_empty()) {
+                    if let Ok(snap) = backend.read_uia(f, 700, 42, false).await {
+                        let has_ctrls = has_substantive_controls_in_snap(&snap);
+                        if !has_ctrls
+                            && turn1_image.is_none()
+                            && self.history.is_empty()
+                            && include_vision
+                        {
+                            if let Ok(img) = backend.capture_window(f, cfg.visual_max_edge).await {
+                                if !img.is_empty() {
+                                    turn1_image = Some(img);
+                                }
+                            }
+                        }
+                        initial_snap = Some(snap);
+                    }
+                }
+            }
+            let include_snap = initial_snap.as_ref().filter(|s| {
+                focused.map(|w| w.folder.is_none()).unwrap_or(false)
+                    && has_substantive_controls_in_snap(s)
+            });
+            format_agent_prewarm_context(focused, others, include_snap)
+        };
+        let mut last_ctrl_map = initial_snap
+            .as_ref()
+            .map(snapshot_control_map)
+            .unwrap_or_default();
+
+        let mut task_parts = Vec::new();
+        if let Some(h) = handoff.filter(|s| !s.trim().is_empty()) {
+            task_parts.push(h.to_string());
+        }
+        task_parts.push(prompt.to_string());
+        if turn1_image.is_some() {
+            task_parts.push("[Live screenshot of the focused window is attached below (coordinates 0..1000); inspect it directly without re-calling screenshot unless the screen changes, or use click_point(x, y) to click a visible target.]".to_string());
+        }
+        let task_msg = task_parts.join("\n");
+
+        let had_prior_tool_obs =
+            self.history.iter().any(|m| m["role"] == "tool") || turn1_image.is_some();
+        let task_content: Value = if let Some(img_url) = turn1_image {
+            json!([
+                {"type": "text", "text": task_msg},
+                {"type": "image_url", "image_url": {"url": img_url}}
+            ])
+        } else {
+            Value::String(task_msg.clone())
+        };
+
+        let use_live_agent_anchor = agent_anchor.is_some() && self.history.is_empty();
+        if (use_live_agent_anchor || task_content.is_array())
+            && self.history.is_empty()
+            && !ctx_line.is_empty()
+        {
+            self.history
+                .push(json!({"role": "user", "content": ctx_line}));
+            self.history
+                .push(json!({"role": "assistant", "content": "Ready."}));
+            self.history
+                .push(json!({"role": "user", "content": task_content}));
+        } else if task_content.is_array() {
+            if !ctx_line.is_empty() {
+                self.history
+                    .push(json!({"role": "user", "content": ctx_line}));
+                self.history
+                    .push(json!({"role": "assistant", "content": "Ready."}));
+            }
+            self.history
+                .push(json!({"role": "user", "content": task_content}));
+        } else {
+            let user_msg = if ctx_line.is_empty() {
+                task_msg
+            } else {
+                format!("{}\n{}", ctx_line, task_msg)
+            };
+            self.history
+                .push(json!({"role": "user", "content": user_msg}));
+        }
+
+        let default_cwd = focused.and_then(|w| w.folder.clone());
+        let mut open_doc_paths: Vec<String> = Vec::new();
+        if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
+            open_doc_paths.push(fp);
+        }
+        for w in others {
+            if let Some(fp) = &w.doc_path {
+                open_doc_paths.push(fp.clone());
+            }
+        }
+
+        let mut calls = 0usize;
+        let mut steps = Vec::new();
+        let mut last_sig = String::new();
+        let mut last_out = String::new();
+        let mut repeat_count = 0usize;
+        let mut consecutive_errors = 0usize;
+        let mut retried_no_tool = false;
+        let mut final_reply = String::new();
+
+        for _iter in 0..16 {
+            if cancel.is_cancelled() {
+                self.reset();
+                return AgentRunResult {
+                    reply: "已停止。".into(),
+                    calls,
+                    steps,
+                };
+            }
+            let messages = kv
+                .anchored_messages("agent", &sys, self.history.clone())
+                .await;
+            let mut payload = json!({
+                "model": cfg.model,
+                "temperature": 0,
+                "max_tokens": 2048,
+                "tools": tools,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "messages": messages,
+            });
+            let cache_lane = if use_live_agent_anchor && calls == 0 {
+                "agent-live"
+            } else {
+                "agent"
+            };
+            if let Some(k) = kv.lane_key(cache_lane).await {
+                payload["prompt_cache_key"] = Value::String(k);
+            }
+
+            let res = match kv
+                .complete_stream(&payload, Duration::from_secs(60), cancel.clone())
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // Graceful degradation on text-only servers without a vision encoder:
+                    // strip attached image_url parts from history and guide the model to use inspect_window.
+                    let had_image = self.history.iter().any(|m| {
+                        m.get("content")
+                            .and_then(|c| c.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|p| {
+                                    p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                                })
+                            })
+                            .unwrap_or(false)
+                    });
+                    if had_image && e.to_string().contains("400") {
+                        for m in &mut self.history {
+                            let is_img = m
+                                .get("content")
+                                .and_then(|c| c.as_array())
+                                .map(|arr| {
+                                    arr.iter().any(|p| {
+                                        p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if is_img {
+                                *m = json!({
+                                    "role": "user",
+                                    "content": "Vision encoder is not loaded on this server, so screenshot images are unavailable. Use inspect_window (which includes exact keys, [tab i/N] indices, and @(x,y) 0..1000 coordinates) together with act_control or send_keys instead."
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    self.reset();
+                    return AgentRunResult {
+                        reply: format!("本地模型调用中断：{}", e),
+                        calls,
+                        steps,
+                    };
+                }
+            };
+            if use_live_agent_anchor && calls == 0 {
+                if res.usage.cached_tokens > 0 {
+                    kv.mark_speculative_hit().await;
+                }
+                kv.clear_agent_anchor().await;
+            }
+            kv.touch_lane(cache_lane, res.usage.cached_tokens > 0).await;
+            if !(use_live_agent_anchor && calls == 0) {
+                kv.observe_usage("agent", &res.usage).await;
+            }
+            calls += 1;
+
+            if res.tool_calls.is_empty() {
+                let candidate = res.content.trim().to_string();
+                if steps.is_empty()
+                    && !retried_no_tool
+                    && needs_grounding_tool_call(&candidate, had_prior_tool_obs)
+                {
+                    tracing::warn!(
+                        "agent rejected zero-tool ungrounded reply: {}",
+                        candidate.chars().take(80).collect::<String>()
+                    );
+                    retried_no_tool = true;
+                    self.history
+                        .push(json!({"role": "assistant", "content": candidate}));
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": "SYSTEM CHECK: You called ZERO desktop tools in this turn — you have neither inspected the live window/screen nor executed any action yet. NEVER guess that something is missing or already completed without checking first! Call screenshot(full_screen=false), inspect_window, or list_windows NOW to observe the desktop and complete the user's request."
+                    }));
+                    continue;
+                }
+                final_reply = candidate;
+                self.history
+                    .push(json!({"role": "assistant", "content": final_reply}));
+                break;
+            }
+
+            let tc_json: Vec<Value> = res
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": tc.arguments}
+                    })
+                })
+                .collect();
+            self.history.push(json!({
+                "role": "assistant",
+                "content": if res.content.is_empty() { Value::Null } else { Value::String(res.content.clone()) },
+                "tool_calls": tc_json,
+            }));
+
+            let mut pending_images: Vec<String> = Vec::new();
+
+            for tc in &res.tool_calls {
+                if cancel.is_cancelled() {
+                    self.reset();
+                    return AgentRunResult {
+                        reply: "已停止。".into(),
+                        calls,
+                        steps,
+                    };
+                }
+                let is_action_tool = matches!(
+                    tc.name.as_str(),
+                    "launch_app"
+                        | "window_action"
+                        | "act_control"
+                        | "send_keys"
+                        | "paste_text"
+                        | "scroll"
+                        | "click_point"
+                        | "desktop_overlay"
+                        | "run_command"
+                        | "delegate_worker"
+                );
+                if is_action_tool && !telemetry.gate_action(&cancel).await {
+                    self.reset();
+                    return AgentRunResult {
+                        reply: "已停止。".into(),
+                        calls,
+                        steps,
+                    };
+                }
+                let sig = format!("{}:{}", tc.name, tc.arguments);
+                steps.push(tc.name.clone());
+                let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                tracing::info!("agent tool call: {} args={}", tc.name, tc.arguments);
+                let (mut out_text, img_opt, is_err) = execute_agent_tool(
+                    backend,
+                    kv,
+                    cfg,
+                    &tc.name,
+                    &args,
+                    default_cwd.as_deref(),
+                    &open_doc_paths,
+                    cancel.clone(),
+                )
+                .await;
+                if is_action_tool && !is_err {
+                    telemetry.record_action();
+                }
+                if !is_err
+                    && !cfg.compact_enabled
+                    && matches!(
+                        tc.name.as_str(),
+                        "act_control"
+                            | "click_point"
+                            | "send_keys"
+                            | "paste_text"
+                            | "scroll"
+                            | "window_action"
+                    )
+                {
+                    attach_ui_diff(backend, &mut last_ctrl_map, &mut out_text).await;
+                }
+                tracing::info!(
+                    "agent tool result: {} err={} out={}",
+                    tc.name,
+                    is_err,
+                    out_text.chars().take(160).collect::<String>()
+                );
+                if sig == last_sig && out_text == last_out {
+                    repeat_count += 1;
+                } else {
+                    last_sig = sig;
+                    last_out = out_text.clone();
+                    repeat_count = 0;
+                }
+                if repeat_count >= 2 {
+                    self.reset();
+                    return AgentRunResult {
+                        reply: "多次重复同一操作且状态未变化，已停止本轮。".into(),
+                        calls,
+                        steps,
+                    };
+                }
+                if is_err {
+                    consecutive_errors += 1;
+                } else {
+                    consecutive_errors = 0;
+                }
+                self.history.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": out_text,
+                }));
+                if let Some(img) = img_opt {
+                    pending_images.push(img);
+                }
+                if consecutive_errors >= 5 {
+                    self.reset();
+                    return AgentRunResult {
+                        reply: "连续多次桌面工具执行失败，已停止本轮。".into(),
+                        calls,
+                        steps,
+                    };
+                }
+            }
+
+            if !pending_images.is_empty() {
+                let mut parts: Vec<Value> = pending_images
+                    .into_iter()
+                    .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
+                    .collect();
+                parts.push(json!({"type": "text", "text": "Here is the captured screenshot from the tool call above."}));
+                self.history.push(json!({"role": "user", "content": parts}));
+            }
+
+            // Detect 2-step tool oscillation (non-scroll pair repeated 3x, or scroll+inspect
+            // repeated 5x) and transition straight to grounded final summary.
+            let n = steps.len();
+            let is_scroll_pair = n >= 2 && (steps[n - 1] == "scroll" || steps[n - 2] == "scroll");
+            let stuck_cycle = if is_scroll_pair {
+                n >= 10
+                    && steps[n - 10] == steps[n - 8]
+                    && steps[n - 8] == steps[n - 6]
+                    && steps[n - 6] == steps[n - 4]
+                    && steps[n - 4] == steps[n - 2]
+                    && steps[n - 9] == steps[n - 7]
+                    && steps[n - 7] == steps[n - 5]
+                    && steps[n - 5] == steps[n - 3]
+                    && steps[n - 3] == steps[n - 1]
+            } else {
+                n >= 6
+                    && steps[n - 6] == steps[n - 4]
+                    && steps[n - 4] == steps[n - 2]
+                    && steps[n - 5] == steps[n - 3]
+                    && steps[n - 3] == steps[n - 1]
+            };
+            if stuck_cycle {
+                tracing::info!(
+                    "agent detected 2-step tool cycle {:?}; synthesizing final reply",
+                    &steps[n - 2..n]
+                );
+                break;
+            }
+        }
+
+        if final_reply.is_empty() && !steps.is_empty() && !cancel.is_cancelled() {
+            let mut sum_hist = self.history.clone();
+            sum_hist.push(json!({
+                "role": "user",
+                "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools."
+            }));
+            let messages = kv.anchored_messages("agent", &sys, sum_hist).await;
+            let mut payload = json!({
+                "model": cfg.model,
+                "temperature": 0,
+                "max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "messages": messages,
+            });
+            if let Some(k) = kv.lane_key("agent").await {
+                payload["prompt_cache_key"] = Value::String(k);
+            }
+            if let Ok(res) = kv
+                .complete_stream(&payload, Duration::from_secs(30), cancel.clone())
+                .await
+            {
+                calls += 1;
+                let txt = res.content.trim().to_string();
+                if !txt.is_empty() {
+                    final_reply = txt;
+                    self.history
+                        .push(json!({"role": "assistant", "content": final_reply}));
+                }
+            }
+        }
+
+        if final_reply.is_empty() {
+            final_reply = "已达到本轮桌面工具调用上限，请确认当前状态。".into();
+            self.reset();
+        }
+        kv.schedule_keepalive(cfg.model.clone(), 450);
+        AgentRunResult {
+            reply: final_reply,
+            calls,
+            steps,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exec::is_transient_nav_title;
+    use super::*;
+    use crate::types::{UiaElement, UiaTreeSnapshot};
+
+    fn make_el(
+        key: &str,
+        kind: &str,
+        name: &str,
+        inside_doc: bool,
+        bounds: [i32; 4],
+        selected: bool,
+    ) -> UiaElement {
+        UiaElement {
+            key: key.into(),
+            kind: kind.into(),
+            name: name.into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: kind == "TabItem",
+            selected,
+            password: false,
+            inside_doc,
+            shallow: false,
+            bounds: Some(bounds),
+        }
+    }
+
+    #[test]
+    fn grounding_guard_flags_fake_claims_and_blind_not_seen_but_allows_safety_refusal() {
+        assert!(needs_grounding_tool_call("已为你点击关闭按钮。", false));
+        assert!(needs_grounding_tool_call("I have opened the file.", true));
+        assert!(needs_grounding_tool_call("没有看到这个按钮。", false));
+        assert!(!needs_grounding_tool_call("没有看到这个按钮。", true));
+        assert!(!needs_grounding_tool_call(
+            "因安全限制，拒绝永久删除文件。",
+            false
+        ));
+    }
+
+    #[test]
+    fn transient_nav_title_detects_loading_and_blank_titles() {
+        assert!(is_transient_nav_title(""));
+        assert!(is_transient_nav_title("Loading... - Browser"));
+        assert!(is_transient_nav_title("about:blank - Browser"));
+        assert!(is_transient_nav_title("正在加载 - Browser"));
+        assert!(!is_transient_nav_title("Quarterly Report - Editor"));
+    }
+
+    #[test]
+    fn tools_schema_toggles_optional_worker_vision_and_shell_tools() {
+        let names = |w: bool, v: bool, s: bool| -> Vec<String> {
+            agent_tools_schema(w, v, s)
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+                .collect()
+        };
+        let min = names(false, false, false);
+        assert!(!min.iter().any(|n| n == "delegate_worker"));
+        assert!(!min.iter().any(|n| n == "screenshot"));
+        assert!(!min.iter().any(|n| n == "desktop_overlay"));
+        assert!(!min.iter().any(|n| n == "run_command"));
+
+        let full = names(true, true, true);
+        assert!(full.iter().any(|n| n == "delegate_worker"));
+        assert!(full.iter().any(|n| n == "screenshot"));
+        assert!(full.iter().any(|n| n == "desktop_overlay"));
+        assert!(full.iter().any(|n| n == "run_command"));
+    }
+
+    #[test]
+    fn visible_controls_numbers_tabs_filters_close_chrome_and_preserves_checkbox_state() {
+        let tab1 = make_el("t1", "TabItem", "Tab Alpha", false, [10, 10, 120, 40], true);
+        let tab2 = make_el(
+            "t2",
+            "TabItem",
+            "Tab Beta",
+            false,
+            [130, 10, 240, 40],
+            false,
+        );
+        let close_chrome = make_el(
+            "c1",
+            "Button",
+            "Close tab",
+            false,
+            [110, 15, 120, 35],
+            false,
+        );
+        let chk = make_el(
+            "k1",
+            "CheckBox",
+            "Enable alerts",
+            true,
+            [100, 200, 260, 230],
+            false,
+        );
+        let chk_on = make_el(
+            "k2",
+            "CheckBox",
+            "Auto save",
+            true,
+            [100, 235, 260, 255],
+            true,
+        );
+        let btn = make_el("b1", "Button", "Submit", true, [100, 260, 220, 300], false);
+
+        let snap = UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Demo".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements: vec![tab1, close_chrome, tab2, chk, chk_on, btn],
+            truncated: false,
+        };
+        let out = format_visible_controls(&snap, 20);
+        assert!(
+            out.contains("[t1] TabItem [tab 1/2 selected] \"Tab Alpha\""),
+            "unexpected output: {out}"
+        );
+        assert!(out.contains("[t2] TabItem [tab 2/2] \"Tab Beta\""));
+        assert!(
+            !out.contains("[c1]"),
+            "per-tab Close button must be filtered: {out}"
+        );
+        assert!(out.contains("[k1] CheckBox [unchecked] \"Enable alerts\""));
+        assert!(out.contains("[k2] CheckBox [checked] \"Auto save\""));
+        assert!(out.contains("[b1] Button \"Submit\""));
+    }
+
+    #[test]
+    fn context_hint_includes_doc_path_and_other_visible_windows() {
+        let focused = WindowInfo {
+            id: "w1".into(),
+            pid: 42,
+            name: "Editor".into(),
+            title: "draft.txt".into(),
+            active: true,
+            doc_path: Some("/tmp/draft.txt".into()),
+            ..Default::default()
+        };
+        let other = WindowInfo {
+            id: "w2".into(),
+            pid: 99,
+            name: "Calc".into(),
+            title: "Calculator".into(),
+            ..Default::default()
+        };
+        let hint = format_context_hint(Some(&focused), &[other]);
+        assert!(hint.contains("file=\"/tmp/draft.txt\""), "hint: {hint}");
+        assert!(hint.contains("Other visible windows:"));
+        assert!(hint.contains("w2(Calc:Calculator)"));
+    }
+}

@@ -326,7 +326,7 @@ impl HudHandle {
                 })
             })
             .lock()
-            .unwrap() = HudVisualState {
+            .unwrap_or_else(|e| e.into_inner()) = HudVisualState {
             state: "ready".into(),
             label: "KV-Dive".into(),
             detail: "准备就绪".into(),
@@ -334,7 +334,7 @@ impl HudHandle {
         *GLOBAL_SIGNAL_TX
             .get_or_init(|| Mutex::new(None))
             .lock()
-            .unwrap() = Some(tx);
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
         std::thread::Builder::new()
             .name("kv-hud".into())
@@ -394,11 +394,11 @@ impl HudHandle {
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 238, LWA_ALPHA);
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
-                *slot_bg.lock().unwrap() = hwnd.0 as isize;
+                *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
                 *GLOBAL_HUD_HWND
                     .get_or_init(|| Mutex::new(0))
                     .lock()
-                    .unwrap() = hwnd.0 as isize;
+                    .unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
 
                 if !headless {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -457,7 +457,7 @@ impl HudHandle {
                 g.detail = ev.detail.clone();
             }
         }
-        let h = *self.hwnd.lock().unwrap();
+        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe {
                 let _ = PostMessageW(
@@ -475,7 +475,7 @@ impl HudHandle {
     }
 
     pub fn close(&self) {
-        let h = *self.hwnd.lock().unwrap();
+        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe {
                 let _ = PostMessageW(

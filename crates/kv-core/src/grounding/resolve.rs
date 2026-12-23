@@ -142,13 +142,15 @@ fn spoken_contains(spoken: &str, tok: &str) -> bool {
     let t = tok.to_lowercase();
     let lb = low.as_bytes();
     let tb = t.as_bytes();
+    let (Some(&first_b), Some(&last_b)) = (tb.first(), tb.last()) else {
+        return false;
+    };
     let mut pos = 0;
     while let Some(rel) = low[pos..].find(&t) {
         let idx = pos + rel;
         let end = idx + tb.len();
-        let left_ok = !is_ascii_word(tb[0]) || idx == 0 || !is_ascii_word(lb[idx - 1]);
-        let right_ok =
-            !is_ascii_word(*tb.last().unwrap()) || end >= lb.len() || !is_ascii_word(lb[end]);
+        let left_ok = !is_ascii_word(first_b) || idx == 0 || !is_ascii_word(lb[idx - 1]);
+        let right_ok = !is_ascii_word(last_b) || end >= lb.len() || !is_ascii_word(lb[end]);
         if left_ok && right_ok {
             return true;
         }

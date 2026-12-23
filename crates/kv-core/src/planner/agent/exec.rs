@@ -1,0 +1,890 @@
+use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
+use crate::grounding::overlay::handle_desktop_overlay;
+use crate::planner::verify::{assess_change, Verdict};
+use crate::planner::worker::run_worker;
+use crate::shell_guard::validate_shell_command;
+use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
+use kv_client::KvMemClient;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+pub(super) fn is_transient_nav_title(title: &str) -> bool {
+    let base = title
+        .split(" - ")
+        .next()
+        .unwrap_or(title)
+        .trim()
+        .to_lowercase();
+    base.is_empty()
+        || matches!(
+            base.as_str(),
+            "untitled" | "loading" | "loading..." | "正在加载" | "正在加载..." | "about:blank"
+        )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnap {
+    exists: bool,
+    size: u64,
+    mtime_ns: u128,
+}
+
+fn snapshot_file(path: &str) -> FileSnap {
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            FileSnap {
+                exists: true,
+                size: m.len(),
+                mtime_ns,
+            }
+        }
+        Err(_) => FileSnap {
+            exists: false,
+            size: 0,
+            mtime_ns: 0,
+        },
+    }
+}
+
+/// Probe whether another process holds an exclusive/write lock on `path` without
+/// modifying the file or its timestamps.
+pub fn is_file_write_locked(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if !std::path::Path::new(path).is_file() {
+            return false;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(_) => false,
+            Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn snapshot_dir(dir: &str) -> std::collections::BTreeMap<String, (bool, u64, u128)> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten().take(64) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Ok(m) = entry.metadata() {
+            let mtime_ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.insert(name, (m.is_dir(), m.len(), mtime_ns));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_agent_tool(
+    backend: &dyn DesktopBackend,
+    kv: &KvMemClient,
+    cfg: &EngineConfig,
+    name: &str,
+    args: &Value,
+    default_cwd: Option<&str>,
+    open_doc_paths: &[String],
+    cancel: CancellationToken,
+) -> (String, Option<String>, bool) {
+    match name {
+        "list_windows" => match backend.list_windows(false, false).await {
+            Ok(rows) => {
+                let compact: Vec<Value> = rows
+                    .iter()
+                    .filter(|w| !w.is_self_window())
+                    .take(20)
+                    .map(|w| {
+                        json!({
+                            "id": w.id,
+                            "app": w.uwp.as_deref().unwrap_or(&w.name),
+                            "name": w.name,
+                            "title": w.title,
+                            "active": w.active,
+                            "min": w.min,
+                            "folder": w.folder,
+                        })
+                    })
+                    .collect();
+                (
+                    serde_json::to_string(&compact).unwrap_or_default(),
+                    None,
+                    false,
+                )
+            }
+            Err(e) => (format!("error: {}", e), None, true),
+        },
+        "list_apps" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            match backend.list_apps().await {
+                Ok(apps) => {
+                    let filtered: Vec<_> = apps
+                        .into_iter()
+                        .filter(|a| {
+                            q.is_empty()
+                                || a.display_name.to_lowercase().contains(&q)
+                                || a.id.to_lowercase().contains(&q)
+                        })
+                        .take(30)
+                        .collect();
+                    (
+                        serde_json::to_string(&filtered).unwrap_or_default(),
+                        None,
+                        false,
+                    )
+                }
+                Err(e) => (format!("error: {}", e), None, true),
+            }
+        }
+        "launch_app" => {
+            let Some(app_name) = args.get("name").and_then(|v| v.as_str()) else {
+                return ("error: missing name".into(), None, true);
+            };
+            let alt = args.get("alt").and_then(|v| v.as_str());
+            match backend.launch_app(app_name, alt).await {
+                Ok(Some(w)) => (
+                    json!({"ok": true, "window_id": w.id, "app": w.uwp.as_deref().unwrap_or(&w.name), "title": w.title})
+                        .to_string(),
+                    None,
+                    false,
+                ),
+                Ok(None) => (format!("error: app '{}' not found or failed to open", app_name), None, true),
+                Err(e) => (format!("error: {}", e), None, true),
+            }
+        }
+        "window_action" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let act_s = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let act = match act_s {
+                "focus" => WindowAction::Focus,
+                "minimize" => WindowAction::Minimize,
+                "maximize" => WindowAction::Maximize,
+                "restore" => WindowAction::Restore,
+                "close" => WindowAction::Close,
+                "closeAll" => WindowAction::CloseAll,
+                _ => return ("error: invalid action".into(), None, true),
+            };
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if matches!(act, WindowAction::Close | WindowAction::CloseAll) && w.is_self_window() {
+                return ("error: protected assistant window".into(), None, true);
+            }
+            match backend.window_action(&w, act).await {
+                Ok(ok) => (
+                    json!({"ok": ok, "window_id": w.id, "title": w.title}).to_string(),
+                    None,
+                    !ok,
+                ),
+                Err(e) => (format!("error: {}", e), None, true),
+            }
+        }
+        "inspect_window" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let filter = args
+                .get("filter")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let include_text = args
+                .get("include_text")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: target window not found".into(), None, true);
+            };
+            match backend.read_uia(&w, 900, 46, include_text).await {
+                Ok(snap) => {
+                    let mut lines = vec![format!(
+                        "window_id={} title=\"{}\"",
+                        snap.window_id, snap.title
+                    )];
+                    let win_rect: Option<[i32; 4]> = snap
+                        .bounds
+                        .split(',')
+                        .filter_map(|p| p.trim().parse::<i32>().ok())
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .ok()
+                        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1]);
+                    let has_doc = snap.elements.iter().any(|e| e.inside_doc);
+                    let tab_total = snap
+                        .elements
+                        .iter()
+                        .filter(|e| {
+                            !e.inside_doc && e.kind == "TabItem" && !e.name.trim().is_empty()
+                        })
+                        .count();
+                    let mut tab_idx = 0usize;
+                    // Order: frame TabItems & address Edit first (never truncated out on long pages),
+                    // then Document content (inside_doc), then remaining frame buttons.
+                    let mut frame_top_rows = Vec::new();
+                    let mut doc_rows = Vec::new();
+                    let mut frame_rows = Vec::new();
+                    for el in &snap.elements {
+                        if el.password {
+                            continue;
+                        }
+                        let is_interactive = el.invoke_pattern
+                            || el.select_pattern
+                            || el.value_writable
+                            || matches!(
+                                el.kind.as_str(),
+                                "Button"
+                                    | "Hyperlink"
+                                    | "Edit"
+                                    | "Document"
+                                    | "TabItem"
+                                    | "MenuItem"
+                                    | "CheckBox"
+                                    | "RadioButton"
+                            );
+                        let is_text = include_text
+                            && matches!(
+                                el.kind.as_str(),
+                                "Text" | "ListItem" | "DataItem" | "TreeItem" | "HeaderItem"
+                            );
+                        if !is_interactive && !is_text {
+                            continue;
+                        }
+                        let n = el.name.trim();
+                        let v = el.value.as_deref().unwrap_or("").trim();
+                        if n.is_empty() && v.is_empty() && !el.value_writable {
+                            continue;
+                        }
+                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(n)
+                        {
+                            continue;
+                        }
+                        let mut tab_tag = String::new();
+                        if !el.inside_doc && el.kind == "TabItem" {
+                            tab_idx += 1;
+                            tab_tag = if el.selected {
+                                format!(" [tab {}/{} selected]", tab_idx, tab_total.max(tab_idx))
+                            } else {
+                                format!(" [tab {}/{}]", tab_idx, tab_total.max(tab_idx))
+                            };
+                        } else if el.kind == "CheckBox" {
+                            tab_tag = if el.selected {
+                                " [checked]".into()
+                            } else {
+                                " [unchecked]".into()
+                            };
+                        } else if el.kind == "RadioButton" && el.selected {
+                            tab_tag = " [selected]".into();
+                        }
+                        if !filter.is_empty()
+                            && !n.to_lowercase().contains(&filter)
+                            && !v.to_lowercase().contains(&filter)
+                            && !el.kind.to_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
+                        let name_clip: String = n.chars().take(120).collect();
+                        let val_clip: String = v.chars().take(120).collect();
+                        let pos_tag = if is_interactive && (el.inside_doc || !has_doc) {
+                            if let (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b])) =
+                                (win_rect, el.bounds)
+                            {
+                                let cx = ((el_l + el_r) / 2 - wl) * 1000 / (wr - wl);
+                                let cy = ((el_t + el_b) / 2 - wt) * 1000 / (wb - wt);
+                                if (0..=1000).contains(&cx) && (0..=1000).contains(&cy) {
+                                    format!(" @({},{})", cx, cy)
+                                } else {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let row = if !val_clip.is_empty() && val_clip != name_clip {
+                            format!(
+                                "[{}] {}{} \"{}\" value=\"{}\"{}",
+                                el.key, el.kind, tab_tag, name_clip, val_clip, pos_tag
+                            )
+                        } else {
+                            format!(
+                                "[{}] {}{} \"{}\"{}",
+                                el.key, el.kind, tab_tag, name_clip, pos_tag
+                            )
+                        };
+                        if el.inside_doc {
+                            doc_rows.push(row);
+                        } else if el.kind == "TabItem" || el.kind == "Edit" {
+                            frame_top_rows.push(row);
+                        } else {
+                            frame_rows.push(row);
+                        }
+                    }
+                    let mut count = 0usize;
+                    for row in frame_top_rows
+                        .into_iter()
+                        .take(24)
+                        .chain(doc_rows)
+                        .chain(frame_rows)
+                    {
+                        lines.push(row);
+                        count += 1;
+                        if count >= 160 {
+                            lines.push("...(truncated; pass filter to narrow)".into());
+                            break;
+                        }
+                    }
+                    (lines.join("\n"), None, false)
+                }
+                Err(e) => (format!("error: {}", e), None, true),
+            }
+        }
+        "act_control" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let Some(key) = args.get("key").and_then(|v| v.as_str()) else {
+                return ("error: missing key".into(), None, true);
+            };
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("invoke");
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let before_win = if cfg.verify_enabled && matches!(act, "invoke" | "click") {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
+            let mut fell_back_to_click = false;
+            let ok = match act {
+                "click" => backend.click_uia(&w, key).await.unwrap_or(false),
+                "invoke" => {
+                    let r = backend.invoke_uia(&w, key, false).await.unwrap_or(false);
+                    if !r {
+                        fell_back_to_click = true;
+                        backend.click_uia(&w, key).await.unwrap_or(false)
+                    } else if cfg.verify_enabled {
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        let unchanged = backend
+                            .list_windows(true, true)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                            .map(|aw| assess_change(&before_win, &aw).verdict == Verdict::Unchanged)
+                            .unwrap_or(false);
+                        if unchanged {
+                            fell_back_to_click = true;
+                            let _ = backend.click_uia(&w, key).await;
+                        }
+                        true
+                    } else {
+                        true
+                    }
+                }
+                "fill" => {
+                    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let submit = args
+                        .get("submit")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let via_val = backend.set_value_uia(&w, key, text).await.unwrap_or(false);
+                    let typed = if via_val {
+                        true
+                    } else {
+                        let _ = backend.click_uia(&w, key).await;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let _ = backend
+                            .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        backend.paste_text(&w, text).await.unwrap_or(false)
+                    };
+                    if typed && submit {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        let _ = backend.send_keys(&w, &[("enter".into(), vec![])]).await;
+                    }
+                    typed
+                }
+                _ => return ("error: unsupported action".into(), None, true),
+            };
+            if !ok {
+                return (
+                    format!(
+                        "error: act_control failed for key '{}' in window '{}' — call inspect_window first to get valid [key] IDs",
+                        key, before_win.title
+                    ),
+                    None,
+                    true,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let after_win = backend
+                .list_windows(
+                    true,
+                    cfg.verify_enabled && matches!(act, "invoke" | "click"),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|x| x.active && !x.min));
+            let after_title = after_win
+                .as_ref()
+                .map(|x| x.title.clone())
+                .unwrap_or_default();
+            let (screen_changed, verify_str) = match after_win {
+                Some(ref aw) => {
+                    let chk = assess_change(&before_win, aw);
+                    let v = match chk.verdict {
+                        Verdict::Confirmed => format!("confirmed/{}", chk.signal),
+                        Verdict::Unchanged => format!("unchanged/{}", chk.signal),
+                        Verdict::Uncertain => format!("uncertain/{}", chk.signal),
+                    };
+                    (
+                        aw.title != before_win.title || chk.verdict == Verdict::Confirmed,
+                        v,
+                    )
+                }
+                None => (false, "uncertain/none".into()),
+            };
+            (
+                json!({
+                    "ok": ok,
+                    "before_title": before_win.title,
+                    "active_title": after_title,
+                    "screen_changed": screen_changed,
+                    "verify": verify_str,
+                    "click_fallback": fell_back_to_click,
+                })
+                .to_string(),
+                None,
+                !ok,
+            )
+        }
+        "send_keys" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let mut chords: Vec<(String, Vec<String>)> = Vec::new();
+            if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
+                // Pass text as one unicode literal chunk prefixed with `\0lit:` so input_win bypasses IME
+                chords.push((format!("\0lit:{}", text), vec![]));
+            }
+            if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
+                for c in arr {
+                    if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
+                        let mods = c
+                            .get("mods")
+                            .and_then(|m| m.as_array())
+                            .map(|ms| {
+                                ms.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        chords.push((k.to_string(), mods));
+                    }
+                }
+            }
+            if chords.is_empty() {
+                return ("error: missing text or chords".into(), None, true);
+            }
+            let is_save = chords.iter().any(|(k, m)| {
+                k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
+            });
+            let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
+            tokio::time::sleep(Duration::from_millis(if is_save { 380 } else { 240 })).await;
+            let after_title = backend
+                .list_windows(true, false)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|x| x.active))
+                .map(|x| x.title)
+                .unwrap_or_default();
+            (
+                json!({"ok": ok, "sent": chords.len(), "before_title": w.title, "active_title": after_title}).to_string(),
+                None,
+                !ok,
+            )
+        }
+        "paste_text" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
+                return ("error: missing text".into(), None, true);
+            };
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            // If window frame (not an Edit/Document) currently holds focus, click its primary Document/Edit first
+            let has_text_focus = matches!(
+                w.control.as_deref(),
+                Some("ControlType.Edit") | Some("ControlType.Document")
+            );
+            if !has_text_focus {
+                if let Ok(snap) = backend.read_uia(&w, 120, 12, false).await {
+                    if let Some(doc) = snap
+                        .elements
+                        .iter()
+                        .find(|e| e.enabled && e.kind == "Document" && e.value_writable)
+                        .or_else(|| {
+                            snap.elements
+                                .iter()
+                                .find(|e| e.enabled && e.kind == "Edit" && e.value_writable)
+                        })
+                    {
+                        let _ = backend.click_uia(&w, &doc.key).await;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                }
+            }
+            let ok = backend.paste_text(&w, text).await.unwrap_or(false);
+            if ok && submit {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                let _ = backend.send_keys(&w, &[("enter".into(), vec![])]).await;
+                tokio::time::sleep(Duration::from_millis(750)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let after_title = backend
+                .list_windows(true, false)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|x| x.active))
+                .map(|x| x.title)
+                .unwrap_or_default();
+            (
+                json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(),
+                None,
+                !ok,
+            )
+        }
+        "scroll" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let dir = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("down");
+            let lines = args
+                .get("lines")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(10)
+                .clamp(1, 20) as i32;
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            let delta = if dir == "up" { lines } else { -lines };
+            let ok = backend.scroll_window(&w, delta).await.unwrap_or(false);
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            (json!({"ok": ok}).to_string(), None, !ok)
+        }
+        "screenshot" => {
+            let full = args
+                .get("full_screen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if full {
+                match backend.capture_screen(cfg.overlay_max_edge).await {
+                    Ok(cap) => (
+                        json!({"ok": true, "screen": [cap.screen.width(), cap.screen.height()], "overlays": cap.overlays}).to_string(),
+                        Some(cap.image_data_url),
+                        false,
+                    ),
+                    Err(e) => (format!("error: {}", e), None, true),
+                }
+            } else {
+                let wid = args.get("window_id").and_then(|v| v.as_str());
+                let Some(w) = resolve_window_arg(backend, wid).await else {
+                    return ("error: window not found".into(), None, true);
+                };
+                if !w.active {
+                    let _ = backend.window_action(&w, WindowAction::Focus).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                match backend.capture_window(&w, cfg.visual_max_edge).await {
+                    Ok(url) => (
+                        json!({"ok": true, "window_id": w.id, "title": w.title}).to_string(),
+                        Some(url),
+                        false,
+                    ),
+                    Err(e) => (format!("error: {}", e), None, true),
+                }
+            }
+        }
+        "click_point" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let (Some(x), Some(y)) = (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+            ) else {
+                return ("error: missing x/y".into(), None, true);
+            };
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            let before_win = if cfg.verify_enabled {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
+            let ok = backend
+                .click_window_relative(&w, x as i32, y as i32)
+                .await
+                .unwrap_or(false);
+            let mut after_win: Option<WindowInfo> = None;
+            let mut after_title = w.title.clone();
+            let mut visual_changed = false;
+            if ok {
+                // Adaptive early-exit settle: return as soon as the title or frame changes.
+                for delay_ms in [80u64, 100, 140, 180] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(cur) = backend
+                        .list_windows(true, cfg.verify_enabled)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                    {
+                        after_title = cur.title.clone();
+                        let t_changed = after_title != before_win.title;
+                        let v_changed =
+                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                        visual_changed = visual_changed || v_changed;
+                        after_win = Some(cur);
+                        if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok && is_transient_nav_title(&after_title) {
+                let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if let Some(aw) = backend
+                        .list_windows(true, cfg.verify_enabled)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                    {
+                        after_title = aw.title.clone();
+                        after_win = Some(aw);
+                        if !is_transient_nav_title(&after_title) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let title_changed = after_title != before_win.title;
+            let (screen_changed, verify_str) = match after_win {
+                Some(ref aw) => {
+                    let chk = assess_change(&before_win, aw);
+                    let v = match chk.verdict {
+                        Verdict::Confirmed => format!("confirmed/{}", chk.signal),
+                        Verdict::Unchanged => format!("unchanged/{}", chk.signal),
+                        Verdict::Uncertain => format!("uncertain/{}", chk.signal),
+                    };
+                    (chk.verdict == Verdict::Confirmed || visual_changed, v)
+                }
+                None => (visual_changed, "uncertain/none".into()),
+            };
+            (
+                json!({
+                    "ok": ok,
+                    "before_title": before_win.title,
+                    "active_title": after_title,
+                    "title_changed": title_changed,
+                    "visual_changed": visual_changed || screen_changed,
+                    "screen_changed": screen_changed,
+                    "verify": verify_str,
+                })
+                .to_string(),
+                None,
+                !ok,
+            )
+        }
+        "desktop_overlay" => {
+            let req = args.get("request").and_then(|v| v.as_str()).unwrap_or("");
+            let msg =
+                handle_desktop_overlay(backend, kv, &cfg.model, req, cfg.overlay_max_edge, cancel)
+                    .await;
+            (msg, None, false)
+        }
+        "run_command" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local shell execution is disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+                return ("error: missing command".into(), None, true);
+            };
+            if let Err(reason) = validate_shell_command(command) {
+                return (format!("error: {}", reason), None, true);
+            }
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or(default_cwd);
+            let timeout_ms = args
+                .get("timeout_s")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(1, 30)
+                * 1000;
+
+            let before_open: Vec<(String, FileSnap)> = open_doc_paths
+                .iter()
+                .map(|p| (p.clone(), snapshot_file(p)))
+                .collect();
+            let before_cwd = cwd.map(snapshot_dir);
+
+            match backend.run_command(command, cwd, timeout_ms).await {
+                Ok(res) => {
+                    let is_err = !res.ok;
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("ok".into(), json!(res.ok));
+                    obj.insert("exit_code".into(), json!(res.exit_code));
+                    obj.insert("cwd".into(), json!(res.cwd));
+                    obj.insert("stdout".into(), json!(res.stdout));
+                    obj.insert("stderr".into(), json!(res.stderr));
+                    obj.insert("truncated".into(), json!(res.truncated));
+
+                    if !before_open.is_empty() {
+                        let open_report: Vec<Value> = before_open
+                            .iter()
+                            .map(|(p, before)| {
+                                let after = snapshot_file(p);
+                                let changed = before.exists != after.exists
+                                    || before.size != after.size
+                                    || before.mtime_ns != after.mtime_ns;
+                                json!({
+                                    "path": p,
+                                    "exists": after.exists,
+                                    "changed": changed,
+                                    "size_before": before.size,
+                                    "size_after": after.size,
+                                    "write_locked_by_app": is_file_write_locked(p),
+                                })
+                            })
+                            .collect();
+                        obj.insert("open_files".into(), Value::Array(open_report));
+                    }
+
+                    let watch_dir = cwd.or(if !res.cwd.is_empty() {
+                        Some(res.cwd.as_str())
+                    } else {
+                        None
+                    });
+                    if let (Some(bmap), Some(dir)) = (before_cwd, watch_dir) {
+                        let amap = snapshot_dir(dir);
+                        let mut created = Vec::new();
+                        let mut modified = Vec::new();
+                        for (name, after_meta) in &amap {
+                            match bmap.get(name) {
+                                None if created.len() < 16 => {
+                                    created.push(name.clone());
+                                }
+                                Some(before_meta)
+                                    if before_meta != after_meta && modified.len() < 16 =>
+                                {
+                                    modified.push(name.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !created.is_empty() {
+                            obj.insert("cwd_created".into(), json!(created));
+                        }
+                        if !modified.is_empty() {
+                            obj.insert("cwd_modified".into(), json!(modified));
+                        }
+                    }
+
+                    (Value::Object(obj).to_string(), None, is_err)
+                }
+                Err(e) => (format!("error: {}", e), None, true),
+            }
+        }
+        "delegate_worker" => {
+            let Some(worker_cfg) = cfg.worker.as_ref() else {
+                return (
+                    "error: no external slow-brain worker configured in settings.json".into(),
+                    None,
+                    true,
+                );
+            };
+            let task = args
+                .get("task")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if task.is_empty() {
+                return ("error: missing task description".into(), None, true);
+            }
+            let open_output = args
+                .get("open_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let outcome = run_worker(worker_cfg, task, open_output, kv, cancel).await;
+            let is_err = !outcome.ok;
+            (
+                serde_json::to_string(&outcome).unwrap_or_default(),
+                None,
+                is_err,
+            )
+        }
+        other => (format!("error: unknown tool '{}'", other), None, true),
+    }
+}

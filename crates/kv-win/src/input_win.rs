@@ -411,14 +411,15 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
         // Send printable non-modifier characters via Unicode when mods are empty and key isn't a named special key
         if mod_vks.is_empty() {
             let trimmed = key.trim();
-            if trimmed.chars().count() == 1
-                && !trimmed.chars().next().unwrap().is_ascii_alphanumeric()
-            {
-                for u in trimmed.encode_utf16() {
-                    send_unicode_char(u);
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if !ch.is_ascii_alphanumeric() {
+                    for u in trimmed.encode_utf16() {
+                        send_unicode_char(u);
+                    }
+                    std::thread::sleep(Duration::from_millis(28));
+                    continue;
                 }
-                std::thread::sleep(Duration::from_millis(28));
-                continue;
             }
         }
         let Some(main_vk) = map_vk(&key) else {

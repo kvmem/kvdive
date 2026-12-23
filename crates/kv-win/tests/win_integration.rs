@@ -97,7 +97,7 @@ mod windows_native_tests {
 
         let cap = backend.capture_screen(640).await.expect("capture_screen");
         assert!(cap.screen.width() >= 640 && cap.screen.height() >= 480);
-        assert!(cap.image_data_url.starts_with("data:image/png;base64,"));
+        assert!(cap.image_data_url.starts_with("data:image/jpeg;base64,"));
         // Verify Program Manager full-screen rect is NEVER mistakenly put in protected[]
         let covers_full = cap.protected.iter().any(|r| {
             (r[2] - r[0]) >= cap.screen.width() - 10 && (r[3] - r[1]) >= cap.screen.height() - 10
@@ -114,7 +114,7 @@ mod windows_native_tests {
             .expect("crop_screen");
         assert_eq!(crop.crop_bounds[2] - crop.crop_bounds[0], 256);
         assert_eq!(crop.crop_bounds[3] - crop.crop_bounds[1], 256);
-        assert!(crop.image_data_url.starts_with("data:image/png;base64,"));
+        assert!(crop.image_data_url.starts_with("data:image/jpeg;base64,"));
     }
 
     #[tokio::test]

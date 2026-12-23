@@ -152,7 +152,9 @@ where
         *guard = Some(X11Session::open()?);
     }
     let res = {
-        let s = guard.as_ref().unwrap();
+        let s = guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("X11 session unavailable"))?;
         f(&s.conn, s.screen_num, s.root, s.sw, s.sh, &s.atoms)
     };
     if res.is_err() {
@@ -162,7 +164,9 @@ where
             .unwrap_or(true);
         if broken {
             *guard = Some(X11Session::open()?);
-            let s = guard.as_ref().unwrap();
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("X11 session unavailable after reconnect"))?;
             return f(&s.conn, s.screen_num, s.root, s.sw, s.sh, &s.atoms);
         }
     }
@@ -256,6 +260,67 @@ fn proc_exe_and_start(pid: u32) -> (String, String) {
         })
         .unwrap_or_default();
     (exe, start)
+}
+
+fn is_system_binary_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with("/usr/")
+        || s.starts_with("/bin/")
+        || s.starts_with("/sbin/")
+        || s.starts_with("/lib/")
+        || s.starts_with("/lib64/")
+        || s.starts_with("/etc/")
+        || s.starts_with("/proc/")
+        || s.starts_with("/sys/")
+        || s.starts_with("/snap/")
+}
+
+fn extract_existing_posix_file_arg(args: &[String], cwd: Option<&Path>) -> Option<String> {
+    for raw in args.iter().skip(1).rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let candidate_str = if let Some(rest) = trimmed.strip_prefix("file://") {
+            let decoded = rest.replace("%20", " ");
+            if !decoded.starts_with('/') {
+                continue;
+            }
+            decoded
+        } else if trimmed.contains("://") {
+            continue;
+        } else {
+            trimmed.to_string()
+        };
+        let path = if candidate_str.starts_with('/') {
+            std::path::PathBuf::from(&candidate_str)
+        } else if let Some(dir) = cwd {
+            dir.join(&candidate_str)
+        } else {
+            continue;
+        };
+        if !is_system_binary_path(&path) && path.is_file() {
+            return Some(path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn proc_open_file_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let raw = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
+    let args: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if args.len() < 2 {
+        return None;
+    }
+    let cwd = fs::read_link(format!("/proc/{}/cwd", pid)).ok();
+    extract_existing_posix_file_arg(&args, cwd.as_deref())
 }
 
 pub fn window_rect_root(conn: &RustConnection, root: Window, win: Window) -> Option<Rect> {
@@ -558,6 +623,7 @@ pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<
                 None
             };
             let folder = infer_folder_from_window(&title, &name);
+            let doc_path = proc_open_file_path(pid);
 
             out.push(WindowInfo {
                 id: win.to_string(),
@@ -570,14 +636,16 @@ pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<
                 min,
                 bounds,
                 folder,
+                doc_path,
                 frame,
                 ..Default::default()
             });
             if foreground_only && is_active {
                 if out.len() > 1 {
-                    let last = out.pop().unwrap();
-                    out.clear();
-                    out.push(last);
+                    if let Some(last) = out.pop() {
+                        out.clear();
+                        out.push(last);
+                    }
                 }
                 break;
             }
@@ -809,4 +877,46 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_posix_doc_path_handles_abs_rel_file_uri_and_ignores_system_bins() {
+        let dir = std::env::temp_dir().join(format!("kvdive_docpath_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("quarterly report.txt");
+        fs::write(&doc, "ok").unwrap();
+
+        let args_abs = vec![
+            "/usr/bin/gedit".into(),
+            "-s".into(),
+            doc.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(
+            extract_existing_posix_file_arg(&args_abs, None).as_deref(),
+            Some(doc.to_string_lossy().as_ref())
+        );
+
+        let args_rel = vec!["gedit".into(), "quarterly report.txt".into()];
+        assert_eq!(
+            extract_existing_posix_file_arg(&args_rel, Some(&dir)).as_deref(),
+            Some(doc.to_string_lossy().as_ref())
+        );
+
+        let uri = format!("file://{}", doc.to_string_lossy().replace(' ', "%20"));
+        let args_uri = vec!["libreoffice".into(), "--writer".into(), uri];
+        assert_eq!(
+            extract_existing_posix_file_arg(&args_uri, None).as_deref(),
+            Some(doc.to_string_lossy().as_ref())
+        );
+
+        let args_sys = vec!["python3".into(), "/usr/bin/env".into(), "--flag".into()];
+        assert_eq!(extract_existing_posix_file_arg(&args_sys, None), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
