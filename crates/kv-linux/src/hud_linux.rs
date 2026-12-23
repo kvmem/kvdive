@@ -28,6 +28,8 @@ pub fn suppress_takeover_for(duration_ms: u64) {
 #[cfg(target_os = "linux")]
 mod x11_hud {
     use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
@@ -37,6 +39,180 @@ mod x11_hud {
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    const HUD_W: u16 = 540;
+    const HUD_H: u16 = 126;
+
+    const HUD_PAINTER_PY: &str = r#"
+import json, struct, sys
+try:
+    import cairo, gi
+    gi.require_version("Pango", "1.0")
+    gi.require_version("PangoCairo", "1.0")
+    from gi.repository import Pango, PangoCairo
+    OK = True
+except Exception:
+    OK = False
+
+def hex_rgb(v):
+    return ((v >> 16) & 0xFF) / 255.0, ((v >> 8) & 0xFF) / 255.0, (v & 0xFF) / 255.0
+
+def render(w, h, accent, label, detail):
+    surf = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
+    cr = cairo.Context(surf)
+
+    # Dark slate card background
+    cr.set_source_rgb(0.067, 0.094, 0.153)  # #111827
+    cr.rectangle(0, 0, w, h)
+    cr.fill()
+
+    # Left state accent bar
+    ar, ag, ab = hex_rgb(accent)
+    cr.set_source_rgb(ar, ag, ab)
+    cr.rectangle(0, 0, 8, h)
+    cr.fill()
+
+    # Subtle 1px border
+    cr.set_source_rgb(0.24, 0.31, 0.42)  # #3D4F6B
+    cr.set_line_width(2.0)
+    cr.rectangle(1, 1, w - 2, h - 2)
+    cr.stroke()
+
+    # Status indicator dot
+    cr.set_source_rgb(ar, ag, ab)
+    cr.arc(28, 28, 7.5, 0, 6.283185)
+    cr.fill()
+
+    # Bold header label
+    layout_t = PangoCairo.create_layout(cr)
+    layout_t.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans Bold 15"))
+    layout_t.set_width((w - 64) * Pango.SCALE)
+    layout_t.set_ellipsize(Pango.EllipsizeMode.END)
+    layout_t.set_text(label or "KV-Dive", -1)
+    cr.set_source_rgb(0.97, 0.98, 1.0)
+    cr.move_to(46, 14)
+    PangoCairo.show_layout(cr, layout_t)
+
+    # Multi-line wrapped detail (up to 2 lines)
+    layout_d = PangoCairo.create_layout(cr)
+    layout_d.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 12"))
+    layout_d.set_width((w - 42) * Pango.SCALE)
+    layout_d.set_height(50 * Pango.SCALE)
+    layout_d.set_wrap(Pango.WrapMode.WORD_CHAR)
+    layout_d.set_ellipsize(Pango.EllipsizeMode.END)
+    layout_d.set_text(detail or "", -1)
+    cr.set_source_rgb(0.86, 0.90, 0.96)
+    cr.move_to(24, 48)
+    PangoCairo.show_layout(cr, layout_d)
+
+    # Bottom hint bar
+    layout_h = PangoCairo.create_layout(cr)
+    layout_h.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 9"))
+    layout_h.set_width((w - 36) * Pango.SCALE)
+    layout_h.set_alignment(Pango.Alignment.RIGHT)
+    layout_h.set_text("Alt+Shift+S 急停  ·  Alt+Shift+M 静音", -1)
+    cr.set_source_rgb(0.58, 0.64, 0.72)
+    cr.move_to(18, h - 22)
+    PangoCairo.show_layout(cr, layout_h)
+
+    surf.flush()
+    return bytes(surf.get_data())
+
+out = sys.stdout.buffer
+if not OK:
+    out.write(struct.pack("<I", 0))
+    out.flush()
+    sys.exit(0)
+
+out.write(struct.pack("<I", 1))
+out.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        buf = render(
+            int(req.get("w", 540)),
+            int(req.get("h", 126)),
+            int(req.get("accent", 0x10B981)),
+            str(req.get("label", "KV-Dive")),
+            str(req.get("detail", "")),
+        )
+        out.write(struct.pack("<I", len(buf)))
+        out.write(buf)
+        out.flush()
+    except Exception:
+        out.write(struct.pack("<I", 0))
+        out.flush()
+"#;
+
+    struct HudPainter {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+    }
+
+    impl HudPainter {
+        fn spawn() -> Option<Self> {
+            let mut child = Command::new("python3")
+                .args(["-u", "-c", HUD_PAINTER_PY])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdin = child.stdin.take()?;
+            let mut stdout = child.stdout.take()?;
+            let mut flag = [0u8; 4];
+            if stdout.read_exact(&mut flag).is_err() || u32::from_le_bytes(flag) != 1 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Some(Self {
+                child,
+                stdin,
+                stdout,
+            })
+        }
+
+        fn render(
+            &mut self,
+            w: u16,
+            h: u16,
+            accent: u32,
+            label: &str,
+            detail: &str,
+        ) -> Option<Vec<u8>> {
+            let expected = (w as usize) * (h as usize) * 4;
+            let payload = serde_json::json!({
+                "w": w,
+                "h": h,
+                "accent": accent,
+                "label": label,
+                "detail": detail,
+            });
+            writeln!(self.stdin, "{}", payload).ok()?;
+            self.stdin.flush().ok()?;
+            let mut hdr = [0u8; 4];
+            self.stdout.read_exact(&mut hdr).ok()?;
+            let len = u32::from_le_bytes(hdr) as usize;
+            if len != expected {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            self.stdout.read_exact(&mut buf).ok()?;
+            Some(buf)
+        }
+    }
+
+    impl Drop for HudPainter {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 
     /// Make an X11 overlay window click-through by clearing its XShape input region.
     fn make_click_through(conn: &RustConnection, win: Window) {
@@ -97,7 +273,50 @@ mod x11_hud {
         None
     }
 
-    fn draw_pill(conn: &RustConnection, win: Window, gc: Gcontext, w: u16, h: u16, accent: u32) {
+    fn blit_bgra_strips(
+        conn: &RustConnection,
+        win: Window,
+        gc: Gcontext,
+        depth: u8,
+        w: u16,
+        h: u16,
+        bgra: &[u8],
+    ) {
+        let row_bytes = (w as usize) * 4;
+        if row_bytes == 0 || bgra.len() < row_bytes * (h as usize) {
+            return;
+        }
+        let strip_h: u16 = 21;
+        let mut y: u16 = 0;
+        while y < h {
+            let chunk_h = strip_h.min(h - y);
+            let start = (y as usize) * row_bytes;
+            let end = start + (chunk_h as usize) * row_bytes;
+            let _ = conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                win,
+                gc,
+                w,
+                chunk_h,
+                0,
+                y as i16,
+                0,
+                depth,
+                &bgra[start..end],
+            );
+            y += chunk_h;
+        }
+        let _ = conn.flush();
+    }
+
+    fn draw_pill_fallback(
+        conn: &RustConnection,
+        win: Window,
+        gc: Gcontext,
+        w: u16,
+        h: u16,
+        accent: u32,
+    ) {
         let bg = 0x111827u32;
         let border = 0x334155u32;
         let _ = conn.change_gc(gc, &ChangeGCAux::new().foreground(bg));
@@ -136,6 +355,45 @@ mod x11_hud {
         let _ = conn.flush();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn paint_hud(
+        conn: &RustConnection,
+        win: Window,
+        gc: Gcontext,
+        depth: u8,
+        w: u16,
+        h: u16,
+        accent: u32,
+        label: &str,
+        detail: &str,
+        painter: &mut Option<HudPainter>,
+        cached_bgra: &mut Option<Vec<u8>>,
+        re_render: bool,
+    ) {
+        if re_render {
+            let rendered = if depth == 24 || depth == 32 {
+                if let Some(p) = painter.as_mut() {
+                    p.render(w, h, accent, label, detail)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if rendered.is_some() {
+                *cached_bgra = rendered;
+            } else {
+                *cached_bgra = None;
+            }
+        }
+        let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        if let Some(ref buf) = cached_bgra {
+            blit_bgra_strips(conn, win, gc, depth, w, h, buf);
+        } else {
+            draw_pill_fallback(conn, win, gc, w, h, accent);
+        }
+    }
+
     impl HudHandle {
         pub fn start(headless: bool, takeover: bool, sig_tx: UnboundedSender<HudSignal>) -> Self {
             let (tx, rx) = mpsc::channel::<HudCmd>();
@@ -155,6 +413,7 @@ mod x11_hud {
                     };
                     let screen = &conn.setup().roots[screen_num];
                     let root = screen.root;
+                    let depth = screen.root_depth;
                     let sw = screen.width_in_pixels as i32;
 
                     // Global Alt+Shift+S (Stop) and Alt+Shift+M (Mute) grabs
@@ -181,15 +440,20 @@ mod x11_hud {
                     }
                     let _ = conn.flush();
 
-                    // Optional floating override-redirect pill HUD (never steals focus)
-                    let pill_w: u16 = 220;
-                    let pill_h: u16 = 14;
+                    // Floating override-redirect HUD card (never steals focus, click-through)
+                    let mut painter = if !headless { HudPainter::spawn() } else { None };
+                    let pill_w: u16 = if painter.is_some() { HUD_W } else { 220 };
+                    let pill_h: u16 = if painter.is_some() { HUD_H } else { 14 };
                     let mut hud_win: Option<(Window, Gcontext)> = None;
                     let mut cur_accent = state_color("ready");
+                    let mut cur_label = String::from("KV-Dive");
+                    let mut cur_detail = String::from("正在初始化…");
+                    let mut cached_bgra: Option<Vec<u8>> = None;
+
                     if !headless {
                         if let (Ok(win), Ok(gc)) = (conn.generate_id(), conn.generate_id()) {
-                            let x = (sw - pill_w as i32 - 16).max(0) as i16;
-                            let y = 10i16;
+                            let x = (sw - pill_w as i32 - 20).max(0) as i16;
+                            let y = 40i16;
                             let aux = CreateWindowAux::new()
                                 .override_redirect(1)
                                 .background_pixel(0x111827)
@@ -220,7 +484,20 @@ mod x11_hud {
                                 make_click_through(&conn, win);
                                 let _ = conn.create_gc(gc, win, &CreateGCAux::new());
                                 let _ = conn.map_window(win);
-                                draw_pill(&conn, win, gc, pill_w, pill_h, cur_accent);
+                                paint_hud(
+                                    &conn,
+                                    win,
+                                    gc,
+                                    depth,
+                                    pill_w,
+                                    pill_h,
+                                    cur_accent,
+                                    &cur_label,
+                                    &cur_detail,
+                                    &mut painter,
+                                    &mut cached_bgra,
+                                    true,
+                                );
                                 hud_win = Some((win, gc));
                             }
                         }
@@ -232,6 +509,7 @@ mod x11_hud {
 
                     loop {
                         let mut should_close = false;
+                        let mut pending_state: Option<HudEvent> = None;
                         while let Ok(cmd) = rx.try_recv() {
                             match cmd {
                                 HudCmd::Close => {
@@ -240,16 +518,7 @@ mod x11_hud {
                                 }
                                 HudCmd::State(ev) => {
                                     acting_bg.store(ev.state == "acting", Ordering::SeqCst);
-                                    cur_accent = state_color(&ev.state);
-                                    if let Some((w, gc)) = hud_win {
-                                        draw_pill(&conn, w, gc, pill_w, pill_h, cur_accent);
-                                    }
-                                    tracing::debug!(
-                                        "hud [{}] {}: {}",
-                                        ev.state,
-                                        ev.label,
-                                        ev.detail
-                                    );
+                                    pending_state = Some(ev);
                                 }
                                 HudCmd::Halo(h) => {
                                     if !headless {
@@ -338,6 +607,28 @@ mod x11_hud {
                         if should_close {
                             break;
                         }
+                        if let Some(ev) = pending_state {
+                            cur_accent = state_color(&ev.state);
+                            cur_label = ev.label;
+                            cur_detail = ev.detail;
+                            if let Some((w, gc)) = hud_win {
+                                paint_hud(
+                                    &conn,
+                                    w,
+                                    gc,
+                                    depth,
+                                    pill_w,
+                                    pill_h,
+                                    cur_accent,
+                                    &cur_label,
+                                    &cur_detail,
+                                    &mut painter,
+                                    &mut cached_bgra,
+                                    true,
+                                );
+                            }
+                            tracing::debug!("hud [{}] {}: {}", ev.state, cur_label, cur_detail);
+                        }
 
                         if let Some((hw, exp)) = halo_win {
                             if Instant::now() >= exp {
@@ -358,7 +649,20 @@ mod x11_hud {
                                 }
                                 Event::Expose(_) => {
                                     if let Some((w, gc)) = hud_win {
-                                        draw_pill(&conn, w, gc, pill_w, pill_h, cur_accent);
+                                        paint_hud(
+                                            &conn,
+                                            w,
+                                            gc,
+                                            depth,
+                                            pill_w,
+                                            pill_h,
+                                            cur_accent,
+                                            &cur_label,
+                                            &cur_detail,
+                                            &mut painter,
+                                            &mut cached_bgra,
+                                            false,
+                                        );
                                     }
                                 }
                                 _ => {}
@@ -392,6 +696,7 @@ mod x11_hud {
                         std::thread::sleep(Duration::from_millis(20));
                     }
 
+                    drop(painter);
                     if let Some((hw, _)) = halo_win.take() {
                         let _ = conn.destroy_window(hw);
                     }

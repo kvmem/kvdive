@@ -46,10 +46,17 @@ fn find_audio_dir() -> PathBuf {
 }
 
 fn hud_state(hud: &HudHandle, state: &str, label: &str, detail: &str) {
+    let clean: String = detail
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect();
     hud.update(&HudEvent {
         state: state.into(),
         label: label.into(),
-        detail: detail.chars().take(60).collect(),
+        detail: clean,
         sound: false,
         tts: String::new(),
     });
@@ -833,7 +840,9 @@ async fn run_mic_mode(
                             let res = eng.run(&text).await;
                             if !res.reply.is_empty() {
                                 println!("{}", format_turn_banner(&res));
-                                hud_state(&hud_c, "ready", "KV-Dive 就绪", &res.reply);
+                                let done_label =
+                                    format!("已完成 · {:.2}s", res.elapsed_ms as f64 / 1000.0);
+                                hud_state(&hud_c, "ready", &done_label, &res.reply);
                             } else {
                                 hud_state(&hud_c, "ready", "KV-Dive 就绪", "等待语音指令…");
                             }
