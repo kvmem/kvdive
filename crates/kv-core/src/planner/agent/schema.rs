@@ -403,15 +403,30 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "delegate_worker",
-                "description": "Delegate file/workspace analysis, batch file organization, scripting, SQLite/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent. Pass explicit `workdir` whenever the user names a target folder, and set `open_output=true` when the user wants the finished deliverable opened on screen.",
+                "description": "Delegate file/workspace analysis, batch file organization, scripting, SQLite/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent in ONE complete call. Pass explicit `workdir` whenever the user names a folder. Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view the resulting file on screen.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "task": {"type": "string", "description": "Self-contained task specification including exact input paths, URLs or live screen data, desired output filenames, formulas/format requirements, and constraints."},
+                        "task": {"type": "string", "description": "Complete self-contained task specification including exact input paths, URLs or live screen data, desired output filenames, formulas/format requirements, and constraints."},
                         "workdir": {"type": "string", "description": "Optional target working directory path (e.g. directory named by the user); defaults to configured workspace."},
-                        "open_output": {"type": "boolean", "description": "Automatically open the highest-priority newly created viewable deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) in the default desktop app (default true)."}
+                        "open_output": {"type": "boolean", "description": "Automatically open the highest-priority newly created viewable deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) in the default desktop app (default false; set true only if the user asked to open/view it)."}
                     },
                     "required": ["task"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "worker_jobs",
+                "description": "Check status of running/recent background slow-brain worker jobs or cancel a running background job.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["status", "cancel"]},
+                        "job_id": {"type": "string", "description": "Optional specific job_id (e.g. 'bg-1'); omit on cancel to stop all running background jobs"}
+                    },
+                    "required": ["action"]
                 }
             }
         }));

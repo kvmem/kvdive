@@ -216,6 +216,19 @@ class TaskContext:
                 except Exception:
                     pass
         self.procs.clear()
+        # Clean up any viewer process (e.g. LibreOffice) opened directly on this sandbox task_dir
+        # so it never leaks or holds a profile lock across subsequent benchmark tasks.
+        tdir_s = str(self.task_dir)
+        if tdir_s and "kvdive_office_long_v1_tmp" in tdir_s:
+            try:
+                subprocess.run(
+                    ["pkill", "-f", tdir_s],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+            except Exception:
+                pass
 
 
 @dataclass

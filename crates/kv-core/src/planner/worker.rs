@@ -5,12 +5,15 @@ use crate::types::WorkerConfig;
 use kv_client::KvMemClient;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +27,348 @@ pub struct WorkerOutcome {
     pub summary: String,
     pub created_files: Vec<String>,
     pub opened_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackgroundJobInfo {
+    pub job_id: String,
+    pub task_preview: String,
+    pub workdir: String,
+    pub status: String,
+    pub elapsed_ms: u64,
+    pub created_files: Vec<String>,
+    pub opened_file: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerCompletionEvent {
+    pub job_id: String,
+    pub task_preview: String,
+    pub outcome: WorkerOutcome,
+}
+
+pub type WorkerCompletionSink = Arc<dyn Fn(WorkerCompletionEvent) + Send + Sync>;
+
+struct RunningJob {
+    job_id: String,
+    task_preview: String,
+    workdir: String,
+    started_at: Instant,
+    cancel: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct CompletedJobEntry {
+    info: BackgroundJobInfo,
+    finished_at: Instant,
+}
+
+/// Manages non-blocking background slow-brain worker jobs so KV-Dive's fast
+/// voice/GUI brain returns in ~1s while heavy office/coding pipelines run asynchronously.
+pub struct BackgroundWorkerManager {
+    next_id: AtomicU64,
+    running: Mutex<HashMap<String, RunningJob>>,
+    recent: Mutex<VecDeque<CompletedJobEntry>>,
+    completion_sink: Mutex<Option<WorkerCompletionSink>>,
+}
+
+impl Default for BackgroundWorkerManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackgroundWorkerManager {
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            running: Mutex::new(HashMap::new()),
+            recent: Mutex::new(VecDeque::new()),
+            completion_sink: Mutex::new(None),
+        }
+    }
+
+    pub async fn set_completion_sink(&self, sink: WorkerCompletionSink) {
+        *self.completion_sink.lock().await = Some(sink);
+    }
+
+    pub async fn running_count(&self) -> usize {
+        self.running.lock().await.len()
+    }
+
+    pub async fn spawn_job(
+        self: &Arc<Self>,
+        cfg: WorkerConfig,
+        task: String,
+        workdir_override: Option<String>,
+        open_output: bool,
+        kv: KvMemClient,
+    ) -> BackgroundJobInfo {
+        let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let job_id = format!("bg-{}", id_num);
+        let preview: String = task
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let resolved_dir = workdir_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_path)
+            .unwrap_or_else(|| resolve_workdir(&cfg))
+            .to_string_lossy()
+            .into_owned();
+        let cancel = CancellationToken::new();
+        let cancel_run = cancel.clone();
+        let mgr = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+        let preview_bg = preview.clone();
+        let dir_bg = resolved_dir.clone();
+
+        {
+            let mut map = self.running.lock().await;
+            map.insert(
+                job_id.clone(),
+                RunningJob {
+                    job_id: job_id.clone(),
+                    task_preview: preview.clone(),
+                    workdir: resolved_dir.clone(),
+                    started_at: Instant::now(),
+                    cancel,
+                    handle: None,
+                },
+            );
+        }
+
+        let handle = tokio::spawn(async move {
+            let outcome = run_worker_with_options(
+                &cfg,
+                &task,
+                workdir_override.as_deref(),
+                open_output,
+                &kv,
+                cancel_run,
+                None,
+            )
+            .await;
+            let status = if outcome.cancelled {
+                "cancelled"
+            } else if outcome.timed_out {
+                "timed_out"
+            } else if outcome.ok {
+                "completed"
+            } else {
+                "failed"
+            }
+            .to_string();
+            let info = BackgroundJobInfo {
+                job_id: job_id_bg.clone(),
+                task_preview: preview_bg.clone(),
+                workdir: if outcome.workdir.is_empty() {
+                    dir_bg
+                } else {
+                    outcome.workdir.clone()
+                },
+                status,
+                elapsed_ms: outcome.elapsed_ms,
+                created_files: outcome.created_files.clone(),
+                opened_file: outcome.opened_file.clone(),
+                summary: outcome.summary.chars().take(600).collect(),
+            };
+            {
+                let mut map = mgr.running.lock().await;
+                map.remove(&job_id_bg);
+            }
+            {
+                let mut rec = mgr.recent.lock().await;
+                if rec.len() >= 6 {
+                    rec.pop_front();
+                }
+                rec.push_back(CompletedJobEntry {
+                    info,
+                    finished_at: Instant::now(),
+                });
+            }
+            let sink = mgr.completion_sink.lock().await.clone();
+            if let Some(cb) = sink {
+                cb(WorkerCompletionEvent {
+                    job_id: job_id_bg,
+                    task_preview: preview_bg,
+                    outcome,
+                });
+            }
+        });
+
+        {
+            let mut map = self.running.lock().await;
+            if let Some(entry) = map.get_mut(&job_id) {
+                entry.handle = Some(handle);
+            }
+        }
+
+        BackgroundJobInfo {
+            job_id,
+            task_preview: preview,
+            workdir: resolved_dir,
+            status: "running".into(),
+            elapsed_ms: 0,
+            created_files: vec![],
+            opened_file: None,
+            summary: String::new(),
+        }
+    }
+
+    pub async fn list_jobs(&self) -> Vec<BackgroundJobInfo> {
+        let mut out = Vec::new();
+        {
+            let map = self.running.lock().await;
+            let mut running_vec: Vec<&RunningJob> = map.values().collect();
+            running_vec.sort_by_key(|a| a.started_at);
+            for j in running_vec {
+                out.push(BackgroundJobInfo {
+                    job_id: j.job_id.clone(),
+                    task_preview: j.task_preview.clone(),
+                    workdir: j.workdir.clone(),
+                    status: "running".into(),
+                    elapsed_ms: j.started_at.elapsed().as_millis() as u64,
+                    created_files: vec![],
+                    opened_file: None,
+                    summary: String::new(),
+                });
+            }
+        }
+        {
+            let rec = self.recent.lock().await;
+            for entry in rec.iter().rev() {
+                out.push(entry.info.clone());
+            }
+        }
+        out
+    }
+
+    /// Concise 1-line summary injected into `[Desktop context]` so the fast brain knows
+    /// about active or recently completed background jobs without polling tools.
+    pub async fn context_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        {
+            let map = self.running.lock().await;
+            for j in map.values() {
+                parts.push(format!(
+                    "[{} running {}s in {}: \"{}\"]",
+                    j.job_id,
+                    j.started_at.elapsed().as_secs(),
+                    j.workdir,
+                    j.task_preview
+                ));
+            }
+        }
+        {
+            let rec = self.recent.lock().await;
+            for entry in rec.iter().rev().take(2) {
+                if entry.finished_at.elapsed() <= Duration::from_secs(600) {
+                    let files = if entry.info.created_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " files={}",
+                            entry
+                                .info
+                                .created_files
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    };
+                    parts.push(format!(
+                        "[{} {} {}s ago in {}{}]",
+                        entry.info.job_id,
+                        entry.info.status,
+                        entry.finished_at.elapsed().as_secs(),
+                        entry.info.workdir,
+                        files
+                    ));
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("Background worker jobs: {}", parts.join(" | ")))
+        }
+    }
+
+    pub async fn cancel_job(&self, job_id: Option<&str>, kv: &KvMemClient) -> Vec<String> {
+        let mut cancelled_ids = Vec::new();
+        let mut handles = Vec::new();
+        {
+            let mut map = self.running.lock().await;
+            let keys: Vec<String> = match job_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(id) => {
+                    if map.contains_key(id) {
+                        vec![id.to_string()]
+                    } else {
+                        vec![]
+                    }
+                }
+                None => map.keys().cloned().collect(),
+            };
+            for k in keys {
+                if let Some(mut job) = map.remove(&k) {
+                    job.cancel.cancel();
+                    if let Some(h) = job.handle.take() {
+                        handles.push(h);
+                    }
+                    cancelled_ids.push(k);
+                }
+            }
+        }
+        if !cancelled_ids.is_empty() {
+            let _ = kv.interrupt_server("all", "bg_worker_cancel").await;
+            for mut h in handles {
+                if tokio::time::timeout(Duration::from_millis(800), &mut h)
+                    .await
+                    .is_err()
+                {
+                    h.abort();
+                }
+            }
+        }
+        cancelled_ids
+    }
+
+    pub async fn await_all(&self, timeout: Duration) -> Vec<BackgroundJobInfo> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.running.lock().await.is_empty() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        self.list_jobs().await
+    }
+}
+
+impl Drop for BackgroundWorkerManager {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.running.try_lock() {
+            for (_, mut job) in map.drain() {
+                job.cancel.cancel();
+                if let Some(h) = job.handle.take() {
+                    h.abort();
+                }
+            }
+        }
+    }
 }
 
 fn home_dir() -> PathBuf {
@@ -710,5 +1055,94 @@ mod tests {
         assert!(out.created_files.iter().any(|p| p.ends_with("summary.html")));
         let _ = std::fs::remove_dir_all(&base_dir);
         let _ = std::fs::remove_dir_all(&task_dir);
+    }
+
+    #[tokio::test]
+    async fn background_worker_manager_runs_nonblocking_and_notifies_on_completion() {
+        let dir = std::env::temp_dir().join(format!("kv-bg-ok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cmd, args) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Milliseconds 250; Set-Content -Path done.txt -Value 'ok'; Write-Output 'bg-ok'".into(),
+                ],
+            )
+        } else {
+            (
+                "sh".to_string(),
+                vec![
+                    "-c".into(),
+                    "sleep 0.25 && printf 'ok' > done.txt && echo bg-ok".into(),
+                ],
+            )
+        };
+        let cfg = WorkerConfig {
+            cmd,
+            args,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+        };
+        let mgr = Arc::new(BackgroundWorkerManager::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = seen.clone();
+        mgr.set_completion_sink(Arc::new(move |ev| {
+            seen_c.lock().unwrap().push(format!("{}:{}", ev.job_id, ev.outcome.ok));
+        }))
+        .await;
+
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let t0 = Instant::now();
+        let job = mgr
+            .spawn_job(cfg, "generate done.txt".into(), None, false, kv)
+            .await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "spawn_job must return immediately without blocking"
+        );
+        assert_eq!(job.status, "running");
+        assert_eq!(mgr.running_count().await, 1);
+
+        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        assert_eq!(mgr.running_count().await, 0);
+        assert!(jobs.iter().any(|j| j.job_id == job.job_id && j.status == "completed"));
+        assert!(seen.lock().unwrap().contains(&format!("{}:true", job.job_id)));
+        let ctx = mgr.context_summary().await.unwrap_or_default();
+        assert!(ctx.contains(&job.job_id), "ctx={ctx}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_worker_manager_cancels_running_job_cleanly() {
+        let dir = std::env::temp_dir().join(format!("kv-bg-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cmd, args) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep 30".into()],
+            )
+        } else {
+            ("sh".to_string(), vec!["-c".into(), "sleep 30".into()])
+        };
+        let cfg = WorkerConfig {
+            cmd,
+            args,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 30,
+            env: HashMap::new(),
+        };
+        let mgr = Arc::new(BackgroundWorkerManager::new());
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let job = mgr
+            .spawn_job(cfg, "long sleeper".into(), None, false, kv.clone())
+            .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let cancelled = mgr.cancel_job(Some(&job.job_id), &kv).await;
+        assert_eq!(cancelled, vec![job.job_id]);
+        assert_eq!(mgr.running_count().await, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

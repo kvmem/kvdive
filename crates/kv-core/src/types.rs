@@ -287,6 +287,8 @@ pub struct EngineConfig {
     pub overlay_max_edge: u32,
     #[serde(default)]
     pub worker: Option<WorkerConfig>,
+    #[serde(default)]
+    pub async_worker: bool,
 }
 
 impl EngineConfig {
@@ -367,6 +369,9 @@ impl EngineConfig {
             visual_max_edge,
             overlay_max_edge,
             worker: env_worker,
+            async_worker: std::env::var("DIVE_ASYNC_WORKER")
+                .map(|v| v == "1")
+                .unwrap_or(false),
         }
     }
 
@@ -374,6 +379,11 @@ impl EngineConfig {
         if self.worker.is_none() {
             self.worker = worker.filter(|w| !w.cmd.trim().is_empty());
         }
+        self
+    }
+
+    pub fn with_async_worker(mut self, enabled: bool) -> Self {
+        self.async_worker = enabled;
         self
     }
 }

@@ -5,12 +5,13 @@ use super::tools_io::{
 use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
 use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
-use crate::planner::worker::run_worker_with_options;
+use crate::planner::worker::{run_worker_with_options, BackgroundWorkerManager};
 use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{DesktopBackend, EngineConfig, MouseButton, WindowAction, WindowInfo};
 use kv_client::KvMemClient;
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -174,6 +175,8 @@ pub(super) async fn execute_agent_tool(
     args: &Value,
     default_cwd: Option<&str>,
     open_doc_paths: &[String],
+    workers: &Arc<BackgroundWorkerManager>,
+    async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> (String, Option<String>, bool) {
@@ -1210,11 +1213,37 @@ pub(super) async fn execute_agent_tool(
             let open_output = args
                 .get("open_output")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             let workdir_override = args
                 .get("workdir")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty());
+            if async_worker_enabled {
+                let job = workers
+                    .spawn_job(
+                        worker_cfg.clone(),
+                        task.to_string(),
+                        workdir_override.map(|s| s.to_string()),
+                        open_output,
+                        kv.clone(),
+                    )
+                    .await;
+                let out = json!({
+                    "ok": true,
+                    "accepted": true,
+                    "async": true,
+                    "job_id": job.job_id,
+                    "status": job.status,
+                    "workdir": job.workdir,
+                    "open_output": open_output,
+                    "next_action": "reply_now",
+                    "message": format!(
+                        "Background slow-brain worker {} started in {}. Reply concisely now so the user can keep using the computer; you will notify them automatically upon completion.",
+                        job.job_id, job.workdir
+                    )
+                });
+                return (out.to_string(), None, false);
+            }
             let progress_cb = |elapsed_ms: u64| {
                 telemetry.thinking(format!("后台慢脑执行中 ({}s)…", elapsed_ms / 1000));
             };
@@ -1229,11 +1258,46 @@ pub(super) async fn execute_agent_tool(
             )
             .await;
             let is_err = !outcome.ok;
-            (
-                serde_json::to_string(&outcome).unwrap_or_default(),
-                None,
-                is_err,
-            )
+            let mut obj = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("already_opened".into(), json!(outcome.opened_file.is_some()));
+                if outcome.ok && outcome.opened_file.is_some() {
+                    map.insert("next_action".into(), json!("reply_now"));
+                } else if outcome.ok && !outcome.created_files.is_empty() {
+                    map.insert(
+                        "next_action".into(),
+                        json!("reply_now_unless_open_explicitly_requested"),
+                    );
+                }
+            }
+            (obj.to_string(), None, is_err)
+        }
+        "worker_jobs" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+                .trim();
+            match action {
+                "status" | "list" => {
+                    let jobs = workers.list_jobs().await;
+                    (json!({"ok": true, "jobs": jobs}).to_string(), None, false)
+                }
+                "cancel" | "stop" => {
+                    let job_id = args.get("job_id").and_then(|v| v.as_str());
+                    let cancelled = workers.cancel_job(job_id, kv).await;
+                    (
+                        json!({"ok": true, "cancelled": cancelled}).to_string(),
+                        None,
+                        false,
+                    )
+                }
+                other => (
+                    format!("error: unsupported worker_jobs action '{}'", other),
+                    None,
+                    true,
+                ),
+            }
         }
         other => (format!("error: unknown tool '{}'", other), None, true),
     }
