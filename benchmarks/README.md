@@ -6,6 +6,8 @@ Reproducible real-desktop evaluation suites measuring end-to-end correctness (in
 
 - `suites/linux-duplex-v1/` — **16-task Linux desktop & full-duplex co-design suite** (`L01`–`L16`) covering fast guardrails, real XDG app lifecycle + `gedit` Chinese UTF-8 save, 2D GTK3 card grid & multi-tab control, `SpeechStart` speculative prefill, millisecond barge-in stop, and mid-flight steer redirect.
 - `suites/v1/` — **17-task Windows desktop baseline suite** covering fast routing, Explorer folder transactions, multi-step UIA control, and browser workflows.
+- `suites/v2/` — **35-task Windows desktop & full-duplex suite** (`E01`–`E35`) expanding `v1` with 2D card grids, long-page search, cross-app flows, zero-UIA canvas/form controls, and live mid-flight barge-in / steer / backchannel / manual-takeover tasks.
+- `suites/public-win-v1/` — **20-task public daily-use Windows office & file suite** (`P01`–`P20`) drawn from WindowsWorld, WorldGUI, and WindowsAgentArena with pure-Python procedural OOXML (`.docx`/`.xlsx`/`.pptx`) fixtures and deterministic disk verification.
 - `fixtures/` — Deterministic local test fixtures shared across suites (`linux_grid_app.py`, `linux_tabs_app.py`, plus HTML test fixtures).
 - `results/` — Local JSON reports written at runtime (**gitignored**; never commit run artifacts).
 
@@ -21,9 +23,10 @@ python3 benchmarks/suites/linux-duplex-v1/run.py --compare \
   benchmarks/results/linux-duplex-codesign.json
 ```
 
-## Running `v1` (Windows Session 1)
+## Running `v1`, `v2`, and `public-win-v1` (Windows Session 1)
 
 ```powershell
 node benchmarks\suites\v1\run.mjs --label my-run --pause-ms 2500
-node benchmarks\suites\v1\run.mjs --compare benchmarks\results\v1-base.json benchmarks\results\v1-my-run.json
+node benchmarks\suites\v2\run.mjs --label duplex --pause-ms 2000 --simulate-speech-ms 1500
+python benchmarks\suites\public-win-v1\run.py --label baseline --pause-ms 2000 --simulate-speech-ms 1500
 ```

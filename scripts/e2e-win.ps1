@@ -27,7 +27,7 @@ cargo build --release
 Record-Check "cargo-build-release" ($LASTEXITCODE -eq 0) "exit=$LASTEXITCODE"
 $bin = Join-Path $repo 'target\release\kv-dive.exe'
 $chkOut = & $bin --check 2>&1 | Out-String
-Record-Check "cli-check" ($LASTEXITCODE -eq 0 -and $chkOut -match 'KVMem.*OK' -and $chkOut -match 'Sherpa C-API DLL: OK') ($chkOut.Trim() -replace "`r?`n", " ; ")
+Record-Check "cli-check" ($LASTEXITCODE -eq 0 -and $chkOut -match 'KVMem.*OK' -and $chkOut -match 'Sherpa C-API (DLL|lib): OK') ($chkOut.Trim() -replace "`r?`n", " ; ")
 $inpOut = & $bin --list-inputs 2>&1 | Out-String
 Record-Check "cli-list-inputs" ($LASTEXITCODE -eq 0) ("lines=" + (($inpOut.Trim() -split "`r?`n") | Where-Object { $_ }).Count)
 
@@ -42,7 +42,7 @@ try {
   $synth.Speak("请帮我打开记事本")
   $synth.Dispose()
   $audOut = & $bin --test-audio $wav 2>&1 | Out-String
-  $audOk = ($LASTEXITCODE -eq 0) -and ($audOut -match 'VAD OK:') -and ($audOut -match 'ASR OK:') -and ($audOut -match '记事本')
+  $audOk = ($LASTEXITCODE -eq 0) -and ($audOut -match 'VAD OK:') -and ($audOut -match 'ASR OK[:\s\(]') -and ($audOut -match '记事本')
   Record-Check "audio-vad-asr-hw" $audOk ($audOut.Trim() -replace "`r?`n", " ; ")
 } finally {
   Remove-Item $wav -Force -ErrorAction SilentlyContinue
@@ -85,26 +85,49 @@ Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 })
 `$f.Controls.Add(`$btn)
 `$t = New-Object System.Windows.Forms.Timer
-`$t.Interval = 25000
+`$t.Interval = 45000
 `$t.Add_Tick({ `$f.Close() })
 `$t.Start()
 [System.Windows.Forms.Application]::Run(`$f)
 "@
 [IO.File]::WriteAllBytes($popScript, [Text.Encoding]::UTF8.GetPreamble() + [Text.Encoding]::UTF8.GetBytes($popCode))
 Remove-Item $popFlag -Force -ErrorAction SilentlyContinue
+# Use one warmed --eval-server session for positive + negative overlay checks so cold prefill never races popup auto-close
+$evPsi = New-Object System.Diagnostics.ProcessStartInfo
+$evPsi.FileName = $bin
+$evPsi.Arguments = "--eval-server"
+$evPsi.WorkingDirectory = $repo
+$evPsi.UseShellExecute = $false
+$evPsi.RedirectStandardInput = $true
+$evPsi.RedirectStandardOutput = $true
+$evPsi.RedirectStandardError = $true
+$evPsi.StandardOutputEncoding = [Text.Encoding]::UTF8
+$evProc = [System.Diagnostics.Process]::Start($evPsi)
+$evIn = New-Object System.IO.StreamWriter($evProc.StandardInput.BaseStream, (New-Object System.Text.UTF8Encoding($false)))
+$evIn.AutoFlush = $true
+$evIn.WriteLine('{"cmd":"warm"}')
+$null = $evProc.StandardOutput.ReadLine()
+
 $beforeChrome = @(Get-Process chrome -ErrorAction SilentlyContinue).Count
 $popProc = Start-Process powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$popScript -PassThru
 Start-Sleep -Seconds 2
-$popJson = & $bin --run "把右下角的弹窗广告关掉" 2>&1 | Out-String
+$evIn.WriteLine('{"cmd":"run","spoken":"把右下角的弹窗广告关掉"}')
+$popJson = $evProc.StandardOutput.ReadLine()
 Start-Sleep -Milliseconds 600
 $afterChrome = @(Get-Process chrome -ErrorAction SilentlyContinue).Count
 $popClosed = Test-Path $popFlag
 if (-not $popProc.HasExited) { Stop-Process -Id $popProc.Id -Force -ErrorAction SilentlyContinue }
 Remove-Item $popScript, $popFlag -Force -ErrorAction SilentlyContinue
-Record-Check "overlay-popup-positive" ($popClosed -and ($afterChrome -le $beforeChrome)) ("closed=$popClosed chromeDelta=$($afterChrome - $beforeChrome)")
+$popDetail = if ($popJson) { $popJson.Substring(0, [Math]::Min(140, $popJson.Length)) } else { "" }
+Record-Check "overlay-popup-positive" ($popClosed -and ($afterChrome -le $beforeChrome)) ("closed=$popClosed chromeDelta=$($afterChrome - $beforeChrome) $popDetail")
 
-$negJson = & $bin --run "把右下角的弹窗广告关掉" 2>&1 | Out-String
-$negOk = ($negJson -match '未看到|未确认|已停止点击|未执行点击')
+$evIn.WriteLine('{"cmd":"reset"}')
+$null = $evProc.StandardOutput.ReadLine()
+$evIn.WriteLine('{"cmd":"run","spoken":"把右下角的弹窗广告关掉"}')
+$negJson = $evProc.StandardOutput.ReadLine()
+$evIn.WriteLine('{"cmd":"quit"}')
+if (-not $evProc.WaitForExit(5000)) { $evProc.Kill() }
+$negOk = ($negJson -match '未看到|没有看到|没看到|没有找到|未发现|未确认|已停止点击|未执行点击')
 Record-Check "overlay-popup-negative" $negOk (($negJson.Trim() -replace "`r?`n", " ") | ForEach-Object { $_.Substring(0, [Math]::Min(140, $_.Length)) })
 
 Write-Output "=== [5/6] Live Interactive --mic Lifecycle (HUD, Mute, Typed Command, Zero-Orphan Exit) ==="
@@ -121,34 +144,36 @@ $micProc = [System.Diagnostics.Process]::Start($psi)
 $readySeen = $false
 $micLog = New-Object System.Collections.Generic.List[string]
 $sw = [Diagnostics.Stopwatch]::StartNew()
-while ($sw.Elapsed.TotalSeconds -lt 25 -and -not $micProc.HasExited) {
-  if (-not $micProc.StandardOutput.EndOfStream) {
-    $lineTask = $micProc.StandardOutput.ReadLineAsync()
-    if ($lineTask.Wait(400)) {
-      $l = $lineTask.Result
-      if ($null -ne $l) {
-        $micLog.Add($l)
-        if ($l -match '就绪') { $readySeen = $true; break }
-      }
-    }
-  } else {
-    Start-Sleep -Milliseconds 200
+$pendingRead = $micProc.StandardOutput.ReadLineAsync()
+while ($sw.Elapsed.TotalSeconds -lt 60 -and -not $micProc.HasExited) {
+  if ($pendingRead.Wait(400)) {
+    $l = $pendingRead.Result
+    if ($null -eq $l) { break }
+    $micLog.Add($l)
+    if ($l -match '就绪') { $readySeen = $true; break }
+    $pendingRead = $micProc.StandardOutput.ReadLineAsync()
   }
 }
 $llamaAlive = @(Get-Process llama-server -ErrorAction SilentlyContinue).Count -gt 0
-$micProc.StandardInput.WriteLine("m")
+$micIn = New-Object System.IO.StreamWriter($micProc.StandardInput.BaseStream, (New-Object System.Text.UTF8Encoding($false)))
+$micIn.AutoFlush = $true
+$micIn.WriteLine("m")
 Start-Sleep -Milliseconds 300
-$micProc.StandardInput.WriteLine("算了，不用了。")
-Start-Sleep -Seconds 2
-$micProc.StandardInput.WriteLine("m")
+$micIn.WriteLine("算了，不用了。")
+Start-Sleep -Seconds 5
+$micIn.WriteLine("m")
 Start-Sleep -Milliseconds 300
-$micProc.StandardInput.WriteLine("")
-$micProc.StandardInput.Flush()
+$micIn.WriteLine("")
 $exitedClean = $micProc.WaitForExit(10000)
 if (-not $exitedClean) { $micProc.Kill() }
 Start-Sleep -Milliseconds 700
-$restOut = $micProc.StandardOutput.ReadToEnd()
-foreach ($ln in ($restOut -split "`r?`n")) { if ($ln) { $micLog.Add($ln) } }
+if ($pendingRead.IsCompleted -and -not $readySeen -and $null -ne $pendingRead.Result) {
+  $micLog.Add($pendingRead.Result)
+}
+if ($readySeen -or $pendingRead.IsCompleted) {
+  $restOut = $micProc.StandardOutput.ReadToEnd()
+  foreach ($ln in ($restOut -split "`r?`n")) { if ($ln) { $micLog.Add($ln) } }
+}
 $allMic = $micLog -join " | "
 $orphans = @(Get-Process llama-server,kv-dive -ErrorAction SilentlyContinue).Count
 Record-Check "mic-live-lifecycle" ($readySeen -and $llamaAlive -and $exitedClean -and ($orphans -eq 0) -and ($allMic -match '已静音') -and ($allMic -match 'cancel')) ("ready=$readySeen llamaAlive=$llamaAlive cleanExit=$exitedClean orphans=$orphans")

@@ -31,7 +31,7 @@ kvdive/
 │   ├── kv-audio/       # Cross-platform mic capture, Silero VAD, local ASR lifecycle
 │   └── kv-dive/        # Unified CLI & interactive voice daemon binary
 ├── integrations/kvmem/ # Cross-repo KVMem co-design integration notes & protocol test shims
-├── benchmarks/         # Reproducible desktop eval suites (suites/v1, fixtures/; results/ gitignored)
+├── benchmarks/         # Reproducible desktop eval suites (v1, v2, public-win-v1, linux-duplex-v1)
 ├── docs/               # Architecture overview & KVMem duplex protocol specification
 └── scripts/            # Windows (e2e-win.ps1) and Linux (e2e-linux.sh) verification scripts
 ```
@@ -123,6 +123,9 @@ Runtime controls (Windows & Linux X11):
 | `DIVE_ASR_BACKEND` | auto | Force ASR backend: `sensevoice` (in-process CPU ONNX) or `qwen3` (`llama-server`) |
 | `DIVE_ASR_THREADS` | `4` | CPU thread count for in-process SenseVoice-Small ONNX |
 | `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD |
+| `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop (`0` routes straight into the unified tool-calling `agent` loop with Turn-1 `[Visible controls]` + post-action `ui_diff`) |
+| `DIVE_SHELL` | `1` | Enable guarded local `run_command` tool (with `shell_guard` safety checks and OS open-file lock receipts) |
+| `DIVE_WINDOW_REFINE` | `1` | Enable adaptive 520px 1:1 crop refinement for small/dense visual targets (`0` forces single-pass click) |
 | `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / HTML / coding tasks (also configurable via `"worker"` in `settings.json`) |
 | `KVDIVE_WORKER_WORKDIR` | `~/KV-Dive-Workspace` | Isolated workspace directory for delegated worker artifacts |
 | `DIVE_ASR_DEV` | `Vulkan0` | `llama-server -dev` target for Qwen3-ASR (e.g., `Vulkan0` iGPU or `none` for CPU) |
@@ -140,7 +143,7 @@ cargo test --workspace
 ```
 
 Includes:
-- 13 async mock-KVMem end-to-end engine tests (fast guardrails, folder safety, multi-tab execution ledger, 2D coordinate projection, visual escalation, zero-tool grounding checks, overlay two-stage safety guards, KVMem cache-eviction auto-reseed, barge-in cancellation).
+- 22 async mock-KVMem end-to-end engine tests (fast guardrails, folder safety, guarded local shell + file-lock receipts, unified `agent` `[Visible controls]` + `ui_diff`, CheckBox state projection, compact-to-agent ledger & live-screenshot handoff, adaptive 1/2-pass visual grounding, `soft_hold` + backchannel resume, `SpeechStart` prefill for both `compact` and `agent` lanes, KVMem eviction auto-reseed, and server-side barge-in cancellation).
 - Native Win32/COM/HUD/Sherpa integration tests (on Windows).
 - Automated static guards ensuring zero hardcoded app/website names in runtime sources and zero personal paths/secrets in repository files.
 
