@@ -3,6 +3,7 @@ pub mod grounding;
 pub mod planner;
 pub mod prefs;
 pub mod runtime;
+pub mod shell_guard;
 pub mod types;
 
 pub use kv_client;

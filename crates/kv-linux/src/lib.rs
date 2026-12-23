@@ -8,6 +8,8 @@ mod capture_linux;
 #[cfg(target_os = "linux")]
 mod input_linux;
 #[cfg(target_os = "linux")]
+mod shell_linux;
+#[cfg(target_os = "linux")]
 mod windows_linux;
 
 pub use hud_linux::{HudHandle, HudSignal};
@@ -253,6 +255,20 @@ mod linux_impl {
             let p = folder_path.to_string();
             let o = op.clone();
             tokio::task::spawn_blocking(move || kv_core::folder::apply_folder_op(&p, &o)).await?
+        }
+
+        async fn run_command(
+            &self,
+            command: &str,
+            cwd: Option<&str>,
+            timeout_ms: u64,
+        ) -> Result<ShellCommandResult> {
+            let cmd = command.to_string();
+            let dir = cwd.map(|s| s.to_string());
+            tokio::task::spawn_blocking(move || {
+                shell_linux::run_command_sync(&cmd, dir.as_deref(), timeout_ms)
+            })
+            .await?
         }
 
         fn emit_halo(&self, halo: &HaloTarget) {

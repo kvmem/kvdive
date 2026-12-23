@@ -22,7 +22,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -189,6 +190,143 @@ fn window_app_id(hwnd: HWND) -> Option<String> {
             Some(s)
         }
     }
+}
+
+/// Generic, app-agnostic extraction of an open local file argument from a process's Win32
+/// command line (PEB -> RTL_USER_PROCESS_PARAMETERS -> CommandLine, ~0.05ms, zero subprocesses).
+#[cfg(target_pointer_width = "64")]
+fn process_open_file_path(pid: u32) -> Option<String> {
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut core::ffi::c_void,
+            info_class: u32,
+            info: *mut core::ffi::c_void,
+            info_len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReadProcessMemory(
+            h_process: *mut core::ffi::c_void,
+            base_address: *const core::ffi::c_void,
+            buffer: *mut core::ffi::c_void,
+            size: usize,
+            bytes_read: *mut usize,
+        ) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let res = (|| -> Option<String> {
+            let mut pbi = [0usize; 6];
+            let mut ret_len = 0u32;
+            let status = NtQueryInformationProcess(
+                h.0,
+                0, // ProcessBasicInformation
+                pbi.as_mut_ptr() as *mut core::ffi::c_void,
+                std::mem::size_of_val(&pbi) as u32,
+                &mut ret_len,
+            );
+            if status != 0 || pbi[1] == 0 {
+                return None;
+            }
+            let peb_addr = pbi[1];
+            let mut proc_params = 0usize;
+            let mut nread = 0usize;
+            if ReadProcessMemory(
+                h.0,
+                (peb_addr + 0x20) as *const core::ffi::c_void,
+                &mut proc_params as *mut usize as *mut core::ffi::c_void,
+                std::mem::size_of::<usize>(),
+                &mut nread,
+            ) == 0
+                || proc_params == 0
+            {
+                return None;
+            }
+            #[repr(C)]
+            struct UnicodeString {
+                length: u16,
+                max_length: u16,
+                _pad: u32,
+                buffer: usize,
+            }
+            let mut cmd_us = UnicodeString {
+                length: 0,
+                max_length: 0,
+                _pad: 0,
+                buffer: 0,
+            };
+            if ReadProcessMemory(
+                h.0,
+                (proc_params + 0x70) as *const core::ffi::c_void,
+                &mut cmd_us as *mut UnicodeString as *mut core::ffi::c_void,
+                std::mem::size_of::<UnicodeString>(),
+                &mut nread,
+            ) == 0
+                || cmd_us.length == 0
+                || cmd_us.buffer == 0
+            {
+                return None;
+            }
+            let byte_len = (cmd_us.length as usize).min(4096);
+            let u16_len = byte_len / 2;
+            let mut buf = vec![0u16; u16_len];
+            if ReadProcessMemory(
+                h.0,
+                cmd_us.buffer as *const core::ffi::c_void,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                u16_len * 2,
+                &mut nread,
+            ) == 0
+            {
+                return None;
+            }
+            let cmdline = String::from_utf16_lossy(&buf);
+            extract_existing_file_arg(&cmdline)
+        })();
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        res
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn process_open_file_path(_pid: u32) -> Option<String> {
+    None
+}
+
+fn extract_existing_file_arg(cmdline: &str) -> Option<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in cmdline.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    for raw in args.into_iter().skip(1).rev() {
+        let trimmed = raw.trim().trim_matches('"');
+        if trimmed.len() >= 4
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/')
+        {
+            let p = Path::new(trimmed);
+            if p.is_file() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Query active Explorer folder path via ShellWindows COM without PowerShell.
@@ -386,7 +524,19 @@ pub fn list_windows_sync(
             window_rect_dpi(h).map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
         let app_id = window_app_id(h);
         let folder = if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {
-            explorer_folder_path(h)
+            explorer_folder_path(h).or_else(|| {
+                let cand = title.split(" - ").next().unwrap_or("").trim();
+                if cand.len() >= 3 && cand.as_bytes()[1] == b':' && Path::new(cand).is_dir() {
+                    Some(cand.to_string())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let doc_path = if !foreground_only && !min && !name.eq_ignore_ascii_case("explorer") {
+            process_open_file_path(pid)
         } else {
             None
         };
@@ -419,6 +569,7 @@ pub fn list_windows_sync(
             bounds,
             control,
             folder,
+            doc_path,
             frame,
             clip_seq,
             ..Default::default()

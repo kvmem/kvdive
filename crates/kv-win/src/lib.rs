@@ -9,6 +9,8 @@ mod hud_win;
 #[cfg(windows)]
 mod input_win;
 #[cfg(windows)]
+mod shell_win;
+#[cfg(windows)]
 mod uia_win;
 #[cfg(windows)]
 mod windows_win;
@@ -255,6 +257,20 @@ mod win_impl {
             let p = folder_path.to_string();
             let o = op.clone();
             tokio::task::spawn_blocking(move || folder::apply_folder_op(&p, &o)).await?
+        }
+
+        async fn run_command(
+            &self,
+            command: &str,
+            cwd: Option<&str>,
+            timeout_ms: u64,
+        ) -> Result<ShellCommandResult> {
+            let cmd = command.to_string();
+            let dir = cwd.map(|s| s.to_string());
+            tokio::task::spawn_blocking(move || {
+                shell_win::run_command_sync(&cmd, dir.as_deref(), timeout_ms)
+            })
+            .await?
         }
 
         fn emit_halo(&self, halo: &HaloTarget) {

@@ -46,6 +46,8 @@ pub struct WindowInfo {
     pub control: Option<String>,
     #[serde(default)]
     pub folder: Option<String>,
+    #[serde(default, rename = "docPath")]
+    pub doc_path: Option<String>,
     #[serde(default)]
     pub frame: Option<String>,
     #[serde(default, rename = "clipSeq")]
@@ -171,6 +173,16 @@ pub struct FolderOp {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellCommandResult {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub cwd: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HudEvent {
     pub state: String,
     pub label: String,
@@ -229,9 +241,11 @@ pub struct EngineConfig {
     pub allow_system_input: bool,
     pub folder_actions: bool,
     pub overlay_actions: bool,
+    pub shell_actions: bool,
     pub fast_enabled: bool,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
+    pub window_visual_refine: bool,
     pub verify_enabled: bool,
     pub kvcache_enabled: bool,
     pub screen_prewarm: bool,
@@ -292,9 +306,12 @@ impl EngineConfig {
             allow_system_input,
             folder_actions: allow_apps && allow_system_input && env_on("DIVE_FILES"),
             overlay_actions: allow_apps && allow_system_input && env_on("DIVE_OVERLAY"),
+            shell_actions: allow_apps && allow_system_input && env_on("DIVE_SHELL"),
             fast_enabled: env_on("DIVE_FAST"),
             compact_enabled: env_on("DIVE_COMPACT"),
             visual_enabled: env_on("DIVE_VISUAL"),
+            window_visual_refine: env_on("DIVE_WINDOW_REFINE")
+                && env_on("DIVE_WINDOW_VISUAL_REFINE"),
             verify_enabled: env_on("DIVE_VERIFY"),
             kvcache_enabled: env_on("DIVE_KVCACHE"),
             screen_prewarm: env_on("DIVE_SCREEN_PREWARM"),
@@ -355,6 +372,17 @@ pub trait DesktopBackend: Send + Sync {
     async fn list_apps(&self) -> Result<Vec<AppEntry>>;
     async fn launch_app(&self, query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>>;
     async fn apply_folder(&self, folder_path: &str, op: &FolderOp) -> Result<String>;
+
+    /// Execute a guarded local shell command inside the user's desktop session.
+    /// Default returns unsupported for mock backends that do not implement shell execution.
+    async fn run_command(
+        &self,
+        _command: &str,
+        _cwd: Option<&str>,
+        _timeout_ms: u64,
+    ) -> Result<ShellCommandResult> {
+        anyhow::bail!("local shell execution is not supported on this backend")
+    }
 
     fn emit_halo(&self, _halo: &HaloTarget) {}
 }

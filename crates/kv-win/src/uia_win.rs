@@ -18,13 +18,14 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, ToggleState_On, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -361,27 +362,42 @@ fn inspect_element(
             }
         }
 
-        let invoke_pattern = matches!(
+        let mut invoke_pattern = matches!(
             kind,
             "Button" | "Hyperlink" | "MenuItem" | "CheckBox" | "RadioButton" | "ListItem"
         ) && el
             .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
             .is_ok();
 
-        let (select_pattern, selected) = if matches!(kind, "TabItem" | "RadioButton" | "ListItem") {
-            if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                UIA_SelectionItemPatternId,
-            ) {
-                (
-                    true,
-                    sp.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false),
-                )
+        let (select_pattern, mut selected) =
+            if matches!(kind, "TabItem" | "RadioButton" | "ListItem") {
+                if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                ) {
+                    (
+                        true,
+                        sp.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false),
+                    )
+                } else {
+                    (false, false)
+                }
             } else {
                 (false, false)
+            };
+
+        if matches!(kind, "CheckBox" | "Button" | "MenuItem") {
+            if let Ok(tp) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                invoke_pattern = true;
+                if kind == "CheckBox" {
+                    selected = tp
+                        .CurrentToggleState()
+                        .map(|s| s == ToggleState_On)
+                        .unwrap_or(false);
+                }
             }
-        } else {
-            (false, false)
-        };
+        }
 
         let bounds = el.CurrentBoundingRectangle().ok().and_then(|r| {
             if r.right > r.left && r.bottom > r.top {
@@ -431,7 +447,8 @@ fn read_tree_sync(
     let mut doc_roots: Vec<(IUIAutomationElement, usize)> = Vec::new();
     let mut truncated = false;
 
-    // Pass 1: Shallow window frame (depth <= 10, deferring inside Document nodes)
+    // Pass 1: Shallow window frame (depth <= 20 to cover nested Electron/WinUI/Ribbon rails,
+    // deferring inside Document nodes; still strictly bounded by visited <= 1600 and deadline).
     let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
     let mut visited = 0usize;
     while let Some((node, depth)) = stack.pop() {
@@ -453,7 +470,7 @@ fn read_tree_sync(
             doc_roots.push((node, depth));
             continue;
         }
-        if depth >= 10 {
+        if depth >= 20 {
             continue;
         }
         let mut children = Vec::new();
@@ -582,6 +599,15 @@ fn invoke_sync(
                 UIA_SelectionItemPatternId,
             ) {
                 if sp.Select().is_ok() {
+                    return Ok(true);
+                }
+            }
+        }
+        if !select_only {
+            if let Ok(tp) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                if tp.Toggle().is_ok() {
                     return Ok(true);
                 }
             }
