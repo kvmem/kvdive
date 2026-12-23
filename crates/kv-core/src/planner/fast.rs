@@ -1145,7 +1145,7 @@ mod tests {
             name: "firefox_firefox".into(),
             label: Some("Firefox".into()),
             role: Some("browser".into()),
-            title: "十年前在学校偶然拍到的_哔哩哔哩_bilibili — Mozilla Firefox".into(),
+            title: "Demo Lecture Video — VideoPortal — Mozilla Firefox".into(),
             active: true,
             ..Default::default()
         };

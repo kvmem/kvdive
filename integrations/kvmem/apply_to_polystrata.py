@@ -149,11 +149,19 @@ def strip_hooks(text: str) -> str:
     return pattern.sub("", text)
 
 
+def resolve_serve_dir(poly_root: Path) -> Path:
+    """Locate PolyStrata's `serve/` directory across source (`terminal/serve`) and packaged (`serve`) layouts."""
+    for cand in (poly_root / "terminal" / "serve", poly_root / "serve"):
+        if (cand / "server.py").is_file():
+            return cand
+    raise SystemExit(
+        f"server.py not found under {poly_root / 'terminal' / 'serve'} or {poly_root / 'serve'}"
+    )
+
+
 def apply_patch(poly_root: Path, revert: bool = False) -> None:
-    serve_dir = poly_root / "terminal" / "serve"
+    serve_dir = resolve_serve_dir(poly_root)
     server_py = serve_dir / "server.py"
-    if not server_py.is_file():
-        raise SystemExit(f"server.py not found at {server_py}")
 
     src_codesign = Path(__file__).resolve().parent / "codesign.py"
     dst_codesign = serve_dir / "codesign.py"
