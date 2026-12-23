@@ -117,19 +117,30 @@ Runtime controls (Windows & Linux X11):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `KVMEM_URL` | `http://127.0.0.1:18200` | Local OpenAI-compatible LLM endpoint |
-| `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests |
+| `KVMEM_URL` | `http://127.0.0.1:18200` | Local OpenAI-compatible LLM endpoint (`DIVE_KVMEM_URL` also accepted) |
+| `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests (`DIVE_MODEL` also accepted) |
 | `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa shared libs, and SenseVoice / `gg/` ASR assets |
 | `DIVE_ASR_BACKEND` | auto | Force ASR backend: `sensevoice` (in-process CPU ONNX) or `qwen3` (`llama-server`) |
+| `DIVE_ASR_LANG` | `auto` | Language hint passed to SenseVoice-Small (`auto`, `zh`, `en`, `ja`, `ko`, `yue`) |
 | `DIVE_ASR_THREADS` | `4` | CPU thread count for in-process SenseVoice-Small ONNX |
-| `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD |
+| `DIVE_ASR_DEV` | `Vulkan0` | `llama-server -dev` target for Qwen3-ASR (e.g., `Vulkan0` iGPU or `none` for CPU) |
+| `DIVE_ASR_RECYCLE_REQS` | `80` | Recycle `llama-server` ASR process after N requests |
+| `DIVE_VAD_THRESHOLD` | `0.45` | Silero VAD speech probability threshold (`0.25`–`0.85`) |
+| `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD (`350`–`2000`) |
+| `DIVE_VAD_PREROLL_MS` | `650` | Pre-speech audio buffer (ms) kept before VAD trigger to preserve leading syllables |
+| `DIVE_STREAM_ASR` | `1` | Enable rolling preview ASR during speech for fast barge-in stop words (`0` disables) |
+| `DIVE_STREAM_ASR_MS` | `960` | Rolling preview ASR emission interval (ms) while speaking |
+| `DIVE_HUD` | `1` | Show native floating HUD capsule (`0` runs headless; same as `--headless`) |
+| `DIVE_TAKEOVER` | `1` | Pause active turns on manual mouse click or scroll wheel (`0` disables) |
 | `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop (`0` routes straight into the unified tool-calling `agent` loop with Turn-1 `[Visible controls]` + post-action `ui_diff`) |
 | `DIVE_SHELL` | `1` | Enable guarded local `run_command` tool (with `shell_guard` safety checks and OS open-file lock receipts) |
 | `DIVE_WINDOW_REFINE` | `1` | Enable adaptive 520px 1:1 crop refinement for small/dense visual targets (`0` forces single-pass click) |
+| `DIVE_VISUAL_MAX_EDGE` | `1024` | Maximum image edge (px) for window screenshots sent to the multimodal model |
+| `DIVE_OVERLAY_MAX_EDGE` | `1024` | Maximum image edge (px) for full-screen desktop overlay screenshots |
 | `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / HTML / coding tasks (also configurable via `"worker"` in `settings.json`) |
+| `KVDIVE_WORKER_ARGS` | `[]` | JSON array of extra CLI arguments for `KVDIVE_WORKER_CMD` |
 | `KVDIVE_WORKER_WORKDIR` | `~/KV-Dive-Workspace` | Isolated workspace directory for delegated worker artifacts |
-| `DIVE_ASR_DEV` | `Vulkan0` | `llama-server -dev` target for Qwen3-ASR (e.g., `Vulkan0` iGPU or `none` for CPU) |
-| `DIVE_ASR_RECYCLE_REQS` | `80` | Recycle ASR server process after N requests |
+| `KVDIVE_WORKER_TIMEOUT_SEC` | `240` | Hard timeout (seconds) for a delegated worker turn |
 | `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
 
 ---

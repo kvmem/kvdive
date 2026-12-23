@@ -206,16 +206,6 @@ if (-not $SkipBench) {
   if (Test-Path $npWinDir) {
     Remove-Item (Join-Path $npWinDir '*') -Force -ErrorAction SilentlyContinue
   }
-  $sessDir = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Sessions'
-  if (Test-Path $sessDir) { Remove-Item (Join-Path $sessDir '*') -Force -ErrorAction SilentlyContinue }
-  $pref = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data\Default\Preferences'
-  if (Test-Path $pref) {
-    try {
-      $raw = [IO.File]::ReadAllText($pref, [Text.Encoding]::UTF8)
-      $raw = $raw -replace '"exit_type"\s*:\s*"Crashed"', '"exit_type":"Normal"'
-      [IO.File]::WriteAllText($pref, $raw, [Text.Encoding]::UTF8)
-    } catch {}
-  }
   node benchmarks\suites\v1\run.mjs --label $BenchLabel --pause-ms 2500
   $resPath = Join-Path $repo ("benchmarks\results\v1-$BenchLabel.json")
   if (Test-Path $resPath) {

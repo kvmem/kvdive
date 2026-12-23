@@ -279,6 +279,18 @@ function launchDetached(exe, args) {
  child.unref()
 }
 
+const chromeProfileDir = path.join(sandbox, 'chrome-profile')
+fs.mkdirSync(chromeProfileDir, { recursive: true })
+const CHROME_FLAGS = [
+ '--new-window',
+ '--no-first-run',
+ '--no-default-browser-check',
+ '--disable-session-crashed-bubble',
+ '--hide-crash-restore-bubble',
+ '--disable-features=InfiniteSessionRestore',
+ `--user-data-dir=${chromeProfileDir}`,
+]
+
 async function fetchKvRequests() {
  try {
   const r = await fetch(`${kvmemUrl}/metrics`, { signal: AbortSignal.timeout(4000) })
@@ -446,7 +458,7 @@ const tasks = [
   setup: async () => {
    await closeByName('chrome')
    const urls = ['alpha.html', 'beta.html', 'gamma.html'].map(f => pathToFileURL(path.join(tabsDir, f)).href)
-   launchDetached(findChromeExe(), ['--new-window', ...urls])
+   launchDetached(findChromeExe(), [...CHROME_FLAGS, ...urls])
    const w = await waitForWindow(x => x.name?.toLowerCase() === 'chrome' && /Eval Tab/i.test(x.title || ''), 12000)
    if (w) bringFront(w)
    await new Promise(r => setTimeout(r, 1200))
@@ -466,7 +478,7 @@ const tasks = [
   spoken: '在当前哔哩哔哩里搜索 KVMEM。', timeoutMs: 45000,
   setup: async () => {
    await closeByName('chrome')
-   launchDetached(findChromeExe(), ['--new-window', 'https://www.bilibili.com/'])
+   launchDetached(findChromeExe(), [...CHROME_FLAGS, 'https://www.bilibili.com/'])
    const w = await waitForWindow(x => x.name?.toLowerCase() === 'chrome' && /哔哩哔哩|bilibili/i.test(x.title || ''), 15000)
    if (w) bringFront(w)
    await new Promise(r => setTimeout(r, 2000))
