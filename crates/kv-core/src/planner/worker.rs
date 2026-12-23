@@ -90,7 +90,7 @@ fn is_viewable_artifact(path: &Path) -> bool {
         .map(|e| {
             matches!(
                 e.to_ascii_lowercase().as_str(),
-                "html" | "htm" | "svg" | "pdf"
+                "html" | "htm" | "svg" | "pdf" | "pptx" | "docx" | "xlsx" | "png" | "jpg" | "jpeg"
             )
         })
         .unwrap_or(false)
@@ -104,9 +104,11 @@ fn artifact_rank(path: &Path) -> u8 {
         .as_deref()
     {
         Some("html" | "htm") => 0,
-        Some("svg" | "pdf") => 1,
-        Some("md" | "txt") => 2,
-        _ => 3,
+        Some("pdf" | "svg") => 1,
+        Some("pptx" | "docx" | "xlsx") => 2,
+        Some("png" | "jpg" | "jpeg") => 3,
+        Some("md" | "txt" | "csv") => 4,
+        _ => 5,
     }
 }
 
@@ -114,14 +116,17 @@ fn artifact_rank(path: &Path) -> u8 {
 fn ensure_readable_for_viewer(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path) {
-        let mode = meta.permissions().mode();
-        if mode & 0o044 != 0o044 {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o644));
+        if meta.is_file() {
+            let mode = meta.permissions().mode();
+            if mode & 0o044 != 0o044 {
+                let _ =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o644));
+            }
         }
     }
 }
 
-fn open_in_default_viewer(path: &Path) -> bool {
+pub(crate) fn open_in_default_viewer(path: &Path) -> bool {
     #[cfg(unix)]
     ensure_readable_for_viewer(path);
     let target = path.to_string_lossy().into_owned();

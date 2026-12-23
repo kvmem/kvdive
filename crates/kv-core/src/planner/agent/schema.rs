@@ -24,6 +24,7 @@ Efficiency rules:
 - Prefer efficient batched input: combine sequential ASCII keystrokes or shortcuts into one send_keys(text=...) or send_keys(chords=...) call instead of clicking one button per turn, and use paste_text for Chinese or long text (followed by Ctrl+S if saving is requested); check objective post-action receipts (`screen_changed`, `ui_added`, `ui_changed`, `open_files`, `cwd_created`, `cwd_modified`, `active_title`, `stdout`, or `inspect_window`) before concluding.
 - If `ui_added` or `ui_changed` already confirms the new menu/state/selection, proceed or reply immediately without a redundant `inspect_window` call.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached screenshot directly without re-calling `screenshot`.
+- Prefer `list_dir` and `read_file` to inspect local text/CSV/Markdown/JSON/code files directly, `write_file` to create clean reports/scripts/HTML/Markdown without shell-escaping bugs, `fetch_url` for fast read-only public web/API lookups, and `open_file` to display finished reports, PDFs, spreadsheets, slides, or images in the user's default desktop app.
 - Stop immediately once the user's request is verified complete."#;
 
 pub fn agent_tools_schema(
@@ -250,6 +251,83 @@ pub fn agent_tools_schema(
         tools.push(json!({
             "type": "function",
             "function": {
+                "name": "list_dir",
+                "description": "List files and subdirectories in a local directory (sorted dirs first) with file sizes and extensions. Fast way to inspect workspace or document folders before reading/processing files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Directory path (supports ~/ and relative paths; defaults to active folder or home)"},
+                        "max_entries": {"type": "integer", "description": "Optional max entries to return (1..200, default 80)"}
+                    },
+                    "required": []
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a bounded range of UTF-8 text lines (CSV, Markdown, JSON, logs, HTML, code) with line numbers. Rejects binary files (use Python/CLI via run_command for PDF/office/image files).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path (supports ~/ and relative paths)"},
+                        "start_line": {"type": "integer", "description": "1-indexed start line (default 1)"},
+                        "end_line": {"type": "integer", "description": "1-indexed inclusive end line (up to 300 lines per call)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create, overwrite, or append UTF-8 text to a local file (automatically creating parent directories, with zero shell-escaping issues and write-lock awareness). Ideal for reports, Markdown, HTML, CSV, JSON, or Python generator scripts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Destination file path (supports ~/ and relative paths)"},
+                        "content": {"type": "string", "description": "Full UTF-8 text content to write"},
+                        "append": {"type": "boolean", "description": "Append instead of overwriting (default false)"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "open_file",
+                "description": "Open a local file or directory (HTML, PDF, .xlsx spreadsheet, .docx document, .pptx slides, PNG/JPG image, or folder) in the OS default desktop application and return the resulting active window title.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Existing local file or folder path (supports ~/ and relative paths)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_url",
+                "description": "Perform a fast, read-only HTTP/HTTPS GET request to a public URL (follows redirects automatically, respects proxy, extracts clean readable text from HTML or returns raw JSON/XML). Use for web/paper/documentation research without shell quoting issues.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Public http:// or https:// URL to fetch"},
+                        "extract_text": {"type": "boolean", "description": "Strip HTML tags into readable text (default true; XML/JSON returned raw)"},
+                        "max_chars": {"type": "integer", "description": "Maximum characters to return (500..16000, default 8000)"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
                 "name": "run_command",
                 "description": shell_hint,
                 "parameters": {
@@ -257,7 +335,7 @@ pub fn agent_tools_schema(
                     "properties": {
                         "command": {"type": "string", "description": "Shell command or script to execute"},
                         "cwd": {"type": "string", "description": "Optional working directory (defaults to active folder window or user home)"},
-                        "timeout_s": {"type": "integer", "description": "Optional timeout in seconds (1..30, default 15)"}
+                        "timeout_s": {"type": "integer", "description": "Optional timeout in seconds (1..60, default 20)"}
                     },
                     "required": ["command"]
                 }
@@ -269,11 +347,11 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "delegate_worker",
-                "description": "Delegate a heavy autonomous task (multi-source research/web fetching, writing complete HTML pages/reports/code/scripts, or creating files in the workspace) to the configured local coding/research worker agent. When open_output is true, any newly created HTML/SVG/PDF artifact is automatically opened in the default browser.",
+                "description": "Delegate a heavy long-horizon autonomous task (multi-source research, multi-file office/data processing, building complete HTML/PDF/spreadsheet/document/slide reports or code projects in the workspace) to the configured local coding/research worker agent. When open_output is true, the highest-priority newly created deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) is automatically opened in the default desktop app.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "task": {"type": "string", "description": "Clear, self-contained task specification including topic, language, desired filename (e.g. report.html), and required structure."},
+                        "task": {"type": "string", "description": "Clear, self-contained task specification including input file paths, topic, language, desired output filenames, and required structure."},
                         "open_output": {"type": "boolean", "description": "Automatically open generated viewable files (.html/.svg/.pdf) in the browser (default true)."}
                     },
                     "required": ["task"]

@@ -1,3 +1,6 @@
+use super::tools_io::{
+    tool_fetch_url, tool_list_dir, tool_open_file, tool_read_file, tool_write_file,
+};
 use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
 use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
@@ -948,6 +951,61 @@ pub(super) async fn execute_agent_tool(
                     .await;
             (msg, None, false)
         }
+        "list_dir" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_list_dir(args, default_cwd);
+            (out, None, is_err)
+        }
+        "read_file" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_read_file(args, default_cwd);
+            (out, None, is_err)
+        }
+        "write_file" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_write_file(args, default_cwd);
+            (out, None, is_err)
+        }
+        "open_file" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_open_file(args, default_cwd, backend).await;
+            (out, None, is_err)
+        }
+        "fetch_url" => {
+            if !cfg.shell_actions {
+                return (
+                    "error: URL fetch tool is disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_fetch_url(args, cancel).await;
+            (out, None, is_err)
+        }
         "run_command" => {
             if !cfg.shell_actions {
                 return (
@@ -970,8 +1028,8 @@ pub(super) async fn execute_agent_tool(
             let timeout_ms = args
                 .get("timeout_s")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(15)
-                .clamp(1, 30)
+                .unwrap_or(20)
+                .clamp(1, 60)
                 * 1000;
 
             let before_open: Vec<(String, FileSnap)> = open_doc_paths

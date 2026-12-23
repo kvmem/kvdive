@@ -1,5 +1,6 @@
 mod exec;
 mod schema;
+mod tools_io;
 mod ui;
 
 pub use exec::{has_gui_lock_file, is_file_write_locked};
@@ -90,34 +91,38 @@ impl AgentSession {
         if cfg.shell_actions {
             lines.push(String::new());
             lines.push(
-                "Guarded local shell (`run_command`) is available for fast local file operations, text/log processing, calculations, and scriptable automation:"
+                "Guarded local workspace & office tools (`list_dir`, `read_file`, `write_file`, `open_file`, `fetch_url`, `run_command`) are available for multi-step office automation, data analysis, document generation, and web research:"
+                    .into(),
+            );
+            let tc = tools_io::detect_office_toolchain();
+            if !tc.is_empty() {
+                lines.push(format!("- Installed local office/data toolchain: {}.", tc));
+            }
+            lines.push(
+                "- Use `list_dir` / `read_file` / `write_file` for clean direct file inspection and writing (e.g. writing a Python script via `write_file` then executing it via `run_command` to build `.xlsx`/`.docx`/`.pptx`/`.pdf`/charts), `fetch_url` for fast read-only public web/API fetches, and `open_file` to display the finished deliverable to the user."
                     .into(),
             );
             lines.push(
-                "- Use `run_command` whenever local file sorting/copying/renaming, text parsing, or short scripting is cleaner and faster than repeated GUI clicks."
+                "- If `open_files` in the `run_command` receipt reports `changed: false` and `write_locked_by_app: true` (or `write_file` reports `write_locked_by_app: true`), the edit did NOT persist to disk because the running desktop app holds an exclusive file lock — interact with or save through the live running window instead of claiming completion."
                     .into(),
             );
             lines.push(
-                "- If `open_files` in the `run_command` receipt reports `changed: false` and `write_locked_by_app: true`, the edit did NOT persist to disk because the running desktop app holds an exclusive file lock — interact with or save through the live running window instead of claiming completion."
-                    .into(),
-            );
-            lines.push(
-                "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and you successfully update it on disk via `run_command` (`open_files` reports `changed: true`), NEVER send `Ctrl+S` or save from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
+                "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and you successfully update it on disk via `run_command` or `write_file` (`open_files` reports `changed: true`), NEVER send `Ctrl+S` or save from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
                     .into(),
             );
         }
         if cfg.worker.is_some() {
             lines.push(String::new());
             lines.push(
-                "External deep-task worker (`delegate_worker`) is available for autonomous research, multi-page web fetching, writing complete HTML/code/reports, and workspace file creation:"
+                "External long-horizon worker (`delegate_worker`) is available for heavy autonomous research, multi-file office pipelines (reading/merging multiple documents or tables, building complete HTML/PDF/spreadsheet/document/slide reports or charts), and workspace code projects:"
                     .into(),
             );
             lines.push(
-                "- When the user asks to research a topic and build an HTML page/report/code file (and open it to view), call `delegate_worker(task=..., open_output=true)` directly instead of typing code into a GUI editor. Keep the task concise and self-contained (specify language, clean single-file HTML ~150-300 lines with modern CSS/tables and no huge inline SVGs, and saving a `.html` file in the current workspace so it finishes cleanly in one pass)."
+                "- When the user asks for a deep research report, multi-page HTML/PDF briefing, or complex multi-file office deliverable that requires many autonomous steps, you may call `delegate_worker(task=..., open_output=true)` with explicit input paths, output filenames, language, and requirements (or execute directly using `read_file`/`write_file`/`run_command`/`open_file` when ~3-12 crisp steps suffice)."
                     .into(),
             );
             lines.push(
-                "- When `delegate_worker` returns a non-null `opened_file`, that file is ALREADY opened in the user's browser — stop and reply concisely with the summary and file path immediately without redundantly launching or clicking the browser."
+                "- When `delegate_worker` returns a non-null `opened_file`, that file is ALREADY opened in the user's default desktop app — stop and reply concisely with the verified summary and file paths immediately without redundantly launching or clicking the app."
                     .into(),
             );
             lines.push(
@@ -159,8 +164,8 @@ impl AgentSession {
     /// Strip images and truncate tool messages from prior turns so context stays
     /// compact and KVMem prefix reuse stays high while preserving non-image user text.
     fn sanitize_history(&mut self) {
-        if self.history.len() > 12 {
-            let keep_from = self.history.len() - 12;
+        if self.history.len() > 16 {
+            let keep_from = self.history.len() - 16;
             let start = self.history[keep_from..]
                 .iter()
                 .position(|m| m["role"] == "user" && m["content"].is_string())
@@ -352,7 +357,7 @@ impl AgentSession {
         let mut retried_no_tool = false;
         let mut final_reply = String::new();
 
-        for _iter in 0..16 {
+        for _iter in 0..24 {
             if cancel.is_cancelled() {
                 self.reset();
                 return AgentRunResult {
@@ -504,6 +509,8 @@ impl AgentSession {
                         | "click_point"
                         | "drag_point"
                         | "desktop_overlay"
+                        | "write_file"
+                        | "open_file"
                         | "run_command"
                         | "delegate_worker"
                 );
@@ -862,6 +869,26 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
             };
             (ActivityKind::Action, label.into())
         }
+        "list_dir" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            (ActivityKind::Observe, format!("浏览目录 · {}", clip(p, 24)))
+        }
+        "read_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Observe, format!("读取文件 · {}", clip(p, 24)))
+        }
+        "write_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Action, format!("写入文件 · {}", clip(p, 24)))
+        }
+        "open_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Action, format!("打开文件 · {}", clip(p, 24)))
+        }
+        "fetch_url" => {
+            let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Observe, format!("抓取网页 · {}", clip(u, 24)))
+        }
         "run_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             (
@@ -948,6 +975,11 @@ mod tests {
         assert!(full.iter().any(|n| n == "screenshot"));
         assert!(full.iter().any(|n| n == "desktop_overlay"));
         assert!(full.iter().any(|n| n == "run_command"));
+        assert!(full.iter().any(|n| n == "list_dir"));
+        assert!(full.iter().any(|n| n == "read_file"));
+        assert!(full.iter().any(|n| n == "write_file"));
+        assert!(full.iter().any(|n| n == "open_file"));
+        assert!(full.iter().any(|n| n == "fetch_url"));
     }
 
     #[test]
