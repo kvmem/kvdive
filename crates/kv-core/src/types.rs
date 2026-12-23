@@ -254,11 +254,11 @@ impl EngineConfig {
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1280);
+            .unwrap_or(1024);
         let overlay_max_edge = std::env::var("DIVE_OVERLAY_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(1280);
+            .unwrap_or(1024);
         let env_worker = std::env::var("KVDIVE_WORKER_CMD")
             .ok()
             .map(|s| s.trim().to_string())

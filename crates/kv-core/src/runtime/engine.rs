@@ -1,6 +1,6 @@
 use crate::grounding::resolve::resolve_target_window;
 use crate::planner::agent::AgentSession;
-use crate::planner::fast::{route_fast, warm_fast, FastOutcome};
+use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
 use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
 };
@@ -227,22 +227,27 @@ impl DesktopEngine {
             let _ = self.kv.interrupt_server("all", "steer_override").await;
         }
 
-        // Auto-focus explicitly mentioned target window or step aside from self window
+        // Auto-focus explicitly mentioned target window or step aside from self window,
+        // and reuse the snapshot in `route_fast` when focus did not change.
+        let mut cached_rows = None;
         if let Ok(rows) = self.backend.list_windows(false, false).await {
             if let Some(resolved) = resolve_target_window(&rows, raw, &self.cfg.defaults) {
                 let _ = self
                     .backend
                     .window_action(&resolved.window, WindowAction::Focus)
                     .await;
-                tokio::time::sleep(Duration::from_millis(70)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            } else {
+                cached_rows = Some(rows);
             }
         }
 
-        let fast_res = route_fast(
+        let fast_res = route_fast_with_rows(
             self.backend.as_ref(),
             &self.kv,
             &self.cfg,
             raw,
+            cached_rows,
             cancel.clone(),
         )
         .await;

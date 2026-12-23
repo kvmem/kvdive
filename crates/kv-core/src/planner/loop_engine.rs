@@ -92,7 +92,7 @@ pub async fn warm_compact(kv: &KvMemClient, cfg: &EngineConfig, cancel: Cancella
             COMPACT_SEED_USER,
             true,
             None,
-            16,
+            64,
             cancel,
         )
         .await;
@@ -169,6 +169,32 @@ pub async fn run_compact_loop(
         }
     };
     if initial_patch.order.is_empty() {
+        // Zero-accessibility / self-drawn canvas window: try single-shot visual grounding
+        // first before escalating to the multi-turn agent loop. `WINDOW_VISUAL_POLICY`
+        // strictly returns `{"blocked":true}` for Q&A, typing, or multi-step workflows.
+        let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        if vision_ok {
+            if let Some(reply) = try_window_visual(
+                backend,
+                kv,
+                cfg,
+                window,
+                spoken,
+                &mut visual_calls,
+                cancel.clone(),
+            )
+            .await
+            {
+                kv.schedule_keepalive(cfg.model.clone(), 450);
+                return CompactOutcome::Completed {
+                    reply,
+                    verify: Some("confirmed/visual".into()),
+                    compact_calls,
+                    compact_final_hits,
+                    visual_calls,
+                };
+            }
+        }
         return CompactOutcome::Delegate {
             compact_calls,
             compact_final_hits,
@@ -746,6 +772,13 @@ async fn try_window_visual(
         .await
         .ok()
         .and_then(|v| v.into_iter().find(|w| w.active && w.same_identity(window)))?;
+    if !backend
+        .click_window_relative(&before, pt[0], pt[1])
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
     if let Some(b) = before.bounds.as_deref() {
         let nums: Vec<i32> = b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
         if nums.len() == 4 {
@@ -764,19 +797,26 @@ async fn try_window_visual(
             });
         }
     }
-    if !backend
-        .click_window_relative(&before, pt[0], pt[1])
-        .await
-        .unwrap_or(false)
-    {
-        return None;
+    // Adaptive early-exit settle: native apps repaint/retitle in <80ms; keep full 500ms budget
+    // before falling through to browser navigation polling.
+    let mut after: Option<WindowInfo> = None;
+    for delay_ms in [80u64, 100, 140, 180] {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if let Some(cur) = backend
+            .list_windows(true, cfg.verify_enabled)
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+        {
+            let confirmed = assess_change(&before, &cur).verdict == Verdict::Confirmed
+                && !is_transient_title(&cur.title);
+            after = Some(cur);
+            if confirmed {
+                break;
+            }
+        }
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let mut after = backend
-        .list_windows(true, cfg.verify_enabled)
-        .await
-        .ok()
-        .and_then(|v| v.into_iter().find(|w| w.active && !w.min))?;
+    let mut after = after?;
     // If click hasn't visibly navigated yet (e.g. browser opening a new tab), briefly poll up to 1.2s
     if assess_change(&before, &after).verdict == Verdict::Unchanged
         && !is_transient_title(&after.title)

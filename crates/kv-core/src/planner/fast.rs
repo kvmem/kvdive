@@ -265,7 +265,21 @@ pub async fn route_fast(
     spoken: &str,
     cancel: CancellationToken,
 ) -> FastOutcome {
-    let rows = backend.list_windows(false, false).await.unwrap_or_default();
+    route_fast_with_rows(backend, kv, cfg, spoken, None, cancel).await
+}
+
+pub async fn route_fast_with_rows(
+    backend: &dyn DesktopBackend,
+    kv: &KvMemClient,
+    cfg: &EngineConfig,
+    spoken: &str,
+    initial_rows: Option<Vec<WindowInfo>>,
+    cancel: CancellationToken,
+) -> FastOutcome {
+    let rows = match initial_rows {
+        Some(r) => r,
+        None => backend.list_windows(false, false).await.unwrap_or_default(),
+    };
     let focused = rows.iter().find(|w| w.active && !w.min).cloned();
     let others: Vec<WindowInfo> = rows
         .iter()

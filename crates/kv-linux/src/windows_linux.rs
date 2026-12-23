@@ -6,6 +6,7 @@ use kv_core::types::{Rect, WindowAction, WindowInfo};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
@@ -46,40 +47,126 @@ pub struct XAtoms {
 
 impl XAtoms {
     pub fn intern(conn: &RustConnection) -> Result<Self> {
-        let a = |name: &[u8]| -> Result<Atom> { Ok(conn.intern_atom(false, name)?.reply()?.atom) };
+        // Pipeline all 30 InternAtom requests in a single X11 round-trip instead of 30 serial waits.
+        let c01 = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
+        let c02 = conn.intern_atom(false, b"_NET_CLIENT_LIST")?;
+        let c03 = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?;
+        let c04 = conn.intern_atom(false, b"_NET_WM_NAME")?;
+        let c05 = conn.intern_atom(false, b"UTF8_STRING")?;
+        let c06 = conn.intern_atom(false, b"_NET_WM_PID")?;
+        let c07 = conn.intern_atom(false, b"_NET_WM_STATE")?;
+        let c08 = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN")?;
+        let c09 = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?;
+        let c10 = conn.intern_atom(false, b"_NET_WM_STATE_SKIP_TASKBAR")?;
+        let c11 = conn.intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        let c12 = conn.intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        let c13 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?;
+        let c14 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DESKTOP")?;
+        let c15 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DOCK")?;
+        let c16 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLBAR")?;
+        let c17 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_MENU")?;
+        let c18 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?;
+        let c19 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?;
+        let c20 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_TOOLTIP")?;
+        let c21 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?;
+        let c22 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_SPLASH")?;
+        let c23 = conn.intern_atom(false, b"_NET_WM_USER_TIME")?;
+        let c24 = conn.intern_atom(false, b"_NET_WM_USER_TIME_WINDOW")?;
+        let c25 = conn.intern_atom(false, b"_NET_CLOSE_WINDOW")?;
+        let c26 = conn.intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?;
+        let c27 = conn.intern_atom(false, b"WM_PROTOCOLS")?;
+        let c28 = conn.intern_atom(false, b"WM_DELETE_WINDOW")?;
+        let c29 = conn.intern_atom(false, b"WM_CHANGE_STATE")?;
+        let c30 = conn.intern_atom(false, b"WM_STATE")?;
+        conn.flush()?;
         Ok(Self {
-            net_client_list_stacking: a(b"_NET_CLIENT_LIST_STACKING")?,
-            net_client_list: a(b"_NET_CLIENT_LIST")?,
-            net_active_window: a(b"_NET_ACTIVE_WINDOW")?,
-            net_wm_name: a(b"_NET_WM_NAME")?,
-            utf8_string: a(b"UTF8_STRING")?,
-            net_wm_pid: a(b"_NET_WM_PID")?,
-            net_wm_state: a(b"_NET_WM_STATE")?,
-            net_wm_state_hidden: a(b"_NET_WM_STATE_HIDDEN")?,
-            net_wm_state_above: a(b"_NET_WM_STATE_ABOVE")?,
-            net_wm_state_skip_taskbar: a(b"_NET_WM_STATE_SKIP_TASKBAR")?,
-            net_wm_state_max_vert: a(b"_NET_WM_STATE_MAXIMIZED_VERT")?,
-            net_wm_state_max_horz: a(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
-            net_wm_window_type: a(b"_NET_WM_WINDOW_TYPE")?,
-            net_wm_window_type_desktop: a(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
-            net_wm_window_type_dock: a(b"_NET_WM_WINDOW_TYPE_DOCK")?,
-            net_wm_window_type_toolbar: a(b"_NET_WM_WINDOW_TYPE_TOOLBAR")?,
-            net_wm_window_type_menu: a(b"_NET_WM_WINDOW_TYPE_MENU")?,
-            net_wm_window_type_dropdown_menu: a(b"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU")?,
-            net_wm_window_type_popup_menu: a(b"_NET_WM_WINDOW_TYPE_POPUP_MENU")?,
-            net_wm_window_type_tooltip: a(b"_NET_WM_WINDOW_TYPE_TOOLTIP")?,
-            net_wm_window_type_notification: a(b"_NET_WM_WINDOW_TYPE_NOTIFICATION")?,
-            net_wm_window_type_splash: a(b"_NET_WM_WINDOW_TYPE_SPLASH")?,
-            net_wm_user_time: a(b"_NET_WM_USER_TIME")?,
-            net_wm_user_time_window: a(b"_NET_WM_USER_TIME_WINDOW")?,
-            net_close_window: a(b"_NET_CLOSE_WINDOW")?,
-            net_supporting_wm_check: a(b"_NET_SUPPORTING_WM_CHECK")?,
-            wm_protocols: a(b"WM_PROTOCOLS")?,
-            wm_delete_window: a(b"WM_DELETE_WINDOW")?,
-            wm_change_state: a(b"WM_CHANGE_STATE")?,
-            wm_state: a(b"WM_STATE")?,
+            net_client_list_stacking: c01.reply()?.atom,
+            net_client_list: c02.reply()?.atom,
+            net_active_window: c03.reply()?.atom,
+            net_wm_name: c04.reply()?.atom,
+            utf8_string: c05.reply()?.atom,
+            net_wm_pid: c06.reply()?.atom,
+            net_wm_state: c07.reply()?.atom,
+            net_wm_state_hidden: c08.reply()?.atom,
+            net_wm_state_above: c09.reply()?.atom,
+            net_wm_state_skip_taskbar: c10.reply()?.atom,
+            net_wm_state_max_vert: c11.reply()?.atom,
+            net_wm_state_max_horz: c12.reply()?.atom,
+            net_wm_window_type: c13.reply()?.atom,
+            net_wm_window_type_desktop: c14.reply()?.atom,
+            net_wm_window_type_dock: c15.reply()?.atom,
+            net_wm_window_type_toolbar: c16.reply()?.atom,
+            net_wm_window_type_menu: c17.reply()?.atom,
+            net_wm_window_type_dropdown_menu: c18.reply()?.atom,
+            net_wm_window_type_popup_menu: c19.reply()?.atom,
+            net_wm_window_type_tooltip: c20.reply()?.atom,
+            net_wm_window_type_notification: c21.reply()?.atom,
+            net_wm_window_type_splash: c22.reply()?.atom,
+            net_wm_user_time: c23.reply()?.atom,
+            net_wm_user_time_window: c24.reply()?.atom,
+            net_close_window: c25.reply()?.atom,
+            net_supporting_wm_check: c26.reply()?.atom,
+            wm_protocols: c27.reply()?.atom,
+            wm_delete_window: c28.reply()?.atom,
+            wm_change_state: c29.reply()?.atom,
+            wm_state: c30.reply()?.atom,
         })
     }
+}
+
+struct X11Session {
+    conn: RustConnection,
+    screen_num: usize,
+    root: Window,
+    sw: i32,
+    sh: i32,
+    atoms: XAtoms,
+}
+
+impl X11Session {
+    fn open() -> Result<Self> {
+        let (conn, screen_num, root, sw, sh) = connect_x11()?;
+        let atoms = XAtoms::intern(&conn)?;
+        Ok(Self {
+            conn,
+            screen_num,
+            root,
+            sw,
+            sh,
+            atoms,
+        })
+    }
+}
+
+static SHARED_X11: OnceLock<Mutex<Option<X11Session>>> = OnceLock::new();
+
+/// Run an X11 operation against a persistent connection with pre-interned atoms,
+/// transparently reconnecting once if the X server dropped the socket.
+pub fn with_x11<T, F>(f: F) -> Result<T>
+where
+    F: Fn(&RustConnection, usize, Window, i32, i32, &XAtoms) -> Result<T>,
+{
+    let cell = SHARED_X11.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(X11Session::open()?);
+    }
+    let res = {
+        let s = guard.as_ref().unwrap();
+        f(&s.conn, s.screen_num, s.root, s.sw, s.sh, &s.atoms)
+    };
+    if res.is_err() {
+        let broken = guard
+            .as_ref()
+            .map(|s| s.conn.poll_for_event().is_err())
+            .unwrap_or(true);
+        if broken {
+            *guard = Some(X11Session::open()?);
+            let s = guard.as_ref().unwrap();
+            return f(&s.conn, s.screen_num, s.root, s.sw, s.sh, &s.atoms);
+        }
+    }
+    res
 }
 
 pub fn connect_x11() -> Result<(RustConnection, usize, Window, i32, i32)> {
@@ -401,102 +488,110 @@ pub fn parse_window_id(id: &str) -> Option<Window> {
 }
 
 pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<WindowInfo>> {
-    let (conn, screen_num, root, sw, sh) = connect_x11()?;
-    let atoms = XAtoms::intern(&conn)?;
-    let clients = collect_client_windows(&conn, &atoms, root);
-    let active = active_window_id(&conn, &atoms, root, &clients);
-    let self_pid = std::process::id();
+    with_x11(|conn, screen_num, root, sw, sh, atoms| {
+        let mut clients = collect_client_windows(conn, atoms, root);
+        let active = active_window_id(conn, atoms, root, &clients);
+        if foreground_only {
+            if let Some(act) = active {
+                if let Some(pos) = clients.iter().position(|&w| w == act) {
+                    if pos > 0 {
+                        clients.swap(0, pos);
+                    }
+                }
+            }
+        }
+        let self_pid = std::process::id();
 
-    let mut out = Vec::new();
-    for win in clients {
-        let pid = window_pid(&conn, &atoms, win);
-        if pid != 0 && pid == self_pid {
-            continue;
-        }
-        let title = window_title(&conn, &atoms, win);
-        let class_name = window_class_name(&conn, win);
-        if title.is_empty() && class_name.is_empty() {
-            continue;
-        }
-        if is_protected_title(&title) {
-            continue;
-        }
-        let states = window_states(&conn, &atoms, win);
-        if is_shell_or_ghost_window(&conn, &atoms, win, &title, &states) {
-            continue;
-        }
-        let is_active = Some(win) == active;
-        let min = states.contains(&atoms.net_wm_state_hidden);
-        if foreground_only && !is_active && !out.is_empty() {
-            continue;
-        }
-        let rect = window_rect_root(&conn, root, win);
-        if let Some(ref r) = rect {
-            if !min && (r.width() < 40 || r.height() < 30) {
+        let mut out = Vec::new();
+        for win in clients {
+            let pid = window_pid(conn, atoms, win);
+            if pid != 0 && pid == self_pid {
                 continue;
             }
-        }
-        let (exe, start) = proc_exe_and_start(pid);
-        let name = if !class_name.is_empty() {
-            class_name
-        } else {
-            Path::new(&exe)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("app")
-                .to_string()
-        };
-        let bounds = rect.as_ref().map(|r| r.bounds_str());
-        let frame = if with_frame && !min {
-            rect.as_ref().and_then(|r| {
-                let l = r.left.max(0);
-                let t = r.top.max(0);
-                let rr = r.right.min(sw);
-                let bb = r.bottom.min(sh);
-                if rr > l && bb > t {
-                    capture_grid_48x32_b64(&conn, screen_num, root, l, t, rr - l, bb - t)
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-        let folder = infer_folder_from_window(&title, &name);
-
-        out.push(WindowInfo {
-            id: win.to_string(),
-            pid,
-            start,
-            exe,
-            name,
-            title,
-            active: is_active,
-            min,
-            bounds,
-            folder,
-            frame,
-            ..Default::default()
-        });
-        if foreground_only && is_active {
-            // Exact active window matched; drop any earlier fallback candidate.
-            if out.len() > 1 {
-                let last = out.pop().unwrap();
-                out.clear();
-                out.push(last);
+            let title = window_title(conn, atoms, win);
+            let class_name = window_class_name(conn, win);
+            if title.is_empty() && class_name.is_empty() {
+                continue;
             }
-            break;
+            if is_protected_title(&title) {
+                continue;
+            }
+            let states = window_states(conn, atoms, win);
+            if is_shell_or_ghost_window(conn, atoms, win, &title, &states) {
+                continue;
+            }
+            let is_active = Some(win) == active;
+            let min = states.contains(&atoms.net_wm_state_hidden);
+            if foreground_only && !is_active && !out.is_empty() {
+                continue;
+            }
+            let rect = window_rect_root(conn, root, win);
+            if let Some(ref r) = rect {
+                if !min && (r.width() < 40 || r.height() < 30) {
+                    continue;
+                }
+            }
+            let (exe, start) = proc_exe_and_start(pid);
+            let name = if !class_name.is_empty() {
+                class_name
+            } else {
+                Path::new(&exe)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("app")
+                    .to_string()
+            };
+            let bounds = rect.as_ref().map(|r| r.bounds_str());
+            let frame = if with_frame && !min {
+                rect.as_ref().and_then(|r| {
+                    let l = r.left.max(0);
+                    let t = r.top.max(0);
+                    let rr = r.right.min(sw);
+                    let bb = r.bottom.min(sh);
+                    if rr > l && bb > t {
+                        capture_grid_48x32_b64(conn, screen_num, root, l, t, rr - l, bb - t)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            let folder = infer_folder_from_window(&title, &name);
+
+            out.push(WindowInfo {
+                id: win.to_string(),
+                pid,
+                start,
+                exe,
+                name,
+                title,
+                active: is_active,
+                min,
+                bounds,
+                folder,
+                frame,
+                ..Default::default()
+            });
+            if foreground_only && is_active {
+                if out.len() > 1 {
+                    let last = out.pop().unwrap();
+                    out.clear();
+                    out.push(last);
+                }
+                break;
+            }
         }
-    }
-    if !out.iter().any(|w| w.active) {
-        if let Some(first_vis) = out.iter_mut().find(|w| !w.min) {
-            first_vis.active = true;
+        if !out.iter().any(|w| w.active) {
+            if let Some(first_vis) = out.iter_mut().find(|w| !w.min) {
+                first_vis.active = true;
+            }
         }
-    }
-    if foreground_only && out.len() > 1 {
-        out.retain(|w| w.active);
-    }
-    Ok(out)
+        if foreground_only && out.len() > 1 {
+            out.retain(|w| w.active);
+        }
+        Ok(out)
+    })
 }
 
 fn send_root_client_msg(
@@ -529,15 +624,21 @@ pub fn focus_window_x11(
     root: Window,
     win: Window,
 ) -> Result<()> {
+    let cur_active = prop_u32_list(conn, root, atoms.net_active_window, AtomEnum::WINDOW.into())
+        .first()
+        .copied()
+        .unwrap_or(0);
+    // Fast-path: already active and not minimized — skip EWMH messages and settle sleep completely.
+    if cur_active == win {
+        let states = window_states(conn, atoms, win);
+        if !states.contains(&atoms.net_wm_state_hidden) {
+            return Ok(());
+        }
+    }
     let _ = conn.map_window(win);
     if has_ewmh_wm(conn, atoms, root) {
         // Supply a non-zero EWMH pager timestamp (>= current active window's _NET_WM_USER_TIME)
         // so GNOME Mutter's focus-stealing prevention raises and focuses `win` immediately.
-        let cur_active =
-            prop_u32_list(conn, root, atoms.net_active_window, AtomEnum::WINDOW.into())
-                .first()
-                .copied()
-                .unwrap_or(0);
         let ts_cur = if cur_active != 0 {
             read_user_time(conn, atoms, cur_active)
         } else {
@@ -563,8 +664,8 @@ pub fn focus_window_x11(
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
     let _ = conn.set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
     conn.flush()?;
-    for _ in 0..4 {
-        std::thread::sleep(Duration::from_millis(35));
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(20));
         let now_active =
             prop_u32_list(conn, root, atoms.net_active_window, AtomEnum::WINDOW.into())
                 .first()
@@ -602,99 +703,110 @@ fn close_one_window(
 }
 
 pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<bool> {
-    let (conn, _screen_num, root, sw, sh) = connect_x11()?;
-    let atoms = XAtoms::intern(&conn)?;
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
-    let ewmh = has_ewmh_wm(&conn, &atoms, root);
+    with_x11(|conn, _screen_num, root, sw, sh, atoms| {
+        let ewmh = has_ewmh_wm(conn, atoms, root);
 
-    match action {
-        WindowAction::Focus => {
-            focus_window_x11(&conn, &atoms, root, win)?;
-            Ok(true)
-        }
-        WindowAction::Close => {
-            close_one_window(&conn, &atoms, root, win)?;
-            std::thread::sleep(Duration::from_millis(120));
-            Ok(true)
-        }
-        WindowAction::CloseAll => {
-            let clients = collect_client_windows(&conn, &atoms, root);
-            let mut closed_any = false;
-            for w in clients {
-                let pid = window_pid(&conn, &atoms, w);
-                let (exe, _) = proc_exe_and_start(pid);
-                let cls = window_class_name(&conn, w);
-                let same_app = (!target.exe.is_empty() && exe == target.exe)
-                    || (!target.name.is_empty() && cls.eq_ignore_ascii_case(&target.name))
-                    || w == win;
-                if same_app {
-                    let _ = close_one_window(&conn, &atoms, root, w);
-                    closed_any = true;
+        match action {
+            WindowAction::Focus => {
+                focus_window_x11(conn, atoms, root, win)?;
+                Ok(true)
+            }
+            WindowAction::Close => {
+                close_one_window(conn, atoms, root, win)?;
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(30));
+                    if !collect_client_windows(conn, atoms, root).contains(&win) {
+                        break;
+                    }
                 }
+                Ok(true)
             }
-            std::thread::sleep(Duration::from_millis(150));
-            Ok(closed_any)
-        }
-        WindowAction::Minimize => {
-            let _ = send_root_client_msg(&conn, root, win, atoms.wm_change_state, [3, 0, 0, 0, 0]);
-            if !ewmh {
-                let _ = conn.unmap_window(win);
-                conn.flush()?;
+            WindowAction::CloseAll => {
+                let clients = collect_client_windows(conn, atoms, root);
+                let mut closed_any = false;
+                for w in clients {
+                    let pid = window_pid(conn, atoms, w);
+                    let (exe, _) = proc_exe_and_start(pid);
+                    let cls = window_class_name(conn, w);
+                    let same_app = (!target.exe.is_empty() && exe == target.exe)
+                        || (!target.name.is_empty() && cls.eq_ignore_ascii_case(&target.name))
+                        || w == win;
+                    if same_app {
+                        let _ = close_one_window(conn, atoms, root, w);
+                        closed_any = true;
+                    }
+                }
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(35));
+                    if !collect_client_windows(conn, atoms, root).contains(&win) {
+                        break;
+                    }
+                }
+                Ok(closed_any)
             }
-            Ok(true)
-        }
-        WindowAction::Maximize => {
-            if ewmh {
-                send_root_client_msg(
-                    &conn,
-                    root,
-                    win,
-                    atoms.net_wm_state,
-                    [
-                        1,
-                        atoms.net_wm_state_max_vert,
-                        atoms.net_wm_state_max_horz,
-                        2,
-                        0,
-                    ],
-                )?;
-            } else {
-                let aux = ConfigureWindowAux::new()
-                    .x(0)
-                    .y(0)
-                    .width(sw.max(1) as u32)
-                    .height(sh.max(1) as u32);
-                conn.configure_window(win, &aux)?;
-                conn.flush()?;
+            WindowAction::Minimize => {
+                let _ =
+                    send_root_client_msg(conn, root, win, atoms.wm_change_state, [3, 0, 0, 0, 0]);
+                if !ewmh {
+                    let _ = conn.unmap_window(win);
+                    conn.flush()?;
+                }
+                Ok(true)
             }
-            Ok(true)
-        }
-        WindowAction::Restore | WindowAction::Fit => {
-            if ewmh {
-                send_root_client_msg(
-                    &conn,
-                    root,
-                    win,
-                    atoms.net_wm_state,
-                    [
-                        0,
-                        atoms.net_wm_state_max_vert,
-                        atoms.net_wm_state_max_horz,
-                        2,
-                        0,
-                    ],
-                )?;
-            } else {
-                let w = ((sw as f64) * 0.78).round().max(640.0) as u32;
-                let h = ((sh as f64) * 0.80).round().max(480.0) as u32;
-                let x = ((sw as u32).saturating_sub(w) / 2) as i32;
-                let y = ((sh as u32).saturating_sub(h) / 2) as i32;
-                let aux = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
-                conn.configure_window(win, &aux)?;
-                conn.flush()?;
+            WindowAction::Maximize => {
+                if ewmh {
+                    send_root_client_msg(
+                        conn,
+                        root,
+                        win,
+                        atoms.net_wm_state,
+                        [
+                            1,
+                            atoms.net_wm_state_max_vert,
+                            atoms.net_wm_state_max_horz,
+                            2,
+                            0,
+                        ],
+                    )?;
+                } else {
+                    let aux = ConfigureWindowAux::new()
+                        .x(0)
+                        .y(0)
+                        .width(sw.max(1) as u32)
+                        .height(sh.max(1) as u32);
+                    conn.configure_window(win, &aux)?;
+                    conn.flush()?;
+                }
+                Ok(true)
             }
-            focus_window_x11(&conn, &atoms, root, win)?;
-            Ok(true)
+            WindowAction::Restore | WindowAction::Fit => {
+                if ewmh {
+                    send_root_client_msg(
+                        conn,
+                        root,
+                        win,
+                        atoms.net_wm_state,
+                        [
+                            0,
+                            atoms.net_wm_state_max_vert,
+                            atoms.net_wm_state_max_horz,
+                            2,
+                            0,
+                        ],
+                    )?;
+                } else {
+                    let w = ((sw as f64) * 0.78).round().max(640.0) as u32;
+                    let h = ((sh as f64) * 0.80).round().max(480.0) as u32;
+                    let x = ((sw as u32).saturating_sub(w) / 2) as i32;
+                    let y = ((sh as u32).saturating_sub(h) / 2) as i32;
+                    let aux = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
+                    conn.configure_window(win, &aux)?;
+                    conn.flush()?;
+                }
+                focus_window_x11(conn, atoms, root, win)?;
+                Ok(true)
+            }
         }
-    }
+    })
 }

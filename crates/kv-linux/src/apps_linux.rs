@@ -2,6 +2,28 @@ use kv_core::types::AppEntry;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+type DesktopCache = Mutex<Option<(Instant, Vec<DesktopAppRecord>)>>;
+
+static DESKTOP_CACHE: OnceLock<DesktopCache> = OnceLock::new();
+
+pub fn cached_desktop_records() -> Vec<DesktopAppRecord> {
+    let cell = DESKTOP_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((ts, recs)) = guard.as_ref() {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return recs.clone();
+            }
+        }
+    }
+    let fresh = scan_desktop_records();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
 
 #[derive(Debug, Clone)]
 pub struct DesktopAppRecord {
@@ -211,7 +233,7 @@ pub fn list_apps_sync() -> Vec<AppEntry> {
                 .map(|s| s.to_lowercase())
         })
         .collect();
-    let recs = scan_desktop_records();
+    let recs = cached_desktop_records();
     records_to_entries(&recs, &running)
 }
 
@@ -229,7 +251,7 @@ pub fn launch_app_sync(
         .map(|w| w.id)
         .collect();
 
-    let records = scan_desktop_records();
+    let records = cached_desktop_records();
     let mut best: Option<(i32, &DesktopAppRecord)> = None;
     for rec in &records {
         let mut s = score_desktop_app(rec, query);
@@ -267,7 +289,7 @@ pub fn launch_app_sync(
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(180));
+        std::thread::sleep(Duration::from_millis(60));
         if let Ok(wins) = crate::windows_linux::list_windows_sync(false, false) {
             if let Some(w) = wins.into_iter().find(|w| !before_ids.contains(&w.id)) {
                 let _ = crate::windows_linux::window_action_sync(

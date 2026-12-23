@@ -2,8 +2,8 @@
 
 use crate::capture_linux::sample_region_luma;
 use crate::windows_linux::{
-    collect_client_windows, connect_x11, focus_window_x11, is_protected_title, parse_window_id,
-    window_rect_root, window_title, XAtoms,
+    collect_client_windows, focus_window_x11, is_protected_title, parse_window_id,
+    window_rect_root, window_title, with_x11,
 };
 use anyhow::{anyhow, Result};
 use kv_core::types::{OverlayClickResult, WindowInfo};
@@ -187,67 +187,108 @@ fn dispatch_keysym(
 }
 
 pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
-    let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
-        return false;
-    };
-    let Ok(atoms) = XAtoms::intern(&conn) else {
-        return false;
-    };
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
-    if focus_window_x11(&conn, &atoms, root, win).is_err() {
-        return false;
+    let has_non_ascii_lit = chords.iter().any(|(k, m)| {
+        m.is_empty()
+            && k.strip_prefix("\0lit:")
+                .map(|lit| {
+                    lit.chars().any(|c| {
+                        !matches!(c, '\n' | '\r' | '\t')
+                            && !(c.is_ascii() && (0x20..=0x7e).contains(&(c as u32)))
+                    })
+                })
+                .unwrap_or(false)
+    });
+    if has_non_ascii_lit {
+        return send_keys_with_unicode_sync(target, chords);
     }
-    let shift_kc = lookup_keycode(&conn, 0xffe1).map(|(kc, _)| kc);
-    let mut dispatched = 0usize;
+    with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+        focus_window_x11(conn, atoms, root, win)?;
+        let shift_kc = lookup_keycode(conn, 0xffe1).map(|(kc, _)| kc);
+        let mut dispatched = 0usize;
 
+        for (raw_key, raw_mods) in chords {
+            // Explicit literal text sequence from agent `send_keys(text=...)` (matches input_win.rs)
+            if raw_mods.is_empty() {
+                if let Some(lit) = raw_key.strip_prefix("\0lit:") {
+                    for ch in lit.chars() {
+                        if ch == '\n' || ch == '\r' {
+                            if dispatch_keysym(conn, shift_kc, 0xff0d, &[], 18) {
+                                dispatched += 1;
+                            }
+                        } else if ch == '\t' {
+                            if dispatch_keysym(conn, shift_kc, 0xff09, &[], 18) {
+                                dispatched += 1;
+                            }
+                        } else if ch.is_ascii()
+                            && (0x20..=0x7e).contains(&(ch as u32))
+                            && dispatch_keysym(conn, shift_kc, ch as u32, &[], 14)
+                        {
+                            dispatched += 1;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+
+            let (key, mods) = parse_chord(raw_key, raw_mods);
+            let Some(sym) = key_name_to_keysym(&key) else {
+                continue;
+            };
+            if dispatch_keysym(conn, shift_kc, sym, &mods, 25) {
+                dispatched += 1;
+            }
+        }
+        Ok(chords.is_empty() || dispatched > 0)
+    })
+    .unwrap_or(false)
+}
+
+fn send_keys_with_unicode_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
+    let mut dispatched = 0usize;
     for (raw_key, raw_mods) in chords {
-        // Explicit literal text sequence from agent `send_keys(text=...)` (matches input_win.rs)
         if raw_mods.is_empty() {
             if let Some(lit) = raw_key.strip_prefix("\0lit:") {
-                let mut unmapped_buf = String::new();
-                let flush_unmapped = |buf: &mut String, count: &mut usize| {
-                    if !buf.is_empty() {
-                        if paste_text_sync(target, buf) {
-                            *count += buf.chars().count();
-                        }
-                        buf.clear();
-                    }
-                };
+                let mut ascii_buf = String::new();
+                let mut uni_buf = String::new();
                 for ch in lit.chars() {
-                    if ch == '\n' || ch == '\r' {
-                        flush_unmapped(&mut unmapped_buf, &mut dispatched);
-                        if dispatch_keysym(&conn, shift_kc, 0xff0d, &[], 22) {
-                            dispatched += 1;
+                    if ch == '\n'
+                        || ch == '\r'
+                        || ch == '\t'
+                        || (ch.is_ascii() && (0x20..=0x7e).contains(&(ch as u32)))
+                    {
+                        if !uni_buf.is_empty() {
+                            if paste_text_sync(target, &uni_buf) {
+                                dispatched += uni_buf.chars().count();
+                            }
+                            uni_buf.clear();
                         }
-                    } else if ch == '\t' {
-                        flush_unmapped(&mut unmapped_buf, &mut dispatched);
-                        if dispatch_keysym(&conn, shift_kc, 0xff09, &[], 22) {
-                            dispatched += 1;
-                        }
-                    } else if ch.is_ascii() && (0x20..=0x7e).contains(&(ch as u32)) {
-                        flush_unmapped(&mut unmapped_buf, &mut dispatched);
-                        if dispatch_keysym(&conn, shift_kc, ch as u32, &[], 18) {
-                            dispatched += 1;
-                        } else {
-                            unmapped_buf.push(ch);
-                        }
+                        ascii_buf.push(ch);
                     } else {
-                        unmapped_buf.push(ch);
+                        if !ascii_buf.is_empty() {
+                            if send_keys_sync(target, &[(format!("\0lit:{}", ascii_buf), vec![])]) {
+                                dispatched += ascii_buf.chars().count();
+                            }
+                            ascii_buf.clear();
+                        }
+                        uni_buf.push(ch);
                     }
                 }
-                flush_unmapped(&mut unmapped_buf, &mut dispatched);
-                std::thread::sleep(Duration::from_millis(28));
+                if !uni_buf.is_empty() && paste_text_sync(target, &uni_buf) {
+                    dispatched += uni_buf.chars().count();
+                }
+                if !ascii_buf.is_empty()
+                    && send_keys_sync(target, &[(format!("\0lit:{}", ascii_buf), vec![])])
+                {
+                    dispatched += ascii_buf.chars().count();
+                }
                 continue;
             }
         }
-
-        let (key, mods) = parse_chord(raw_key, raw_mods);
-        let Some(sym) = key_name_to_keysym(&key) else {
-            continue;
-        };
-        if dispatch_keysym(&conn, shift_kc, sym, &mods, 35) {
+        if send_keys_sync(target, &[(raw_key.clone(), raw_mods.clone())]) {
             dispatched += 1;
         }
     }
@@ -255,9 +296,13 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
 }
 
 /// Pure-Rust X11 CLIPBOARD selection owner serving arbitrary UTF-8 (including CJK)
-/// without needing `xclip` or `xsel` installed.
-fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>> {
+/// without needing `xclip` or `xsel` installed. Signals `served_rx` as soon as the
+/// target app actually reads the clipboard payload so `paste_text_sync` avoids fixed sleeps.
+fn spawn_x11_clipboard_owner(
+    text: String,
+) -> Result<(std::thread::JoinHandle<()>, mpsc::Receiver<()>)> {
     let (tx, rx) = mpsc::channel::<Result<()>>();
+    let (served_tx, served_rx) = mpsc::channel::<()>();
     let handle = std::thread::Builder::new()
         .name("kv-x11-clipboard".into())
         .spawn(move || {
@@ -288,7 +333,7 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
                 let primary: Atom = AtomEnum::PRIMARY.into();
                 conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)?;
                 conn.set_selection_owner(win, primary, x11rb::CURRENT_TIME)?;
-                conn.flush()?;
+                conn.sync()?;
                 Ok((conn, win, clipboard, targets, utf8, text_plain, primary))
             })();
 
@@ -304,6 +349,7 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
             };
 
             let bytes = text.into_bytes();
+            let mut signalled = false;
             let deadline = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < deadline {
                 match conn.poll_for_event() {
@@ -313,6 +359,7 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
                         } else {
                             req.property
                         };
+                        let mut delivered_text = false;
                         let ok = if req.target == targets {
                             let supported: [u32; 4] =
                                 [targets, utf8, text_plain, AtomEnum::STRING.into()];
@@ -328,14 +375,16 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
                             || req.target == text_plain
                             || req.target == Atom::from(AtomEnum::STRING)
                         {
-                            conn.change_property8(
-                                PropMode::REPLACE,
-                                req.requestor,
-                                prop,
-                                req.target,
-                                &bytes,
-                            )
-                            .is_ok()
+                            delivered_text = conn
+                                .change_property8(
+                                    PropMode::REPLACE,
+                                    req.requestor,
+                                    prop,
+                                    req.target,
+                                    &bytes,
+                                )
+                                .is_ok();
+                            delivered_text
                         } else {
                             false
                         };
@@ -350,10 +399,14 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
                         };
                         let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
                         let _ = conn.flush();
+                        if delivered_text && !signalled {
+                            signalled = true;
+                            let _ = served_tx.send(());
+                        }
                     }
                     Ok(Some(Event::SelectionClear(_))) => break,
                     Ok(Some(_)) => {}
-                    Ok(None) => std::thread::sleep(Duration::from_millis(8)),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                     Err(_) => break,
                 }
             }
@@ -362,17 +415,18 @@ fn spawn_x11_clipboard_owner(text: String) -> Result<std::thread::JoinHandle<()>
         })?;
     rx.recv_timeout(Duration::from_secs(2))
         .map_err(|e| anyhow!("Clipboard owner init timeout: {}", e))??;
-    Ok(handle)
+    Ok((handle, served_rx))
 }
 
 pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
-    let Ok(_clip_guard) = spawn_x11_clipboard_owner(text.to_string()) else {
+    let Ok((_clip_guard, served_rx)) = spawn_x11_clipboard_owner(text.to_string()) else {
         return false;
     };
-    std::thread::sleep(Duration::from_millis(30));
     let ok = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
-    // Give the receiving app time to read the X11 CLIPBOARD selection before returning.
-    std::thread::sleep(Duration::from_millis(160));
+    if ok && served_rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+        // Target app already read the selection; give it a brief paint settle.
+        std::thread::sleep(Duration::from_millis(25));
+    }
     ok
 }
 
@@ -393,7 +447,7 @@ pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Res
                     0,
                 );
                 let _ = conn.sync();
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(12));
             }
         }
     }
@@ -407,7 +461,7 @@ pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Res
         0,
     )?
     .check()?;
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(15));
     conn.xtest_fake_input(
         BUTTON_PRESS_EVENT,
         1,
@@ -418,7 +472,7 @@ pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Res
         0,
     )?
     .check()?;
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(20));
     conn.xtest_fake_input(
         BUTTON_RELEASE_EVENT,
         1,
@@ -434,56 +488,53 @@ pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Res
 }
 
 pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
-    let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
-        return false;
-    };
-    let Ok(atoms) = XAtoms::intern(&conn) else {
-        return false;
-    };
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
-    let _ = focus_window_x11(&conn, &atoms, root, win);
-    let Some(r) = window_rect_root(&conn, root, win) else {
-        return false;
-    };
-    let cx = r.left + r.width() / 2;
-    let cy = r.top + r.height() / 2;
-    let _ = conn.xtest_fake_input(
-        MOTION_NOTIFY_EVENT,
-        0,
-        x11rb::CURRENT_TIME,
-        root,
-        cx as i16,
-        cy as i16,
-        0,
-    );
-    let btn: u8 = if delta_lines > 0 { 4 } else { 5 };
-    let ticks = delta_lines.unsigned_abs().clamp(1, 20);
-    crate::hud_linux::suppress_takeover_for((ticks as u64 * 25) + 250);
-    for _ in 0..ticks {
+    with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+        let _ = focus_window_x11(conn, atoms, root, win);
+        let Some(r) = window_rect_root(conn, root, win) else {
+            return Ok(false);
+        };
+        let cx = r.left + r.width() / 2;
+        let cy = r.top + r.height() / 2;
         let _ = conn.xtest_fake_input(
-            BUTTON_PRESS_EVENT,
-            btn,
+            MOTION_NOTIFY_EVENT,
+            0,
             x11rb::CURRENT_TIME,
-            x11rb::NONE,
-            0,
-            0,
+            root,
+            cx as i16,
+            cy as i16,
             0,
         );
-        let _ = conn.xtest_fake_input(
-            BUTTON_RELEASE_EVENT,
-            btn,
-            x11rb::CURRENT_TIME,
-            x11rb::NONE,
-            0,
-            0,
-            0,
-        );
-        let _ = conn.sync();
-        std::thread::sleep(Duration::from_millis(18));
-    }
-    true
+        let btn: u8 = if delta_lines > 0 { 4 } else { 5 };
+        let ticks = delta_lines.unsigned_abs().clamp(1, 20);
+        crate::hud_linux::suppress_takeover_for((ticks as u64 * 20) + 220);
+        for _ in 0..ticks {
+            let _ = conn.xtest_fake_input(
+                BUTTON_PRESS_EVENT,
+                btn,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            );
+            let _ = conn.xtest_fake_input(
+                BUTTON_RELEASE_EVENT,
+                btn,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            );
+            let _ = conn.sync();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(true)
+    })
+    .unwrap_or(false)
 }
 
 pub fn click_window_relative_sync(
@@ -491,137 +542,132 @@ pub fn click_window_relative_sync(
     x_thousandths: i32,
     y_thousandths: i32,
 ) -> bool {
-    let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
-        return false;
-    };
-    let Ok(atoms) = XAtoms::intern(&conn) else {
-        return false;
-    };
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
-    let _ = focus_window_x11(&conn, &atoms, root, win);
-    let Some(r) = window_rect_root(&conn, root, win) else {
-        return false;
-    };
-    let x = r.left + (r.width() * x_thousandths.clamp(0, 1000)) / 1000;
-    let y = r.top + (r.height() * y_thousandths.clamp(0, 1000)) / 1000;
-    click_abs_x11(&conn, root, x, y).is_ok()
+    with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+        let _ = focus_window_x11(conn, atoms, root, win);
+        let Some(r) = window_rect_root(conn, root, win) else {
+            return Ok(false);
+        };
+        let x = r.left + (r.width() * x_thousandths.clamp(0, 1000)) / 1000;
+        let y = r.top + (r.height() * y_thousandths.clamp(0, 1000)) / 1000;
+        Ok(click_abs_x11(conn, root, x, y).is_ok())
+    })
+    .unwrap_or(false)
 }
 
 pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
-    let Ok((conn, screen_num, root, sw, sh)) = connect_x11() else {
-        return OverlayClickResult {
-            dispatched: false,
-            blocked: Some("x11-connect-failed".into()),
-            x,
-            y,
-            changed: false,
-            changed_cells: 0,
-            max_delta: 0,
-            window_gone: false,
-        };
-    };
-    let Ok(atoms) = XAtoms::intern(&conn) else {
-        return OverlayClickResult {
-            dispatched: false,
-            blocked: Some("x11-atoms-failed".into()),
-            x,
-            y,
-            changed: false,
-            changed_cells: 0,
-            max_delta: 0,
-            window_gone: false,
-        };
-    };
-    if x < 0 || y < 0 || x >= sw || y >= sh {
-        return OverlayClickResult {
-            dispatched: false,
-            blocked: Some("out-of-bounds".into()),
-            x,
-            y,
-            changed: false,
-            changed_cells: 0,
-            max_delta: 0,
-            window_gone: false,
-        };
-    }
-
-    let before_clients = collect_client_windows(&conn, &atoms, root);
-    let mut hit_win: Option<Window> = None;
-    for &w in &before_clients {
-        let Some(r) = window_rect_root(&conn, root, w) else {
-            continue;
-        };
-        if !r.contains(x, y) {
-            continue;
-        }
-        let title = window_title(&conn, &atoms, w);
-        if is_protected_title(&title) {
-            return OverlayClickResult {
+    with_x11(|conn, screen_num, root, sw, sh, atoms| {
+        if x < 0 || y < 0 || x >= sw || y >= sh {
+            return Ok(OverlayClickResult {
                 dispatched: false,
-                blocked: Some("protected-window".into()),
+                blocked: Some("out-of-bounds".into()),
                 x,
                 y,
                 changed: false,
                 changed_cells: 0,
                 max_delta: 0,
                 window_gone: false,
-            };
+            });
         }
-        hit_win = Some(w);
-        break;
-    }
 
-    let box_sz = 240;
-    let bx = (x - box_sz / 2).clamp(0, (sw - 64).max(0));
-    let by = (y - box_sz / 2).clamp(0, (sh - 64).max(0));
-    let bw = box_sz.min(sw - bx);
-    let bh = box_sz.min(sh - by);
-    let before = sample_region_luma(&conn, screen_num, root, bx, by, bw, bh, 24, 24);
+        let before_clients = collect_client_windows(conn, atoms, root);
+        let mut hit_win: Option<Window> = None;
+        for &w in &before_clients {
+            let Some(r) = window_rect_root(conn, root, w) else {
+                continue;
+            };
+            if !r.contains(x, y) {
+                continue;
+            }
+            let title = window_title(conn, atoms, w);
+            if is_protected_title(&title) {
+                return Ok(OverlayClickResult {
+                    dispatched: false,
+                    blocked: Some("protected-window".into()),
+                    x,
+                    y,
+                    changed: false,
+                    changed_cells: 0,
+                    max_delta: 0,
+                    window_gone: false,
+                });
+            }
+            hit_win = Some(w);
+            break;
+        }
 
-    if click_abs_x11(&conn, root, x, y).is_err() {
-        return OverlayClickResult {
-            dispatched: false,
-            blocked: Some("xtest-click-failed".into()),
+        let box_sz = 240;
+        let bx = (x - box_sz / 2).clamp(0, (sw - 64).max(0));
+        let by = (y - box_sz / 2).clamp(0, (sh - 64).max(0));
+        let bw = box_sz.min(sw - bx);
+        let bh = box_sz.min(sh - by);
+        let before = sample_region_luma(conn, screen_num, root, bx, by, bw, bh, 24, 24);
+
+        if click_abs_x11(conn, root, x, y).is_err() {
+            return Ok(OverlayClickResult {
+                dispatched: false,
+                blocked: Some("xtest-click-failed".into()),
+                x,
+                y,
+                changed: false,
+                changed_cells: 0,
+                max_delta: 0,
+                window_gone: false,
+            });
+        }
+
+        // Adaptive early-exit verification: return as soon as the popup disappears or repaints.
+        let mut changed_cells = 0usize;
+        let mut max_delta = 0u8;
+        let mut window_gone = false;
+        let mut changed = false;
+        for delay_ms in [70u64, 70, 80] {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            changed_cells = 0;
+            max_delta = 0;
+            let after = sample_region_luma(conn, screen_num, root, bx, by, bw, bh, 24, 24);
+            if let (Some(b), Some(a)) = (before.as_ref(), after.as_ref()) {
+                for (p1, p2) in b.iter().zip(a.iter()) {
+                    let d = p1.abs_diff(*p2);
+                    if d > max_delta {
+                        max_delta = d;
+                    }
+                    if d >= 14 {
+                        changed_cells += 1;
+                    }
+                }
+            }
+            let after_clients = collect_client_windows(conn, atoms, root);
+            window_gone = hit_win
+                .map(|hw| !after_clients.contains(&hw))
+                .unwrap_or(false);
+            changed = window_gone || changed_cells >= 6 || max_delta >= 28;
+            if changed {
+                break;
+            }
+        }
+
+        Ok(OverlayClickResult {
+            dispatched: true,
+            blocked: None,
             x,
             y,
-            changed: false,
-            changed_cells: 0,
-            max_delta: 0,
-            window_gone: false,
-        };
-    }
-    std::thread::sleep(Duration::from_millis(220));
-
-    let after = sample_region_luma(&conn, screen_num, root, bx, by, bw, bh, 24, 24);
-    let mut changed_cells = 0usize;
-    let mut max_delta = 0u8;
-    if let (Some(b), Some(a)) = (before, after) {
-        for (p1, p2) in b.iter().zip(a.iter()) {
-            let d = p1.abs_diff(*p2);
-            if d > max_delta {
-                max_delta = d;
-            }
-            if d >= 14 {
-                changed_cells += 1;
-            }
-        }
-    }
-    let after_clients = collect_client_windows(&conn, &atoms, root);
-    let window_gone = hit_win
-        .map(|hw| !after_clients.contains(&hw))
-        .unwrap_or(false);
-    let changed = window_gone || changed_cells >= 6 || max_delta >= 28;
-
-    OverlayClickResult {
-        dispatched: true,
-        blocked: None,
+            changed,
+            changed_cells,
+            max_delta,
+            window_gone,
+        })
+    })
+    .unwrap_or(OverlayClickResult {
+        dispatched: false,
+        blocked: Some("x11-connect-failed".into()),
         x,
         y,
-        changed,
-        changed_cells,
-        max_delta,
-        window_gone,
-    }
+        changed: false,
+        changed_cells: 0,
+        max_delta: 0,
+        window_gone: false,
+    })
 }

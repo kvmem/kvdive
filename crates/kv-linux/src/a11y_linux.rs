@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use crate::input_linux::{click_abs_x11, paste_text_sync, send_keys_sync};
-use crate::windows_linux::{connect_x11, focus_window_x11, parse_window_id, XAtoms};
+use crate::windows_linux::{focus_window_x11, parse_window_id, with_x11};
 use anyhow::{anyhow, Result};
 use kv_core::types::{UiaElement, UiaTreeSnapshot, WindowInfo};
 use serde_json::{json, Value};
@@ -172,73 +172,82 @@ def walk_tree(root, max_elements, max_depth, include_text):
         if len(elements) >= max_elements:
             truncated = True
             break
+        if depth > 0:
+            st = safe(acc.get_state_set)
+            visible = bool(st and st.contains(Atspi.StateType.SHOWING)) if st else True
+            if not visible:
+                continue
+        else:
+            st = None
         role_raw = (safe(acc.get_role_name, "") or "").lower()
         kind = ROLE_MAP.get(role_raw, "Group")
         next_in_doc = in_doc or (kind == "Document")
-        st = safe(acc.get_state_set)
-        visible = bool(st and st.contains(Atspi.StateType.SHOWING)) if st else True
-        if depth > 0 and not visible:
-            continue
-        name = (safe(acc.get_name, "") or "").strip()
-        if not name:
-            name = (safe(acc.get_description, "") or "").strip()
-        focused = bool(st and st.contains(Atspi.StateType.FOCUSED)) if st else False
-        enabled = bool(st and st.contains(Atspi.StateType.ENABLED)) if st else True
-        selected = bool(st and st.contains(Atspi.StateType.SELECTED)) if st else False
-        editable = bool(st and st.contains(Atspi.StateType.EDITABLE)) if st else False
-        password = (role_raw == "password text")
-        act = safe(acc.get_action_iface)
-        n_act = safe(act.get_n_actions, 0) if act else 0
-        val = None
-        if kind == "Edit" or editable:
-            txt = safe(acc.get_text_iface)
-            if txt:
-                cc = safe(txt.get_character_count, 0) or 0
-                if cc > 0:
-                    val = safe(lambda: txt.get_text(0, min(cc, 240)))
-        if kind == "Text" and not name:
-            txt = safe(acc.get_text_iface)
-            if txt:
-                cc = safe(txt.get_character_count, 0) or 0
-                if cc > 0:
-                    name = (safe(lambda: txt.get_text(0, min(cc, 160))) or "").strip()
-        bounds = node_bounds(acc)
-        # Skip duplicate static Text children that merely repeat an enclosing interactive label
-        # (common in Firefox/Chromium DOM trees where every link/button wraps a Text leaf).
-        dup_text = (
-            kind == "Text"
-            and bool(parent_label)
-            and bool(name)
-            and (name == parent_label or name in parent_label)
-        )
-        keep = (
-            depth > 0
-            and bounds is not None
-            and not dup_text
-            and (
-                kind in INTERACTIVE
-                or (n_act and n_act > 0 and bool(name))
-                or (include_text and kind == "Text" and bool(name))
+        next_parent_label = parent_label
+        if depth > 0:
+            is_interactive = kind in INTERACTIVE
+            is_text = include_text and kind == "Text"
+            name = (safe(acc.get_name, "") or "").strip()
+            if not name and (is_interactive or is_text):
+                name = (safe(acc.get_description, "") or "").strip()
+            editable = bool(st and st.contains(Atspi.StateType.EDITABLE)) if st else False
+            if is_text and not name:
+                txt = safe(acc.get_text_iface)
+                if txt:
+                    cc = safe(txt.get_character_count, 0) or 0
+                    if cc > 0:
+                        name = (safe(lambda: txt.get_text(0, min(cc, 160))) or "").strip()
+            # Skip duplicate static Text children repeating an enclosing interactive label
+            # BEFORE making expensive action/bounds D-Bus round-trips.
+            dup_text = (
+                kind == "Text"
+                and bool(parent_label)
+                and bool(name)
+                and (name == parent_label or name in parent_label)
             )
-        )
-        if keep:
-            elements.append({
-                "key": key,
-                "kind": kind,
-                "name": name[:160],
-                "value": val,
-                "focused": focused,
-                "enabled": enabled,
-                "value_writable": editable or (kind == "Edit" and enabled),
-                "invoke_pattern": bool(n_act and n_act > 0),
-                "select_pattern": (kind == "TabItem" or kind == "ListItem" or kind == "TreeItem"),
-                "selected": selected,
-                "password": password,
-                "inside_doc": in_doc,
-                "shallow": depth <= 6,
-                "bounds": bounds,
-            })
-        next_parent_label = name if (keep and kind in INTERACTIVE and name) else parent_label
+            n_act = 0
+            if not dup_text and (is_interactive or bool(name)):
+                act = safe(acc.get_action_iface)
+                n_act = (safe(act.get_n_actions, 0) or 0) if act else 0
+            keep_prelim = (
+                not dup_text
+                and (
+                    is_interactive
+                    or (n_act > 0 and bool(name))
+                    or (is_text and bool(name))
+                )
+            )
+            if keep_prelim:
+                bounds = node_bounds(acc)
+                if bounds is not None:
+                    focused = bool(st and st.contains(Atspi.StateType.FOCUSED)) if st else False
+                    enabled = bool(st and st.contains(Atspi.StateType.ENABLED)) if st else True
+                    selected = bool(st and st.contains(Atspi.StateType.SELECTED)) if st else False
+                    password = (role_raw == "password text")
+                    val = None
+                    if kind == "Edit" or editable:
+                        txt = safe(acc.get_text_iface)
+                        if txt:
+                            cc = safe(txt.get_character_count, 0) or 0
+                            if cc > 0:
+                                val = safe(lambda: txt.get_text(0, min(cc, 240)))
+                    elements.append({
+                        "key": key,
+                        "kind": kind,
+                        "name": name[:160],
+                        "value": val,
+                        "focused": focused,
+                        "enabled": enabled,
+                        "value_writable": editable or (kind == "Edit" and enabled),
+                        "invoke_pattern": n_act > 0,
+                        "select_pattern": (kind == "TabItem" or kind == "ListItem" or kind == "TreeItem"),
+                        "selected": selected,
+                        "password": password,
+                        "inside_doc": in_doc,
+                        "shallow": depth <= 6,
+                        "bounds": bounds,
+                    })
+                    if is_interactive and name:
+                        next_parent_label = name
         if depth < max_depth:
             n = safe(acc.get_child_count, 0) or 0
             cap = min(n, 160)
@@ -455,13 +464,13 @@ impl A11yWorker {
         let Some([cx, cy]) = center else {
             return false;
         };
-        let Ok((conn, _sn, root, _sw, _sh)) = connect_x11() else {
-            return false;
-        };
-        if let (Ok(atoms), Some(win)) = (XAtoms::intern(&conn), parse_window_id(&target.id)) {
-            let _ = focus_window_x11(&conn, &atoms, root, win);
-        }
-        click_abs_x11(&conn, root, cx, cy).is_ok()
+        with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+            if let Some(win) = parse_window_id(&target.id) {
+                let _ = focus_window_x11(conn, atoms, root, win);
+            }
+            Ok(click_abs_x11(conn, root, cx, cy).is_ok())
+        })
+        .unwrap_or(false)
     }
 
     pub fn invoke_sync(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool> {

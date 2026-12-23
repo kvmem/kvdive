@@ -115,7 +115,7 @@ mod linux_impl {
     }
 
     pub fn x11_available() -> bool {
-        windows_linux::connect_x11().is_ok()
+        windows_linux::with_x11(|_, _, _, _, _, _| Ok(())).is_ok()
     }
 
     #[async_trait]

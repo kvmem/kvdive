@@ -1,4 +1,5 @@
 use crate::grounding::overlay::handle_desktop_overlay;
+use crate::planner::verify::{assess_change, Verdict};
 use crate::planner::worker::run_worker;
 use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
 use kv_client::{KvMemClient, AGENT_SEED_USER};
@@ -52,7 +53,7 @@ Safety rules:
 Efficiency rules:
 - Prefer inspect_window (accessibility tree + visible text, with [tab i/N] tab indices and @(x,y) 0..1000 positions) over screenshot whenever reading text, clicking named buttons, filling boxes, or checking results.
 - Keyboard shortcuts act on the CURRENTLY active item (e.g. Ctrl+W closes ONLY the currently active tab). To close specific or multiple tabs, select a tab you want to CLOSE via act_control (or stay on it if already active) and send Ctrl+W; check before_title -> active_title after each step, and NEVER invent nonexistent shortcuts or select a tab you want to KEEP before pressing Ctrl+W.
-- For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, or self-drawn canvas/image controls not listed in inspect_window, ALWAYS call screenshot(full_screen=false) FIRST to inspect the actual live window (never count the header/filter bar as row 1), then answer directly or call click_point(x, y) and verify the result before replying!
+- For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, or self-drawn canvas/image controls not listed in inspect_window, ALWAYS call screenshot(full_screen=false) FIRST to inspect the actual live window (never count the header/filter bar as row 1), then answer directly or call click_point(x, y) and verify the result before replying! After click_point, if the tool output already confirms title_changed=true or visual_changed=true and no further clicks or visual reading are needed, conclude immediately without taking a redundant verification screenshot.
 - When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
 - Never guess control keys: ALWAYS call inspect_window first before calling act_control.
 - To navigate to a URL or open a website in a browser, NEVER use launch_app for websites — focus the browser (if not already focused), press Ctrl+L via send_keys(chords=[{"key":"l","mods":["ctrl"]}]), call paste_text(text=url_or_query, submit=true), and verify active_title actually reflects the target website before replying. NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
@@ -1217,22 +1218,47 @@ async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            let before_win = if cfg.verify_enabled {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
             let ok = backend
                 .click_window_relative(&w, x as i32, y as i32)
                 .await
                 .unwrap_or(false);
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let mut after_title = backend
-                .list_windows(true, false)
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().find(|x| x.active))
-                .map(|x| x.title)
-                .unwrap_or_default();
+            let mut after_title = w.title.clone();
+            let mut visual_changed = false;
+            if ok {
+                // Adaptive early-exit settle: return as soon as the title or frame changes.
+                for delay_ms in [80u64, 100, 140, 180] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(cur) = backend
+                        .list_windows(true, cfg.verify_enabled)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active))
+                    {
+                        after_title = cur.title.clone();
+                        let t_changed = after_title != before_win.title;
+                        let v_changed =
+                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                        visual_changed = visual_changed || v_changed;
+                        if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
+                            break;
+                        }
+                    }
+                }
+            }
             if ok && is_transient_nav_title(&after_title) {
                 let deadline = std::time::Instant::now() + Duration::from_millis(3500);
                 while std::time::Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     if let Some(t) = backend
                         .list_windows(true, false)
                         .await
@@ -1247,8 +1273,16 @@ async fn execute_agent_tool(
                     }
                 }
             }
+            let title_changed = after_title != before_win.title;
             (
-                json!({"ok": ok, "active_title": after_title}).to_string(),
+                json!({
+                    "ok": ok,
+                    "before_title": before_win.title,
+                    "active_title": after_title,
+                    "title_changed": title_changed,
+                    "visual_changed": visual_changed,
+                })
+                .to_string(),
                 None,
                 !ok,
             )

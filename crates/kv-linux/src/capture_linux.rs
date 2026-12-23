@@ -1,18 +1,29 @@
 #![cfg(target_os = "linux")]
 
 use crate::windows_linux::{
-    collect_client_windows, connect_x11, focus_window_x11, is_protected_title, parse_window_id,
-    window_rect_root, window_states, window_title, window_types, XAtoms,
+    collect_client_windows, focus_window_x11, is_protected_title, parse_window_id,
+    window_rect_root, window_states, window_title, window_types, with_x11,
 };
 use anyhow::{anyhow, Result};
 use base64::Engine;
-use image::imageops::FilterType;
-use image::{ImageFormat, RgbImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{crop_imm, FilterType};
+use image::RgbImage;
 use kv_core::types::{CropCapture, OverlayWindow, Rect, ScreenCapture, WindowInfo};
-use std::io::Cursor;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
+
+struct CachedScreen {
+    captured_at: Instant,
+    sw: i32,
+    sh: i32,
+    img: RgbImage,
+}
+
+static LAST_FULL_SCREEN: OnceLock<Mutex<Option<CachedScreen>>> = OnceLock::new();
 
 fn mask_shift(mask: u32) -> u32 {
     if mask == 0 {
@@ -123,7 +134,7 @@ pub fn capture_grid_48x32_b64(
     Some(base64::engine::general_purpose::STANDARD.encode(luma))
 }
 
-fn encode_png_data_url(img: RgbImage, max_edge: u32) -> Result<String> {
+fn encode_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) -> Result<String> {
     let (w, h) = img.dimensions();
     let final_img = if max_edge > 0 && w.max(h) > max_edge {
         let scale = max_edge as f64 / w.max(h) as f64;
@@ -133,70 +144,86 @@ fn encode_png_data_url(img: RgbImage, max_edge: u32) -> Result<String> {
     } else {
         img
     };
-    let mut png = Cursor::new(Vec::new());
-    final_img.write_to(&mut png, ImageFormat::Png)?;
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode_image(&final_img)?;
     Ok(format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
     ))
 }
 
 pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String> {
-    let (conn, screen_num, root, sw, sh) = connect_x11()?;
-    let atoms = XAtoms::intern(&conn)?;
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
-    let _ = focus_window_x11(&conn, &atoms, root, win);
-    let r = window_rect_root(&conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;
-    let l = r.left.max(0);
-    let t = r.top.max(0);
-    let rr = r.right.min(sw);
-    let bb = r.bottom.min(sh);
-    let img = grab_region_rgb(&conn, screen_num, root, l, t, rr - l, bb - t)?;
-    encode_png_data_url(img, max_edge)
+    let img = with_x11(|conn, screen_num, root, sw, sh, atoms| {
+        let _ = focus_window_x11(conn, atoms, root, win);
+        let r =
+            window_rect_root(conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        grab_region_rgb(conn, screen_num, root, l, t, rr - l, bb - t)
+    })?;
+    encode_jpeg_data_url(img, max_edge, 85)
 }
 
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
-    let (conn, screen_num, root, sw, sh) = connect_x11()?;
-    let atoms = XAtoms::intern(&conn)?;
-    let img = grab_region_rgb(&conn, screen_num, root, 0, 0, sw, sh)?;
-    let image_data_url = encode_png_data_url(img, max_edge)?;
-    let mut protected = Vec::new();
-    let mut overlays = Vec::new();
-    for w in collect_client_windows(&conn, &atoms, root) {
-        let title = window_title(&conn, &atoms, w);
-        let Some(r) = window_rect_root(&conn, root, w) else {
-            continue;
-        };
-        if is_protected_title(&title) {
-            protected.push([r.left, r.top, r.right, r.bottom]);
-            continue;
+    let (sw, sh, img, protected, overlays) = with_x11(|conn, screen_num, root, sw, sh, atoms| {
+        let img = grab_region_rgb(conn, screen_num, root, 0, 0, sw, sh)?;
+        let mut protected = Vec::new();
+        let mut overlays = Vec::new();
+        for w in collect_client_windows(conn, atoms, root) {
+            let title = window_title(conn, atoms, w);
+            let Some(r) = window_rect_root(conn, root, w) else {
+                continue;
+            };
+            if is_protected_title(&title) {
+                protected.push([r.left, r.top, r.right, r.bottom]);
+                continue;
+            }
+            let states = window_states(conn, atoms, w);
+            let types = window_types(conn, atoms, w);
+            let is_non_popup_shell = types.iter().any(|t| {
+                *t == atoms.net_wm_window_type_desktop
+                    || *t == atoms.net_wm_window_type_dock
+                    || *t == atoms.net_wm_window_type_toolbar
+                    || *t == atoms.net_wm_window_type_menu
+                    || *t == atoms.net_wm_window_type_dropdown_menu
+                    || *t == atoms.net_wm_window_type_popup_menu
+                    || *t == atoms.net_wm_window_type_tooltip
+                    || *t == atoms.net_wm_window_type_splash
+            }) || (states.contains(&atoms.net_wm_state_skip_taskbar)
+                && title.trim().is_empty());
+            if !is_non_popup_shell
+                && states.contains(&atoms.net_wm_state_above)
+                && !states.contains(&atoms.net_wm_state_hidden)
+                && r.width() >= 40
+                && r.height() >= 30
+            {
+                overlays.push(OverlayWindow {
+                    id: w.to_string(),
+                    title,
+                    bounds: [r.left, r.top, r.right, r.bottom],
+                });
+            }
         }
-        let states = window_states(&conn, &atoms, w);
-        let types = window_types(&conn, &atoms, w);
-        let is_non_popup_shell = types.iter().any(|t| {
-            *t == atoms.net_wm_window_type_desktop
-                || *t == atoms.net_wm_window_type_dock
-                || *t == atoms.net_wm_window_type_toolbar
-                || *t == atoms.net_wm_window_type_menu
-                || *t == atoms.net_wm_window_type_dropdown_menu
-                || *t == atoms.net_wm_window_type_popup_menu
-                || *t == atoms.net_wm_window_type_tooltip
-                || *t == atoms.net_wm_window_type_splash
-        }) || (states.contains(&atoms.net_wm_state_skip_taskbar)
-            && title.trim().is_empty());
-        if !is_non_popup_shell
-            && states.contains(&atoms.net_wm_state_above)
-            && !states.contains(&atoms.net_wm_state_hidden)
-            && r.width() >= 40
-            && r.height() >= 30
-        {
-            overlays.push(OverlayWindow {
-                id: w.to_string(),
-                title,
-                bounds: [r.left, r.top, r.right, r.bottom],
+        Ok((sw, sh, img, protected, overlays))
+    })?;
+    // Cache the native-resolution full-screen capture briefly so an immediate
+    // coarse -> refine `crop_screen_sync` reuses in-memory pixels with zero X11 grab.
+    {
+        let cache = LAST_FULL_SCREEN.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(CachedScreen {
+                captured_at: Instant::now(),
+                sw,
+                sh,
+                img: img.clone(),
             });
         }
     }
+    let image_data_url = encode_jpeg_data_url(img, max_edge, 85)?;
     Ok(ScreenCapture {
         screen: Rect {
             left: 0,
@@ -211,17 +238,38 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
 }
 
 pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
-    let (conn, screen_num, root, sw, sh) = connect_x11()?;
     let sz = (size as i32).max(64);
     let half = sz / 2;
-    let cl = (x - half).min(sw - sz).max(0);
-    let ct = (y - half).min(sh - sz).max(0);
-    let cw = sz.min(sw - cl);
-    let ch = sz.min(sh - ct);
-    let img = grab_region_rgb(&conn, screen_num, root, cl, ct, cw, ch)?;
-    let image_data_url = encode_png_data_url(img, 0)?;
+    let cached_crop = {
+        let cache = LAST_FULL_SCREEN.get_or_init(|| Mutex::new(None));
+        cache.lock().ok().and_then(|guard| {
+            let cs = guard.as_ref()?;
+            if cs.captured_at.elapsed() > Duration::from_millis(2500) {
+                return None;
+            }
+            let cl = (x - half).min(cs.sw - sz).max(0);
+            let ct = (y - half).min(cs.sh - sz).max(0);
+            let cw = sz.min(cs.sw - cl).max(1);
+            let ch = sz.min(cs.sh - ct).max(1);
+            let sub = crop_imm(&cs.img, cl as u32, ct as u32, cw as u32, ch as u32).to_image();
+            Some(([cl, ct, cl + cw, ct + ch], sub))
+        })
+    };
+    let (crop_bounds, img) = if let Some(pair) = cached_crop {
+        pair
+    } else {
+        with_x11(|conn, screen_num, root, sw, sh, _atoms| {
+            let cl = (x - half).min(sw - sz).max(0);
+            let ct = (y - half).min(sh - sz).max(0);
+            let cw = sz.min(sw - cl);
+            let ch = sz.min(sh - ct);
+            let sub = grab_region_rgb(conn, screen_num, root, cl, ct, cw, ch)?;
+            Ok(([cl, ct, cl + cw, ct + ch], sub))
+        })?
+    };
+    let image_data_url = encode_jpeg_data_url(img, 0, 92)?;
     Ok(CropCapture {
-        crop_bounds: [cl, ct, cl + cw, ct + ch],
+        crop_bounds,
         image_data_url,
     })
 }
