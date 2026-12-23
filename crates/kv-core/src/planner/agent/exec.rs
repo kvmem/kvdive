@@ -3,7 +3,7 @@ use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
 use crate::planner::worker::run_worker;
 use crate::shell_guard::validate_shell_command;
-use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
+use crate::types::{DesktopBackend, EngineConfig, MouseButton, WindowAction, WindowInfo};
 use kv_client::KvMemClient;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -51,6 +51,16 @@ fn snapshot_file(path: &str) -> FileSnap {
             mtime_ns: 0,
         },
     }
+}
+
+/// Detect standard POSIX advisory GUI editor lock files (e.g. LibreOffice/OpenOffice
+/// `.~lock.<filename>#`) sitting next to `path`.
+pub fn has_gui_lock_file(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let (Some(parent), Some(fname)) = (p.parent(), p.file_name().and_then(|s| s.to_str())) else {
+        return false;
+    };
+    parent.join(format!(".~lock.{}#", fname)).is_file()
 }
 
 /// Probe whether another process holds an exclusive/write lock on `path` without
@@ -125,6 +135,7 @@ pub(super) async fn execute_agent_tool(
                             "active": w.active,
                             "min": w.min,
                             "folder": w.folder,
+                            "doc_path": w.doc_path,
                         })
                     })
                     .collect();
@@ -663,9 +674,32 @@ pub(super) async fn execute_agent_tool(
             ) else {
                 return ("error: missing x/y".into(), None, true);
             };
+            let button = match args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+            {
+                "left" => MouseButton::Left,
+                "right" => MouseButton::Right,
+                "double" => MouseButton::Double,
+                other => {
+                    return (
+                        format!(
+                            "error: unsupported button '{}' (use left|right|double)",
+                            other
+                        ),
+                        None,
+                        true,
+                    );
+                }
+            };
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
             let before_win = if cfg.verify_enabled {
                 backend
                     .list_windows(true, true)
@@ -677,7 +711,7 @@ pub(super) async fn execute_agent_tool(
                 w.clone()
             };
             let ok = backend
-                .click_window_relative(&w, x as i32, y as i32)
+                .click_window_relative_button(&w, x as i32, y as i32, button)
                 .await
                 .unwrap_or(false);
             let mut after_win: Option<WindowInfo> = None;
@@ -718,6 +752,90 @@ pub(super) async fn execute_agent_tool(
                         after_title = aw.title.clone();
                         after_win = Some(aw);
                         if !is_transient_nav_title(&after_title) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let title_changed = after_title != before_win.title;
+            let (screen_changed, verify_str) = match after_win {
+                Some(ref aw) => {
+                    let chk = assess_change(&before_win, aw);
+                    let v = match chk.verdict {
+                        Verdict::Confirmed => format!("confirmed/{}", chk.signal),
+                        Verdict::Unchanged => format!("unchanged/{}", chk.signal),
+                        Verdict::Uncertain => format!("uncertain/{}", chk.signal),
+                    };
+                    (chk.verdict == Verdict::Confirmed || visual_changed, v)
+                }
+                None => (visual_changed, "uncertain/none".into()),
+            };
+            (
+                json!({
+                    "ok": ok,
+                    "button": button,
+                    "before_title": before_win.title,
+                    "active_title": after_title,
+                    "title_changed": title_changed,
+                    "visual_changed": visual_changed || screen_changed,
+                    "screen_changed": screen_changed,
+                    "verify": verify_str,
+                })
+                .to_string(),
+                None,
+                !ok,
+            )
+        }
+        "drag_point" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
+                args.get("from_x").and_then(|v| v.as_i64()),
+                args.get("from_y").and_then(|v| v.as_i64()),
+                args.get("to_x").and_then(|v| v.as_i64()),
+                args.get("to_y").and_then(|v| v.as_i64()),
+            ) else {
+                return ("error: missing from_x/from_y/to_x/to_y".into(), None, true);
+            };
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let before_win = if cfg.verify_enabled {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
+            let ok = backend
+                .drag_window_relative(&w, fx as i32, fy as i32, tx as i32, ty as i32)
+                .await
+                .unwrap_or(false);
+            let mut after_win: Option<WindowInfo> = None;
+            let mut after_title = w.title.clone();
+            let mut visual_changed = false;
+            if ok {
+                for delay_ms in [80u64, 120, 160] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(cur) = backend
+                        .list_windows(true, cfg.verify_enabled)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                    {
+                        after_title = cur.title.clone();
+                        let t_changed = after_title != before_win.title;
+                        let v_changed =
+                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                        visual_changed = visual_changed || v_changed;
+                        after_win = Some(cur);
+                        if t_changed || v_changed {
                             break;
                         }
                     }
@@ -816,6 +934,8 @@ pub(super) async fn execute_agent_tool(
                                     "size_before": before.size,
                                     "size_after": after.size,
                                     "write_locked_by_app": is_file_write_locked(p),
+                                    "open_in_gui_app": true,
+                                    "gui_lock_file": has_gui_lock_file(p),
                                 })
                             })
                             .collect();

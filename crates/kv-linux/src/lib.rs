@@ -127,8 +127,18 @@ mod linux_impl {
             foreground_only: bool,
             with_frame: bool,
         ) -> Result<Vec<WindowInfo>> {
+            let a11y = self.a11y.clone();
             tokio::task::spawn_blocking(move || {
-                windows_linux::list_windows_sync(foreground_only, with_frame)
+                let mut rows = windows_linux::list_windows_sync(foreground_only, with_frame)?;
+                for w in &mut rows {
+                    if w.folder.is_none() && !w.min && windows_linux::is_file_manager_name(&w.name)
+                    {
+                        w.folder = a11y.read_file_manager_folder_sync(w).or_else(|| {
+                            windows_linux::infer_folder_fallback(w.pid, &w.title, &w.name)
+                        });
+                    }
+                }
+                Ok(rows)
             })
             .await?
         }
@@ -172,6 +182,46 @@ mod linux_impl {
             let t = target.clone();
             Ok(tokio::task::spawn_blocking(move || {
                 input_linux::click_window_relative_sync(&t, x_thousandths, y_thousandths)
+            })
+            .await?)
+        }
+
+        async fn click_window_relative_button(
+            &self,
+            target: &WindowInfo,
+            x_thousandths: i32,
+            y_thousandths: i32,
+            button: MouseButton,
+        ) -> Result<bool> {
+            let t = target.clone();
+            Ok(tokio::task::spawn_blocking(move || {
+                input_linux::click_window_relative_button_sync(
+                    &t,
+                    x_thousandths,
+                    y_thousandths,
+                    button,
+                )
+            })
+            .await?)
+        }
+
+        async fn drag_window_relative(
+            &self,
+            target: &WindowInfo,
+            from_x_thousandths: i32,
+            from_y_thousandths: i32,
+            to_x_thousandths: i32,
+            to_y_thousandths: i32,
+        ) -> Result<bool> {
+            let t = target.clone();
+            Ok(tokio::task::spawn_blocking(move || {
+                input_linux::drag_window_relative_sync(
+                    &t,
+                    from_x_thousandths,
+                    from_y_thousandths,
+                    to_x_thousandths,
+                    to_y_thousandths,
+                )
             })
             .await?)
         }

@@ -6,7 +6,7 @@ use crate::windows_linux::{
     window_rect_root, window_title, with_x11,
 };
 use anyhow::{anyhow, Result};
-use kv_core::types::{OverlayClickResult, WindowInfo};
+use kv_core::types::{MouseButton, OverlayClickResult, WindowInfo};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
@@ -168,21 +168,26 @@ fn dispatch_keysym(
     }
     let _ = conn.flush();
     if !mod_kcs.is_empty() {
-        std::thread::sleep(Duration::from_millis(18));
+        std::thread::sleep(Duration::from_millis(22));
     }
     let _ = xtest_key(conn, main_kc, true);
     let _ = conn.flush();
-    std::thread::sleep(Duration::from_millis(16));
+    std::thread::sleep(Duration::from_millis(18));
     let _ = xtest_key(conn, main_kc, false);
     let _ = conn.flush();
     if !mod_kcs.is_empty() {
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(Duration::from_millis(22));
         for &mkc in mod_kcs.iter().rev() {
             let _ = xtest_key(conn, mkc, false);
         }
     }
     let _ = conn.sync();
-    std::thread::sleep(Duration::from_millis(tap_delay_ms));
+    let settle_ms = if !mod_kcs.is_empty() {
+        tap_delay_ms.max(30)
+    } else {
+        tap_delay_ms
+    };
+    std::thread::sleep(Duration::from_millis(settle_ms));
     true
 }
 
@@ -277,7 +282,15 @@ fn spawn_x11_clipboard_owner(
     let handle = std::thread::Builder::new()
         .name("kv-x11-clipboard".into())
         .spawn(move || {
-            let setup = (|| -> Result<(RustConnection, Window, Atom, Atom, Atom, Atom, Atom)> {
+            struct ClipboardX11 {
+                conn: RustConnection,
+                win: Window,
+                targets: Atom,
+                utf8: Atom,
+                text_plain_utf8: Atom,
+                text_plain: Atom,
+            }
+            let setup = (|| -> Result<ClipboardX11> {
                 let (conn, screen_num) = RustConnection::connect(None)?;
                 let screen = &conn.setup().roots[screen_num];
                 let root = screen.root;
@@ -300,15 +313,30 @@ fn spawn_x11_clipboard_owner(
                 let clipboard = atom(b"CLIPBOARD")?;
                 let targets = atom(b"TARGETS")?;
                 let utf8 = atom(b"UTF8_STRING")?;
-                let text_plain = atom(b"text/plain;charset=utf-8")?;
+                let text_plain_utf8 = atom(b"text/plain;charset=utf-8")?;
+                let text_plain = atom(b"text/plain")?;
                 let primary: Atom = AtomEnum::PRIMARY.into();
                 conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)?;
                 conn.set_selection_owner(win, primary, x11rb::CURRENT_TIME)?;
                 conn.sync()?;
-                Ok((conn, win, clipboard, targets, utf8, text_plain, primary))
+                Ok(ClipboardX11 {
+                    conn,
+                    win,
+                    targets,
+                    utf8,
+                    text_plain_utf8,
+                    text_plain,
+                })
             })();
 
-            let (conn, win, _clipboard, targets, utf8, text_plain, _primary) = match setup {
+            let ClipboardX11 {
+                conn,
+                win,
+                targets,
+                utf8,
+                text_plain_utf8,
+                text_plain,
+            } = match setup {
                 Ok(v) => {
                     let _ = tx.send(Ok(()));
                     v
@@ -321,7 +349,7 @@ fn spawn_x11_clipboard_owner(
 
             let bytes = text.into_bytes();
             let mut signalled = false;
-            let deadline = Instant::now() + Duration::from_millis(2500);
+            let deadline = Instant::now() + Duration::from_millis(3000);
             while Instant::now() < deadline {
                 match conn.poll_for_event() {
                     Ok(Some(Event::SelectionRequest(req))) => {
@@ -332,8 +360,13 @@ fn spawn_x11_clipboard_owner(
                         };
                         let mut delivered_text = false;
                         let ok = if req.target == targets {
-                            let supported: [u32; 4] =
-                                [targets, utf8, text_plain, AtomEnum::STRING.into()];
+                            let supported: [u32; 5] = [
+                                targets,
+                                utf8,
+                                text_plain_utf8,
+                                text_plain,
+                                AtomEnum::STRING.into(),
+                            ];
                             conn.change_property32(
                                 PropMode::REPLACE,
                                 req.requestor,
@@ -343,6 +376,7 @@ fn spawn_x11_clipboard_owner(
                             )
                             .is_ok()
                         } else if req.target == utf8
+                            || req.target == text_plain_utf8
                             || req.target == text_plain
                             || req.target == Atom::from(AtomEnum::STRING)
                         {
@@ -394,15 +428,25 @@ pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
         return false;
     };
     let ok = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
-    if ok && served_rx.recv_timeout(Duration::from_millis(150)).is_ok() {
-        // Target app already read the selection; give it a brief paint settle.
-        std::thread::sleep(Duration::from_millis(25));
+    if ok && served_rx.recv_timeout(Duration::from_millis(450)).is_ok() {
+        // Target app read the selection; give heavy apps (e.g. LibreOffice) a brief commit settle.
+        std::thread::sleep(Duration::from_millis(60));
     }
     ok
 }
 
 pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Result<()> {
-    crate::hud_linux::suppress_takeover_for(350);
+    click_abs_x11_button(conn, root, x, y, MouseButton::Left)
+}
+
+pub fn click_abs_x11_button(
+    conn: &RustConnection,
+    root: Window,
+    x: i32,
+    y: i32,
+    button: MouseButton,
+) -> Result<()> {
+    crate::hud_linux::suppress_takeover_for(450);
     // Clear any stale held Button1 state so X11 does not swallow the new ButtonPress
     // under an implicit grab or trigger false manual-takeover detection.
     if let Ok(c) = conn.query_pointer(root) {
@@ -432,28 +476,40 @@ pub fn click_abs_x11(conn: &RustConnection, root: Window, x: i32, y: i32) -> Res
         0,
     )?
     .check()?;
-    std::thread::sleep(Duration::from_millis(15));
-    conn.xtest_fake_input(
-        BUTTON_PRESS_EVENT,
-        1,
-        x11rb::CURRENT_TIME,
-        x11rb::NONE,
-        0,
-        0,
-        0,
-    )?
-    .check()?;
-    std::thread::sleep(Duration::from_millis(20));
-    conn.xtest_fake_input(
-        BUTTON_RELEASE_EVENT,
-        1,
-        x11rb::CURRENT_TIME,
-        x11rb::NONE,
-        0,
-        0,
-        0,
-    )?
-    .check()?;
+    std::thread::sleep(Duration::from_millis(18));
+    let press_release = |btn: u8| -> Result<()> {
+        conn.xtest_fake_input(
+            BUTTON_PRESS_EVENT,
+            btn,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )?
+        .check()?;
+        std::thread::sleep(Duration::from_millis(22));
+        conn.xtest_fake_input(
+            BUTTON_RELEASE_EVENT,
+            btn,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )?
+        .check()?;
+        Ok(())
+    };
+    match button {
+        MouseButton::Left => press_release(1)?,
+        MouseButton::Right => press_release(3)?,
+        MouseButton::Double => {
+            press_release(1)?;
+            std::thread::sleep(Duration::from_millis(55));
+            press_release(1)?;
+        }
+    }
     conn.sync()?;
     Ok(())
 }
@@ -513,6 +569,15 @@ pub fn click_window_relative_sync(
     x_thousandths: i32,
     y_thousandths: i32,
 ) -> bool {
+    click_window_relative_button_sync(target, x_thousandths, y_thousandths, MouseButton::Left)
+}
+
+pub fn click_window_relative_button_sync(
+    target: &WindowInfo,
+    x_thousandths: i32,
+    y_thousandths: i32,
+    button: MouseButton,
+) -> bool {
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
@@ -523,7 +588,99 @@ pub fn click_window_relative_sync(
         };
         let x = r.left + (r.width() * x_thousandths.clamp(0, 1000)) / 1000;
         let y = r.top + (r.height() * y_thousandths.clamp(0, 1000)) / 1000;
-        Ok(click_abs_x11(conn, root, x, y).is_ok())
+        Ok(click_abs_x11_button(conn, root, x, y, button).is_ok())
+    })
+    .unwrap_or(false)
+}
+
+pub fn drag_window_relative_sync(
+    target: &WindowInfo,
+    from_x_thousandths: i32,
+    from_y_thousandths: i32,
+    to_x_thousandths: i32,
+    to_y_thousandths: i32,
+) -> bool {
+    let Some(win) = parse_window_id(&target.id) else {
+        return false;
+    };
+    with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+        let _ = focus_window_x11(conn, atoms, root, win);
+        let Some(r) = window_rect_root(conn, root, win) else {
+            return Ok(false);
+        };
+        let sx = r.left + (r.width() * from_x_thousandths.clamp(0, 1000)) / 1000;
+        let sy = r.top + (r.height() * from_y_thousandths.clamp(0, 1000)) / 1000;
+        let ex = r.left + (r.width() * to_x_thousandths.clamp(0, 1000)) / 1000;
+        let ey = r.top + (r.height() * to_y_thousandths.clamp(0, 1000)) / 1000;
+        crate::hud_linux::suppress_takeover_for(950);
+        if let Ok(c) = conn.query_pointer(root) {
+            if let Ok(rep) = c.reply() {
+                if rep.mask.contains(KeyButMask::BUTTON1) {
+                    let _ = conn.xtest_fake_input(
+                        BUTTON_RELEASE_EVENT,
+                        1,
+                        x11rb::CURRENT_TIME,
+                        x11rb::NONE,
+                        0,
+                        0,
+                        0,
+                    );
+                    let _ = conn.sync();
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            }
+        }
+        conn.xtest_fake_input(
+            MOTION_NOTIFY_EVENT,
+            0,
+            x11rb::CURRENT_TIME,
+            root,
+            sx as i16,
+            sy as i16,
+            0,
+        )?
+        .check()?;
+        std::thread::sleep(Duration::from_millis(25));
+        conn.xtest_fake_input(
+            BUTTON_PRESS_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )?
+        .check()?;
+        std::thread::sleep(Duration::from_millis(45));
+        let steps = 16i32;
+        for i in 1..=steps {
+            let ix = sx + ((ex - sx) * i) / steps;
+            let iy = sy + ((ey - sy) * i) / steps;
+            let _ = conn.xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                root,
+                ix as i16,
+                iy as i16,
+                0,
+            );
+            let _ = conn.flush();
+            std::thread::sleep(Duration::from_millis(14));
+        }
+        std::thread::sleep(Duration::from_millis(45));
+        conn.xtest_fake_input(
+            BUTTON_RELEASE_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )?
+        .check()?;
+        conn.sync()?;
+        Ok(true)
     })
     .unwrap_or(false)
 }

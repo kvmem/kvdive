@@ -196,6 +196,46 @@ mod win_impl {
             .await?)
         }
 
+        async fn click_window_relative_button(
+            &self,
+            target: &WindowInfo,
+            x_thousandths: i32,
+            y_thousandths: i32,
+            button: MouseButton,
+        ) -> Result<bool> {
+            let t = target.clone();
+            Ok(tokio::task::spawn_blocking(move || {
+                input_win::click_window_relative_button_sync(
+                    &t,
+                    x_thousandths,
+                    y_thousandths,
+                    button,
+                )
+            })
+            .await?)
+        }
+
+        async fn drag_window_relative(
+            &self,
+            target: &WindowInfo,
+            from_x_thousandths: i32,
+            from_y_thousandths: i32,
+            to_x_thousandths: i32,
+            to_y_thousandths: i32,
+        ) -> Result<bool> {
+            let t = target.clone();
+            Ok(tokio::task::spawn_blocking(move || {
+                input_win::drag_window_relative_sync(
+                    &t,
+                    from_x_thousandths,
+                    from_y_thousandths,
+                    to_x_thousandths,
+                    to_y_thousandths,
+                )
+            })
+            .await?)
+        }
+
         async fn read_uia(
             &self,
             target: &WindowInfo,

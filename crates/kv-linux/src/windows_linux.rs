@@ -262,6 +262,48 @@ fn proc_exe_and_start(pid: u32) -> (String, String) {
     (exe, start)
 }
 
+pub fn is_file_manager_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("nautilus")
+        || low.contains("dolphin")
+        || low.contains("thunar")
+        || low.contains("nemo")
+        || low.contains("pcmanfm")
+        || low.contains("caja")
+        || low.contains("files")
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn decode_file_arg(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(rest) = trimmed.strip_prefix("file://localhost") {
+        percent_decode(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode(rest)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn is_system_binary_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
     s.starts_with("/usr/")
@@ -270,57 +312,184 @@ fn is_system_binary_path(p: &Path) -> bool {
         || s.starts_with("/lib/")
         || s.starts_with("/lib64/")
         || s.starts_with("/etc/")
+        || s.starts_with("/var/")
         || s.starts_with("/proc/")
         || s.starts_with("/sys/")
+        || s.starts_with("/dev/")
         || s.starts_with("/snap/")
+        || s.starts_with("/run/")
+        || s.starts_with("/boot/")
+        || s.starts_with("/memfd:")
+        || s.contains("/.cache/")
+        || s.contains("/.config/")
+        || s.contains("/.local/")
+        || s.contains("/.mozilla/")
+        || s.contains("/.thunderbird/")
+        || s.contains("/.dbus/")
+        || s.contains("/.fonts/")
+        || s.contains("/UserInstallation")
 }
 
+fn unwrap_gui_lock_path(p: &Path) -> Option<std::path::PathBuf> {
+    let fname = p.file_name()?.to_str()?;
+    let inner = fname.strip_prefix(".~lock.")?.strip_suffix('#')?;
+    let target = p.parent()?.join(inner);
+    if target.is_file() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn read_proc_cmdline_args(pid: u32) -> Vec<String> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    let Ok(bytes) = fs::read(format!("/proc/{}/cmdline", pid)) else {
+        return Vec::new();
+    };
+    bytes
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
+}
+
+fn title_matches_file(title: &str, path: &Path) -> bool {
+    let t_low = title.to_lowercase();
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if fname.chars().count() >= 2 && t_low.contains(&fname.to_lowercase()) {
+            return true;
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if stem.chars().count() >= 2 && t_low.contains(&stem.to_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse standard GNOME/GTK editor titles like `*report.txt (~/work/dir) - gedit`
+/// or `notes.md (/tmp/work) — Text Editor` into an existing local file path.
+fn infer_doc_path_from_title(title: &str) -> Option<String> {
+    let open = title.find('(')?;
+    let rest = &title[open + 1..];
+    let close = rest.find(')')?;
+    let dir_raw = rest[..close].trim();
+    if !(dir_raw.starts_with('/') || dir_raw == "~" || dir_raw.starts_with("~/")) {
+        return None;
+    }
+    let dir = if dir_raw == "~" {
+        std::env::var("HOME").ok()?
+    } else if let Some(sub) = dir_raw.strip_prefix("~/") {
+        format!("{}/{}", std::env::var("HOME").ok()?, sub)
+    } else {
+        dir_raw.to_string()
+    };
+    let name_raw = title[..open]
+        .trim()
+        .trim_start_matches(['*', '●', '•', ' '])
+        .trim();
+    if name_raw.is_empty() || name_raw.contains('/') {
+        return None;
+    }
+    let candidate = Path::new(&dir).join(name_raw);
+    if candidate.is_file() {
+        Some(candidate.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 fn extract_existing_posix_file_arg(args: &[String], cwd: Option<&Path>) -> Option<String> {
-    for raw in args.iter().skip(1).rev() {
+    extract_existing_posix_file_arg_for_title(args, cwd, "")
+}
+
+fn extract_existing_posix_file_arg_for_title(
+    args: &[String],
+    cwd: Option<&Path>,
+    title: &str,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    for raw in args.iter().skip(1) {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('-') {
             continue;
         }
-        let candidate_str = if let Some(rest) = trimmed.strip_prefix("file://") {
-            let decoded = rest.replace("%20", " ");
-            if !decoded.starts_with('/') {
+        let decoded = if trimmed.starts_with("file://") {
+            let d = decode_file_arg(trimmed);
+            if !d.starts_with('/') {
                 continue;
             }
-            decoded
+            d
         } else if trimmed.contains("://") {
             continue;
         } else {
-            trimmed.to_string()
+            trimmed.trim_matches('"').to_string()
         };
-        let path = if candidate_str.starts_with('/') {
-            std::path::PathBuf::from(&candidate_str)
+        let path = if decoded.starts_with('/') {
+            std::path::PathBuf::from(&decoded)
         } else if let Some(dir) = cwd {
-            dir.join(&candidate_str)
+            dir.join(&decoded)
         } else {
             continue;
         };
-        if !is_system_binary_path(&path) && path.is_file() {
-            return Some(path.to_string_lossy().into_owned());
+        let resolved = unwrap_gui_lock_path(&path).unwrap_or(path);
+        if !is_system_binary_path(&resolved) && resolved.is_file() {
+            candidates.push(resolved);
         }
     }
-    None
+    if !title.is_empty() {
+        if let Some(matched) = candidates
+            .iter()
+            .rev()
+            .find(|p| title_matches_file(title, p))
+        {
+            return Some(matched.to_string_lossy().into_owned());
+        }
+    }
+    candidates.last().map(|p| p.to_string_lossy().into_owned())
 }
 
-fn proc_open_file_path(pid: u32) -> Option<String> {
+/// Pure-OS Linux document path discovery:
+/// 1. Parenthesized directory in window title (handles single-instance GTK editors like gedit).
+/// 2. `/proc/<pid>/cmdline` existing regular user file arguments (handles LibreOffice, Evince, etc.).
+/// 3. `/proc/<pid>/fd` open user document descriptors matching the window title.
+fn infer_doc_path_from_window(pid: u32, title: &str, app_name: &str) -> Option<String> {
+    if is_file_manager_name(app_name) {
+        return None;
+    }
+    if let Some(from_title) = infer_doc_path_from_title(title) {
+        return Some(from_title);
+    }
     if pid == 0 {
         return None;
     }
-    let raw = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
-    let args: Vec<String> = raw
-        .split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect();
-    if args.len() < 2 {
-        return None;
+    let args = read_proc_cmdline_args(pid);
+    if args.len() >= 2 {
+        let cwd = fs::read_link(format!("/proc/{}/cwd", pid)).ok();
+        if let Some(p) = extract_existing_posix_file_arg_for_title(&args, cwd.as_deref(), title) {
+            return Some(p);
+        }
     }
-    let cwd = fs::read_link(format!("/proc/{}/cwd", pid)).ok();
-    extract_existing_posix_file_arg(&args, cwd.as_deref())
+    if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
+        for entry in rd.flatten().take(160) {
+            let Ok(link) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let s = link.to_string_lossy();
+            if !s.starts_with('/') || s.ends_with(" (deleted)") || is_system_binary_path(&link) {
+                continue;
+            }
+            let resolved = unwrap_gui_lock_path(&link).unwrap_or(link);
+            if resolved.is_file() && title_matches_file(title, &resolved) {
+                return Some(resolved.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 pub fn window_rect_root(conn: &RustConnection, root: Window, win: Window) -> Option<Rect> {
@@ -520,20 +689,50 @@ pub fn active_window_id(
     clients.first().copied()
 }
 
-fn infer_folder_from_window(title: &str, name: &str) -> Option<String> {
-    let low_name = name.to_lowercase();
-    let is_file_mgr = low_name.contains("nautilus")
-        || low_name.contains("dolphin")
-        || low_name.contains("thunar")
-        || low_name.contains("nemo")
-        || low_name.contains("pcmanfm")
-        || low_name.contains("files");
-    if !is_file_mgr {
+fn infer_folder_from_window_unambiguous(title: &str, name: &str) -> Option<String> {
+    if !is_file_manager_name(name) {
         return None;
     }
     let trimmed = title.trim();
     if trimmed.starts_with('/') && Path::new(trimmed).is_dir() {
         return Some(trimmed.to_string());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if (trimmed == "主文件夹" || trimmed == "主目录" || trimmed.eq_ignore_ascii_case("home"))
+            && Path::new(&home).is_dir()
+        {
+            return Some(home);
+        }
+        if let Some(sub) = trimmed.strip_prefix("~/") {
+            let cand = Path::new(&home).join(sub);
+            if cand.is_dir() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Fallback folder lookup used ONLY after live AT-SPI2 path-bar introspection returns `None`
+/// (prevents a same-named directory in `$HOME` from shadowing a nested open folder).
+pub fn infer_folder_fallback(pid: u32, title: &str, name: &str) -> Option<String> {
+    if !is_file_manager_name(name) {
+        return None;
+    }
+    let trimmed = title.trim();
+    for raw in read_proc_cmdline_args(pid).iter().skip(1).rev() {
+        if raw.starts_with('-') {
+            continue;
+        }
+        let decoded = decode_file_arg(raw);
+        let p = Path::new(&decoded);
+        if p.is_absolute() && p.is_dir() {
+            if let Some(base) = p.file_name().and_then(|s| s.to_str()) {
+                if base == trimmed {
+                    return Some(decoded);
+                }
+            }
+        }
     }
     if let Ok(home) = std::env::var("HOME") {
         let candidate = Path::new(&home).join(trimmed);
@@ -622,8 +821,8 @@ pub fn list_windows_sync(foreground_only: bool, with_frame: bool) -> Result<Vec<
             } else {
                 None
             };
-            let folder = infer_folder_from_window(&title, &name);
-            let doc_path = proc_open_file_path(pid);
+            let folder = infer_folder_from_window_unambiguous(&title, &name);
+            let doc_path = infer_doc_path_from_window(pid, &title, &name);
 
             out.push(WindowInfo {
                 id: win.to_string(),
@@ -918,5 +1117,51 @@ mod tests {
         assert_eq!(extract_existing_posix_file_arg(&args_sys, None), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_file_arg_decodes_utf8_file_uri() {
+        assert_eq!(
+            decode_file_arg("file:///tmp/%E9%A2%84%E7%AE%97%E8%A1%A8.ods"),
+            "/tmp/预算表.ods"
+        );
+        assert_eq!(
+            decode_file_arg("file://localhost/tmp/hello%20world.txt"),
+            "/tmp/hello world.txt"
+        );
+        assert_eq!(decode_file_arg("\"/tmp/plain.odt\""), "/tmp/plain.odt");
+    }
+
+    #[test]
+    fn infer_doc_path_from_title_resolves_parenthesized_editor_path() {
+        let dir = std::env::temp_dir().join(format!("kvdive_title_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("预算草案.txt");
+        fs::write(&file, "demo").unwrap();
+
+        let title = format!("*预算草案.txt ({}) - gedit", dir.display());
+        assert_eq!(
+            infer_doc_path_from_title(&title).as_deref(),
+            Some(file.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn unwrap_gui_lock_path_maps_libreoffice_lock_to_document() {
+        let dir = std::env::temp_dir().join(format!("kvdive_lock_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let doc = dir.join("季度总结.odt");
+        let lock = dir.join(".~lock.季度总结.odt#");
+        fs::write(&doc, "doc").unwrap();
+        fs::write(&lock, "lock").unwrap();
+
+        assert_eq!(unwrap_gui_lock_path(&lock), Some(doc.clone()));
+
+        let _ = fs::remove_file(&lock);
+        let _ = fs::remove_file(&doc);
+        let _ = fs::remove_dir(&dir);
     }
 }

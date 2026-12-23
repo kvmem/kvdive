@@ -163,6 +163,15 @@ pub enum WindowAction {
     CloseAll,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Double,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FolderOp {
     pub op: String, // mkdir | rename | copy
@@ -367,6 +376,30 @@ pub trait DesktopBackend: Send + Sync {
         x_thousandths: i32,
         y_thousandths: i32,
     ) -> Result<bool>;
+    async fn click_window_relative_button(
+        &self,
+        target: &WindowInfo,
+        x_thousandths: i32,
+        y_thousandths: i32,
+        button: MouseButton,
+    ) -> Result<bool> {
+        if button == MouseButton::Left {
+            self.click_window_relative(target, x_thousandths, y_thousandths)
+                .await
+        } else {
+            Ok(false)
+        }
+    }
+    async fn drag_window_relative(
+        &self,
+        _target: &WindowInfo,
+        _from_x_thousandths: i32,
+        _from_y_thousandths: i32,
+        _to_x_thousandths: i32,
+        _to_y_thousandths: i32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     async fn read_uia(
         &self,

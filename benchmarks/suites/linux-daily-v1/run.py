@@ -1348,7 +1348,10 @@ def main() -> None:
                     wall_ms = int(round((time.time() - t0) * 1000))
                     out = resp.get("outcome", resp)
                     time.sleep(0.5)
-                    passed, detail = t.verify(ctx, out)
+                    try:
+                        passed, detail = t.verify(ctx, out)
+                    except Exception as ve:
+                        passed, detail = False, f"verify_error: {type(ve).__name__}: {ve}"
                     pt = int(out.get("prompt_tokens", 0))
                     ct = int(out.get("cached_tokens", 0))
                     rec = {

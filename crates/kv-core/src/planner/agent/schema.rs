@@ -12,7 +12,7 @@ Efficiency rules:
 - If the user wants to switch to, focus, close, or act on a DIFFERENT window listed under `Other visible windows:` (not the active foreground window), call `window_action` or `launch_app` first — do NOT click controls belonging to the currently active window.
 - Prefer inspect_window (accessibility tree + visible text, with [tab i/N] tab indices and @(x,y) 0..1000 positions) over screenshot whenever reading text, clicking named buttons, filling boxes, or checking results.
 - Keyboard shortcuts act on the CURRENTLY active item (e.g. Ctrl+W closes ONLY the currently active tab). To close specific or multiple tabs, select a tab you want to CLOSE via act_control (or stay on it if already active) and send Ctrl+W; check before_title -> active_title after each step, and NEVER invent nonexistent shortcuts or select a tab you want to KEEP before pressing Ctrl+W.
-- For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, or self-drawn canvas/image controls not listed in inspect_window, if `[Visible controls]` already lists the 2D items with exact `@(x,y)` coordinates, click directly via `act_control`; otherwise inspect the attached screenshot (or call `screenshot(full_screen=false)` FIRST — never count the header/filter bar as row 1), then answer directly or call `click_point(x, y)` and verify the result before replying! After `click_point`, if the tool output already confirms `title_changed=true` or `visual_changed=true` (`screen_changed=true`) and no further clicks or visual reading are needed, conclude immediately without taking a redundant verification screenshot.
+- For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, context menus (right-click), sliders/drag handles, or self-drawn canvas/image controls not listed in inspect_window, if `[Visible controls]` already lists the 2D items with exact `@(x,y)` coordinates, click directly via `act_control` (or `click_point(x, y, button="right")` for context menus); otherwise inspect the attached screenshot (or call `screenshot(full_screen=false)` FIRST — never count the header/filter bar as row 1), then answer directly or call `click_point(x, y, button=...)` / `drag_point(from_x, from_y, to_x, to_y)` and verify the result before replying! After `click_point` or `drag_point`, if the tool output already confirms `title_changed=true` or `visual_changed=true` (`screen_changed=true`) and no further clicks or visual reading are needed, conclude immediately without taking a redundant verification screenshot.
 - When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
 - Never guess control keys: ALWAYS use keys shown in `[Visible controls]`, `[Handoff ...]`, or `inspect_window` before calling `act_control`.
 - To navigate to a URL or open a website in a browser, NEVER use launch_app for websites — focus the browser (if not already focused), press Ctrl+L via send_keys(chords=[{"key":"l","mods":["ctrl"]}]), call paste_text(text=url_or_query, submit=true), and verify active_title actually reflects the target website before replying. NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
@@ -174,15 +174,34 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "click_point",
-                "description": "Click a visual point (x, y in 0..1000 thousandths relative to THAT window — always take screenshot(full_screen=false, window_id=...) first; NEVER reuse full_screen=true coordinates for click_point).",
+                "description": "Click a visual point (x, y in 0..1000 thousandths relative to THAT window — always take screenshot(full_screen=false, window_id=...) first unless exact @(x,y) coordinates were already given; NEVER reuse full_screen=true coordinates for click_point). Supports left, right (context menu), and double clicks.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
                         "x": {"type": "integer"},
-                        "y": {"type": "integer"}
+                        "y": {"type": "integer"},
+                        "button": {"type": "string", "enum": ["left", "right", "double"], "description": "Mouse button action (default 'left'; use 'right' for context menus, 'double' to double-click)"}
                     },
                     "required": ["x", "y"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "drag_point",
+                "description": "Press left mouse button at (from_x, from_y), drag smoothly to (to_x, to_y), and release (all coordinates in 0..1000 thousandths relative to THAT window — inspect the attached screenshot or call screenshot(full_screen=false, window_id=...) first to measure exact start/end positions for sliders, handles, or drag-and-drop).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "window_id": {"type": "string"},
+                        "from_x": {"type": "integer"},
+                        "from_y": {"type": "integer"},
+                        "to_x": {"type": "integer"},
+                        "to_y": {"type": "integer"}
+                    },
+                    "required": ["from_x", "from_y", "to_x", "to_y"]
                 }
             }
         }),

@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 const ATSPI_WORKER_PY: &str = r#"
-import json, sys, time
+import json, os, sys, time
 try:
     import gi
     gi.require_version("Atspi", "2.0")
@@ -280,6 +280,90 @@ def center_of(acc):
         return None
     return [(b[0] + b[2]) // 2, (b[1] + b[3]) // 2]
 
+def extract_folder_path(root, title):
+    home = os.path.expanduser("~")
+    home_base = os.path.basename(home.rstrip("/"))
+    home_aliases = {"主文件夹", "主目录", "home", home_base.lower()}
+    root_aliases = {"计算机", "文件系统", "computer", "filesystem", "/"}
+
+    tokens = []
+    entries = []
+    stack = [(root, 0)]
+    visited = 0
+    while stack and visited < 450:
+        acc, depth = stack.pop()
+        visited += 1
+        role = (safe(acc.get_role_name, "") or "").lower()
+        if depth > 0 and role not in ("push button", "toggle button", "label"):
+            st = safe(acc.get_state_set)
+            if st and not st.contains(Atspi.StateType.SHOWING):
+                continue
+        name = (safe(acc.get_name, "") or "").strip()
+        if role == "panel" and name in ("内容视图", "Content View", "Canvas"):
+            continue
+        if role in ("table cell", "list item", "tree item", "menu", "menu item"):
+            continue
+        if role in ("entry", "text"):
+            txt = safe(acc.get_text_iface)
+            if txt:
+                cc = safe(txt.get_character_count, 0) or 0
+                if 0 < cc <= 512:
+                    val = (safe(lambda: txt.get_text(0, cc)) or "").strip()
+                    if val.startswith("/") or val.startswith("~/"):
+                        entries.append(val)
+        elif role in ("push button", "toggle button") and name:
+            tokens.append(("btn", name))
+        elif role == "label" and name == "/":
+            tokens.append(("sep", "/"))
+        if depth < 16:
+            n = safe(acc.get_child_count, 0) or 0
+            for idx in range(min(n, 40) - 1, -1, -1):
+                ch = safe(lambda idx=idx: acc.get_child_at_index(idx))
+                if ch is not None:
+                    stack.append((ch, depth + 1))
+
+    for raw in entries:
+        cand = os.path.expanduser(raw)
+        if os.path.isdir(cand):
+            return cand
+
+    # Reconstruct breadcrumb sequences like: btn('主文件夹'), sep('/'), btn('a'), sep('/'), btn('b')
+    runs = []
+    cur = []
+    for i, (kind, val) in enumerate(tokens):
+        if kind == "sep":
+            if not cur and i > 0 and tokens[i - 1][0] == "btn":
+                cur.append(tokens[i - 1][1])
+            continue
+        if cur:
+            if i > 0 and tokens[i - 1][0] == "sep":
+                cur.append(val)
+            else:
+                runs.append(cur)
+                cur = []
+    if cur:
+        runs.append(cur)
+
+    best = None
+    title_t = (title or "").strip()
+    for segs in runs:
+        if not segs:
+            continue
+        first_l = segs[0].lower()
+        if first_l in home_aliases:
+            cand = os.path.join(home, *segs[1:]) if len(segs) > 1 else home
+        elif first_l in root_aliases:
+            cand = os.path.join("/", *segs[1:]) if len(segs) > 1 else "/"
+        elif segs[0].startswith("/"):
+            cand = os.path.join(*segs)
+        else:
+            cand = os.path.join(home, *segs)
+        if os.path.isdir(cand):
+            if title_t and os.path.basename(cand.rstrip("/")) == title_t:
+                return cand
+            best = best or cand
+    return best
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -302,6 +386,12 @@ for line in sys.stdin:
                     bool(req.get("include_text", False)),
                 )
                 print(json.dumps({"ok": True, "elements": els, "truncated": trunc}), flush=True)
+        elif op == "folder_path":
+            if not root:
+                print(json.dumps({"ok": True, "folder": None}), flush=True)
+            else:
+                folder = extract_folder_path(root, req.get("title", ""))
+                print(json.dumps({"ok": True, "folder": folder}), flush=True)
         elif op in ("invoke", "set_value", "click"):
             if not root:
                 print(json.dumps({"ok": False, "error": "window-not-found"}), flush=True)
@@ -467,6 +557,20 @@ impl A11yWorker {
             elements,
             truncated,
         })
+    }
+
+    pub fn read_file_manager_folder_sync(&self, target: &WindowInfo) -> Option<String> {
+        let resp = self
+            .call(json!({
+                "op": "folder_path",
+                "pid": target.pid,
+                "title": target.title,
+            }))
+            .ok()?;
+        resp.get("folder")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn click_center(&self, target: &WindowInfo, center: Option<[i32; 2]>) -> bool {

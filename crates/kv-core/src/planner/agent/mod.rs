@@ -2,7 +2,7 @@ mod exec;
 mod schema;
 mod ui;
 
-pub use exec::is_file_write_locked;
+pub use exec::{has_gui_lock_file, is_file_write_locked};
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 
@@ -87,6 +87,10 @@ impl AgentSession {
             );
             lines.push(
                 "- If `open_files` in the `run_command` receipt reports `changed: false` and `write_locked_by_app: true`, the edit did NOT persist to disk because the running desktop app holds an exclusive file lock — interact with or save through the live running window instead of claiming completion."
+                    .into(),
+            );
+            lines.push(
+                "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and you successfully update it on disk via `run_command` (`open_files` reports `changed: true`), NEVER send `Ctrl+S` or save from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
                     .into(),
             );
         }
@@ -483,6 +487,7 @@ impl AgentSession {
                         | "paste_text"
                         | "scroll"
                         | "click_point"
+                        | "drag_point"
                         | "desktop_overlay"
                         | "run_command"
                         | "delegate_worker"
@@ -519,6 +524,7 @@ impl AgentSession {
                         tc.name.as_str(),
                         "act_control"
                             | "click_point"
+                            | "drag_point"
                             | "send_keys"
                             | "paste_text"
                             | "scroll"

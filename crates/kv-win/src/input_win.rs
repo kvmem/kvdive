@@ -3,7 +3,7 @@
 use crate::capture_win::{sample_region_luma, screen_dimensions, topmost_overlays};
 use crate::windows_win::{id_to_hwnd, is_protected_overlay_title, window_rect_dpi, window_title};
 use anyhow::Result;
-use kv_core::types::{OverlayClickResult, WindowInfo};
+use kv_core::types::{MouseButton, OverlayClickResult, WindowInfo};
 use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::System::DataExchange::{
@@ -18,10 +18,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS,
-    VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetSystemMetrics, WindowFromPoint, GA_ROOT,
@@ -74,6 +75,10 @@ fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
 }
 
 pub fn click_point_raw(x: i32, y: i32) -> bool {
+    click_point_raw_button(x, y, MouseButton::Left)
+}
+
+pub fn click_point_raw_button(x: i32, y: i32, button: MouseButton) -> bool {
     let (ax, ay) = to_abs_virtual(x, y);
     let send = |flags| unsafe {
         let inp = INPUT {
@@ -96,11 +101,37 @@ pub fn click_point_raw(x: i32, y: i32) -> bool {
         return false;
     }
     std::thread::sleep(Duration::from_millis(45));
-    if !send(abs | MOUSEEVENTF_LEFTDOWN) {
-        return false;
+    match button {
+        MouseButton::Left => {
+            if !send(abs | MOUSEEVENTF_LEFTDOWN) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            send(abs | MOUSEEVENTF_LEFTUP)
+        }
+        MouseButton::Right => {
+            if !send(abs | MOUSEEVENTF_RIGHTDOWN) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            send(abs | MOUSEEVENTF_RIGHTUP)
+        }
+        MouseButton::Double => {
+            if !send(abs | MOUSEEVENTF_LEFTDOWN) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            if !send(abs | MOUSEEVENTF_LEFTUP) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            if !send(abs | MOUSEEVENTF_LEFTDOWN) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            send(abs | MOUSEEVENTF_LEFTUP)
+        }
     }
-    std::thread::sleep(Duration::from_millis(35));
-    send(abs | MOUSEEVENTF_LEFTUP)
 }
 
 pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
@@ -177,6 +208,15 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
 }
 
 pub fn click_window_relative_sync(target: &WindowInfo, x_thou: i32, y_thou: i32) -> bool {
+    click_window_relative_button_sync(target, x_thou, y_thou, MouseButton::Left)
+}
+
+pub fn click_window_relative_button_sync(
+    target: &WindowInfo,
+    x_thou: i32,
+    y_thou: i32,
+    button: MouseButton,
+) -> bool {
     let Some(hwnd) = id_to_hwnd(&target.id) else {
         return false;
     };
@@ -186,12 +226,78 @@ pub fn click_window_relative_sync(target: &WindowInfo, x_thou: i32, y_thou: i32)
     let Some(r) = window_rect_dpi(hwnd) else {
         return false;
     };
-    let x = r.left + (((r.right - r.left) as f64) * (x_thou as f64) / 1000.0).round() as i32;
-    let y = r.top + (((r.bottom - r.top) as f64) * (y_thou as f64) / 1000.0).round() as i32;
+    let x = r.left
+        + (((r.right - r.left) as f64) * (x_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    let y = r.top
+        + (((r.bottom - r.top) as f64) * (y_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
     if is_protected_at(x, y) {
         return false;
     }
-    click_point_raw(x, y)
+    click_point_raw_button(x, y, button)
+}
+
+pub fn drag_window_relative_sync(
+    target: &WindowInfo,
+    from_x_thou: i32,
+    from_y_thou: i32,
+    to_x_thou: i32,
+    to_y_thou: i32,
+) -> bool {
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() != hwnd } {
+        return false;
+    }
+    let Some(r) = window_rect_dpi(hwnd) else {
+        return false;
+    };
+    let w = (r.right - r.left) as f64;
+    let h = (r.bottom - r.top) as f64;
+    let sx = r.left + (w * (from_x_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    let sy = r.top + (h * (from_y_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    let ex = r.left + (w * (to_x_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    let ey = r.top + (h * (to_y_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    if is_protected_at(sx, sy) || is_protected_at(ex, ey) {
+        return false;
+    }
+    let send_at = |x: i32, y: i32, flags| -> bool {
+        let (ax, ay) = to_abs_virtual(x, y);
+        unsafe {
+            let inp = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        mouseData: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1
+        }
+    };
+    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    if !send_at(sx, sy, abs | MOUSEEVENTF_MOVE) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    if !send_at(sx, sy, abs | MOUSEEVENTF_LEFTDOWN) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    let steps = 16i32;
+    for i in 1..=steps {
+        let ix = sx + ((ex - sx) * i) / steps;
+        let iy = sy + ((ey - sy) * i) / steps;
+        let _ = send_at(ix, iy, abs | MOUSEEVENTF_MOVE);
+        std::thread::sleep(Duration::from_millis(14));
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    send_at(ex, ey, abs | MOUSEEVENTF_LEFTUP)
 }
 
 pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {

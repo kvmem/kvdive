@@ -398,9 +398,43 @@ impl DesktopBackend for StatefulMockBackend {
     }
 
     async fn click_window_relative(&self, target: &WindowInfo, x: i32, y: i32) -> Result<bool> {
+        self.click_window_relative_button(target, x, y, MouseButton::Left)
+            .await
+    }
+
+    async fn click_window_relative_button(
+        &self,
+        target: &WindowInfo,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
-        st.actions
-            .push(format!("click_rel:{}:{},{}", target.id, x, y));
+        let entry = match button {
+            MouseButton::Left => format!("click_rel:{}:{},{}", target.id, x, y),
+            MouseButton::Right => format!("click_rel:{}:right:{},{}", target.id, x, y),
+            MouseButton::Double => format!("click_rel:{}:double:{},{}", target.id, x, y),
+        };
+        st.actions.push(entry);
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(80);
+        }
+        Ok(true)
+    }
+
+    async fn drag_window_relative(
+        &self,
+        target: &WindowInfo,
+        fx: i32,
+        fy: i32,
+        tx: i32,
+        ty: i32,
+    ) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!(
+            "drag_rel:{}:{},{}->{},{}",
+            target.id, fx, fy, tx, ty
+        ));
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(80);
         }
@@ -2497,4 +2531,76 @@ async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
         && b["kv_priority"] == "interactive"
         && b["prompt_cache_key"] == "dive-agent-live"));
+}
+
+#[tokio::test]
+async fn e2e_agent_right_click_double_click_and_drag_point() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![
+            (
+                "tc1".into(),
+                "click_point".into(),
+                json!({"window_id":"100","x":420,"y":310,"button":"right"}),
+            ),
+            (
+                "tc2".into(),
+                "click_point".into(),
+                json!({"window_id":"100","x":450,"y":360,"button":"double"}),
+            ),
+            (
+                "tc3".into(),
+                "drag_point".into(),
+                json!({"window_id":"100","from_x":250,"from_y":500,"to_x":780,"to_y":500}),
+            ),
+        ]),
+        MockReply::Content("已完成右键点击、双击和滑块拖动。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Interactive Canvas")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("右键打开菜单并把滑块拖到右侧").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(out.reply.contains("完成"));
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        actions.iter().any(|a| a == "click_rel:100:right:420,310"),
+        "expected right click in {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a == "click_rel:100:double:450,360"),
+        "expected double click in {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a == "drag_rel:100:250,500->780,500"),
+        "expected drag_point in {:?}",
+        actions
+    );
+}
+
+#[test]
+fn unit_has_gui_lock_file_detects_libreoffice_lock() {
+    let dir = std::env::temp_dir().join(format!("kvdive_gui_lock_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let doc = dir.join("实验说明.odt");
+    let lock = dir.join(".~lock.实验说明.odt#");
+    std::fs::write(&doc, "doc").unwrap();
+    assert!(!kv_core::agent::has_gui_lock_file(
+        doc.to_string_lossy().as_ref()
+    ));
+    std::fs::write(&lock, "lock").unwrap();
+    assert!(kv_core::agent::has_gui_lock_file(
+        doc.to_string_lossy().as_ref()
+    ));
+    let _ = std::fs::remove_file(&lock);
+    let _ = std::fs::remove_file(&doc);
+    let _ = std::fs::remove_dir(&dir);
 }
