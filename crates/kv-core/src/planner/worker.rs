@@ -666,24 +666,45 @@ pub async fn run_worker_with_options(
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> WorkerOutcome {
     let t0 = Instant::now();
-    let workdir = workdir_override
+    let explicit_override = workdir_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(expand_path)
-        .unwrap_or_else(|| resolve_workdir(cfg));
-    if let Err(e) = std::fs::create_dir_all(&workdir) {
-        return WorkerOutcome {
-            ok: false,
-            exit_code: None,
-            cancelled: false,
-            timed_out: false,
-            elapsed_ms: t0.elapsed().as_millis() as u64,
-            workdir: workdir.to_string_lossy().into_owned(),
-            summary: format!("Failed to prepare workspace {}: {}", workdir.display(), e),
-            created_files: vec![],
-            opened_file: None,
-        };
-    }
+        .map(expand_path);
+    let workdir = if let Some(dir) = explicit_override {
+        if !dir.is_dir() {
+            return WorkerOutcome {
+                ok: false,
+                exit_code: None,
+                cancelled: false,
+                timed_out: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                workdir: dir.to_string_lossy().into_owned(),
+                summary: format!(
+                    "error: requested workdir '{}' does not exist; verify the exact directory path before calling delegate_worker",
+                    dir.display()
+                ),
+                created_files: vec![],
+                opened_file: None,
+            };
+        }
+        dir
+    } else {
+        let default_dir = resolve_workdir(cfg);
+        if let Err(e) = std::fs::create_dir_all(&default_dir) {
+            return WorkerOutcome {
+                ok: false,
+                exit_code: None,
+                cancelled: false,
+                timed_out: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                workdir: default_dir.to_string_lossy().into_owned(),
+                summary: format!("Failed to prepare workspace {}: {}", default_dir.display(), e),
+                created_files: vec![],
+                opened_file: None,
+            };
+        }
+        default_dir
+    };
 
     let before = snapshot_files(&workdir, 3);
     let workdir_str = workdir.to_string_lossy().into_owned();
@@ -1144,5 +1165,31 @@ mod tests {
         assert_eq!(cancelled, vec![job.job_id]);
         assert_eq!(mgr.running_count().await, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_nonexistent_workdir_override_fast() {
+        let ghost = std::env::temp_dir().join(format!("kv-worker-ghost-{}", uuid::Uuid::new_v4()));
+        let cfg = WorkerConfig {
+            cmd: "sh".into(),
+            args: vec!["-c".into(), "echo should-not-run".into()],
+            workdir: None,
+            timeout_sec: 15,
+            env: HashMap::new(),
+        };
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let out = run_worker_with_options(
+            &cfg,
+            "test",
+            Some(ghost.to_str().unwrap()),
+            false,
+            &kv,
+            CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(!out.ok);
+        assert!(out.summary.contains("does not exist"));
+        assert!(!ghost.exists(), "must not silently create mistyped workdir");
     }
 }

@@ -1218,6 +1218,19 @@ pub(super) async fn execute_agent_tool(
                 .get("workdir")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty());
+            if let Some(dir_str) = workdir_override {
+                let expanded = crate::planner::worker::expand_path(dir_str);
+                if !expanded.is_dir() {
+                    return (
+                        format!(
+                            "error: requested workdir '{}' does not exist; verify the exact directory path before calling delegate_worker",
+                            expanded.display()
+                        ),
+                        None,
+                        true,
+                    );
+                }
+            }
             if async_worker_enabled {
                 let job = workers
                     .spawn_job(

@@ -425,6 +425,8 @@ impl AgentSession {
         let mut worker_deliverables_done = false;
         let mut worker_async_started = false;
         let mut worker_already_opened = false;
+        let mut worker_timed_out = false;
+        let mut worker_attempts = 0usize;
         let mut post_worker_steps = 0usize;
         let mut final_reply = String::new();
 
@@ -736,10 +738,10 @@ impl AgentSession {
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
                     let (mut out_text, img_opt, is_err) = if tc.name == "delegate_worker"
-                        && worker_deliverables_done
+                        && (worker_deliverables_done || worker_attempts >= 2)
                     {
                         (
-                            "error: delegate_worker already succeeded and produced deliverables in this turn; do not call delegate_worker again — reply concisely with the verified summary now.".into(),
+                            "error: delegate_worker limit reached for this turn (deliverables already produced or max 2 worker invocations reached); reply concisely with the verified status now.".into(),
                             None,
                             true,
                         )
@@ -789,27 +791,34 @@ impl AgentSession {
                     };
                     let tool_ms = tool_t0.elapsed().as_millis() as u64;
                     telemetry.record_tool_call(&tc.name, tool_ms, !is_err, 1);
-                    if tc.name == "delegate_worker" && !is_err {
+                    if tc.name == "delegate_worker" {
+                        // Only count actual worker executions (not fast path-typo validation errors).
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
-                            if v.get("async").and_then(|x| x.as_bool()) == Some(true)
-                                && v.get("accepted").and_then(|x| x.as_bool()) == Some(true)
-                            {
-                                worker_async_started = true;
-                            } else if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-                                let has_files = v
-                                    .get("created_files")
-                                    .and_then(|x| x.as_array())
-                                    .map(|a| !a.is_empty())
-                                    .unwrap_or(false);
-                                if has_files {
-                                    worker_deliverables_done = true;
-                                }
-                                if v.get("opened_file")
-                                    .and_then(|x| x.as_str())
-                                    .map(|s| !s.is_empty())
-                                    .unwrap_or(false)
+                            worker_attempts += 1;
+                            if v.get("timed_out").and_then(|x| x.as_bool()) == Some(true) {
+                                worker_timed_out = true;
+                            }
+                            if !is_err {
+                                if v.get("async").and_then(|x| x.as_bool()) == Some(true)
+                                    && v.get("accepted").and_then(|x| x.as_bool()) == Some(true)
                                 {
-                                    worker_already_opened = true;
+                                    worker_async_started = true;
+                                } else if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                    let has_files = v
+                                        .get("created_files")
+                                        .and_then(|x| x.as_array())
+                                        .map(|a| !a.is_empty())
+                                        .unwrap_or(false);
+                                    if has_files {
+                                        worker_deliverables_done = true;
+                                    }
+                                    if v.get("opened_file")
+                                        .and_then(|x| x.as_str())
+                                        .map(|s| !s.is_empty())
+                                        .unwrap_or(false)
+                                    {
+                                        worker_already_opened = true;
+                                    }
                                 }
                             }
                         }
@@ -896,11 +905,16 @@ impl AgentSession {
                 self.history.push(json!({"role": "user", "content": parts}));
             }
 
-            if worker_async_started || worker_already_opened || post_worker_steps >= 3 {
+            if worker_async_started
+                || worker_already_opened
+                || worker_timed_out
+                || post_worker_steps >= 3
+            {
                 tracing::info!(
-                    "agent concluding turn after worker delegation (async={}, already_opened={}, post_steps={})",
+                    "agent concluding turn after worker delegation (async={}, already_opened={}, timed_out={}, post_steps={})",
                     worker_async_started,
                     worker_already_opened,
+                    worker_timed_out,
                     post_worker_steps
                 );
                 break;
