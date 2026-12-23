@@ -375,10 +375,9 @@ impl BackgroundWorkerManager {
         }
     }
 
-    pub async fn cancel_job(&self, job_id: Option<&str>, kv: &KvMemClient) -> Vec<String> {
+    pub async fn cancel_job(&self, job_id: Option<&str>, _kv: &KvMemClient) -> Vec<String> {
         let mut cancelled_ids = Vec::new();
         let mut handles = Vec::new();
-        let remaining_running;
         {
             let mut map = self.running.lock().await;
             let keys: Vec<String> = match job_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -400,14 +399,11 @@ impl BackgroundWorkerManager {
                     cancelled_ids.push(k);
                 }
             }
-            remaining_running = map.len();
         }
         if !cancelled_ids.is_empty() {
-            // Only broadcast global server interrupt when no sibling background jobs remain;
-            // killing the targeted job's process group closes only its own HTTP socket cleanly.
-            if remaining_running == 0 {
-                let _ = kv.interrupt_server("all", "bg_worker_cancel").await;
-            }
+            // Killing each targeted worker's process group closes only its own HTTP socket
+            // cleanly without aborting unrelated external tenants (e.g. sibling workers or Web UI).
+            // Global emergency stop (`stop_and_reset_all`) explicitly broadcasts `scope="all"`.
             for mut h in handles {
                 if tokio::time::timeout(Duration::from_millis(800), &mut h)
                     .await
@@ -1122,7 +1118,7 @@ async fn run_worker_detailed(
     task: &str,
     workdir_override: Option<&str>,
     open_output: bool,
-    kv: &KvMemClient,
+    _kv: &KvMemClient,
     cancel: CancellationToken,
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
     live_progress: Option<Arc<WorkerLiveProgress>>,
@@ -1300,14 +1296,12 @@ async fn run_worker_detailed(
                 cancelled = true;
                 kill_worker_tree(&mut child).await;
                 pg_guard.disarm();
-                let _ = kv.interrupt_server("all", "worker_barge_in").await;
                 break;
             }
             _ = tokio::time::sleep_until(deadline) => {
                 timed_out = true;
                 kill_worker_tree(&mut child).await;
                 pg_guard.disarm();
-                let _ = kv.interrupt_server("all", "worker_timeout").await;
                 break;
             }
             _ = tick.tick() => {

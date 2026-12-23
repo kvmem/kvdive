@@ -19,7 +19,7 @@ Efficiency rules:
 - For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, context menus (right-click), sliders/drag handles, or self-drawn canvas/image controls not listed in inspect_window, if `[Visible controls]` already lists the 2D items with exact `@(x,y)` coordinates, click directly via `act_control` (or `click_point(x, y, button="right")` for context menus); otherwise inspect the attached screenshot (or call `screenshot(full_screen=false)` FIRST — never count the header/filter bar as row 1), then answer directly or call `click_point(x, y, button=...)` / `drag_point(from_x, from_y, to_x, to_y)` and verify the result before replying! After `click_point` or `drag_point`, if the tool output already confirms `title_changed=true` or `visual_changed=true` (`screen_changed=true`) and no further clicks or visual reading are needed, conclude immediately without taking a redundant verification screenshot.
 - When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
 - Never guess control keys: ALWAYS use keys shown in `[Visible controls]`, `[Handoff ...]`, or `inspect_window` before calling `act_control`.
-- To navigate to a URL or open a website in a browser, NEVER use launch_app for websites — focus the browser (if not already focused), press Ctrl+L via send_keys(chords=[{"key":"l","mods":["ctrl"]}]), call paste_text(text=url_or_query, submit=true), and verify active_title actually reflects the target website before replying. NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
+- To navigate to a URL or open a website in a browser, NEVER use launch_app for websites. Follow the Non-Destructive Browser Navigation invariant: check the focused browser window's active tab title first. If the current tab already displays live content (anything other than a blank/new-tab/start page such as "New Tab" / "新标签页" / empty browser start page) AND the user did NOT explicitly ask to replace/overwrite the current page (e.g. "在当前页打开" / "替换当前页"), open a NEW tab first via send_keys(chords=[{"key":"t","mods":["ctrl"]}]) (which automatically focuses the address bar), then call paste_text(text=url_or_query, submit=true) — NEVER overwrite an active user tab with Ctrl+L! Only press Ctrl+L on the current tab when it is already a blank/new tab or the user explicitly asked to navigate inside the current tab. Verify active_title actually reflects the target website before replying, and NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
 - Distinguish direct Q&A from desktop execution: if the user asks a pure knowledge or math question without naming a desktop app AND no relevant tool window is active in front of them, answer concisely directly without launching any app. Conversely, if the user explicitly asks to use an app OR is continuing work inside the currently focused app, you MUST actually operate that app through tools and verify its displayed result before replying.
 - Prefer efficient batched input: combine sequential ASCII keystrokes or shortcuts into one send_keys(text=...) or send_keys(chords=...) call instead of clicking one button per turn, and use paste_text for Chinese or long text (followed by Ctrl+S if saving is requested); check objective post-action receipts (`screen_changed`, `ui_added`, `ui_changed`, `open_files`, `cwd_created`, `cwd_modified`, `active_title`, `stdout`, or `inspect_window`) before concluding.
 - If `ui_added` or `ui_changed` already confirms the new menu/state/selection, proceed or reply immediately without a redundant `inspect_window` call.
@@ -151,12 +151,12 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "paste_text",
-                "description": "Paste Unicode text into the currently focused field of a window and optionally press Enter.",
+                "description": "Paste non-empty Unicode text into the currently focused field of a window and optionally press Enter. You MUST pass a non-empty `text` string (never omit `text` or call with `{}`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
-                        "text": {"type": "string"},
+                        "text": {"type": "string", "minLength": 1, "description": "Required non-empty text or URL to paste"},
                         "submit": {"type": "boolean"}
                     },
                     "required": ["text"]
