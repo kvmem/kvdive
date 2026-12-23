@@ -1632,3 +1632,224 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
         .iter()
         .any(|(p, b)| p == "/v1/kv/interrupt" && b["reason"] == "barge_in"));
 }
+
+#[tokio::test]
+async fn e2e_compact_to_agent_handoff_carries_executed_ledger_counts_and_keys() {
+    let tab_snap = |tabs: &[(&str, &str, bool)], title: &str| UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: title.into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: tabs
+            .iter()
+            .map(|(k, name, sel)| UiaElement {
+                key: (*k).into(),
+                kind: "TabItem".into(),
+                name: (*name).into(),
+                value: None,
+                focused: *sel,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: true,
+                selected: *sel,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            })
+            .collect(),
+    };
+
+    let snap1 = tab_snap(
+        &[
+            ("t1", "TabOne", false),
+            ("t2", "TabTwo", false),
+            ("t3", "TabThree", false),
+            ("t4", "TabFour", true),
+        ],
+        "TabFour - Browser",
+    );
+    let snap2 = tab_snap(
+        &[
+            ("t1", "TabOne", true),
+            ("t2", "TabTwo", false),
+            ("t3", "TabThree", false),
+            ("t4", "TabFour", false),
+        ],
+        "TabOne - Browser",
+    );
+    let snap3 = tab_snap(
+        &[
+            ("t2", "TabTwo", true),
+            ("t3", "TabThree", false),
+            ("t4", "TabFour", false),
+        ],
+        "TabTwo - Browser",
+    );
+
+    let (url, recorded) = spawn_mock_kvmem(vec![
+        // fast -> controls
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // compact step 1: select TabOne (#1)
+        MockReply::Content(r#"{"note":"select TabOne first","invoke":1}"#.into()),
+        // compact step 2: close TabOne
+        MockReply::Content(r#"{"note":"close TabOne","key":"closeTab"}"#.into()),
+        // compact step 3: escalate to agent after closing 1 tab
+        MockReply::Content(r#"{"note":"handoff remaining work","blocked":"delegate"}"#.into()),
+        // agent turn 1: closes ONLY 1 more tab (TabTwo) using handoff counts
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "w", "mods": ["ctrl"]}]}),
+        )]),
+        MockReply::Content("已关闭前两个标签页，当前为 TabThree。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("TabFour - Browser")],
+        uia_snapshots: VecDeque::from(vec![snap1, snap2, snap3]),
+        title_sequence_on_poll: VecDeque::from(vec![
+            "TabFour - Browser".into(),  // step 1 before_win
+            "TabOne - Browser".into(),   // step 1 nav poll
+            "TabOne - Browser".into(),   // step 1 after_win
+            "TabOne - Browser".into(),   // step 2 before_win
+            "TabTwo - Browser".into(),   // step 2 fast_tab_key poll
+            "TabTwo - Browser".into(),   // step 2 after_win
+            "TabThree - Browser".into(), // agent send_keys after_title
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("把前两个标签页都关掉").await;
+    assert_eq!(out.route, "controls->agent");
+    assert_eq!(out.compact_calls, 3);
+    assert_eq!(out.agent_calls, 2);
+
+    // Verify agent Turn 1 received the full handoff ledger, counts, and remaining control keys
+    let reqs = recorded.lock().unwrap();
+    let agent_req = reqs
+        .iter()
+        .find(|r| r.body.get("tools").is_some())
+        .expect("expected escalated agent request");
+    let user_text = agent_req.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    assert!(
+        user_text.contains("[Handoff from compact control inspector (delegate):"),
+        "missing handoff header: {}",
+        user_text
+    );
+    assert!(
+        user_text.contains("Already executed steps") && user_text.contains("key(closeTab)"),
+        "missing executed ledger: {}",
+        user_text
+    );
+    assert!(
+        user_text.contains("\"key(closeTab)\":1"),
+        "missing action counts: {}",
+        user_text
+    );
+    assert!(
+        user_text.contains("[t2] TabItem \"[1/3] TabTwo [selected]\""),
+        "missing remaining controls: {}",
+        user_text
+    );
+
+    // Total Ctrl+W dispatches across compact + agent must be exactly 2
+    let close_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("keys:") && a.contains("ctrl+w"))
+        .count();
+    assert_eq!(close_count, 2, "must close exactly 2 tabs total");
+}
+
+#[tokio::test]
+async fn e2e_empty_uia_visual_qa_handoff_attaches_live_screenshot_to_agent_turn1() {
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Metrics Canvas".into(),
+        bounds: "0,0,1000,700".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let (url, recorded) = spawn_mock_kvmem(vec![
+        // Turn 1: fast -> controls
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // try_window_visual sees Q&A request -> returns blocked:true without clicking
+        MockReply::Content(r#"{"blocked":true}"#.into()),
+        // Agent answers directly in 1 call using the attached live screenshot!
+        MockReply::Content("柱状图中 Q4 比 Q1 高 35。".into()),
+        // Turn 2 follow-up: fast -> delegate (to verify sanitize_history keeps Turn 1 text)
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("35 对应的增长率是 140%。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Metrics Canvas")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+
+    let t1 = engine.run("图里 Q4 比 Q1 高多少").await;
+    assert_eq!(t1.route, "controls->agent");
+    assert_eq!(t1.visual_calls, 1);
+    assert_eq!(t1.agent_calls, 1);
+    assert!(
+        t1.steps.is_empty(),
+        "should answer directly without duplicate screenshot tool"
+    );
+    assert!(t1.reply.contains("35"));
+
+    let t2 = engine.run("增长了百分之多少").await;
+    assert_eq!(t2.agent_calls, 1);
+    assert!(t2.reply.contains("140%"));
+
+    // Verify Turn 1 agent call received image_url directly, and Turn 2 sanitized image_url while keeping text
+    let reqs = recorded.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 2);
+
+    let t1_user = agent_reqs[0].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let parts = t1_user["content"]
+        .as_array()
+        .expect("expected multimodal Turn 1 handoff");
+    assert!(parts.iter().any(|p| p["type"] == "image_url"));
+    assert!(parts
+        .iter()
+        .any(|p| p["type"] == "text" && p["text"].as_str().unwrap_or("").contains("Q4 比 Q1")));
+
+    // On Turn 2, Turn 1's user message must have omitted the image while retaining its text prompt
+    let t2_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
+    let sanitized_t1 = t2_msgs.iter().find(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .map(|s| s.contains("Q4 比 Q1") && s.contains("[Prior turn screenshot omitted]"))
+                .unwrap_or(false)
+    });
+    assert!(
+        sanitized_t1.is_some(),
+        "expected Turn 1 text preserved after screenshot sanitization"
+    );
+}

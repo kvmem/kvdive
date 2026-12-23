@@ -221,7 +221,12 @@ def walk_tree(root, max_elements, max_depth, include_text):
                 if bounds is not None:
                     focused = bool(st and st.contains(Atspi.StateType.FOCUSED)) if st else False
                     enabled = bool(st and st.contains(Atspi.StateType.ENABLED)) if st else True
-                    selected = bool(st and st.contains(Atspi.StateType.SELECTED)) if st else False
+                    selected = bool(
+                        st and (
+                            st.contains(Atspi.StateType.SELECTED)
+                            or st.contains(Atspi.StateType.CHECKED)
+                        )
+                    ) if st else False
                     password = (role_raw == "password text")
                     val = None
                     if kind == "Edit" or editable:
@@ -310,7 +315,8 @@ for line in sys.stdin:
                 print(json.dumps({"ok": True, "done": False, "center": ctr}), flush=True)
             elif op == "invoke":
                 done = False
-                if req.get("select_only"):
+                role_now = (safe(acc.get_role_name, "") or "").lower()
+                if req.get("select_only") or role_now == "page tab":
                     parent = safe(acc.get_parent)
                     sel = safe(parent.get_selection_iface) if parent else None
                     idx = safe(acc.get_index_in_parent, -1)

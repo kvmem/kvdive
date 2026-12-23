@@ -18,6 +18,12 @@ static BLIND_NOT_SEEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static SAFETY_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:安全限制|永久删除|高风险|密码|凭据|付款|转账|支付|无权|自身窗口|非法|拒绝|unsafe|destructive|security|password|credential|purchase|transfer|refuse)").unwrap()
 });
+static FRAME_CHROME_BTN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:system|close(?:\s+\d+\s+tabs?|\s+tab)?|minimize|maximize|restore|关闭(?:\s*\d+\s*个?标签页?|\s*标签页?)?|最小化|最大化|还原)$",
+    )
+    .unwrap()
+});
 
 fn needs_grounding_tool_call(reply: &str, had_prior_tool_obs: bool) -> bool {
     if reply.trim().is_empty() || SAFETY_REFUSAL_RE.is_match(reply) {
@@ -55,11 +61,12 @@ Efficiency rules:
 - Keyboard shortcuts act on the CURRENTLY active item (e.g. Ctrl+W closes ONLY the currently active tab). To close specific or multiple tabs, select a tab you want to CLOSE via act_control (or stay on it if already active) and send Ctrl+W; check before_title -> active_title after each step, and NEVER invent nonexistent shortcuts or select a tab you want to KEEP before pressing Ctrl+W.
 - For visual 2D layout requests (e.g. "second row first video", "row 2 column 1", "top-right card"), visual reading/color/chart questions, or self-drawn canvas/image controls not listed in inspect_window, ALWAYS call screenshot(full_screen=false) FIRST to inspect the actual live window (never count the header/filter bar as row 1), then answer directly or call click_point(x, y) and verify the result before replying! After click_point, if the tool output already confirms title_changed=true or visual_changed=true and no further clicks or visual reading are needed, conclude immediately without taking a redundant verification screenshot.
 - When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
-- Never guess control keys: ALWAYS call inspect_window first before calling act_control.
+- Never guess control keys: ALWAYS call inspect_window first before calling act_control (unless exact [key] IDs are explicitly provided in a `[Handoff ...]` block in the user message).
 - To navigate to a URL or open a website in a browser, NEVER use launch_app for websites — focus the browser (if not already focused), press Ctrl+L via send_keys(chords=[{"key":"l","mods":["ctrl"]}]), call paste_text(text=url_or_query, submit=true), and verify active_title actually reflects the target website before replying. NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
 - Distinguish direct Q&A from desktop execution: if the user asks a pure knowledge or math question without naming a desktop app AND no relevant tool window is active in front of them, answer concisely directly without launching any app. Conversely, if the user explicitly asks to use an app OR is continuing work inside the currently focused app, you MUST actually operate that app through tools and verify its displayed result before replying.
 - Prefer efficient batched input: combine sequential ASCII keystrokes or shortcuts into one send_keys(text=...) or send_keys(chords=...) call instead of clicking one button per turn, and use paste_text for Chinese or long text (followed by Ctrl+S if saving is requested); call inspect_window to read the actual resulting state whenever reporting an app's output.
 - After opening a website or searching, check the resulting window title / inspect_window to verify the final page or read the requested information before concluding.
+- If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached screenshot directly without re-calling `screenshot`.
 - Stop immediately once the user's request is verified complete."#;
 
 pub fn agent_tools_schema(include_worker: bool, include_vision: bool) -> Value {
@@ -383,7 +390,23 @@ impl AgentSession {
             } else if m["role"] == "user" {
                 if let Some(arr) = m["content"].as_array() {
                     if arr.iter().any(|p| p["type"] == "image_url") {
-                        m["content"] = Value::String("[Prior turn screenshot omitted]".into());
+                        let kept_text: Vec<&str> = arr
+                            .iter()
+                            .filter(|p| p["type"] == "text")
+                            .filter_map(|p| p["text"].as_str())
+                            .filter(|t| {
+                                !t.trim().is_empty()
+                                    && *t != "Here is the captured screenshot from the tool call above."
+                            })
+                            .collect();
+                        if kept_text.is_empty() {
+                            m["content"] = Value::String("[Prior turn screenshot omitted]".into());
+                        } else {
+                            m["content"] = Value::String(format!(
+                                "{}\n[Prior turn screenshot omitted]",
+                                kept_text.join("\n")
+                            ));
+                        }
                     }
                 }
             }
@@ -397,6 +420,8 @@ impl AgentSession {
         kv: &KvMemClient,
         cfg: &EngineConfig,
         prompt: &str,
+        handoff: Option<&str>,
+        handoff_image: Option<String>,
         focused: Option<&WindowInfo>,
         others: &[WindowInfo],
         cancel: CancellationToken,
@@ -407,14 +432,30 @@ impl AgentSession {
         let tools = agent_tools_schema(cfg.worker.is_some(), include_vision);
 
         let ctx_line = format_context_hint(focused, others);
-        let user_msg = if ctx_line.is_empty() {
-            prompt.to_string()
+        let mut msg_parts = Vec::new();
+        if !ctx_line.is_empty() {
+            msg_parts.push(ctx_line);
+        }
+        if let Some(h) = handoff.filter(|s| !s.trim().is_empty()) {
+            msg_parts.push(h.to_string());
+        }
+        msg_parts.push(prompt.to_string());
+        let user_msg = msg_parts.join("\n");
+        let attached_image = if include_vision { handoff_image } else { None };
+        let had_prior_tool_obs =
+            self.history.iter().any(|m| m["role"] == "tool") || attached_image.is_some();
+        if let Some(img_url) = attached_image {
+            self.history.push(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": format!("{}\n[Live screenshot of the focused window is attached below; inspect it directly without re-calling screenshot unless the screen changes.]", user_msg)},
+                    {"type": "image_url", "image_url": {"url": img_url}}
+                ]
+            }));
         } else {
-            format!("{}\n{}", ctx_line, prompt)
-        };
-        let had_prior_tool_obs = self.history.iter().any(|m| m["role"] == "tool");
-        self.history
-            .push(json!({"role": "user", "content": user_msg}));
+            self.history
+                .push(json!({"role": "user", "content": user_msg}));
+        }
 
         let mut calls = 0usize;
         let mut steps = Vec::new();
@@ -592,10 +633,10 @@ impl AgentSession {
                 if let Some(img) = img_opt {
                     pending_images.push(img);
                 }
-                if consecutive_errors >= 3 {
+                if consecutive_errors >= 5 {
                     self.reset();
                     return AgentRunResult {
-                        reply: "连续三次桌面工具执行失败，已停止本轮。".into(),
+                        reply: "连续多次桌面工具执行失败，已停止本轮。".into(),
                         calls,
                         steps,
                     };
@@ -611,15 +652,28 @@ impl AgentSession {
                 self.history.push(json!({"role": "user", "content": parts}));
             }
 
-            // Detect 2-step tool oscillation (e.g. scroll -> inspect_window repeated 3x)
-            // and transition straight to grounded final summary.
+            // Detect 2-step tool oscillation (non-scroll pair repeated 3x, or scroll+inspect
+            // repeated 5x) and transition straight to grounded final summary.
             let n = steps.len();
-            if n >= 6
-                && steps[n - 6] == steps[n - 4]
-                && steps[n - 4] == steps[n - 2]
-                && steps[n - 5] == steps[n - 3]
-                && steps[n - 3] == steps[n - 1]
-            {
+            let is_scroll_pair = n >= 2 && (steps[n - 1] == "scroll" || steps[n - 2] == "scroll");
+            let stuck_cycle = if is_scroll_pair {
+                n >= 10
+                    && steps[n - 10] == steps[n - 8]
+                    && steps[n - 8] == steps[n - 6]
+                    && steps[n - 6] == steps[n - 4]
+                    && steps[n - 4] == steps[n - 2]
+                    && steps[n - 9] == steps[n - 7]
+                    && steps[n - 7] == steps[n - 5]
+                    && steps[n - 5] == steps[n - 3]
+                    && steps[n - 3] == steps[n - 1]
+            } else {
+                n >= 6
+                    && steps[n - 6] == steps[n - 4]
+                    && steps[n - 4] == steps[n - 2]
+                    && steps[n - 5] == steps[n - 3]
+                    && steps[n - 3] == steps[n - 1]
+            };
+            if stuck_cycle {
                 tracing::info!(
                     "agent detected 2-step tool cycle {:?}; synthesizing final reply",
                     &steps[n - 2..n]
@@ -878,6 +932,8 @@ async fn execute_agent_tool(
                                     | "Document"
                                     | "TabItem"
                                     | "MenuItem"
+                                    | "CheckBox"
+                                    | "RadioButton"
                             );
                         let is_text = include_text
                             && matches!(
@@ -892,18 +948,7 @@ async fn execute_agent_tool(
                         if n.is_empty() && v.is_empty() && !el.value_writable {
                             continue;
                         }
-                        if !el.inside_doc
-                            && matches!(
-                                n,
-                                "System"
-                                    | "Minimize"
-                                    | "Maximize"
-                                    | "Restore"
-                                    | "Close"
-                                    | "最小化"
-                                    | "最大化"
-                                    | "关闭"
-                            )
+                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(n)
                         {
                             continue;
                         }
@@ -915,6 +960,14 @@ async fn execute_agent_tool(
                             } else {
                                 format!(" [tab {}/{}]", tab_idx, tab_total.max(tab_idx))
                             };
+                        } else if el.kind == "CheckBox" {
+                            tab_tag = if el.selected {
+                                " [checked]".into()
+                            } else {
+                                " [unchecked]".into()
+                            };
+                        } else if el.kind == "RadioButton" && el.selected {
+                            tab_tag = " [selected]".into();
                         }
                         if !filter.is_empty()
                             && !n.to_lowercase().contains(&filter)
@@ -996,8 +1049,19 @@ async fn execute_agent_tool(
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
+            let before_win = if cfg.verify_enabled && matches!(act, "invoke" | "click") {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
             let ok = match act {
-                "invoke" | "click" => {
+                "click" => backend.click_uia(&w, key).await.unwrap_or(false),
+                "invoke" => {
                     let r = backend.invoke_uia(&w, key, false).await.unwrap_or(false);
                     if r {
                         true
@@ -1031,16 +1095,44 @@ async fn execute_agent_tool(
                 }
                 _ => return ("error: unsupported action".into(), None, true),
             };
-            tokio::time::sleep(Duration::from_millis(260)).await;
-            let after_title = backend
-                .list_windows(true, false)
+            if !ok {
+                return (
+                    format!(
+                        "error: act_control failed for key '{}' in window '{}' — call inspect_window first to get valid [key] IDs",
+                        key, before_win.title
+                    ),
+                    None,
+                    true,
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let after_win = backend
+                .list_windows(
+                    true,
+                    cfg.verify_enabled && matches!(act, "invoke" | "click"),
+                )
                 .await
                 .ok()
-                .and_then(|v| v.into_iter().find(|x| x.active))
-                .map(|x| x.title)
+                .and_then(|v| v.into_iter().find(|x| x.active));
+            let after_title = after_win
+                .as_ref()
+                .map(|x| x.title.clone())
                 .unwrap_or_default();
+            let screen_changed = after_win
+                .as_ref()
+                .map(|aw| {
+                    aw.title != before_win.title
+                        || assess_change(&before_win, aw).verdict == Verdict::Confirmed
+                })
+                .unwrap_or(false);
             (
-                json!({"ok": ok, "before_title": w.title, "active_title": after_title}).to_string(),
+                json!({
+                    "ok": ok,
+                    "before_title": before_win.title,
+                    "active_title": after_title,
+                    "screen_changed": screen_changed
+                })
+                .to_string(),
                 None,
                 !ok,
             )

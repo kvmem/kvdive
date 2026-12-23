@@ -315,6 +315,8 @@ impl DesktopEngine {
                         compact_calls,
                         compact_final_hits,
                         visual_calls,
+                        handoff,
+                        handoff_image,
                     } => {
                         let rows = self
                             .backend
@@ -334,6 +336,8 @@ impl DesktopEngine {
                                 &self.kv,
                                 &self.cfg,
                                 &classified.prompt,
+                                handoff.as_deref(),
+                                handoff_image,
                                 focused.as_ref(),
                                 &others,
                                 cancel.clone(),
@@ -371,6 +375,8 @@ impl DesktopEngine {
                         &self.kv,
                         &self.cfg,
                         &classified.prompt,
+                        None,
+                        None,
                         focused.as_ref(),
                         &others,
                         cancel.clone(),

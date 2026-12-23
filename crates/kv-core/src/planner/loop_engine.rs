@@ -77,7 +77,54 @@ pub enum CompactOutcome {
         compact_calls: usize,
         compact_final_hits: usize,
         visual_calls: usize,
+        handoff: Option<String>,
+        handoff_image: Option<String>,
     },
+}
+
+pub(crate) fn build_compact_handoff(
+    window: &WindowInfo,
+    projector: &SurfaceProjector,
+    executed_ledger: &[String],
+    action_counts: &BTreeMap<String, usize>,
+    reason: &str,
+) -> Option<String> {
+    let items = projector.current_items();
+    if items.is_empty() && executed_ledger.is_empty() {
+        return None;
+    }
+    let title = if !projector.last_title.is_empty() {
+        projector.last_title.as_str()
+    } else {
+        window.title.as_str()
+    };
+    let mut lines = vec![format!(
+        "[Handoff from compact control inspector ({}): window id={} title=\"{}\"]",
+        reason,
+        window.id,
+        title.chars().take(90).collect::<String>()
+    )];
+    if !executed_ledger.is_empty() {
+        lines.push(format!(
+            "Already executed steps (do NOT repeat completed steps — count them toward the user's requested total and execute ONLY the remaining work): {}",
+            executed_ledger.join(" ; ")
+        ));
+    }
+    if !action_counts.is_empty() {
+        if let Ok(counts_json) = serde_json::to_string(action_counts) {
+            lines.push(format!("Executed action counts so far: {}", counts_json));
+        }
+    }
+    if !items.is_empty() {
+        lines.push(
+            "Observed interactive controls (top 24; use these exact [key] IDs directly with act_control without re-calling inspect_window unless you need static text):"
+                .into(),
+        );
+        for it in items.iter().take(24) {
+            lines.push(format!("  [{}] {} \"{}\"", it.key, it.kind, it.label));
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 pub async fn warm_compact(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
@@ -141,6 +188,8 @@ pub async fn run_compact_loop(
             compact_calls,
             compact_final_hits,
             visual_calls,
+            handoff: None,
+            handoff_image: None,
         };
     }
 
@@ -161,6 +210,8 @@ pub async fn run_compact_loop(
                     compact_calls,
                     compact_final_hits,
                     visual_calls,
+                    handoff: None,
+                    handoff_image: None,
                 };
             };
             let mut proj = SurfaceProjector::new();
@@ -173,8 +224,9 @@ pub async fn run_compact_loop(
         // first before escalating to the multi-turn agent loop. `WINDOW_VISUAL_POLICY`
         // strictly returns `{"blocked":true}` for Q&A, typing, or multi-step workflows.
         let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        let mut handoff_image = None;
         if vision_ok {
-            if let Some(reply) = try_window_visual(
+            let (reply_opt, live_img) = try_window_visual(
                 backend,
                 kv,
                 cfg,
@@ -183,8 +235,8 @@ pub async fn run_compact_loop(
                 &mut visual_calls,
                 cancel.clone(),
             )
-            .await
-            {
+            .await;
+            if let Some(reply) = reply_opt {
                 kv.schedule_keepalive(cfg.model.clone(), 450);
                 return CompactOutcome::Completed {
                     reply,
@@ -194,11 +246,20 @@ pub async fn run_compact_loop(
                     visual_calls,
                 };
             }
+            handoff_image = live_img;
         }
         return CompactOutcome::Delegate {
             compact_calls,
             compact_final_hits,
             visual_calls,
+            handoff: build_compact_handoff(
+                window,
+                &projector,
+                &[],
+                &BTreeMap::new(),
+                "empty-controls",
+            ),
+            handoff_image,
         };
     }
 
@@ -273,6 +334,14 @@ pub async fn run_compact_loop(
                 compact_calls,
                 compact_final_hits,
                 visual_calls,
+                handoff: build_compact_handoff(
+                    window,
+                    &projector,
+                    &executed_ledger,
+                    &action_counts,
+                    "llm-error",
+                ),
+                handoff_image: None,
             };
         };
         if use_live_anchor {
@@ -294,13 +363,22 @@ pub async fn run_compact_loop(
                 compact_calls,
                 compact_final_hits,
                 visual_calls,
+                handoff: build_compact_handoff(
+                    window,
+                    &projector,
+                    &executed_ledger,
+                    &action_counts,
+                    "invalid-json",
+                ),
+                handoff_image: None,
             };
         };
 
         if let Some(blocked) = plan.get("blocked").and_then(|v| v.as_str()) {
             let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+            let mut handoff_image = None;
             if blocked == "visual" && vision_ok {
-                if let Some(reply) = try_window_visual(
+                let (reply_opt, live_img) = try_window_visual(
                     backend,
                     kv,
                     cfg,
@@ -309,8 +387,8 @@ pub async fn run_compact_loop(
                     &mut visual_calls,
                     cancel.clone(),
                 )
-                .await
-                {
+                .await;
+                if let Some(reply) = reply_opt {
                     kv.schedule_keepalive(cfg.model.clone(), 450);
                     return CompactOutcome::Completed {
                         reply,
@@ -320,11 +398,20 @@ pub async fn run_compact_loop(
                         visual_calls,
                     };
                 }
+                handoff_image = live_img;
             }
             return CompactOutcome::Delegate {
                 compact_calls,
                 compact_final_hits,
                 visual_calls,
+                handoff: build_compact_handoff(
+                    window,
+                    &projector,
+                    &executed_ledger,
+                    &action_counts,
+                    blocked,
+                ),
+                handoff_image,
             };
         }
 
@@ -333,6 +420,14 @@ pub async fn run_compact_loop(
                 compact_calls,
                 compact_final_hits,
                 visual_calls,
+                handoff: build_compact_handoff(
+                    window,
+                    &projector,
+                    &executed_ledger,
+                    &action_counts,
+                    "validation-reject",
+                ),
+                handoff_image: None,
             };
         };
 
@@ -376,6 +471,7 @@ pub async fn run_compact_loop(
         let mut filled_text: Option<String> = None;
         let is_final;
         let mut expects_navigation = false;
+        let mut fast_tab_key = false;
 
         let dispatched = match &action {
             CompactAction::Invoke { ref_id, final_step } => {
@@ -477,6 +573,9 @@ pub async fn run_compact_loop(
             }
             CompactAction::Key { name, final_step } => {
                 is_final = *final_step;
+                fast_tab_key = matches!(name.as_str(), "closeTab" | "previousTab" | "nextTab");
+                expects_navigation =
+                    fast_tab_key || matches!(name.as_str(), "newTab" | "back" | "forward");
                 if let Some(chord) = lookup_compact_key(name) {
                     backend
                         .send_keys(&before_win, &[chord])
@@ -494,6 +593,14 @@ pub async fn run_compact_loop(
                 compact_calls,
                 compact_final_hits,
                 visual_calls,
+                handoff: build_compact_handoff(
+                    window,
+                    &projector,
+                    &executed_ledger,
+                    &action_counts,
+                    "dispatch-failed",
+                ),
+                handoff_image: None,
             };
         }
 
@@ -523,8 +630,14 @@ pub async fn run_compact_loop(
                     }
                 }
             } else {
-                // Poll foreground title past transient loading titles; native apps repaint in <60ms.
-                let (poll_iters, poll_ms) = if is_web_doc { (32, 90) } else { (8, 45) };
+                // Poll foreground title past transient loading titles; tab keys & native apps settle quickly.
+                let (poll_iters, poll_ms) = if fast_tab_key {
+                    (12, 45)
+                } else if is_web_doc {
+                    (32, 90)
+                } else {
+                    (8, 45)
+                };
                 let mut confirmed_title: Option<WindowInfo> = None;
                 for _ in 0..poll_iters {
                     tokio::time::sleep(Duration::from_millis(poll_ms)).await;
@@ -584,9 +697,11 @@ pub async fn run_compact_loop(
         }
 
         // Standard post-action settle and UIA re-read.
-        // Native apps settle in ~50ms without DOM paint delay; web docs wait past transient titles.
+        // Tab shortcuts & native apps settle in ~50ms without DOM paint delay; web nav waits past transient titles.
         if expects_navigation {
-            let (poll_iters, poll_ms, dom_settle_ms) = if is_web_doc {
+            let (poll_iters, poll_ms, dom_settle_ms) = if fast_tab_key {
+                (12, 45, 0)
+            } else if is_web_doc {
                 (20, 100, 360)
             } else {
                 (5, 45, 0)
@@ -622,13 +737,13 @@ pub async fn run_compact_loop(
             .await
             .ok()
             .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
-        let mut visual_changed = false;
-        let mut verify_tag = "uncertain".to_string();
         let already_selected_invoke = matches!(&action, CompactAction::Invoke { .. })
             && target_sig
                 .as_ref()
                 .map(|(_, l)| l.contains("[selected]"))
                 .unwrap_or(false);
+        let mut visual_changed = false;
+        let mut verify_tag = "uncertain".to_string();
         if let Some(aw) = &after_win {
             let check = assess_change(&before_win, aw);
             verify_tag = if already_selected_invoke {
@@ -643,6 +758,14 @@ pub async fn run_compact_loop(
                     compact_calls,
                     compact_final_hits,
                     visual_calls,
+                    handoff: build_compact_handoff(
+                        window,
+                        &projector,
+                        &executed_ledger,
+                        &action_counts,
+                        "verify-budget",
+                    ),
+                    handoff_image: None,
                 };
             }
         }
@@ -653,6 +776,14 @@ pub async fn run_compact_loop(
                 compact_calls,
                 compact_final_hits,
                 visual_calls,
+                handoff: build_compact_handoff(
+                    window,
+                    &projector,
+                    &executed_ledger,
+                    &action_counts,
+                    "uia-read-failed",
+                ),
+                handoff_image: None,
             };
         };
         let mut next_patch = projector.project(&next_snap, false);
@@ -734,9 +865,21 @@ pub async fn run_compact_loop(
         compact_calls,
         compact_final_hits,
         visual_calls,
+        handoff: build_compact_handoff(
+            window,
+            &projector,
+            &executed_ledger,
+            &action_counts,
+            "step-limit",
+        ),
+        handoff_image: None,
     }
 }
 
+/// Returns `(completed_reply, live_unmutated_screenshot_for_handoff)`.
+/// When vision declines with `{"blocked":true}` (e.g. visual Q&A / reading / multi-step task),
+/// the already-captured live window screenshot is returned so the escalated `agent` can inspect
+/// it directly on Turn 1 without taking a duplicate screenshot.
 async fn try_window_visual(
     backend: &dyn DesktopBackend,
     kv: &KvMemClient,
@@ -745,18 +888,17 @@ async fn try_window_visual(
     spoken: &str,
     visual_calls: &mut usize,
     cancel: CancellationToken,
-) -> Option<String> {
-    let img = backend
-        .capture_window(window, cfg.visual_max_edge)
-        .await
-        .ok()?;
+) -> (Option<String>, Option<String>) {
+    let Ok(img) = backend.capture_window(window, cfg.visual_max_edge).await else {
+        return (None, None);
+    };
     let prompt = format!(
         "User spoken request: {}\nActive window title: {}\nLocate the exact single clickable target or return {{\"blocked\":true}}.",
         serde_json::to_string(spoken).unwrap_or_default(),
         serde_json::to_string(&window.title).unwrap_or_default(),
     );
     *visual_calls += 1;
-    let (pt, label) = query_vision_point(
+    let Some((pt, label)) = query_vision_point(
         kv,
         &cfg.model,
         WINDOW_VISUAL_POLICY,
@@ -766,18 +908,24 @@ async fn try_window_visual(
         992,
         cancel,
     )
-    .await?;
-    let before = backend
+    .await
+    else {
+        return (None, Some(img));
+    };
+    let Some(before) = backend
         .list_windows(true, cfg.verify_enabled)
         .await
         .ok()
-        .and_then(|v| v.into_iter().find(|w| w.active && w.same_identity(window)))?;
+        .and_then(|v| v.into_iter().find(|w| w.active && w.same_identity(window)))
+    else {
+        return (None, None);
+    };
     if !backend
         .click_window_relative(&before, pt[0], pt[1])
         .await
         .unwrap_or(false)
     {
-        return None;
+        return (None, None);
     }
     if let Some(b) = before.bounds.as_deref() {
         let nums: Vec<i32> = b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
@@ -816,7 +964,9 @@ async fn try_window_visual(
             }
         }
     }
-    let mut after = after?;
+    let Some(mut after) = after else {
+        return (None, None);
+    };
     // If click hasn't visibly navigated yet (e.g. browser opening a new tab), briefly poll up to 1.2s
     if assess_change(&before, &after).verdict == Verdict::Unchanged
         && !is_transient_title(&after.title)
@@ -864,15 +1014,21 @@ async fn try_window_visual(
             label.as_str()
         };
         if !after.title.is_empty() && after.title != before.title {
-            Some(format!(
-                "已点击「{}」，当前页面已更新为「{}」。",
-                name, after.title
-            ))
+            (
+                Some(format!(
+                    "已点击「{}」，当前页面已更新为「{}」。",
+                    name, after.title
+                )),
+                None,
+            )
         } else {
-            Some(format!("已点击「{}」，并确认界面已更新。", name))
+            (
+                Some(format!("已点击「{}」，并确认界面已更新。", name)),
+                None,
+            )
         }
     } else {
-        None
+        (None, None)
     }
 }
 
