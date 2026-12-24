@@ -9,7 +9,11 @@ use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
 use kv_core::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };
-use kv_core::types::{EngineConfig, HudEvent};
+use kv_core::types::{
+    AppEntry, ConfirmDecision, ConfirmRequest, CropCapture, DesktopBackend, EngineConfig, FolderOp,
+    HaloTarget, HudEvent, MouseButton, OverlayClickResult, ScreenCapture, ShellCommandResult,
+    UiaTreeSnapshot, WindowAction, WindowInfo,
+};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal, LinuxDesktopBackend as PlatformBackend};
 #[cfg(not(target_os = "linux"))]
@@ -17,9 +21,146 @@ use kv_win::{HudHandle, HudSignal, WinDesktopBackend as PlatformBackend};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct EvalConfirmState {
+    mode: Option<ConfirmDecision>,
+    requests: Vec<ConfirmRequest>,
+}
+
+struct EvalBackendWrapper {
+    inner: PlatformBackend,
+    confirm: Arc<Mutex<EvalConfirmState>>,
+}
+
+#[async_trait::async_trait]
+impl DesktopBackend for EvalBackendWrapper {
+    async fn list_windows(
+        &self,
+        foreground_only: bool,
+        with_frame: bool,
+    ) -> Result<Vec<WindowInfo>> {
+        self.inner.list_windows(foreground_only, with_frame).await
+    }
+    async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
+        self.inner.window_action(target, action).await
+    }
+    async fn send_keys(
+        &self,
+        target: &WindowInfo,
+        chords: &[(String, Vec<String>)],
+    ) -> Result<bool> {
+        self.inner.send_keys(target, chords).await
+    }
+    async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
+        self.inner.paste_text(target, text).await
+    }
+    async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool> {
+        self.inner.scroll_window(target, delta_lines).await
+    }
+    async fn click_window_relative(
+        &self,
+        target: &WindowInfo,
+        x_thousandths: i32,
+        y_thousandths: i32,
+    ) -> Result<bool> {
+        self.inner
+            .click_window_relative(target, x_thousandths, y_thousandths)
+            .await
+    }
+    async fn click_window_relative_button(
+        &self,
+        target: &WindowInfo,
+        x_thousandths: i32,
+        y_thousandths: i32,
+        button: MouseButton,
+    ) -> Result<bool> {
+        self.inner
+            .click_window_relative_button(target, x_thousandths, y_thousandths, button)
+            .await
+    }
+    async fn drag_window_relative(
+        &self,
+        target: &WindowInfo,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+    ) -> Result<bool> {
+        self.inner
+            .drag_window_relative(target, from_x, from_y, to_x, to_y)
+            .await
+    }
+    async fn read_uia(
+        &self,
+        target: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+        include_text: bool,
+    ) -> Result<UiaTreeSnapshot> {
+        self.inner
+            .read_uia(target, max_elements, max_depth, include_text)
+            .await
+    }
+    async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool> {
+        self.inner.invoke_uia(target, key, select_only).await
+    }
+    async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+        self.inner.set_value_uia(target, key, text).await
+    }
+    async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+        self.inner.click_uia(target, key).await
+    }
+    async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String> {
+        self.inner.capture_window(target, max_edge).await
+    }
+    async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture> {
+        self.inner.capture_screen(max_edge).await
+    }
+    async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture> {
+        self.inner.crop_screen(x, y, size).await
+    }
+    async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult> {
+        self.inner.click_screen(x, y).await
+    }
+    async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+        self.inner.list_apps().await
+    }
+    async fn launch_app(&self, query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>> {
+        self.inner.launch_app(query, alt).await
+    }
+    async fn apply_folder(&self, folder_path: &str, op: &FolderOp) -> Result<String> {
+        self.inner.apply_folder(folder_path, op).await
+    }
+    async fn run_command(
+        &self,
+        command: &str,
+        cwd: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<ShellCommandResult> {
+        self.inner.run_command(command, cwd, timeout_ms).await
+    }
+    fn emit_halo(&self, halo: &HaloTarget) {
+        self.inner.emit_halo(halo);
+    }
+    fn clear_halo(&self) {
+        self.inner.clear_halo();
+    }
+    async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+        let mode = {
+            let mut st = self.confirm.lock().unwrap_or_else(|e| e.into_inner());
+            st.requests.push(req.clone());
+            st.mode
+        };
+        match mode {
+            Some(dec) => dec,
+            None => self.inner.request_confirmation(req).await,
+        }
+    }
+}
 
 fn find_audio_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("DIVE_AUDIO_DIR") {
@@ -236,7 +377,10 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
     Ok(())
 }
 
-async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
+async fn run_eval_server(
+    engine: Arc<DesktopEngine>,
+    confirm_state: Arc<Mutex<EvalConfirmState>>,
+) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         let stdin = io::stdin();
@@ -484,6 +628,36 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
                 }
                 engine.reset_session().await;
                 writeln!(out, "{}", json!({"ok": true}))?;
+                out.flush()?;
+            }
+            "set_confirm_mode" => {
+                let mode_str = req.get("mode").and_then(|v| v.as_str()).unwrap_or("live");
+                let dec = match mode_str {
+                    "confirm" => Some(ConfirmDecision::Confirmed),
+                    "cancel" => Some(ConfirmDecision::Cancelled),
+                    "stop" => Some(ConfirmDecision::Stopped),
+                    "timeout" => Some(ConfirmDecision::TimedOut),
+                    _ => None,
+                };
+                let mut st = confirm_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.mode = dec;
+                if req.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    st.requests.clear();
+                }
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"ok": true, "mode": mode_str, "requests": st.requests.len()})
+                )?;
+                out.flush()?;
+            }
+            "confirm_stats" => {
+                let st = confirm_state.lock().unwrap_or_else(|e| e.into_inner());
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"ok": true, "count": st.requests.len(), "requests": st.requests})
+                )?;
                 out.flush()?;
             }
             "set_async_worker" => {
@@ -962,7 +1136,7 @@ async fn main() -> Result<()> {
 
     if args.iter().any(|a| a == "--eval-server") {
         // Eval mode pre-authorizes consent-gated actions matching benchmark withConsent(true),
-        // while honoring explicit `DIVE_SHELL=0`, `DIVE_FILES=0`, `DIVE_OVERLAY=0` overrides.
+        // while honoring explicit `DIVE_SHELL=0`, `DIVE_FILES=0`, `DIVE_OVERLAY=0`, `DIVE_CONFIRM_GATE=1` overrides.
         let mut eval_cfg = cfg;
         eval_cfg.allow_apps = true;
         eval_cfg.allow_system_input = true;
@@ -970,9 +1144,16 @@ async fn main() -> Result<()> {
         eval_cfg.folder_actions = env_not_zero("DIVE_FILES");
         eval_cfg.overlay_actions = env_not_zero("DIVE_OVERLAY");
         eval_cfg.shell_actions = env_not_zero("DIVE_SHELL");
-        let backend = Arc::new(PlatformBackend::new(None));
+        eval_cfg.confirm_destructive = std::env::var("DIVE_CONFIRM_GATE")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let confirm_state = Arc::new(Mutex::new(EvalConfirmState::default()));
+        let backend = Arc::new(EvalBackendWrapper {
+            inner: PlatformBackend::new(None),
+            confirm: confirm_state.clone(),
+        });
         let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
-        return run_eval_server(engine).await;
+        return run_eval_server(engine, confirm_state).await;
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--test-audio") {

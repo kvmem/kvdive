@@ -45,6 +45,10 @@ mod stub {
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
+        pub fn clear_halo(&self) {}
+        pub async fn request_confirmation(&self, _req: &ConfirmRequest) -> ConfirmDecision {
+            ConfirmDecision::Confirmed
+        }
         pub fn close(&self) {}
     }
 
@@ -338,6 +342,20 @@ mod win_impl {
         fn emit_halo(&self, halo: &HaloTarget) {
             if let Some(h) = &self.hud {
                 h.emit_halo(halo);
+            }
+        }
+
+        fn clear_halo(&self) {
+            if let Some(h) = &self.hud {
+                h.clear_halo();
+            }
+        }
+
+        async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+            if let Some(h) = &self.hud {
+                h.request_confirmation(req).await
+            } else {
+                ConfirmDecision::Confirmed
             }
         }
     }

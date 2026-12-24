@@ -1,6 +1,6 @@
 use crate::grounding::overlay::{
-    map_point, needs_crop_refinement, query_vision_hit, query_vision_point, WINDOW_REFINE_POLICY,
-    WINDOW_VISUAL_POLICY,
+    annotate_crop_anchor_ticks, map_point, needs_crop_refinement, query_vision_hit,
+    query_vision_point, WINDOW_REFINE_POLICY, WINDOW_VISUAL_POLICY,
 };
 use crate::grounding::surface::{
     has_substantive_controls, is_open_only_request, is_search_results_title, lookup_compact_key,
@@ -10,7 +10,10 @@ use crate::grounding::surface::{
 use crate::planner::agent::format_agent_prewarm_context;
 use crate::planner::verify::{assess_change, Verdict, VerifyBudget};
 use crate::runtime::engine::TurnTelemetry;
-use crate::types::{DesktopBackend, EngineConfig, HaloTarget, UiaTreeSnapshot, WindowInfo};
+use crate::types::{
+    ConfirmDecision, ConfirmRequest, DesktopBackend, EngineConfig, HaloStyle, HaloTarget,
+    UiaTreeSnapshot, WindowInfo,
+};
 use kv_client::{strip_json_fence, KvMemClient, COMPACT_SEED_USER};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -282,6 +285,39 @@ fn is_transient_title(title: &str) -> bool {
         )
 }
 
+fn looks_like_multi_step_visual_request(spoken: &str) -> bool {
+    let lower = spoken.to_lowercase();
+    let has_typing = [
+        "type ",
+        "write ",
+        "enter text",
+        "press enter",
+        "and press ",
+        "then press ",
+        "输入",
+        "打字",
+        "写上",
+        "填入",
+        "回车",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if has_typing {
+        return true;
+    }
+    let has_multi_click = [
+        "then click",
+        "and click",
+        ", click ",
+        "然后点",
+        "再点",
+        "并点击",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    has_multi_click
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_compact_loop(
     backend: &dyn DesktopBackend,
@@ -354,7 +390,7 @@ pub async fn run_compact_loop(
     if !has_substantive_controls(&initial_patch) {
         let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
         let mut handoff_image = None;
-        if vision_ok {
+        if vision_ok && !looks_like_multi_step_visual_request(spoken) {
             telemetry.observe("界面控件较少，截屏视觉定位…");
             let (reply_opt, live_img) = try_window_visual(
                 backend,
@@ -379,6 +415,14 @@ pub async fn run_compact_loop(
                 };
             }
             handoff_image = live_img;
+        } else if vision_ok {
+            handoff_image = match prewarm_image {
+                Some(u) if !u.is_empty() => Some(u),
+                _ => backend
+                    .capture_window(window, cfg.visual_max_edge)
+                    .await
+                    .ok(),
+            };
         }
         return CompactOutcome::Delegate {
             compact_calls,
@@ -511,7 +555,7 @@ pub async fn run_compact_loop(
         if let Some(blocked) = plan.get("blocked").and_then(|v| v.as_str()) {
             let vision_ok = cfg.visual_enabled && kv.capabilities().await.vision_supported();
             let mut handoff_image = None;
-            if blocked == "visual" && vision_ok {
+            if blocked == "visual" && vision_ok && !looks_like_multi_step_visual_request(spoken) {
                 let (reply_opt, live_img) = try_window_visual(
                     backend,
                     kv,
@@ -535,6 +579,11 @@ pub async fn run_compact_loop(
                     };
                 }
                 handoff_image = live_img;
+            } else if blocked == "visual" && vision_ok {
+                handoff_image = backend
+                    .capture_window(window, cfg.visual_max_edge)
+                    .await
+                    .ok();
             }
             return CompactOutcome::Delegate {
                 compact_calls,
@@ -625,7 +674,60 @@ pub async fn run_compact_loop(
                 expects_navigation = true;
                 if let Some(item) = projector.find_ref(*ref_id).cloned() {
                     let short_lbl: String = item.label.chars().take(28).collect();
+                    let halo_opt =
+                        item.bounds
+                            .filter(|b| b[2] > b[0] && b[3] > b[1])
+                            .map(|b| HaloTarget {
+                                x: (b[0] + b[2]) / 2,
+                                y: (b[1] + b[3]) / 2,
+                                width: Some((b[2] - b[0]).max(24)),
+                                height: Some((b[3] - b[1]).max(24)),
+                                label: format!(
+                                    "点击 · {}",
+                                    item.label.chars().take(16).collect::<String>()
+                                ),
+                                style: HaloStyle::Click,
+                            });
+                    if cfg.confirm_destructive
+                        && crate::planner::agent::is_destructive_gui_target(&item.label)
+                    {
+                        let risky = halo_opt.as_ref().map(|h| HaloTarget {
+                            style: HaloStyle::Risky,
+                            label: format!(
+                                "待确认 · {}",
+                                item.label.chars().take(16).collect::<String>()
+                            ),
+                            ..h.clone()
+                        });
+                        if let Some(ref rh) = risky {
+                            backend.emit_halo(rh);
+                        }
+                        let dec = backend
+                            .request_confirmation(&ConfirmRequest {
+                                action_label: format!("点击「{}」", short_lbl),
+                                detail: "检测到高危/不可逆界面操作，请确认后继续".into(),
+                                timeout_secs: 10,
+                                target: risky,
+                            })
+                            .await;
+                        backend.clear_halo();
+                        if dec != ConfirmDecision::Confirmed {
+                            if dec == ConfirmDecision::Stopped {
+                                cancel.cancel();
+                            }
+                            return CompactOutcome::Completed {
+                                reply: format!("已在本地确认门禁取消高危操作「{}」。", short_lbl),
+                                verify: Some("cancelled/confirm_gate".into()),
+                                compact_calls,
+                                compact_final_hits,
+                                visual_calls,
+                            };
+                        }
+                    }
                     telemetry.action(format!("点击「{}」", short_lbl));
+                    if let Some(ref ch) = halo_opt {
+                        backend.emit_halo(ch);
+                    }
                     let already_sel = item.label.contains("[selected]");
                     target_sig = Some((item.kind.clone(), item.label.clone()));
                     let ok = backend
@@ -703,6 +805,52 @@ pub async fn run_compact_loop(
                         false
                     } else if let Some(inv_ref) = invoke {
                         if let Some(btn) = projector.find_ref(*inv_ref).cloned() {
+                            if cfg.confirm_destructive
+                                && crate::planner::agent::is_destructive_gui_target(&btn.label)
+                            {
+                                let short_b: String = btn.label.chars().take(28).collect();
+                                let risky =
+                                    btn.bounds.filter(|b| b[2] > b[0] && b[3] > b[1]).map(|b| {
+                                        HaloTarget {
+                                            x: (b[0] + b[2]) / 2,
+                                            y: (b[1] + b[3]) / 2,
+                                            width: Some((b[2] - b[0]).max(24)),
+                                            height: Some((b[3] - b[1]).max(24)),
+                                            label: format!(
+                                                "待确认 · {}",
+                                                btn.label.chars().take(16).collect::<String>()
+                                            ),
+                                            style: HaloStyle::Risky,
+                                        }
+                                    });
+                                if let Some(ref rh) = risky {
+                                    backend.emit_halo(rh);
+                                }
+                                let dec = backend
+                                    .request_confirmation(&ConfirmRequest {
+                                        action_label: format!("点击「{}」", short_b),
+                                        detail: "检测到高危/不可逆界面操作，请确认后继续".into(),
+                                        timeout_secs: 10,
+                                        target: risky,
+                                    })
+                                    .await;
+                                backend.clear_halo();
+                                if dec != ConfirmDecision::Confirmed {
+                                    if dec == ConfirmDecision::Stopped {
+                                        cancel.cancel();
+                                    }
+                                    return CompactOutcome::Completed {
+                                        reply: format!(
+                                            "已在本地确认门禁取消高危操作「{}」。",
+                                            short_b
+                                        ),
+                                        verify: Some("cancelled/confirm_gate".into()),
+                                        compact_calls,
+                                        compact_final_hits,
+                                        visual_calls,
+                                    };
+                                }
+                            }
                             target_sig = Some((btn.kind.clone(), btn.label.clone()));
                             let ok = backend
                                 .invoke_uia(&before_win, &btn.key, btn.select_only)
@@ -1131,19 +1279,35 @@ async fn try_window_visual(
                     }
                 ));
                 let (cx, cy) = map_point(coarse_pt, wb);
-                if let Ok(crop) = backend.crop_screen(cx, cy, 520).await {
+                let crop_sz = (((wb[2] - wb[0]) as f64) * 0.20)
+                    .round()
+                    .clamp(520.0, 640.0) as u32;
+                if let Ok(crop) = backend.crop_screen(cx, cy, crop_sz).await {
                     if cancel.is_cancelled() {
                         return (None, None);
                     }
+                    let cw = (crop.crop_bounds[2] - crop.crop_bounds[0]).max(1) as f64;
+                    let ch = (crop.crop_bounds[3] - crop.crop_bounds[1]).max(1) as f64;
+                    let anchor_nx = (((cx - crop.crop_bounds[0]) as f64 * 1000.0) / cw)
+                        .round()
+                        .clamp(1.0, 999.0) as i32;
+                    let anchor_ny = (((cy - crop.crop_bounds[1]) as f64 * 1000.0) / ch)
+                        .round()
+                        .clamp(1.0, 999.0) as i32;
+                    let marked_crop =
+                        annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
                     let refine_prompt = format!(
-                        "User spoken request: {}\nCandidate target from full window: {}\nReturn the exact center of this clickable target in this 1:1 zoomed crop, or {{\"blocked\":true}} if absent.",
+                        "User spoken request: {}\nCandidate target from full window: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Stay on the row/group near y={} unless it is blank space, and return the exact visual center of the requested target (or {{\"blocked\":true}} if absent).",
                         serde_json::to_string(spoken).unwrap_or_default(),
                         serde_json::to_string(if label.is_empty() {
                             "target control"
                         } else {
                             &label
                         })
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                        anchor_nx,
+                        anchor_ny,
+                        anchor_ny,
                     );
                     *visual_calls += 1;
                     if let Some((fine_pt, fine_label)) = query_vision_point(
@@ -1151,7 +1315,7 @@ async fn try_window_visual(
                         &cfg.model,
                         WINDOW_REFINE_POLICY,
                         &refine_prompt,
-                        &crop.image_data_url,
+                        &marked_crop,
                         2,
                         998,
                         cancel.clone(),
@@ -1188,6 +1352,49 @@ async fn try_window_visual(
         }
     ));
     telemetry.record_action();
+    if let Some(wb) = win_bounds {
+        let (hx, hy) = map_point(final_pt, wb);
+        let preview = HaloTarget {
+            x: hx,
+            y: hy,
+            width: Some(44),
+            height: Some(36),
+            label: if label.is_empty() {
+                "准备点击".into()
+            } else {
+                format!("准备点击 · {}", label.chars().take(12).collect::<String>())
+            },
+            style: HaloStyle::Preview,
+        };
+        if cfg.confirm_destructive && crate::planner::agent::is_destructive_gui_target(&label) {
+            let risky = HaloTarget {
+                style: HaloStyle::Risky,
+                label: format!("待确认 · {}", label.chars().take(16).collect::<String>()),
+                ..preview.clone()
+            };
+            backend.emit_halo(&risky);
+            let dec = backend
+                .request_confirmation(&ConfirmRequest {
+                    action_label: format!("点击「{}」", label),
+                    detail: "检测到高危/不可逆界面操作，请确认后继续".into(),
+                    timeout_secs: 10,
+                    target: Some(risky),
+                })
+                .await;
+            backend.clear_halo();
+            if dec != ConfirmDecision::Confirmed {
+                if dec == ConfirmDecision::Stopped {
+                    cancel.cancel();
+                }
+                return (
+                    Some(format!("已在本地确认门禁取消高危操作「{}」。", label)),
+                    None,
+                );
+            }
+        } else {
+            backend.emit_halo(&preview);
+        }
+    }
     if !backend
         .click_window_relative(&before, final_pt[0], final_pt[1])
         .await
@@ -1207,6 +1414,7 @@ async fn try_window_visual(
             } else {
                 label.clone()
             },
+            style: HaloStyle::Click,
         });
     }
     // Adaptive early-exit settle: native apps repaint/retitle in <80ms; keep full 500ms budget

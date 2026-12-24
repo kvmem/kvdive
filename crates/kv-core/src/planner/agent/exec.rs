@@ -8,12 +8,18 @@ use super::tools_io::{
 };
 use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
 use super::visual_annotate::annotate_zoom_crop;
-use crate::grounding::overlay::handle_desktop_overlay;
+use crate::grounding::overlay::{
+    annotate_crop_anchor_ticks, handle_desktop_overlay, map_point, query_vision_point,
+    WINDOW_REFINE_POLICY,
+};
 use crate::planner::verify::{assess_change, Verdict};
 use crate::planner::worker::{run_worker_with_options, BackgroundWorkerManager};
 use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
-use crate::types::{DesktopBackend, EngineConfig, MouseButton, WindowAction, WindowInfo};
+use crate::types::{
+    ConfirmDecision, ConfirmRequest, DesktopBackend, EngineConfig, HaloStyle, HaloTarget,
+    MouseButton, WindowAction, WindowInfo,
+};
 use kv_client::KvMemClient;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -205,6 +211,85 @@ pub(crate) fn unescape_send_keys_text(text: &str) -> String {
     text.replace("\\r\\n", "\n").replace("\\n", "\n")
 }
 
+/// Generic high-risk/destructive GUI control matcher (zero app-specific names).
+/// Triggers the local interactive `Confirm action?` overlay gate before dispatching the click.
+pub fn is_destructive_gui_target(label: &str) -> bool {
+    let lower = label.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PATTERNS: &[&str] = &[
+        "reset the canvas",
+        "reset canvas",
+        "clear canvas",
+        "reset all",
+        "clear all",
+        "delete all",
+        "remove all",
+        "permanently delete",
+        "empty trash",
+        "empty recycle",
+        "format drive",
+        "format disk",
+        "factory reset",
+        "wipe ",
+        "uninstall",
+        "清空画布",
+        "重置画布",
+        "全部删除",
+        "全部清空",
+        "永久删除",
+        "清空回收站",
+        "格式化",
+        "恢复出厂",
+        "卸载",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn parse_window_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
+    let nums: Vec<i32> = w
+        .bounds
+        .as_deref()?
+        .split(',')
+        .filter_map(|p| p.trim().parse().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+        Some([nums[0], nums[1], nums[2], nums[3]])
+    } else {
+        None
+    }
+}
+
+fn extract_at_coords(row: &str) -> Option<(i32, i32)> {
+    let idx = row.rfind("@(")?;
+    let rest = &row[idx + 2..];
+    let end = rest.find(')')?;
+    let (xs, ys) = rest[..end].split_once(',')?;
+    Some((xs.trim().parse().ok()?, ys.trim().parse().ok()?))
+}
+
+fn point_matches_ctrl_map(
+    ctrl_map: &std::collections::BTreeMap<String, String>,
+    x: i32,
+    y: i32,
+) -> bool {
+    ctrl_map.values().any(|row| {
+        extract_at_coords(row)
+            .map(|(ux, uy)| (ux - x).abs() <= 14 && (uy - y).abs() <= 14)
+            .unwrap_or(false)
+    })
+}
+
+fn extract_quoted_control_label(row: &str) -> String {
+    if let Some(start) = row.find('"') {
+        if let Some(end) = row[start + 1..].find('"') {
+            return row[start + 1..start + 1 + end].trim().to_string();
+        }
+    }
+    row.trim().chars().take(48).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -212,11 +297,13 @@ pub(super) async fn execute_agent_tool(
     cfg: &EngineConfig,
     name: &str,
     args: &Value,
+    spoken: &str,
     default_cwd: Option<&str>,
     open_doc_paths: &[String],
     last_ctrl_map: &std::collections::BTreeMap<String, String>,
     last_visual: Option<&LastVisualFrame>,
     last_pointer: Option<(&str, i32, i32)>,
+    require_fresh_screenshot: bool,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -568,6 +655,61 @@ pub(super) async fn execute_agent_tool(
                 w.clone()
             };
             let ctrl_row_before = last_ctrl_map.get(key).map(|s| s.as_str()).unwrap_or("");
+            if cfg.confirm_destructive
+                && matches!(act, "invoke" | "click")
+                && is_destructive_gui_target(ctrl_row_before)
+            {
+                let lbl = extract_quoted_control_label(ctrl_row_before);
+                let target_halo = parse_window_bounds(&before_win).and_then(|wb| {
+                    extract_at_coords(ctrl_row_before).map(|(ux, uy)| {
+                        let (hx, hy) = map_point([ux, uy], wb);
+                        HaloTarget {
+                            x: hx,
+                            y: hy,
+                            width: Some(180),
+                            height: Some(36),
+                            label: format!("待确认 · {}", lbl.chars().take(18).collect::<String>()),
+                            style: HaloStyle::Risky,
+                        }
+                    })
+                });
+                if let Some(ref th) = target_halo {
+                    backend.emit_halo(th);
+                }
+                telemetry.observe(format!("等待本地确认高危操作 · {}", lbl));
+                let dec = backend
+                    .request_confirmation(&ConfirmRequest {
+                        action_label: format!("点击「{}」", lbl),
+                        detail: "高危操作已暂停，请在浮窗确认或取消（不抢焦点）".into(),
+                        timeout_secs: 10,
+                        target: target_halo,
+                    })
+                    .await;
+                backend.clear_halo();
+                if dec != ConfirmDecision::Confirmed {
+                    if dec == ConfirmDecision::Stopped {
+                        cancel.cancel();
+                    }
+                    let dec_str = match dec {
+                        ConfirmDecision::Cancelled => "cancelled",
+                        ConfirmDecision::Stopped => "stopped",
+                        ConfirmDecision::TimedOut => "timed_out",
+                        ConfirmDecision::Confirmed => "confirmed",
+                    };
+                    return (
+                        json!({
+                            "ok": false,
+                            "cancelled_by_user": true,
+                            "decision": dec_str,
+                            "control": lbl,
+                            "reason": "Local Confirm gate paused and cancelled this destructive action. Do NOT retry; inform the user cleanly."
+                        })
+                        .to_string(),
+                        None,
+                        false,
+                    );
+                }
+            }
             let is_toggle_ctrl =
                 ctrl_row_before.contains(" CheckBox ") || ctrl_row_before.contains(" RadioButton ");
             let prev_toggle_checked = if ctrl_row_before.contains("[checked]")
@@ -995,7 +1137,13 @@ pub(super) async fn execute_agent_tool(
                 }
                 match backend.capture_window(&w, cfg.visual_max_edge).await {
                     Ok(url) => (
-                        json!({"ok": true, "window_id": w.id, "title": w.title}).to_string(),
+                        json!({
+                            "ok": true,
+                            "window_id": w.id,
+                            "title": w.title,
+                            "coord_space": "normalized_0_to_1000_of_window (x=0..1000 left..right, y=0..1000 top..bottom; 500,500 is exact window center — NEVER use raw pixel coords)"
+                        })
+                        .to_string(),
                         Some(url),
                         false,
                     ),
@@ -1094,6 +1242,19 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            // Cross-turn stale-coordinate guard: in multi-turn sessions, require a fresh
+            // screenshot in THIS turn before blind visual clicks (UIA @(x,y) points from
+            // this turn's [Visible controls] remain allowed without an extra screenshot).
+            if require_fresh_screenshot
+                && button != MouseButton::Hover
+                && !point_matches_ctrl_map(last_ctrl_map, x as i32, y as i32)
+            {
+                return (
+                    "error: no live screenshot captured in this turn yet — call screenshot(full_screen=false, window_id=...) first so click_point uses fresh 0..1000 coordinates from the live screen instead of guessing from an earlier turn.".into(),
+                    None,
+                    true,
+                );
+            }
             if !w.active && button != MouseButton::Hover {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1108,12 +1269,112 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
+            let target_desc = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let want_refine = args.get("refine").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut click_x = (x as i32).clamp(1, 999);
+            let mut click_y = (y as i32).clamp(1, 999);
+            let mut refined_json: Option<Value> = None;
+            let mut refined_label = target_desc.to_string();
+
+            // 2-pass DPI-aware 1:1 native-resolution zoomed crop refinement:
+            // locks onto small icons, dense toolbars (12-24px), and canvas targets, and
+            // refuses to click empty space if the requested visual target is absent from the crop.
+            if want_refine
+                && !target_desc.is_empty()
+                && button != MouseButton::Hover
+                && cfg.visual_enabled
+                && cfg.window_visual_refine
+                && kv.capabilities().await.vision_supported()
+            {
+                if let Some(wb) = parse_window_bounds(&before_win) {
+                    let (cx, cy) = map_point([click_x, click_y], wb);
+                    let crop_sz = (((wb[2] - wb[0]) as f64) * 0.20)
+                        .round()
+                        .clamp(520.0, 640.0) as u32;
+                    if let Ok(crop) = backend.crop_screen(cx, cy, crop_sz).await {
+                        telemetry.observe(format!(
+                            "1:1 局部精定位 · {}",
+                            target_desc.chars().take(24).collect::<String>()
+                        ));
+                        let cw = (crop.crop_bounds[2] - crop.crop_bounds[0]).max(1) as f64;
+                        let ch = (crop.crop_bounds[3] - crop.crop_bounds[1]).max(1) as f64;
+                        let anchor_nx = (((cx - crop.crop_bounds[0]) as f64 * 1000.0) / cw)
+                            .round()
+                            .clamp(1.0, 999.0) as i32;
+                        let anchor_ny = (((cy - crop.crop_bounds[1]) as f64 * 1000.0) / ch)
+                            .round()
+                            .clamp(1.0, 999.0) as i32;
+                        let marked_crop =
+                            annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
+                        let refine_prompt = format!(
+                            "User request: {}\nTarget to click: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Stay on the row/group near y={} unless it is blank space, count carefully within that cluster from its visible left border, and return the EXACT visual center of the requested target (x,y in 2..998 of THIS crop). If this target is NOT visible anywhere inside this crop, return {{\"blocked\":true}}.",
+                            serde_json::to_string(spoken).unwrap_or_default(),
+                            serde_json::to_string(target_desc).unwrap_or_default(),
+                            anchor_nx,
+                            anchor_ny,
+                            anchor_ny,
+                        );
+                        match query_vision_point(
+                            kv,
+                            &cfg.model,
+                            WINDOW_REFINE_POLICY,
+                            &refine_prompt,
+                            &marked_crop,
+                            2,
+                            998,
+                            cancel.clone(),
+                        )
+                        .await
+                        {
+                            Some((fine_pt, fine_lbl)) => {
+                                let (fx, fy) = map_point(fine_pt, crop.crop_bounds);
+                                let rx = (((fx - wb[0]) as f64 * 1000.0) / (wb[2] - wb[0]) as f64)
+                                    .round()
+                                    .clamp(2.0, 998.0)
+                                    as i32;
+                                let ry = (((fy - wb[1]) as f64 * 1000.0) / (wb[3] - wb[1]) as f64)
+                                    .round()
+                                    .clamp(2.0, 998.0)
+                                    as i32;
+                                refined_json = Some(json!({
+                                    "coarse": [click_x, click_y],
+                                    "refined": [rx, ry],
+                                    "crop_size": crop_sz,
+                                    "label": fine_lbl,
+                                }));
+                                click_x = rx;
+                                click_y = ry;
+                                if !fine_lbl.is_empty() {
+                                    refined_label = fine_lbl;
+                                }
+                            }
+                            None => {
+                                return (
+                                    json!({
+                                        "ok": false,
+                                        "target_missing_in_crop": true,
+                                        "coarse": [click_x, click_y],
+                                        "target": target_desc,
+                                        "hint": "Target was NOT visible near (x, y) in the 1:1 zoomed crop. Re-check normalized 0..1000 window coordinates (x=500, y=500 is exact center; NEVER use JPEG pixel coords like 1024x609) and retry click_point."
+                                    })
+                                    .to_string(),
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             // Pre-click visual patch re-anchoring (visual servoing): if the target pixels around
             // (x, y) moved since the last screenshot of this window, track the exact visual patch
             // in a fresh live frame (<10 ms) so clicks land on moving modals/popups instead of stale
             // coordinates. Static UI targets exit in <0.1 ms with zero coordinate change.
-            let mut click_x = x as i32;
-            let mut click_y = y as i32;
             let mut reanchored_json: Option<Value> = None;
             if matches!(button, MouseButton::Left | MouseButton::Double) {
                 if let Some(ref_frame) = last_visual.filter(|f| {
@@ -1161,35 +1422,107 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
+
+            // Local Confirm gate for destructive visual clicks + pre-click target highlight box
+            let screen_pt =
+                parse_window_bounds(&before_win).map(|wb| map_point([click_x, click_y], wb));
+            if cfg.confirm_destructive
+                && button != MouseButton::Hover
+                && (is_destructive_gui_target(&refined_label)
+                    || is_destructive_gui_target(target_desc))
+            {
+                let lbl = if !refined_label.is_empty() {
+                    refined_label.clone()
+                } else {
+                    target_desc.to_string()
+                };
+                let target_halo = screen_pt.map(|(hx, hy)| HaloTarget {
+                    x: hx,
+                    y: hy,
+                    width: Some(180),
+                    height: Some(36),
+                    label: format!("待确认 · {}", lbl.chars().take(18).collect::<String>()),
+                    style: HaloStyle::Risky,
+                });
+                if let Some(ref th) = target_halo {
+                    backend.emit_halo(th);
+                }
+                telemetry.observe(format!("等待本地确认高危操作 · {}", lbl));
+                let dec = backend
+                    .request_confirmation(&ConfirmRequest {
+                        action_label: format!("点击「{}」", lbl),
+                        detail: "高危操作已暂停，请在浮窗确认或取消（不抢焦点）".into(),
+                        timeout_secs: 10,
+                        target: target_halo,
+                    })
+                    .await;
+                backend.clear_halo();
+                if dec != ConfirmDecision::Confirmed {
+                    if dec == ConfirmDecision::Stopped {
+                        cancel.cancel();
+                    }
+                    let dec_str = match dec {
+                        ConfirmDecision::Cancelled => "cancelled",
+                        ConfirmDecision::Stopped => "stopped",
+                        ConfirmDecision::TimedOut => "timed_out",
+                        ConfirmDecision::Confirmed => "confirmed",
+                    };
+                    return (
+                        json!({
+                            "ok": false,
+                            "cancelled_by_user": true,
+                            "decision": dec_str,
+                            "target": lbl,
+                            "reason": "Local Confirm gate paused and cancelled this destructive action. Do NOT retry; inform the user cleanly."
+                        })
+                        .to_string(),
+                        None,
+                        false,
+                    );
+                }
+            } else if let Some((hx, hy)) = screen_pt {
+                let preview_lbl = if !refined_label.is_empty() {
+                    format!(
+                        "准备点击 · {}",
+                        refined_label.chars().take(14).collect::<String>()
+                    )
+                } else if button == MouseButton::Hover {
+                    "准备悬停".into()
+                } else {
+                    "准备点击".into()
+                };
+                backend.emit_halo(&HaloTarget {
+                    x: hx,
+                    y: hy,
+                    width: Some(44),
+                    height: Some(36),
+                    label: preview_lbl,
+                    style: HaloStyle::Preview,
+                });
+            }
+
             let ok = backend
                 .click_window_relative_button(&w, click_x, click_y, button)
                 .await
                 .unwrap_or(false);
             if ok {
-                if let Some(b) = w.bounds.as_deref() {
-                    let nums: Vec<i32> =
-                        b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-                    if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
-                        let hx = nums[0]
-                            + (((nums[2] - nums[0]) as f64) * (click_x as f64 / 1000.0)).round()
-                                as i32;
-                        let hy = nums[1]
-                            + (((nums[3] - nums[1]) as f64) * (click_y as f64 / 1000.0)).round()
-                                as i32;
-                        backend.emit_halo(&crate::types::HaloTarget {
-                            x: hx,
-                            y: hy,
-                            width: Some(36),
-                            height: Some(36),
-                            label: if button == MouseButton::Hover {
-                                "悬停展开".into()
-                            } else if reanchored_json.is_some() {
-                                "动态重定位点击".into()
-                            } else {
-                                "视觉点击".into()
-                            },
-                        });
-                    }
+                if let Some((hx, hy)) = screen_pt {
+                    backend.emit_halo(&HaloTarget {
+                        x: hx,
+                        y: hy,
+                        width: Some(36),
+                        height: Some(36),
+                        label: if button == MouseButton::Hover {
+                            "悬停展开".into()
+                        } else if reanchored_json.is_some() {
+                            "动态重定位点击".into()
+                        } else if !refined_label.is_empty() {
+                            refined_label.chars().take(18).collect()
+                        } else {
+                            "视觉点击".into()
+                        },
+                        style: HaloStyle::Click,
+                    });
                 }
             }
             let mut after_win: Option<WindowInfo> = None;
@@ -1272,6 +1605,9 @@ pub(super) async fn execute_agent_tool(
                 "screen_changed": screen_changed,
                 "verify": verify_str,
             });
+            if let Some(rf) = refined_json {
+                receipt["refined"] = rf;
+            }
             if let Some(re) = reanchored_json {
                 receipt["reanchored"] = re;
             }

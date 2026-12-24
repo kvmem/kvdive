@@ -265,6 +265,9 @@ struct BackendState {
     halos: Vec<HaloTarget>,
     screen_clicks: Vec<(i32, i32)>,
     fail_uia_actions: bool,
+    confirm_decision: Option<ConfirmDecision>,
+    confirm_requests: Vec<ConfirmRequest>,
+    halo_cleared: usize,
 }
 
 struct StatefulMockBackend {
@@ -608,6 +611,16 @@ impl DesktopBackend for StatefulMockBackend {
 
     fn emit_halo(&self, halo: &HaloTarget) {
         self.st.lock().unwrap().halos.push(halo.clone());
+    }
+
+    fn clear_halo(&self) {
+        self.st.lock().unwrap().halo_cleared += 1;
+    }
+
+    async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+        let mut st = self.st.lock().unwrap();
+        st.confirm_requests.push(req.clone());
+        st.confirm_decision.unwrap_or(ConfirmDecision::Confirmed)
     }
 
     async fn run_command(
@@ -1024,7 +1037,12 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
     assert_eq!(out_vis.route, "controls");
     assert_eq!(out_vis.visual_calls, 2);
     assert!(out_vis.reply.contains("Canvas Button"));
-    assert_eq!(backend_vis.st.lock().unwrap().halos.len(), 1);
+    {
+        let st = backend_vis.st.lock().unwrap();
+        assert_eq!(st.halos.len(), 2, "expected Preview + Click halos");
+        assert_eq!(st.halos[0].style, HaloStyle::Preview);
+        assert_eq!(st.halos[1].style, HaloStyle::Click);
+    }
 
     // Part B: 3 consecutive unchanged scrolls trip VerifyBudget(3) -> delegates to AgentSession
     let (url_bud, _) = spawn_mock_kvmem(vec![
@@ -3271,5 +3289,413 @@ async fn e2e_adaptive_short_thinking_and_focused_control_receipt() {
         ),
         "expected focused_control receipt after click_point, got: {}",
         click_tool_msg
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_refines_via_1to1_crop_and_rejects_missing_target() {
+    // 1st click_point has wrong coarse Y (390) -> 1:1 refine returns {"blocked":true} -> refused without clicking!
+    // 2nd click_point has right coarse Y (610) -> 1:1 refine snaps to fine center -> dispatches refined click + Preview/Click halos!
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 663, "y": 390, "target": "third orange box below paper airplane"}),
+        )]),
+        MockReply::Content(r#"{"blocked":true}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 670, "y": 610, "target": "third orange box below paper airplane"}),
+        )]),
+        MockReply::Content(r#"{"point":[520,540],"label":"orange box"}"#.into()),
+        MockReply::Content("已点击第三个橙色方框。".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Whiteboard");
+    win.bounds = Some("0,0,3200,2000".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("点击第三个橙色方框").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point", "click_point"]);
+
+    let st = backend.st.lock().unwrap();
+    let clicks: Vec<_> = st
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("click_rel:"))
+        .collect();
+    // Exactly ONE click dispatched (the wrong coarse Y=390 was blocked by 1:1 crop verification!)
+    assert_eq!(clicks.len(), 1, "expected 1 click, got {:?}", clicks);
+    assert!(
+        !clicks[0].contains(",390"),
+        "stale wrong-Y click should never fire: {:?}",
+        clicks
+    );
+    assert!(
+        st.halos.iter().any(|h| h.style == HaloStyle::Preview),
+        "expected pre-click Preview target highlight box"
+    );
+    assert!(
+        st.halos.iter().any(|h| h.style == HaloStyle::Click),
+        "expected post-click Click ripple halo"
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_requires_fresh_screenshot_on_subsequent_turns() {
+    // Turn 1: screenshot + click_point succeeds.
+    // Turn 2: agent tries blind click_point without screenshot -> blocked -> takes screenshot -> clicks!
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        // Turn 1
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "t1s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t1c".into(),
+            "click_point".into(),
+            json!({"x": 400, "y": 180}),
+        )]),
+        MockReply::Content("已点击第一个按钮。".into()),
+        // Turn 2
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "t2c_blind".into(),
+            "click_point".into(),
+            json!({"x": 450, "y": 215}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t2s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t2c_ok".into(),
+            "click_point".into(),
+            json!({"x": 420, "y": 273}),
+        )]),
+        MockReply::Content("已截图并点击第二个按钮。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Board")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let _ = engine.run("点击第一目标").await;
+    let out2 = engine.run("点击第二目标").await;
+    assert_eq!(out2.steps, vec!["click_point", "screenshot", "click_point"]);
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        !actions.iter().any(|a| a.contains("450,215")),
+        "blind cross-turn coordinate must be blocked: {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a.contains("420,273")),
+        "post-screenshot click must execute: {:?}",
+        actions
+    );
+}
+
+#[tokio::test]
+async fn e2e_confirm_gate_cancels_or_executes_destructive_gui_click() {
+    // Part A: ConfirmDecision::Cancelled blocks destructive "Reset the canvas" click (0 leaked clicks!)
+    let (url1, _rec1) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "act_control".into(),
+            json!({"key": "k_reset", "action": "click"}),
+        )]),
+        MockReply::Content("已在本地确认门禁取消清空画布操作。".into()),
+    ])
+    .await;
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Whiteboard".into(),
+        bounds: "0,0,1600,1000".into(),
+        elements: vec![
+            UiaElement {
+                key: "k_open".into(),
+                kind: "Button".into(),
+                name: "Open".into(),
+                value: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                password: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                value_writable: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([40, 100, 200, 132]),
+            },
+            UiaElement {
+                key: "k_reset".into(),
+                kind: "Button".into(),
+                name: "Reset the canvas".into(),
+                value: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                password: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                value_writable: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([40, 300, 220, 332]),
+            },
+        ],
+        truncated: false,
+    };
+    let backend1 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Whiteboard")],
+        uia_snapshots: VecDeque::from(vec![snap.clone()]),
+        confirm_decision: Some(ConfirmDecision::Cancelled),
+        ..Default::default()
+    });
+    let cfg1 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url1,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        confirm_destructive: true,
+        ..Default::default()
+    };
+    let engine1 = DesktopEngine::new(backend1.clone(), cfg1);
+    let _ = engine1.run("点击 Reset the canvas 清空画布").await;
+    {
+        let st = backend1.st.lock().unwrap();
+        assert_eq!(st.confirm_requests.len(), 1);
+        assert!(st.halos.iter().any(|h| h.style == HaloStyle::Risky));
+        assert!(st.halo_cleared >= 1);
+        assert!(
+            !st.actions.iter().any(|a| a.contains("k_reset")),
+            "cancelled destructive click must NOT execute: {:?}",
+            st.actions
+        );
+    }
+
+    // Part B: ConfirmDecision::Confirmed executes the exact queued action seamlessly (zero swallowed actions!)
+    let (url2, _rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "act_control".into(),
+            json!({"key": "k_reset", "action": "click"}),
+        )]),
+        MockReply::Content("已确认并清空画布。".into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Whiteboard")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        confirm_decision: Some(ConfirmDecision::Confirmed),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let cfg2 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url2,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        confirm_destructive: true,
+        ..Default::default()
+    };
+    let engine2 = DesktopEngine::new(backend2.clone(), cfg2);
+    let _ = engine2.run("点击 Reset the canvas 清空画布").await;
+    {
+        let st = backend2.st.lock().unwrap();
+        assert_eq!(st.confirm_requests.len(), 1);
+        assert!(
+            st.actions.iter().any(|a| a.contains("k_reset")),
+            "confirmed destructive click MUST execute without being swallowed: {:?}",
+            st.actions
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Whiteboard".into(),
+        bounds: "0,0,1600,1000".into(),
+        elements: vec![
+            UiaElement {
+                key: "k_open".into(),
+                kind: "Button".into(),
+                name: "Open".into(),
+                value: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                password: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                value_writable: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([40, 100, 200, 132]),
+            },
+            UiaElement {
+                key: "k_reset".into(),
+                kind: "Button".into(),
+                name: "Reset the canvas".into(),
+                value: None,
+                enabled: true,
+                focused: false,
+                selected: false,
+                password: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                value_writable: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([40, 300, 220, 332]),
+            },
+        ],
+        truncated: false,
+    };
+
+    // Part A: Compact controls lane cancels destructive click cleanly (0 leaked invocations)
+    let (url1, _rec1) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(r#"{"note":"reset","invoke":2,"final":true}"#.into()),
+    ])
+    .await;
+    let backend1 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Whiteboard")],
+        uia_snapshots: VecDeque::from(vec![snap.clone()]),
+        confirm_decision: Some(ConfirmDecision::Cancelled),
+        ..Default::default()
+    });
+    let cfg1 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url1,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: true,
+        confirm_destructive: true,
+        ..Default::default()
+    };
+    let engine1 = DesktopEngine::new(backend1.clone(), cfg1);
+    let out1 = engine1.run("Click Reset the canvas").await;
+    assert_eq!(out1.route, "controls");
+    {
+        let st = backend1.st.lock().unwrap();
+        assert_eq!(st.confirm_requests.len(), 1);
+        assert!(st.halos.iter().any(|h| h.style == HaloStyle::Risky));
+        assert!(st.halo_cleared >= 1);
+        assert!(
+            !st.actions.iter().any(|a| a.contains("k_reset")),
+            "cancelled compact destructive click must NOT execute: {:?}",
+            st.actions
+        );
+    }
+
+    // Part B: Compact controls lane executes exact click seamlessly after Confirm
+    let (url2, _rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(r#"{"note":"reset","invoke":2,"final":true}"#.into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Whiteboard")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        confirm_decision: Some(ConfirmDecision::Confirmed),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let cfg2 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url2,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: true,
+        verify_enabled: true,
+        confirm_destructive: true,
+        ..Default::default()
+    };
+    let engine2 = DesktopEngine::new(backend2.clone(), cfg2);
+    let out2 = engine2.run("Click Reset the canvas").await;
+    assert_eq!(out2.route, "controls");
+    {
+        let st = backend2.st.lock().unwrap();
+        assert_eq!(st.confirm_requests.len(), 1);
+        assert!(
+            st.actions.iter().any(|a| a.contains("k_reset")),
+            "confirmed compact destructive click MUST execute without being swallowed: {:?}",
+            st.actions
+        );
+    }
+}
+
+#[test]
+fn visible_controls_preserves_80_plus_dense_toolbar_buttons() {
+    let mut elements = Vec::new();
+    for i in 0..84 {
+        elements.push(UiaElement {
+            key: format!("b{}", i),
+            kind: "Button".into(),
+            name: format!("BTN_{:02}", i),
+            value: None,
+            enabled: true,
+            focused: false,
+            selected: false,
+            password: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            value_writable: false,
+            inside_doc: true,
+            shallow: false,
+            bounds: Some([
+                100 + (i % 20) * 16,
+                100 + (i / 20) * 40,
+                112 + (i % 20) * 16,
+                112 + (i / 20) * 40,
+            ]),
+        });
+    }
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Dense Toolbar".into(),
+        bounds: "0,0,1600,1000".into(),
+        elements,
+        truncated: false,
+    };
+    let win = browser_win("Dense Toolbar");
+    let ctx = kv_core::planner::agent::format_agent_prewarm_context(Some(&win), &[], Some(&snap));
+    assert!(ctx.contains("BTN_00"), "missing first button");
+    assert!(
+        ctx.contains("BTN_83"),
+        "missing 84th button (12px row must not be truncated!)"
     );
 }

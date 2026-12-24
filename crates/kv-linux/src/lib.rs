@@ -326,6 +326,12 @@ mod linux_impl {
                 h.emit_halo(halo);
             }
         }
+
+        fn clear_halo(&self) {
+            if let Some(h) = &self.hud {
+                h.clear_halo();
+            }
+        }
     }
 }
 

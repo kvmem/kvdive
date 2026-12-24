@@ -2274,7 +2274,10 @@ wzip(d / "deck.odp", "application/vnd.oasis.opendocument.presentation", '''<?xml
 
         let (sout, serr) = tool_read_file(&json!({"path": "sheet.ods"}), Some(&dir_s));
         assert!(!serr, "ods failed: {sout}");
-        assert!(sout.contains("Budget") && sout.contains("SUM") && sout.contains("420"), "ods: {sout}");
+        assert!(
+            sout.contains("Budget") && sout.contains("SUM") && sout.contains("420"),
+            "ods: {sout}"
+        );
 
         let (tout, terr) = tool_read_file(&json!({"path": "chem.odt"}), Some(&dir_s));
         assert!(!terr, "odt failed: {tout}");
@@ -2282,7 +2285,10 @@ wzip(d / "deck.odp", "application/vnd.oasis.opendocument.presentation", '''<?xml
 
         let (pout, perr) = tool_read_file(&json!({"path": "deck.odp"}), Some(&dir_s));
         assert!(!perr, "odp failed: {pout}");
-        assert!(pout.contains("Slide 2/2") && pout.contains("下季度目标"), "odp: {pout}");
+        assert!(
+            pout.contains("Slide 2/2") && pout.contains("下季度目标"),
+            "odp: {pout}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

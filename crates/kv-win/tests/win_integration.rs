@@ -119,7 +119,9 @@ mod windows_native_tests {
 
     #[tokio::test]
     async fn win_hud_starts_updates_without_stealing_focus_and_closes_cleanly() {
-        use kv_core::types::{ActivityEvent, ActivityKind, HaloTarget};
+        use kv_core::types::{
+            ActivityEvent, ActivityKind, ConfirmDecision, ConfirmRequest, HaloStyle, HaloTarget,
+        };
         let (tx, _rx) = mpsc::unbounded_channel();
         // Visible non-activating glass HUD, animated click halo, and active edge aura
         let hud = HudHandle::start(false, false, tx);
@@ -139,14 +141,57 @@ mod windows_native_tests {
             summary: "点击「搜索」".into(),
             detail: String::new(),
         });
+        // Pre-click preview highlight box -> click ripple halo
+        hud.emit_halo(&HaloTarget {
+            x: 320,
+            y: 220,
+            width: Some(120),
+            height: Some(36),
+            label: "准备点击 · 搜索".into(),
+            style: HaloStyle::Preview,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
         hud.emit_halo(&HaloTarget {
             x: 320,
             y: 220,
             width: Some(120),
             height: Some(36),
             label: "点击 · 搜索".into(),
+            style: HaloStyle::Click,
         });
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Interactive local Confirm gate layout & timeout sanity check (must not panic or steal focus)
+        let req = ConfirmRequest {
+            action_label: "点击「Reset the canvas」".into(),
+            detail: "高危操作已暂停，测试本地确认卡片渲染与自动取消".into(),
+            timeout_secs: 2,
+            target: Some(HaloTarget {
+                x: 240,
+                y: 340,
+                width: Some(180),
+                height: Some(36),
+                label: "待确认 · Reset the canvas".into(),
+                style: HaloStyle::Risky,
+            }),
+        };
+        let hud_probe = hud.clone();
+        let probe = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            hud_probe.confirm_button_rects_screen()
+        });
+        let dec = hud.request_confirmation(&req).await;
+        assert_eq!(dec, ConfirmDecision::TimedOut);
+        let rects = probe.await.unwrap();
+        assert!(
+            rects.is_some(),
+            "expected valid Confirm/Cancel/Stop button rects while confirm card is visible"
+        );
+        if let Some((rc, rcan, rstop)) = rects {
+            assert!(rc[2] > rc[0] && rc[3] > rc[1]);
+            assert!(rcan[2] > rcan[0] && rcan[3] > rcan[1]);
+            assert!(rstop[2] > rstop[0] && rstop[3] > rstop[1]);
+        }
+        hud.clear_halo();
         hud.finish_turn("ready", "已完成", "已完成操作，当前页面已更新。", 1150);
         tokio::time::sleep(Duration::from_millis(100)).await;
         // Regression test: empty detail / empty label must NEVER fail DrawTextW
