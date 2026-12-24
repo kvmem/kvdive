@@ -1280,10 +1280,64 @@ pub(super) async fn execute_agent_tool(
             let mut refined_json: Option<Value> = None;
             let mut refined_label = target_desc.to_string();
 
-            // 2-pass DPI-aware 1:1 native-resolution zoomed crop refinement:
+            // Pre-click visual patch re-anchoring (visual servoing) MUST run BEFORE any
+            // secondary 1:1 refine VLM call:
+            // - Static UI exits in <0.1 ms (`reanchored_json = None`), then proceeds to 1:1 refine.
+            // - Moving modals/popups track the exact live patch in <10 ms and dispatch immediately
+            //   without incurring a 1.5 s secondary VLM call during which the target would drift away.
+            let mut reanchored_json: Option<Value> = None;
+            if matches!(button, MouseButton::Left | MouseButton::Double) {
+                if let Some(ref_frame) = last_visual.filter(|f| {
+                    f.window_id == w.id && f.captured_at.elapsed() <= Duration::from_secs(10)
+                }) {
+                    let rt0 = std::time::Instant::now();
+                    if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await {
+                        if let Some((cw, ch, cgray)) =
+                            decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
+                        {
+                            if let Some(aligned) = resize_gray_if_needed(
+                                cgray,
+                                cw,
+                                ch,
+                                ref_frame.width,
+                                ref_frame.height,
+                            ) {
+                                if let Some(m) =
+                                    reanchor_point(ref_frame, &aligned, click_x, click_y)
+                                {
+                                    let elapsed_ms = rt0.elapsed().as_millis() as u64;
+                                    tracing::info!(
+                                        "click_point re-anchored ({},{}) -> ({},{}) zncc={:.3} mad={:.1}->{:.1} disp={:.1}px ({}ms)",
+                                        click_x,
+                                        click_y,
+                                        m.x,
+                                        m.y,
+                                        m.zncc,
+                                        m.same_pos_mad,
+                                        m.mad,
+                                        m.disp_px,
+                                        elapsed_ms
+                                    );
+                                    reanchored_json = Some(json!({
+                                        "from": [click_x, click_y],
+                                        "to": [m.x, m.y],
+                                        "zncc": (m.zncc * 1000.0).round() / 1000.0,
+                                        "elapsed_ms": elapsed_ms,
+                                    }));
+                                    click_x = m.x;
+                                    click_y = m.y;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2-pass DPI-aware 1:1 native-resolution zoomed crop refinement (static targets only):
             // locks onto small icons, dense toolbars (12-24px), and canvas targets, and
             // refuses to click empty space if the requested visual target is absent from the crop.
-            if want_refine
+            if reanchored_json.is_none()
+                && want_refine
                 && !target_desc.is_empty()
                 && button != MouseButton::Hover
                 && cfg.visual_enabled
@@ -1365,58 +1419,6 @@ pub(super) async fn execute_agent_tool(
                                     None,
                                     true,
                                 );
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Pre-click visual patch re-anchoring (visual servoing): if the target pixels around
-            // (x, y) moved since the last screenshot of this window, track the exact visual patch
-            // in a fresh live frame (<10 ms) so clicks land on moving modals/popups instead of stale
-            // coordinates. Static UI targets exit in <0.1 ms with zero coordinate change.
-            let mut reanchored_json: Option<Value> = None;
-            if matches!(button, MouseButton::Left | MouseButton::Double) {
-                if let Some(ref_frame) = last_visual.filter(|f| {
-                    f.window_id == w.id && f.captured_at.elapsed() <= Duration::from_secs(10)
-                }) {
-                    let rt0 = std::time::Instant::now();
-                    if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await {
-                        if let Some((cw, ch, cgray)) =
-                            decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
-                        {
-                            if let Some(aligned) = resize_gray_if_needed(
-                                cgray,
-                                cw,
-                                ch,
-                                ref_frame.width,
-                                ref_frame.height,
-                            ) {
-                                if let Some(m) =
-                                    reanchor_point(ref_frame, &aligned, click_x, click_y)
-                                {
-                                    let elapsed_ms = rt0.elapsed().as_millis() as u64;
-                                    tracing::info!(
-                                        "click_point re-anchored ({},{}) -> ({},{}) zncc={:.3} mad={:.1}->{:.1} disp={:.1}px ({}ms)",
-                                        click_x,
-                                        click_y,
-                                        m.x,
-                                        m.y,
-                                        m.zncc,
-                                        m.same_pos_mad,
-                                        m.mad,
-                                        m.disp_px,
-                                        elapsed_ms
-                                    );
-                                    reanchored_json = Some(json!({
-                                        "from": [click_x, click_y],
-                                        "to": [m.x, m.y],
-                                        "zncc": (m.zncc * 1000.0).round() / 1000.0,
-                                        "elapsed_ms": elapsed_ms,
-                                    }));
-                                    click_x = m.x;
-                                    click_y = m.y;
-                                }
                             }
                         }
                     }
