@@ -456,13 +456,12 @@ fn build_dom_inspect_js(
     if (r.width >= 40 && r.height >= 40 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {{
       canvases.push({{
         id: c.id || '',
-        win_box: [toWinX(r.left), toWinY(r.top), toWinX(r.right), toWinY(r.bottom)],
-        css_box: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]
+        win_box: [toWinX(r.left), toWinY(r.top), toWinX(r.right), toWinY(r.bottom)]
       }});
     }}
   }}
 
-  const defaultSel = 'button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], [role="slider"], [role="checkbox"], [role="radio"], [role="option"], [role="list"], [role="listbox"], [draggable="true"], [contenteditable="true"], h1, h2, h3, h4, label, [data-testid], [data-card], [data-tool]';
+  const defaultSel = 'button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], [role="slider"], [role="separator"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], [role="list"], [role="listbox"], [draggable="true"], [contenteditable="true"], h1, h2, h3, h4, label, [data-testid], [data-card], [data-tool]';
   let nodes = [];
   try {{
     nodes = Array.from(document.querySelectorAll(customSel || defaultSel));
@@ -499,7 +498,6 @@ fn build_dom_inspect_js(
       sel,
       win_pt: [toWinX(cx), toWinY(cy)],
       win_box: [toWinX(r.left), toWinY(r.top), toWinX(r.right), toWinY(r.bottom)],
-      css_box: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
     }};
     if (role) entry.role = role;
     if (text) entry.text = text;
@@ -508,15 +506,27 @@ fn build_dom_inspect_js(
     if (tag === 'input' && el.type === 'range') {{
       entry.input_type = 'range';
       entry.range = [Number(el.min || 0), Number(el.max || 100)];
+    }} else if (role === 'slider' || role === 'separator') {{
+      const vmin = el.getAttribute('aria-valuemin');
+      const vmax = el.getAttribute('aria-valuemax');
+      const vnow = el.getAttribute('aria-valuenow');
+      if (vmin !== null && vmax !== null && vmin !== '' && vmax !== '') {{
+        const nmin = Number(vmin);
+        const nmax = Number(vmax);
+        if (!Number.isNaN(nmin) && !Number.isNaN(nmax)) entry.range = [nmin, nmax];
+      }}
+      if (vnow !== null && vnow !== '' && !entry.value) {{
+        entry.value = String(vnow).slice(0, 64);
+      }}
     }}
     if (occluded) entry.occluded = true;
     if (el.disabled) entry.disabled = true;
     if (el.getAttribute('draggable') === 'true') entry.draggable = true;
     if (el.classList && el.classList.contains('active')) entry.active = true;
-    if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true' || el.checked) entry.selected = true;
-    items.push(entry);
+    if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-checked') === 'true' || el.checked) entry.selected = true;
+    items.push({{ row: Math.floor(r.top / 24), left: Math.round(r.left), entry }});
   }}
-  items.sort((a, b) => (Math.floor(a.css_box[1] / 24) - Math.floor(b.css_box[1] / 24)) || (a.css_box[0] - b.css_box[0]));
+  items.sort((a, b) => (a.row - b.row) || (a.left - b.left));
   const total = items.length;
   return {{
     url: location.href,
@@ -524,7 +534,7 @@ fn build_dom_inspect_js(
     viewport: {{ w: vw, h: vh, dpr, scrollX: Math.round(scrollX), scrollY: Math.round(scrollY), scrollH: document.documentElement.scrollHeight }},
     canvases,
     total_matched: total,
-    elements: items.slice(0, maxItems)
+    elements: items.slice(0, maxItems).map((it) => it.entry)
   }};
 }})()"#,
         wb_json = wb_json,
@@ -684,8 +694,7 @@ mod tests {
                                         "sel": "#align-center",
                                         "label": "Center Align",
                                         "win_pt": [520, 145],
-                                        "win_box": [508, 132, 532, 158],
-                                        "css_box": [820, 40, 36, 36]
+                                        "win_box": [508, 132, 532, 158]
                                     }]
                                 }
                             }
@@ -735,5 +744,20 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["cdp_available"], false);
         assert!(parsed["hint"].as_str().unwrap_or("").contains("screenshot"));
+    }
+
+    #[test]
+    fn build_dom_inspect_js_includes_aria_roles_and_unifies_0_to_1000_coords() {
+        let js = build_dom_inspect_js(Some([0, 0, 2560, 1440]), "", "", 60);
+        assert!(js.contains(r#"[role="separator"]"#));
+        assert!(js.contains(r#"[role="switch"]"#));
+        assert!(js.contains("aria-valuemin"));
+        assert!(js.contains("aria-valuemax"));
+        assert!(js.contains("aria-valuenow"));
+        assert!(js.contains("aria-checked"));
+        assert!(
+            !js.contains("css_box"),
+            "element output should expose only unified 0..1000 win_pt/win_box coordinates"
+        );
     }
 }
