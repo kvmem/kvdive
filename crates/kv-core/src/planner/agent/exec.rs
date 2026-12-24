@@ -1098,7 +1098,7 @@ pub(super) async fn execute_agent_tool(
             if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
                 for c in arr {
                     if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
-                        let mods = c
+                        let mods: Vec<String> = c
                             .get("mods")
                             .and_then(|m| m.as_array())
                             .map(|ms| {
@@ -1107,7 +1107,14 @@ pub(super) async fn execute_agent_tool(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        raw_chords.push((k.to_string(), mods));
+                        let repeat = c
+                            .get("repeat")
+                            .and_then(|r| r.as_i64())
+                            .unwrap_or(1)
+                            .clamp(1, 30) as usize;
+                        for _ in 0..repeat {
+                            raw_chords.push((k.to_string(), mods.clone()));
+                        }
                     }
                 }
             }
@@ -1302,7 +1309,7 @@ pub(super) async fn execute_agent_tool(
                             "ok": true,
                             "window_id": w.id,
                             "title": w.title,
-                            "coord_space": "normalized_0_to_1000_of_window (x=0..1000 left..right, y=0..1000 top..bottom; 500,500 is exact window center — NEVER use raw pixel coords)"
+                            "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the top X and left Y rulers; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
                         })
                         .to_string(),
                         Some(url),
@@ -1789,6 +1796,13 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if require_fresh_screenshot {
+                return (
+                    "error: no live screenshot captured in this turn yet — call screenshot(full_screen=false, window_id=...) first so drag_point reads fresh 0..1000 coordinates from the top/left 100..900 rulers instead of guessing from an earlier turn.".into(),
+                    None,
+                    true,
+                );
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1803,10 +1817,221 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
+
+            let target_desc = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let want_refine = args.get("refine").and_then(|v| v.as_bool()).unwrap_or(true);
+            let orig_fx = (fx as i32).clamp(1, 999);
+            let orig_fy = (fy as i32).clamp(1, 999);
+            let orig_tx = (tx as i32).clamp(1, 999);
+            let orig_ty = (ty as i32).clamp(1, 999);
+            if (orig_tx - orig_fx).abs() <= 2 && (orig_ty - orig_fy).abs() <= 2 {
+                return (
+                    json!({
+                        "ok": true,
+                        "no_op": true,
+                        "from": [orig_fx, orig_fy],
+                        "to": [orig_tx, orig_ty],
+                        "before_title": before_win.title,
+                        "active_title": before_win.title,
+                        "active_window_id": before_win.id,
+                        "active_window_changed": false,
+                        "title_changed": false,
+                        "visual_changed": false,
+                        "screen_changed": false,
+                        "hint": "from and to coordinates are identical (zero-distance drag); the element is already at the requested position. Conclude and reply to the user now if alignment is satisfied, or specify distinct destination coordinates."
+                    })
+                    .to_string(),
+                    None,
+                    false,
+                );
+            }
+            let mut start_x = orig_fx;
+            let mut start_y = orig_fy;
+            let mut end_x = orig_tx;
+            let mut end_y = orig_ty;
+            let mut refined_json: Option<Value> = None;
+            let mut refined_label = target_desc.to_string();
+
+            if want_refine
+                && !target_desc.is_empty()
+                && cfg.visual_enabled
+                && cfg.window_visual_refine
+                && kv.capabilities().await.vision_supported()
+            {
+                if let Some(wb) = parse_window_bounds(&before_win) {
+                    let (cx, cy) = map_point([start_x, start_y], wb);
+                    let crop_sz = (((wb[2] - wb[0]) as f64) * 0.20)
+                        .round()
+                        .clamp(520.0, 640.0) as u32;
+                    if let Ok(crop) = backend.crop_screen(cx, cy, crop_sz).await {
+                        telemetry.observe(format!(
+                            "1:1 拖拽起点精定位 · {}",
+                            target_desc.chars().take(24).collect::<String>()
+                        ));
+                        let cw = (crop.crop_bounds[2] - crop.crop_bounds[0]).max(1) as f64;
+                        let ch = (crop.crop_bounds[3] - crop.crop_bounds[1]).max(1) as f64;
+                        let anchor_nx = (((cx - crop.crop_bounds[0]) as f64 * 1000.0) / cw)
+                            .round()
+                            .clamp(1.0, 999.0) as i32;
+                        let anchor_ny = (((cy - crop.crop_bounds[1]) as f64 * 1000.0) / ch)
+                            .round()
+                            .clamp(1.0, 999.0) as i32;
+                        let marked_crop =
+                            annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
+                        let refine_prompt = format!(
+                            "User request: {}\nDraggable object/handle to grab at drag start: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Return the EXACT visual center of this draggable object/handle (x,y in 2..998 of THIS crop) so mouse-down grabs it cleanly. If this target is NOT visible anywhere inside this crop, return {{\"blocked\":true}}.",
+                            serde_json::to_string(spoken).unwrap_or_default(),
+                            serde_json::to_string(target_desc).unwrap_or_default(),
+                            anchor_nx,
+                            anchor_ny,
+                        );
+                        match query_vision_point(
+                            kv,
+                            &cfg.model,
+                            WINDOW_REFINE_POLICY,
+                            &refine_prompt,
+                            &marked_crop,
+                            2,
+                            998,
+                            cancel.clone(),
+                        )
+                        .await
+                        {
+                            Some((fine_pt, fine_lbl)) => {
+                                let (rx_px, ry_px) = map_point(fine_pt, crop.crop_bounds);
+                                let rx = (((rx_px - wb[0]) as f64 * 1000.0)
+                                    / (wb[2] - wb[0]) as f64)
+                                    .round()
+                                    .clamp(2.0, 998.0)
+                                    as i32;
+                                let ry = (((ry_px - wb[1]) as f64 * 1000.0)
+                                    / (wb[3] - wb[1]) as f64)
+                                    .round()
+                                    .clamp(2.0, 998.0)
+                                    as i32;
+                                // Preserve pure horizontal or vertical drag axis (including small fine-alignment nudges)
+                                // when 1:1 start-point refinement adjusts the grab coordinate. For diagonal drags on
+                                // non-square windows, if 1:1 refinement empirically shows the model emitted raw
+                                // aspect-compressed coordinates on the short axis (e.g. y in 0..600 on 16:10),
+                                // scale the destination coordinate by the same measured ratio instead of inverting
+                                // the drag direction.
+                                let req_dx = (orig_tx - orig_fx).abs();
+                                let req_dy = (orig_ty - orig_fy).abs();
+                                if req_dy <= 10 && req_dx > req_dy {
+                                    end_y = (orig_ty + (ry - orig_fy)).clamp(2, 998);
+                                } else if req_dx <= 10 && req_dy > req_dx {
+                                    end_x = (orig_tx + (rx - orig_fx)).clamp(2, 998);
+                                } else {
+                                    let win_w = (wb[2] - wb[0]).max(1) as f64;
+                                    let win_h = (wb[3] - wb[1]).max(1) as f64;
+                                    if win_w > win_h && orig_fy >= 40 && ry > orig_fy + 30 {
+                                        let aspect = win_w / win_h;
+                                        let ratio = ry as f64 / orig_fy as f64;
+                                        let max_compressed_y =
+                                            (1000.0 / aspect).round() as i32 + 45;
+                                        if orig_ty <= max_compressed_y
+                                            && (ratio - aspect).abs() <= 0.35 * aspect
+                                        {
+                                            end_y = ((orig_ty as f64) * ratio)
+                                                .round()
+                                                .clamp(2.0, 998.0)
+                                                as i32;
+                                        }
+                                    } else if win_h > win_w && orig_fx >= 40 && rx > orig_fx + 30 {
+                                        let aspect = win_h / win_w;
+                                        let ratio = rx as f64 / orig_fx as f64;
+                                        let max_compressed_x =
+                                            (1000.0 / aspect).round() as i32 + 45;
+                                        if orig_tx <= max_compressed_x
+                                            && (ratio - aspect).abs() <= 0.35 * aspect
+                                        {
+                                            end_x = ((orig_tx as f64) * ratio)
+                                                .round()
+                                                .clamp(2.0, 998.0)
+                                                as i32;
+                                        }
+                                    }
+                                }
+                                refined_json = Some(json!({
+                                    "coarse": [orig_fx, orig_fy],
+                                    "refined": [rx, ry],
+                                    "crop_size": crop_sz,
+                                    "label": fine_lbl,
+                                }));
+                                start_x = rx;
+                                start_y = ry;
+                                if !fine_lbl.is_empty() {
+                                    refined_label = fine_lbl;
+                                }
+                            }
+                            None => {
+                                return (
+                                    json!({
+                                        "ok": false,
+                                        "target_missing_in_crop": true,
+                                        "coarse": [orig_fx, orig_fy],
+                                        "target": target_desc,
+                                        "hint": "Draggable target was NOT visible near (from_x, from_y) in the 1:1 zoomed crop. Re-read X from the top 100..900 ruler and Y from the left 100..900 ruler of the screenshot and retry drag_point."
+                                    })
+                                    .to_string(),
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let wb_opt = parse_window_bounds(&before_win);
+            if let Some(wb) = wb_opt {
+                let (hx, hy) = map_point([start_x, start_y], wb);
+                let preview_lbl = if !refined_label.is_empty() {
+                    format!(
+                        "准备拖动 · {}",
+                        refined_label.chars().take(14).collect::<String>()
+                    )
+                } else {
+                    "准备拖动".into()
+                };
+                backend.emit_halo(&HaloTarget {
+                    x: hx,
+                    y: hy,
+                    width: Some(48),
+                    height: Some(36),
+                    label: preview_lbl,
+                    style: HaloStyle::Preview,
+                });
+            }
+
             let ok = backend
-                .drag_window_relative(&w, fx as i32, fy as i32, tx as i32, ty as i32)
+                .drag_window_relative(&w, start_x, start_y, end_x, end_y)
                 .await
                 .unwrap_or(false);
+            if ok {
+                if let Some(wb) = wb_opt {
+                    let (ex, ey) = map_point([end_x, end_y], wb);
+                    backend.emit_halo(&HaloTarget {
+                        x: ex,
+                        y: ey,
+                        width: Some(40),
+                        height: Some(36),
+                        label: if !refined_label.is_empty() {
+                            format!(
+                                "已拖动 · {}",
+                                refined_label.chars().take(14).collect::<String>()
+                            )
+                        } else {
+                            "拖动完成".into()
+                        },
+                        style: HaloStyle::Click,
+                    });
+                }
+            }
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
             let mut visual_changed = false;
@@ -1844,20 +2069,28 @@ pub(super) async fn execute_agent_tool(
                 }
                 None => (visual_changed, "uncertain/none".into()),
             };
-            (
-                json!({
-                    "ok": ok,
-                    "before_title": before_win.title,
-                    "active_title": after_title,
-                    "title_changed": title_changed,
-                    "visual_changed": visual_changed || screen_changed,
-                    "screen_changed": screen_changed,
-                    "verify": verify_str,
-                })
-                .to_string(),
-                None,
-                !ok,
-            )
+            let after_wid = after_win
+                .as_ref()
+                .map(|x| x.id.clone())
+                .unwrap_or_else(|| before_win.id.clone());
+            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            let mut receipt = json!({
+                "ok": ok,
+                "from": [start_x, start_y],
+                "to": [end_x, end_y],
+                "before_title": before_win.title,
+                "active_title": after_title,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+                "title_changed": title_changed,
+                "visual_changed": visual_changed || screen_changed,
+                "screen_changed": screen_changed,
+                "verify": verify_str,
+            });
+            if let Some(rf) = refined_json {
+                receipt["refined_from"] = rf;
+            }
+            (receipt.to_string(), None, !ok)
         }
         "desktop_overlay" => {
             let req = args.get("request").and_then(|v| v.as_str()).unwrap_or("");

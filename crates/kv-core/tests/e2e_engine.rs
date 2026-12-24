@@ -4019,3 +4019,194 @@ async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_hando
         actions
     );
 }
+
+#[tokio::test]
+async fn e2e_agent_drag_point_refines_target_and_preserves_horizontal_axis() {
+    // Part A: drag_point with target runs 1:1 crop refine, shifts horizontal drag end_y to match
+    // refined start_y, emits Preview + Click halos, and executes drag at refined coordinates.
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "d1".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 560,
+                "from_y": 350,
+                "to_x": 500,
+                "to_y": 350,
+                "target": "draggable heading"
+            }),
+        )]),
+        // 1:1 crop refine returns [500, 750] inside crop around (560, 350)
+        // Window bounds are 0..1000 x 0..1000 (from browser_win default -> set explicit bounds below!)
+        MockReply::Content(r#"{"point":[500,750],"label":"heading"}"#.into()),
+        MockReply::Content("已将标题水平拖动居中。".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Canvas Board");
+    win.bounds = Some("0,0,1000,1000".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: true,
+        window_visual_refine: true,
+        ..Default::default()
+    };
+    cfg.verify_enabled = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+    let out = engine.run("把标题水平拖到中间").await;
+    assert_eq!(out.route, "delegate->agent");
+    {
+        let st = backend.st.lock().unwrap();
+        // Crop around (560,350) with size 520 => crop_bounds [300, 90, 820, 610];
+        // [500, 750] in crop maps to (560, 480) in 0..1000 window!
+        // Because original drag was horizontal (from_y == to_y == 350), to_y shifts +130 -> 480!
+        assert!(
+            st.actions
+                .iter()
+                .any(|a| a == "drag_rel:100:560,480->500,480"),
+            "expected axis-preserving refined drag in {:?}",
+            st.actions
+        );
+        assert!(st.halos.iter().any(|h| h.style == HaloStyle::Preview));
+        assert!(st.halos.iter().any(|h| h.style == HaloStyle::Click));
+    }
+
+    // Part B: drag_point refuses when 1:1 crop says target is absent, skips zero-distance no-op drags
+    // without calling refine or moving the mouse, AND send_keys chord repeat expands cleanly
+    let (url2, _rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "d_noop".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 500,
+                "from_y": 250,
+                "to_x": 500,
+                "to_y": 250,
+                "target": "draggable heading"
+            }),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d_miss".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 560,
+                "from_y": 200,
+                "to_x": 500,
+                "to_y": 200,
+                "target": "draggable heading"
+            }),
+        )]),
+        MockReply::Content(r#"{"blocked":true}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "k1".into(),
+            "send_keys".into(),
+            json!({
+                "window_id": "100",
+                "chords": [{"key": "left", "repeat": 4}]
+            }),
+        )]),
+        MockReply::Content("已左移 4 步。".into()),
+    ])
+    .await;
+    let mut win2 = browser_win("Canvas Board");
+    win2.bounds = Some("0,0,1000,1000".into());
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![win2],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let cfg2 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url2,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: true,
+        window_visual_refine: true,
+        ..Default::default()
+    };
+    let engine2 = DesktopEngine::new(backend2.clone(), cfg2);
+    let _out2 = engine2.run("向左调整").await;
+    {
+        let st2 = backend2.st.lock().unwrap();
+        assert!(
+            !st2.actions.iter().any(|a| a.starts_with("drag_rel:")),
+            "missing target in crop must NOT drag empty space: {:?}",
+            st2.actions
+        );
+        assert!(
+            st2.actions
+                .iter()
+                .any(|a| a == "keys:100:left,left,left,left"),
+            "expected 4x repeated left chord in {:?}",
+            st2.actions
+        );
+    }
+
+    // Part C: Wide 16:10 window diagonal drag where 1:1 refine detects aspect-compressed Y
+    // (orig_fy=250 -> ry=410, ratio≈1.64≈1600/960) scales to_y=350 -> ~574 instead of dragging UP!
+    let (url3, _rec3) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "d_diag".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 560,
+                "from_y": 250,
+                "to_x": 500,
+                "to_y": 350,
+                "target": "draggable heading"
+            }),
+        )]),
+        // Window 1600x960: (560,250) -> px (896,240), crop_sz=520 => crop_bounds [636, 0, 1156, 520];
+        // fine_pt [500, 758] maps to px (896, 394) => norm (560, 410), ratio = 410/250 = 1.64!
+        MockReply::Content(r#"{"point":[500,758],"label":"heading"}"#.into()),
+        MockReply::Content("已拖入中间方框。".into()),
+    ])
+    .await;
+    let mut win3 = browser_win("Canvas Board");
+    win3.bounds = Some("0,0,1600,960".into());
+    let backend3 = StatefulMockBackend::new(BackendState {
+        windows: vec![win3],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let cfg3 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url3,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: true,
+        window_visual_refine: true,
+        ..Default::default()
+    };
+    let engine3 = DesktopEngine::new(backend3.clone(), cfg3);
+    let _out3 = engine3.run("把标题拖到下面框框中间").await;
+    let st3 = backend3.st.lock().unwrap();
+    assert!(
+        st3.actions
+            .iter()
+            .any(|a| a == "drag_rel:100:560,410->500,574"),
+        "expected aspect-calibrated downward diagonal drag in {:?}",
+        st3.actions
+    );
+}
