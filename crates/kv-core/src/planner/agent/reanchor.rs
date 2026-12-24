@@ -1,0 +1,454 @@
+use base64::Engine;
+use image::imageops::FilterType;
+use std::time::Instant;
+
+/// Compact grayscale reference frame kept from the most recent window screenshot
+/// so `click_point` can re-anchor clicks on moving UI targets right before mouse-down.
+#[derive(Clone)]
+pub(super) struct LastVisualFrame {
+    pub window_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub gray: Vec<u8>,
+    pub captured_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ReanchorMatch {
+    pub x: i32,
+    pub y: i32,
+    pub zncc: f32,
+    pub mad: f32,
+    pub same_pos_mad: f32,
+    pub disp_px: f32,
+}
+
+pub(super) const REANCHOR_WORK_WIDTH: u32 = 480;
+
+/// Decode a `data:image/...;base64,...` data URL into a compact grayscale working buffer.
+pub(super) fn decode_data_url_to_gray(
+    data_url: &str,
+    max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (_, b64) = data_url.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let luma = dyn_img.to_luma8();
+    let (w, h) = luma.dimensions();
+    if w < 32 || h < 32 {
+        return None;
+    }
+    if max_width > 0 && w > max_width {
+        let nw = max_width;
+        let nh = ((h as f64) * (nw as f64 / w as f64)).round().max(32.0) as u32;
+        let resized = image::imageops::resize(&luma, nw, nh, FilterType::Triangle);
+        Some((nw, nh, resized.into_raw()))
+    } else {
+        Some((w, h, luma.into_raw()))
+    }
+}
+
+pub(super) fn resize_gray_if_needed(
+    gray: Vec<u8>,
+    w: u32,
+    h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Option<Vec<u8>> {
+    if w == target_w && h == target_h {
+        return Some(gray);
+    }
+    let img = image::GrayImage::from_raw(w, h, gray)?;
+    Some(image::imageops::resize(&img, target_w, target_h, FilterType::Triangle).into_raw())
+}
+
+/// Re-anchor a normalized (0..1000) click coordinate against a fresh grayscale frame.
+///
+/// Safety guarantees:
+/// - **Static fast-path**: if the target patch at `(norm_x, norm_y)` barely changed
+///   (`same_pos_mad < 10.0`), returns `None` immediately (<0.1 ms) so static clicks are never shifted.
+/// - **Texture guard**: ignores uniform/blank regions (`std < 10.0`).
+/// - **Strict uniqueness**: requires high ZNCC (`>= 0.82`), low MAD (`<= 22.0` and
+///   `<= 0.45 * same_pos_mad`), meaningful displacement (`>= 4 px` on the 480-wide grid),
+///   and a clear margin over any distant rival peak so identical sibling controls are never confused.
+pub(super) fn reanchor_point(
+    ref_frame: &LastVisualFrame,
+    cur_gray: &[u8],
+    norm_x: i32,
+    norm_y: i32,
+) -> Option<ReanchorMatch> {
+    let w = ref_frame.width as usize;
+    let h = ref_frame.height as usize;
+    if w < 48 || h < 48 || ref_frame.gray.len() != w * h || cur_gray.len() != w * h {
+        return None;
+    }
+
+    let px =
+        ((norm_x.clamp(0, 1000) as f64 / 1000.0) * (w.saturating_sub(1) as f64)).round() as i32;
+    let py =
+        ((norm_y.clamp(0, 1000) as f64 / 1000.0) * (h.saturating_sub(1) as f64)).round() as i32;
+
+    // Tight patch (~84x52 px on 1920x1080) stays inside floating modal headers while
+    // capturing distinctive button borders & label contrast.
+    let rx = ((w as f32) * (10.0 / 480.0)).round().clamp(7.0, 14.0) as i32;
+    let ry = ((w as f32) * (6.0 / 480.0)).round().clamp(5.0, 10.0) as i32;
+
+    let x0 = (px - rx).max(0);
+    let y0 = (py - ry).max(0);
+    let x1 = (px + rx).min(w as i32 - 1);
+    let y1 = (py + ry).min(h as i32 - 1);
+    let pw = (x1 - x0 + 1) as usize;
+    let ph = (y1 - y0 + 1) as usize;
+    if pw < 11 || ph < 9 {
+        return None;
+    }
+
+    let off_x = px - x0;
+    let off_y = py - y0;
+    let n = (pw * ph) as f64;
+
+    // Extract reference template + compute mean, variance, and same-position MAD.
+    let mut tmpl = Vec::with_capacity(pw * ph);
+    let mut sum_t = 0.0f64;
+    let mut same_sad = 0u64;
+    for dy in 0..ph {
+        let row_off = (y0 as usize + dy) * w + (x0 as usize);
+        let r_row = &ref_frame.gray[row_off..row_off + pw];
+        let c_row = &cur_gray[row_off..row_off + pw];
+        for dx in 0..pw {
+            let rv = r_row[dx];
+            let cv = c_row[dx];
+            tmpl.push(rv);
+            sum_t += rv as f64;
+            same_sad += rv.abs_diff(cv) as u64;
+        }
+    }
+    let same_pos_mad = (same_sad as f64 / n) as f32;
+    // Static UI fast-path: pixels at target did not move.
+    if same_pos_mad < 10.0 {
+        return None;
+    }
+
+    let mean_t = sum_t / n;
+    let mut var_t = 0.0f64;
+    let mut tmpl_zm = Vec::with_capacity(pw * ph);
+    for &v in &tmpl {
+        let d = v as f64 - mean_t;
+        tmpl_zm.push(d as f32);
+        var_t += d * d;
+    }
+    let std_t = (var_t / n).sqrt();
+    if std_t < 10.0 {
+        return None;
+    }
+    let norm_t = var_t.sqrt();
+
+    let max_x = w - pw;
+    let max_y = h - ph;
+
+    // 2x2 box-downsampled coarse scan (step=1 on half-res grid) prevents sharp 1-px button borders
+    // from spiking SAD under sub-grid offsets, while running in <1 ms in release mode.
+    let hw = w / 2;
+    let hh = h / 2;
+    let hpw = (pw / 2).max(4);
+    let hph = (ph / 2).max(3);
+    if hw <= hpw || hh <= hph {
+        return None;
+    }
+    let mut cur_half = vec![0u8; hw * hh];
+    for y in 0..hh {
+        let r0 = (2 * y) * w;
+        let r1 = r0 + w;
+        for x in 0..hw {
+            let x2 = 2 * x;
+            let sum = cur_gray[r0 + x2] as u16
+                + cur_gray[r0 + x2 + 1] as u16
+                + cur_gray[r1 + x2] as u16
+                + cur_gray[r1 + x2 + 1] as u16;
+            cur_half[y * hw + x] = (sum >> 2) as u8;
+        }
+    }
+    let mut tmpl_half = vec![0u8; hpw * hph];
+    for dy in 0..hph {
+        let r0 = (2 * dy) * pw;
+        let r1 = r0 + pw;
+        for dx in 0..hpw {
+            let x2 = 2 * dx;
+            let sum = tmpl[r0 + x2] as u16
+                + tmpl[r0 + x2 + 1] as u16
+                + tmpl[r1 + x2] as u16
+                + tmpl[r1 + x2 + 1] as u16;
+            tmpl_half[dy * hpw + dx] = (sum >> 2) as u8;
+        }
+    }
+
+    let h_max_x = hw - hpw;
+    let h_max_y = hh - hph;
+    let h_n = (hpw * hph) as f64;
+    let max_coarse_sad = (42.0 * h_n) as u64;
+
+    let mut coarse: Vec<(u64, usize, usize)> = Vec::with_capacity(128);
+    for cy in 0..=h_max_y {
+        for cx in 0..=h_max_x {
+            let mut sad = 0u64;
+            let mut abandoned = false;
+            for dy in 0..hph {
+                let c_row = &cur_half[(cy + dy) * hw + cx..(cy + dy) * hw + cx + hpw];
+                let t_row = &tmpl_half[dy * hpw..(dy + 1) * hpw];
+                for dx in 0..hpw {
+                    sad += t_row[dx].abs_diff(c_row[dx]) as u64;
+                }
+                if sad > max_coarse_sad {
+                    abandoned = true;
+                    break;
+                }
+            }
+            if !abandoned {
+                coarse.push((sad, (cx * 2).min(max_x), (cy * 2).min(max_y)));
+            }
+        }
+    }
+    if coarse.is_empty() {
+        return None;
+    }
+    coarse.sort_unstable_by_key(|c| c.0);
+
+    // Non-maximum suppression on coarse peaks (keep up to 8 separated peaks).
+    let mut peaks: Vec<(usize, usize)> = Vec::with_capacity(8);
+    for &(_, cx, cy) in &coarse {
+        if peaks
+            .iter()
+            .all(|&(px0, py0)| cx.abs_diff(px0) >= 12 || cy.abs_diff(py0) >= 12)
+        {
+            peaks.push((cx, cy));
+            if peaks.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    let step = 3usize;
+
+    // Fine 1-pixel ZNCC + MAD refinement around each candidate peak.
+    let eval_pos = |cx: usize, cy: usize| -> (f32, f32) {
+        let mut sum_c = 0.0f64;
+        let mut sad = 0u64;
+        for dy in 0..ph {
+            let c_row = &cur_gray[(cy + dy) * w + cx..(cy + dy) * w + cx + pw];
+            let t_row = &tmpl[dy * pw..(dy + 1) * pw];
+            for dx in 0..pw {
+                let cv = c_row[dx];
+                sum_c += cv as f64;
+                sad += t_row[dx].abs_diff(cv) as u64;
+            }
+        }
+        let mean_c = sum_c / n;
+        let mut dot = 0.0f64;
+        let mut var_c = 0.0f64;
+        for dy in 0..ph {
+            let c_row = &cur_gray[(cy + dy) * w + cx..(cy + dy) * w + cx + pw];
+            let tz_row = &tmpl_zm[dy * pw..(dy + 1) * pw];
+            for dx in 0..pw {
+                let dc = c_row[dx] as f64 - mean_c;
+                dot += (tz_row[dx] as f64) * dc;
+                var_c += dc * dc;
+            }
+        }
+        let denom = norm_t * var_c.sqrt();
+        let zncc = if denom > 1e-6 {
+            (dot / denom) as f32
+        } else {
+            -1.0
+        };
+        let mad = (sad as f64 / n) as f32;
+        (zncc, mad)
+    };
+
+    let mut refined: Vec<(f32, f32, usize, usize)> = Vec::with_capacity(peaks.len());
+    for (pcx, pcy) in peaks {
+        let mut best_local = (-1.0f32, 255.0f32, pcx, pcy);
+        let ry_lo = pcy.saturating_sub(step);
+        let ry_hi = (pcy + step).min(max_y);
+        let rx_lo = pcx.saturating_sub(step);
+        let rx_hi = (pcx + step).min(max_x);
+        for cy in ry_lo..=ry_hi {
+            for cx in rx_lo..=rx_hi {
+                let (z, m) = eval_pos(cx, cy);
+                if z > best_local.0 || ((z - best_local.0).abs() < 1e-4 && m < best_local.1) {
+                    best_local = (z, m, cx, cy);
+                }
+            }
+        }
+        refined.push(best_local);
+    }
+
+    refined.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+    let (best_zncc, best_mad, bx0, by0) = *refined.first()?;
+
+    if best_zncc < 0.82 || best_mad > 22.0 || best_mad > same_pos_mad * 0.45 {
+        return None;
+    }
+
+    let bx = bx0 as i32 + off_x;
+    let by = by0 as i32 + off_y;
+    let disp_px = (((bx - px) as f32).powi(2) + ((by - py) as f32).powi(2)).sqrt();
+    if disp_px < 4.0 {
+        return None;
+    }
+
+    // Uniqueness check: reject if a distant rival peak matches almost as well (identical sibling buttons).
+    for &(rz, _, rx0, ry0) in refined.iter().skip(1) {
+        let rbx = rx0 as i32 + off_x;
+        let rby = ry0 as i32 + off_y;
+        let dist = (((rbx - bx) as f32).powi(2) + ((rby - by) as f32).powi(2)).sqrt();
+        if dist >= 16.0 && rz >= best_zncc - 0.05 {
+            return None;
+        }
+    }
+
+    let nx = ((bx as f64 / (w.saturating_sub(1) as f64)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as i32;
+    let ny = ((by as f64 / (h.saturating_sub(1) as f64)) * 1000.0)
+        .round()
+        .clamp(0.0, 1000.0) as i32;
+
+    Some(ReanchorMatch {
+        x: nx,
+        y: ny,
+        zncc: best_zncc,
+        mad: best_mad,
+        same_pos_mad,
+        disp_px,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw_modal(buf: &mut [u8], w: usize, h: usize, mx: usize, my: usize) {
+        // Dark backdrop with subtle horizontal stripes (simulated background text)
+        for y in 0..h {
+            for x in 0..w {
+                buf[y * w + x] = if (y / 8) % 2 == 0 { 110 } else { 125 };
+            }
+        }
+        // White modal card 80x55 with dark border and distinct Close button at top-right
+        let mw = 80usize;
+        let mh = 55usize;
+        for dy in 0..mh {
+            for dx in 0..mw {
+                let x = mx + dx;
+                let y = my + dy;
+                if x < w && y < h {
+                    let is_border = dx < 2 || dx >= mw - 2 || dy < 2 || dy >= mh - 2;
+                    buf[y * w + x] = if is_border { 30 } else { 248 };
+                }
+            }
+        }
+        // Distinct Close button (18x10) inside top-right of modal with an "X"-like pattern
+        let bx = mx + mw - 22;
+        let by = my + 5;
+        for dy in 0..10 {
+            for dx in 0..18 {
+                let x = bx + dx;
+                let y = by + dy;
+                if x < w && y < h {
+                    let border = dx == 0 || dx == 17 || dy == 0 || dy == 9;
+                    let glyph = (5..=12).contains(&dx) && (dy == 3 || dy == 6 || dx == 5 + dy);
+                    buf[y * w + x] = if border {
+                        70
+                    } else if glyph {
+                        20
+                    } else {
+                        220
+                    };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_frame_returns_none_without_shifting() {
+        let (w, h) = (480usize, 270usize);
+        let mut frame = vec![0u8; w * h];
+        draw_modal(&mut frame, w, h, 80, 70);
+        let ref_f = LastVisualFrame {
+            window_id: "w1".into(),
+            width: w as u32,
+            height: h as u32,
+            gray: frame.clone(),
+            captured_at: Instant::now(),
+        };
+        // Center of Close button: (80 + 80 - 22 + 9, 70 + 5 + 5) = (147, 80)
+        let nx = (147.0_f64 / 479.0 * 1000.0).round() as i32;
+        let ny = (80.0_f64 / 269.0 * 1000.0).round() as i32;
+        assert!(reanchor_point(&ref_f, &frame, nx, ny).is_none());
+    }
+
+    #[test]
+    fn moving_modal_reanchors_within_2px() {
+        let (w, h) = (480usize, 270usize);
+        let mut f1 = vec![0u8; w * h];
+        let mut f2 = vec![0u8; w * h];
+        draw_modal(&mut f1, w, h, 80, 70);
+        // Modal drifted +95 px right, +58 px down (simulating ~380x230 px drift on 1920x1080)
+        draw_modal(&mut f2, w, h, 175, 128);
+        let ref_f = LastVisualFrame {
+            window_id: "w1".into(),
+            width: w as u32,
+            height: h as u32,
+            gray: f1,
+            captured_at: Instant::now(),
+        };
+        let old_nx = (147.0_f64 / 479.0 * 1000.0).round() as i32;
+        let old_ny = (80.0_f64 / 269.0 * 1000.0).round() as i32;
+        let expected_nx = ((147.0_f64 + 95.0) / 479.0 * 1000.0).round() as i32;
+        let expected_ny = ((80.0_f64 + 58.0) / 269.0 * 1000.0).round() as i32;
+        let m =
+            reanchor_point(&ref_f, &f2, old_nx, old_ny).expect("should re-anchor moving button");
+        assert!(
+            (m.x - expected_nx).abs() <= 4 && (m.y - expected_ny).abs() <= 5,
+            "got ({}, {}) expected ({}, {})",
+            m.x,
+            m.y,
+            expected_nx,
+            expected_ny
+        );
+        assert!(m.zncc >= 0.90, "zncc={}", m.zncc);
+    }
+
+    #[test]
+    fn identical_twin_buttons_rejected_by_uniqueness_gate() {
+        let (w, h) = (480usize, 270usize);
+        let mut f1 = vec![0u8; w * h];
+        let mut f2 = vec![0u8; w * h];
+        draw_modal(&mut f1, w, h, 60, 60);
+        // Put TWO identical modals in f2 at different places; neither was at (60, 60)
+        draw_modal(&mut f2, w, h, 180, 60);
+        // Stamp a second identical modal on f2
+        let mut tmp = vec![0u8; w * h];
+        draw_modal(&mut tmp, w, h, 310, 140);
+        for y in 140..195 {
+            for x in 310..390 {
+                f2[y * w + x] = tmp[y * w + x];
+            }
+        }
+        let ref_f = LastVisualFrame {
+            window_id: "w1".into(),
+            width: w as u32,
+            height: h as u32,
+            gray: f1,
+            captured_at: Instant::now(),
+        };
+        let old_nx = (127.0_f64 / 479.0 * 1000.0).round() as i32;
+        let old_ny = (70.0_f64 / 269.0 * 1000.0).round() as i32;
+        assert!(
+            reanchor_point(&ref_f, &f2, old_nx, old_ny).is_none(),
+            "ambiguous twin matches must be rejected"
+        );
+    }
+}

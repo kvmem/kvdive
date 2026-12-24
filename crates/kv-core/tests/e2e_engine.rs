@@ -255,6 +255,8 @@ struct BackendState {
     windows: Vec<WindowInfo>,
     uia_snapshots: VecDeque<UiaTreeSnapshot>,
     title_sequence_on_poll: VecDeque<String>,
+    capture_frames: VecDeque<String>,
+    spawn_modal_on_save: Option<WindowInfo>,
     frame_fill: u8,
     clip_seq: u32,
     mutate_on_action: bool,
@@ -357,6 +359,17 @@ impl DesktopBackend for StatefulMockBackend {
                 .any(|(k, m)| k == "c" && m.iter().any(|x| x == "ctrl"))
             {
                 st.clip_seq += 1;
+            }
+            if chords
+                .iter()
+                .any(|(k, m)| k == "s" && m.iter().any(|x| x == "ctrl"))
+            {
+                if let Some(modal) = st.spawn_modal_on_save.take() {
+                    for w in &mut st.windows {
+                        w.active = false;
+                    }
+                    st.windows.push(modal);
+                }
             }
             if chords
                 .iter()
@@ -504,11 +517,11 @@ impl DesktopBackend for StatefulMockBackend {
     }
 
     async fn capture_window(&self, target: &WindowInfo, _: u32) -> Result<String> {
-        self.st
-            .lock()
-            .unwrap()
-            .actions
-            .push(format!("cap_win:{}", target.id));
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("cap_win:{}", target.id));
+        if let Some(frame) = st.capture_frames.pop_front() {
+            return Ok(frame);
+        }
         Ok("data:image/png;base64,iVBORw0KGgo=".into())
     }
 
@@ -2613,7 +2626,9 @@ fn unit_has_gui_lock_file_detects_libreoffice_lock() {
 async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
     let (url, _rec) = spawn_mock_kvmem(vec![
         // Fast router mistakenly tries to approximate "第一个标签页" as documentStart
-        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["documentStart"]}"#.into()),
+        MockReply::Content(
+            r#"{"multi":false,"op":"keys","ref":"w0","keys":["documentStart"]}"#.into(),
+        ),
         // Escalated unified agent inspects `[tab 1/2]` and clicks tab 1 directly
         MockReply::ToolCalls(vec![(
             "tc1".into(),
@@ -2697,7 +2712,9 @@ async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
 async fn e2e_cross_route_session_turn_ledger_visible_to_agent() {
     let (url, rec) = spawn_mock_kvmem(vec![
         // Turn 1: handled purely by fast reflex route (never enters AgentSession)
-        MockReply::Content(r#"{"multi":false,"op":"launch","name":"计算器","alt":"Calculator"}"#.into()),
+        MockReply::Content(
+            r#"{"multi":false,"op":"launch","name":"计算器","alt":"Calculator"}"#.into(),
+        ),
         // Turn 2: routed to agent — must see Turn 1 inside `[Recent session turns]`
         MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
         MockReply::Content("你刚才让我打开了计算器。".into()),
@@ -2730,7 +2747,8 @@ async fn e2e_cross_route_session_turn_ledger_visible_to_agent() {
     assert_eq!(reqs.len(), 5);
     let turn2_agent_str = reqs[2].body["messages"].to_string();
     assert!(
-        turn2_agent_str.contains("[Recent session turns]") && turn2_agent_str.contains("打开计算器"),
+        turn2_agent_str.contains("[Recent session turns]")
+            && turn2_agent_str.contains("打开计算器"),
         "expected Turn 1 fast op in Turn 2 agent prompt, got: {}",
         turn2_agent_str
     );
@@ -2814,5 +2832,220 @@ async fn e2e_act_control_checkbox_never_double_toggles_when_48x32_unchanged() {
         1,
         "checkbox click must NOT double-toggle via invoke fallback when selected state already flipped: {:?}",
         actions
+    );
+}
+
+#[tokio::test]
+async fn e2e_send_keys_save_surfaces_modal_dialog_controls() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({"window_id":"100","chords":[{"key":"s","mods":["ctrl"]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "act_control".into(),
+            json!({"window_id":"200","key":"0/1","action":"invoke"}),
+        )]),
+        MockReply::Content("已确认保存。".into()),
+    ])
+    .await;
+
+    let mut modal = browser_win("Confirm File Format");
+    modal.id = "200".into();
+    modal.active = true;
+
+    let parent_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Deck.pptx - Presentation".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "0/0".into(),
+            kind: "Button".into(),
+            name: "Dissolve".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: true,
+            selected: true,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([1000, 300, 1080, 360]),
+        }],
+    };
+    let modal_snap = UiaTreeSnapshot {
+        window_id: "200".into(),
+        title: "Confirm File Format".into(),
+        bounds: "320,240,960,560".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "0/1".into(),
+            kind: "Button".into(),
+            name: "Use Target Format".into(),
+            value: None,
+            focused: true,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([620, 460, 840, 500]),
+        }],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Deck.pptx - Presentation")],
+        uia_snapshots: vec![parent_snap, modal_snap.clone(), modal_snap].into(),
+        spawn_modal_on_save: Some(modal),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("保存演示文稿").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys", "act_control"]);
+
+    let reqs = rec.lock().unwrap();
+    let msg_after_save = reqs[2].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg_after_save.contains("\"active_window_changed\":true")
+            && msg_after_save.contains("\"active_window_id\":\"200\"")
+            && msg_after_save.contains("dialog_controls")
+            && msg_after_save.contains("Use Target Format"),
+        "expected save receipt to surface new modal dialog id and controls, got: {}",
+        msg_after_save
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_reanchors_moving_target_before_click() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let encode_modal_png = |mx: u32, my: u32| -> String {
+        let (w, h) = (480u32, 270u32);
+        let mut img = RgbImage::from_fn(w, h, |_, y| {
+            let v = if (y / 8) % 2 == 0 { 110 } else { 126 };
+            Rgb([v, v, v])
+        });
+        let (mw, mh) = (84u32, 56u32);
+        for dy in 0..mh {
+            for dx in 0..mw {
+                let x = mx + dx;
+                let y = my + dy;
+                if x < w && y < h {
+                    let border = dx < 2 || dx >= mw - 2 || dy < 2 || dy >= mh - 2;
+                    let c = if border {
+                        Rgb([20, 50, 140])
+                    } else {
+                        Rgb([250, 250, 250])
+                    };
+                    img.put_pixel(x, y, c);
+                }
+            }
+        }
+        let bx = mx + mw - 22;
+        let by = my + 6;
+        for dy in 0..10 {
+            for dx in 0..18 {
+                let x = bx + dx;
+                let y = by + dy;
+                if x < w && y < h {
+                    let border = dx == 0 || dx == 17 || dy == 0 || dy == 9;
+                    let glyph = (5..=12).contains(&dx) && (dy == 3 || dy == 6 || dx == 5 + dy);
+                    let c = if border {
+                        Rgb([80, 90, 110])
+                    } else if glyph {
+                        Rgb([15, 15, 25])
+                    } else {
+                        Rgb([225, 230, 238])
+                    };
+                    img.put_pixel(x, y, c);
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    // Frame 1 (screenshot seen by LLM): modal at (70, 60) -> Close center (70+84-22+9, 60+6+5) = (141, 71)
+    let f1 = encode_modal_png(70, 60);
+    // Frame 2 (fresh frame grabbed right before click_point): modal drifted to (185, 130) -> Close center (256, 141)
+    let f2 = encode_modal_png(185, 130);
+    let old_nx = (141.0_f64 / 479.0 * 1000.0).round() as i32; // ~294
+    let old_ny = (71.0_f64 / 269.0 * 1000.0).round() as i32; // ~264
+    let new_nx = (256.0_f64 / 479.0 * 1000.0).round() as i32; // ~534
+    let new_ny = (141.0_f64 / 269.0 * 1000.0).round() as i32; // ~524
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": old_nx, "y": old_ny}),
+        )]),
+        MockReply::Content("已关闭移动弹窗。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Travel Portal - Browser")],
+        capture_frames: vec![f1, f2].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("关闭漂移弹窗").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point"]);
+
+    // Verify backend received the LIVE re-anchored click near (534, 524), NOT stale (294, 264)!
+    let actions = backend.st.lock().unwrap().actions.clone();
+    let click_act = actions
+        .iter()
+        .find(|a| a.starts_with("click_rel:100:"))
+        .expect("expected click_rel action");
+    let coords: Vec<i32> = click_act
+        .trim_start_matches("click_rel:100:")
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(
+        (coords[0] - new_nx).abs() <= 6 && (coords[1] - new_ny).abs() <= 8,
+        "expected re-anchored click near ({}, {}), got {:?}",
+        new_nx,
+        new_ny,
+        coords
+    );
+
+    let reqs = rec.lock().unwrap();
+    let msg_after_click = reqs[3].body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msg_after_click.contains("\"reanchored\""),
+        "expected reanchored telemetry in click receipt, got: {}",
+        msg_after_click
     );
 }

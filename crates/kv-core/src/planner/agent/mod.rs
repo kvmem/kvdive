@@ -1,4 +1,5 @@
 mod exec;
+mod reanchor;
 mod schema;
 mod tools_io;
 mod ui;
@@ -14,6 +15,7 @@ use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
 use exec::execute_agent_tool;
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, AGENT_SEED_USER};
+use reanchor::{decode_data_url_to_gray, LastVisualFrame, REANCHOR_WORK_WIDTH};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -109,7 +111,12 @@ impl AgentSession {
     pub fn system_prompt(cfg: &EngineConfig, include_vision: bool) -> String {
         let mut lines = vec![AGENT_SYSTEM_PROMPT.to_string()];
         lines.push(String::new());
-        if cfg!(target_os = "windows") {
+        if !cfg.shell_actions && cfg.worker.is_none() {
+            lines.push(format!(
+                "Host environment: {} desktop (pure GUI mode: operate solely through desktop window, accessibility, keyboard, mouse, and visual tools; local shell/file tools are disabled).",
+                std::env::consts::OS
+            ));
+        } else if cfg!(target_os = "windows") {
             lines.push(
                 "Host environment: Windows desktop (`run_command` executes PowerShell; never use Unix-only commands)."
                     .into(),
@@ -341,6 +348,18 @@ impl AgentSession {
             .as_ref()
             .map(snapshot_control_map)
             .unwrap_or_default();
+        let mut last_active_win_id = focused.map(|w| w.id.clone()).unwrap_or_default();
+        let mut last_visual: Option<LastVisualFrame> = turn1_image.as_deref().and_then(|url| {
+            let wid = focused.map(|w| w.id.clone()).filter(|s| !s.is_empty())?;
+            let (w, h, gray) = decode_data_url_to_gray(url, REANCHOR_WORK_WIDTH)?;
+            Some(LastVisualFrame {
+                window_id: wid,
+                width: w,
+                height: h,
+                gray,
+                captured_at: Instant::now(),
+            })
+        });
 
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
@@ -538,7 +557,10 @@ impl AgentSession {
                         }
                         continue;
                     }
-                    if !retried_ctx_compact && e.to_string().contains("400") && self.history.len() > 4 {
+                    if !retried_ctx_compact
+                        && e.to_string().contains("400")
+                        && self.history.len() > 4
+                    {
                         tracing::warn!("agent hit HTTP 400 on long context; compacting older tool payloads and retrying");
                         retried_ctx_compact = true;
                         compact_older_turn_payloads(&mut self.history, 4);
@@ -621,6 +643,7 @@ impl AgentSession {
                     let cwd = default_cwd.as_deref();
                     let open_docs = &open_doc_paths;
                     let ctrl_map_ref = &last_ctrl_map;
+                    let visual_ref = last_visual.as_ref();
                     let cancel_c = cancel.clone();
                     async move {
                         let t0 = Instant::now();
@@ -640,6 +663,7 @@ impl AgentSession {
                                     cwd,
                                     open_docs,
                                     ctrl_map_ref,
+                                    visual_ref,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -687,6 +711,29 @@ impl AgentSession {
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
+                        if tc.name == "screenshot" && !is_err {
+                            if let Some(wid) = serde_json::from_str::<Value>(&out_text)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("window_id")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some((w, h, gray)) =
+                                    decode_data_url_to_gray(&img, REANCHOR_WORK_WIDTH)
+                                {
+                                    last_visual = Some(LastVisualFrame {
+                                        window_id: wid,
+                                        width: w,
+                                        height: h,
+                                        gray,
+                                        captured_at: Instant::now(),
+                                    });
+                                }
+                            }
+                        }
                         pending_images.push(img);
                     }
                 }
@@ -773,6 +820,7 @@ impl AgentSession {
                                     default_cwd.as_deref(),
                                     &open_doc_paths,
                                     &last_ctrl_map,
+                                    last_visual.as_ref(),
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -860,13 +908,48 @@ impl AgentSession {
                                 | "scroll"
                                 | "window_action"
                         )
-                        && (!last_ctrl_map.is_empty()
-                            || matches!(
-                                tc.name.as_str(),
-                                "scroll" | "click_point" | "act_control" | "window_action"
-                            ))
                     {
-                        attach_ui_diff(backend, &mut last_ctrl_map, &mut out_text).await;
+                        attach_ui_diff(
+                            backend,
+                            &mut last_ctrl_map,
+                            &mut last_active_win_id,
+                            &mut out_text,
+                        )
+                        .await;
+                    }
+                    if tc.name == "screenshot" && !is_err {
+                        if let Some(ref img) = img_opt {
+                            if let Some(wid) = serde_json::from_str::<Value>(&out_text)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("window_id")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some((w, h, gray)) =
+                                    decode_data_url_to_gray(img, REANCHOR_WORK_WIDTH)
+                                {
+                                    last_visual = Some(LastVisualFrame {
+                                        window_id: wid,
+                                        width: w,
+                                        height: h,
+                                        gray,
+                                        captured_at: Instant::now(),
+                                    });
+                                }
+                            }
+                        }
+                    } else if tc.name == "click_point" && !is_err {
+                        if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
+                            if v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                    == Some(true)
+                            {
+                                last_visual = None;
+                            }
+                        }
                     }
                     tracing::info!(
                         "agent tool result: {} ({}ms) err={} out={}",
@@ -908,6 +991,29 @@ impl AgentSession {
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
+                        if tc.name == "screenshot" && !is_err {
+                            if let Some(wid) = serde_json::from_str::<Value>(&out_text)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("window_id")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .filter(|s| !s.is_empty())
+                            {
+                                if let Some((w, h, gray)) =
+                                    decode_data_url_to_gray(&img, REANCHOR_WORK_WIDTH)
+                                {
+                                    last_visual = Some(LastVisualFrame {
+                                        window_id: wid,
+                                        width: w,
+                                        height: h,
+                                        gray,
+                                        captured_at: Instant::now(),
+                                    });
+                                }
+                            }
+                        }
                         pending_images.push(img);
                     }
                     if consecutive_errors >= 5 {
@@ -1146,12 +1252,12 @@ fn compact_older_turn_payloads(history: &mut [Value], keep_tail: usize) {
                     if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
                         if args.chars().count() > 500 {
                             let head: String = args.chars().take(240).collect();
-                            if let Some(fobj) = tc.get_mut("function").and_then(|v| v.as_object_mut()) {
+                            if let Some(fobj) =
+                                tc.get_mut("function").and_then(|v| v.as_object_mut())
+                            {
                                 fobj.insert(
                                     "arguments".into(),
-                                    Value::String(
-                                        json!({"_compacted": head}).to_string(),
-                                    ),
+                                    Value::String(json!({"_compacted": head}).to_string()),
                                 );
                             }
                         }
@@ -1388,7 +1494,10 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
         }
         "delegate_worker" => (ActivityKind::Action, "委派后台助手处理深度任务…".into()),
         "worker_jobs" => {
-            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
             if act == "cancel" || act == "stop" {
                 (ActivityKind::Action, "取消后台慢脑任务".into())
             } else {
@@ -1654,7 +1763,10 @@ mod tests {
         assert!(old_str.contains("Keep this note"));
         assert!(old_str.contains("compacted"));
         assert!(hist[1]["content"].as_str().unwrap().len() < 600);
-        assert!(hist[3]["content"].is_array(), "tail image must remain intact");
+        assert!(
+            hist[3]["content"].is_array(),
+            "tail image must remain intact"
+        );
     }
 
     #[test]
