@@ -4201,12 +4201,156 @@ async fn e2e_agent_drag_point_refines_target_and_preserves_horizontal_axis() {
     };
     let engine3 = DesktopEngine::new(backend3.clone(), cfg3);
     let _out3 = engine3.run("把标题拖到下面框框中间").await;
-    let st3 = backend3.st.lock().unwrap();
+    {
+        let st3 = backend3.st.lock().unwrap();
+        assert!(
+            st3.actions
+                .iter()
+                .any(|a| a == "drag_rel:100:560,410->500,574"),
+            "expected aspect-calibrated downward diagonal drag in {:?}",
+            st3.actions
+        );
+    }
+
+    // Part D: Pure vertical drag with aspect-compressed Y (from_y=430 -> to_y=450 DOWN on
+    // 1600x960 window) where 1:1 refine finds the real object at ry=574 MUST preserve downward
+    // direction (and scale delta -> 574 -> 601), NEVER inverting into an upward drag (574 -> 450)!
+    let (url4, _rec4) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "d_vert".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 670,
+                "from_y": 430,
+                "to_x": 670,
+                "to_y": 450,
+                "target": "label inside third box"
+            }),
+        )]),
+        // Window is 1600x960; crop around (1072, 413) with size 520 => y in [153, 673].
+        // Real label is at y_px=551 (574/1000 of 960) => (551-153)/520 = 765/1000 in crop!
+        MockReply::Content(r#"{"point":[500,765],"label":"label"}"#.into()),
+        MockReply::Content("已向下对齐。".into()),
+    ])
+    .await;
+    let mut win4 = browser_win("Wide Canvas");
+    win4.bounds = Some("0,0,1600,960".into());
+    let backend4 = StatefulMockBackend::new(BackendState {
+        windows: vec![win4],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let cfg4 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url4,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: true,
+        window_visual_refine: true,
+        ..Default::default()
+    };
+    let engine4 = DesktopEngine::new(backend4.clone(), cfg4);
+    let _out4 = engine4.run("把第三个框的文字往下对齐").await;
+    let st4 = backend4.st.lock().unwrap();
     assert!(
-        st3.actions
+        st4.actions
             .iter()
-            .any(|a| a == "drag_rel:100:560,410->500,574"),
-        "expected aspect-calibrated downward diagonal drag in {:?}",
-        st3.actions
+            .any(|a| a == "drag_rel:100:670,574->670,601"),
+        "expected downward aspect-calibrated vertical drag 574->601 (never upward inversion!), got {:?}",
+        st4.actions
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_region_screenshot_relative_click_skip_refine_and_inspect_dom() {
+    // 1. screenshot(region=[200, 440, 800, 680]) returns global region metadata without errors.
+    // 2. click_point with relative placement description ("Below the airplane icon") auto-skips
+    //    1:1 zoomed crop refine so global alignment baseline is preserved (zero extra refine LLM calls!).
+    // 3. inspect_dom degrades cleanly with cdp_available=false when no browser CDP port is open.
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "s1".into(),
+            "screenshot".into(),
+            json!({"window_id": "100", "region": [200, 440, 800, 680]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "click_point".into(),
+            json!({
+                "window_id": "100",
+                "x": 664,
+                "y": 600,
+                "target": "Below the airplane icon"
+            }),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d1".into(),
+            "inspect_dom".into(),
+            json!({"window_id": "100", "filter": "button"}),
+        )]),
+        MockReply::Content("已完成高清对齐检查与点击。".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Canvas Board - Google Chrome");
+    win.bounds = Some("0,0,1600,960".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let cfg = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: true,
+        window_visual_refine: true,
+        ..Default::default()
+    };
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+    let out = engine.run("检查三个框对齐并点击小飞机下方").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point", "inspect_dom"]);
+    {
+        let st = backend.st.lock().unwrap();
+        assert!(
+            st.actions.iter().any(|a| a == "click_rel:100:664,600"),
+            "relative placement click must land on exact (664, 600) without 1:1 refine drift: {:?}",
+            st.actions
+        );
+    }
+    // Verify no extra 1:1 refine LLM call was issued (total LLM calls = 1 fast + 4 agent = 5)
+    let reqs = rec.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        5,
+        "expected exactly 5 LLM requests (zero 1:1 refine on relative placement), got {}",
+        reqs.len()
+    );
+    let tool_contents: String = reqs[4].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tool_contents.contains("\"region\":[200,440,800,680]"),
+        "expected region receipt in history, got: {}",
+        tool_contents
+    );
+    assert!(
+        tool_contents.contains("\"cdp_available\""),
+        "expected inspect_dom receipt in history, got: {}",
+        tool_contents
     );
 }

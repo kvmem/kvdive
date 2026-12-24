@@ -188,7 +188,7 @@ Allowed ops:
     );
     if cfg.compact_enabled {
         s.push_str(
-            r#"{"multi":true,"op":"controls","ref":"w0"} for interacting with visible controls, links/cards/items (including by 2D position/row/column), navigation history, specific or multiple tabs, or search boxes inside the CURRENT focused window w0. For opening/visiting a website or browser search, return controls on w0 ONLY when w0 itself has "defaultFor":"browser"; if w0 is NOT a browser, return {"multi":true,"op":"delegate"} instead. Never invent ops like type, input, fill, click, or search. Pure questions, calculations, reading/summarizing screen contents, or sensitive inputs MUST return {"multi":false,"op":"delegate"} (or "multi":true if combined with app actions).
+            r#"{"multi":true,"op":"controls","ref":"w0"} for interacting with visible controls, links/cards/items (including by 2D position/row/column), navigation history, specific or multiple tabs, or search boxes inside the CURRENT focused window w0. Drag-and-drop, canvas/visual layout alignment, resizing, and range-slider adjustment MUST return {"multi":true,"op":"delegate"} directly (controls cannot drag). For opening/visiting a website or browser search, return controls on w0 ONLY when w0 itself has "defaultFor":"browser"; if w0 is NOT a browser, return {"multi":true,"op":"delegate"} instead. Never invent ops like type, input, fill, click, or search. Pure questions, calculations, reading/summarizing screen contents, or sensitive inputs MUST return {"multi":false,"op":"delegate"} (or "multi":true if combined with app actions).
 "#,
         );
     }
@@ -302,15 +302,7 @@ fn close_target_matches_window_or_app(spoken: &str, w: &WindowInfo) -> bool {
     }
     let low = spoken.to_lowercase();
     let generic_window_terms = [
-        "窗口",
-        "window",
-        "应用",
-        "程序",
-        "软件",
-        "app",
-        "全部",
-        "所有",
-        "all",
+        "窗口", "window", "应用", "程序", "软件", "app", "全部", "所有", "all",
     ];
     if generic_window_terms.iter().any(|t| low.contains(t)) {
         return true;
@@ -361,9 +353,9 @@ fn close_target_matches_window_or_app(spoken: &str, w: &WindowInfo) -> bool {
     // "org.gnome.Nautilus", "gnome-calculator", "Mozilla Firefox".
     let extra_sources = [Some(w.name.as_str()), w.label.as_deref(), app_title_suffix];
     for src in extra_sources.into_iter().flatten() {
-        for tok in src.split(|c: char| {
-            c.is_whitespace() || matches!(c, '_' | '-' | '.' | '/' | '(' | ')')
-        }) {
+        for tok in
+            src.split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | '.' | '/' | '(' | ')'))
+        {
             let t = tok.trim();
             if t.chars().count() >= 3
                 && !matches!(
@@ -1303,10 +1295,7 @@ mod tests {
             active: false,
             ..active_browser
         };
-        assert!(close_target_matches_window_or_app(
-            "关掉它",
-            &bg_browser
-        ));
+        assert!(close_target_matches_window_or_app("关掉它", &bg_browser));
     }
 
     #[test]
@@ -1316,27 +1305,15 @@ mod tests {
             "帮我切到第一个标签页",
             &["documentStart"]
         ));
-        assert!(keys_mismatch_context(
-            "切到最后一个标签",
-            &["documentEnd"]
-        ));
+        assert!(keys_mismatch_context("切到最后一个标签", &["documentEnd"]));
         // Ordinal or named tab targets must escalate to grounded `[tab i/N]` controls
-        assert!(keys_mismatch_context(
-            "帮我切到第一个标签页",
-            &["nextTab"]
-        ));
-        assert!(keys_mismatch_context(
-            "关闭第一个标签页",
-            &["closeTab"]
-        ));
+        assert!(keys_mismatch_context("帮我切到第一个标签页", &["nextTab"]));
+        assert!(keys_mismatch_context("关闭第一个标签页", &["closeTab"]));
         assert!(keys_mismatch_context(
             "Switch to the first tab",
             &["previousTab"]
         ));
-        assert!(keys_mismatch_context(
-            "切到文档那个标签页",
-            &["nextTab"]
-        ));
+        assert!(keys_mismatch_context("切到文档那个标签页", &["nextTab"]));
         assert!(keys_mismatch_context(
             "回到参考文档标签页",
             &["previousTab"]

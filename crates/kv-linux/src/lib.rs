@@ -274,6 +274,19 @@ mod linux_impl {
                 .await?
         }
 
+        async fn capture_window_region(
+            &self,
+            target: &WindowInfo,
+            region_norm: [i32; 4],
+            max_edge: u32,
+        ) -> Result<String> {
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || {
+                capture_linux::capture_window_region_sync(&t, region_norm, max_edge)
+            })
+            .await?
+        }
+
         async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture> {
             tokio::task::spawn_blocking(move || capture_linux::capture_screen_sync(max_edge))
                 .await?

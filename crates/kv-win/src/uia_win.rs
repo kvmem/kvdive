@@ -5,7 +5,9 @@ use crate::windows_win::{id_to_hwnd, window_rect_dpi, window_title};
 use anyhow::{anyhow, Result};
 use kv_core::types::{HaloStyle, HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::BSTR;
 use windows::Win32::Foundation::HWND;
@@ -61,13 +63,29 @@ enum UiaCmd {
     },
 }
 
+struct BusyGuard(Arc<AtomicBool>);
+impl BusyGuard {
+    fn acquire(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag.clone())
+    }
+}
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct UiaWorker {
     tx: Sender<UiaCmd>,
+    busy: Arc<AtomicBool>,
 }
 
 impl UiaWorker {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<UiaCmd>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_bg = busy.clone();
         std::thread::Builder::new()
             .name("kv-uia-com".into())
             .spawn(move || {
@@ -83,6 +101,7 @@ impl UiaWorker {
 
                 while let Ok(cmd) = rx.recv() {
                     let Some(ref auto) = uia else {
+                        let _busy_guard = BusyGuard::acquire(&busy_bg);
                         match cmd {
                             UiaCmd::ReadTree { reply, .. } => {
                                 let _ = reply.send(Err(anyhow!("IUIAutomation unavailable")));
@@ -99,6 +118,7 @@ impl UiaWorker {
                         continue;
                     };
 
+                    let _busy_guard = BusyGuard::acquire(&busy_bg);
                     match cmd {
                         UiaCmd::FocusedControl { reply } => {
                             let res = focused_control_sync(auto);
@@ -168,15 +188,22 @@ impl UiaWorker {
                 }
             })
             .expect("spawn uia worker");
-        Self { tx }
+        Self { tx, busy }
     }
 
     pub async fn focused_control(&self) -> Option<(u32, String)> {
+        if self.busy.load(Ordering::Acquire) {
+            return None;
+        }
         let (reply, rx) = tokio::sync::oneshot::channel();
         if self.tx.send(UiaCmd::FocusedControl { reply }).is_err() {
             return None;
         }
-        rx.await.ok().flatten()
+        tokio::time::timeout(Duration::from_millis(120), rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
     }
 
     pub async fn read_tree(
@@ -197,7 +224,10 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        rx.await.map_err(|_| anyhow!("UIA read canceled"))?
+        tokio::time::timeout(Duration::from_millis(3500), rx)
+            .await
+            .map_err(|_| anyhow!("UIA read timed out"))?
+            .map_err(|_| anyhow!("UIA read canceled"))?
     }
 
     pub async fn invoke(

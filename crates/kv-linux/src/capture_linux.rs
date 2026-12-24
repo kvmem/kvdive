@@ -168,6 +168,35 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     encode_jpeg_data_url(img, max_edge, 85)
 }
 
+pub fn capture_window_region_sync(
+    target: &WindowInfo,
+    region_norm: [i32; 4],
+    max_edge: u32,
+) -> Result<String> {
+    let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
+    let img = with_x11(|conn, screen_num, root, sw, sh, atoms| {
+        let _ = focus_window_x11(conn, atoms, root, win);
+        let r =
+            window_rect_root(conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        let ww = (rr - l).max(1) as f64;
+        let wh = (bb - t).max(1) as f64;
+        let rx1 = region_norm[0].clamp(0, 980);
+        let ry1 = region_norm[1].clamp(0, 980);
+        let rx2 = region_norm[2].clamp(rx1 + 20, 1000);
+        let ry2 = region_norm[3].clamp(ry1 + 20, 1000);
+        let cl = (l + (ww * rx1 as f64 / 1000.0).floor() as i32).clamp(0, sw - 1);
+        let ct = (t + (wh * ry1 as f64 / 1000.0).floor() as i32).clamp(0, sh - 1);
+        let cr = (l + (ww * rx2 as f64 / 1000.0).ceil() as i32).clamp(cl + 16, sw);
+        let cb = (t + (wh * ry2 as f64 / 1000.0).ceil() as i32).clamp(ct + 16, sh);
+        grab_region_rgb(conn, screen_num, root, cl, ct, cr - cl, cb - ct)
+    })?;
+    encode_jpeg_data_url(img, max_edge, 90)
+}
+
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
     let (sw, sh, img, protected, overlays) = with_x11(|conn, screen_num, root, sw, sh, atoms| {
         let img = grab_region_rgb(conn, screen_num, root, 0, 0, sw, sh)?;

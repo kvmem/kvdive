@@ -149,12 +149,12 @@ fn draw_ruler_pill(rgb: &mut image::RgbImage, x0: i32, y0: i32, text: &str, high
     if digits.is_empty() {
         return;
     }
-    let scale = 2i32;
+    let scale = 3i32;
     let char_w = 3 * scale;
     let char_h = 5 * scale;
-    let gap = 1i32;
-    let pad_x = 2i32;
-    let pad_y = 1i32;
+    let gap = 2i32;
+    let pad_x = 3i32;
+    let pad_y = 2i32;
     let pill_w = digits.len() as i32 * char_w + (digits.len() as i32 - 1) * gap + pad_x * 2;
     let pill_h = char_h + pad_y * 2;
     let (w, h) = rgb.dimensions();
@@ -166,7 +166,7 @@ fn draw_ruler_pill(rgb: &mut image::RgbImage, x0: i32, y0: i32, text: &str, high
     } else {
         [15u8, 23u8, 42u8]
     };
-    let alpha = if highlight { 0.86 } else { 0.80 };
+    let alpha = if highlight { 0.92 } else { 0.88 };
     for dy in 0..pill_h {
         for dx in 0..pill_w {
             blend_pixel(rgb, px0 + dx, py0 + dy, bg, alpha);
@@ -254,8 +254,8 @@ pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
     }
 
     // Faint translucent 1px dashed 100..900 coordinate grid lines spanning the window so VLMs
-    // can trace any interior element straight to its top X and left Y ruler value without
-    // occluding text, icons, or small buttons (center 500 axes use soft crimson).
+    // can trace any interior element straight to all 4 border rulers without occluding text,
+    // icons, or small buttons (center 500 axes use crisp crimson).
     for step in (100..=900).step_by(100) {
         let is_center = step == 500;
         let color = if is_center {
@@ -263,53 +263,253 @@ pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
         } else {
             [30u8, 41u8, 59u8]
         };
-        let alpha = if is_center { 0.24 } else { 0.14 };
+        let alpha = if is_center { 0.34 } else { 0.20 };
         let px = (((step as f64) * (w as f64 - 1.0)) / 1000.0).round() as i32;
         let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
-        for y in 18..(h as i32 - 8) {
+        for y in 24..(h as i32 - 24) {
             if (y % 8) < 4 {
                 blend_pixel(&mut rgb, px, y, color, alpha);
             }
         }
-        for x in 30..(w as i32 - 8) {
+        for x in 42..(w as i32 - 42) {
             if (x % 8) < 4 {
                 blend_pixel(&mut rgb, x, py, color, alpha);
             }
         }
     }
 
-    // Major 100..900 numeric pills on top & left borders + mirrored alignment ticks on bottom & right
+    // Subtle 50-unit intermediate dashed lines (alpha 0.10) so half-squares (550, 650, etc.)
+    // are distinguishable on full-window screenshots without visual clutter.
+    for step in (50..=950).step_by(100) {
+        let px = (((step as f64) * (w as f64 - 1.0)) / 1000.0).round() as i32;
+        let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
+        for y in 24..(h as i32 - 24) {
+            if (y % 10) < 3 {
+                blend_pixel(&mut rgb, px, y, [51u8, 65u8, 85u8], 0.10);
+            }
+        }
+        for x in 42..(w as i32 - 42) {
+            if (x % 10) < 3 {
+                blend_pixel(&mut rgb, x, py, [51u8, 65u8, 85u8], 0.10);
+            }
+        }
+    }
+
+    // Bold 3x-scale 100..900 numeric pills (37x19 px) on ALL 4 borders (top & bottom for X,
+    // left & right for Y) so right-side and lower elements read straight off their nearest edge.
+    let pill_w = 37i32;
+    let pill_h = 19i32;
     for step in (100..=900).step_by(100) {
         let label = step.to_string();
         let is_center = step == 500;
         let px = (((step as f64) * (w as f64 - 1.0)) / 1000.0).round() as i32;
         let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
 
-        // Top pill (24x12) centered at px, plus notch pointing down from pill bottom
-        draw_ruler_pill(&mut rgb, px - 12, 0, &label, is_center);
-        put_tick_v(&mut rgb, px, 12, if is_center { 20 } else { 17 });
-        // Bottom mirrored tick
+        // Top & bottom X pills + notches
+        draw_ruler_pill(&mut rgb, px - pill_w / 2, 0, &label, is_center);
+        put_tick_v(&mut rgb, px, pill_h, pill_h + if is_center { 7 } else { 5 });
+        draw_ruler_pill(
+            &mut rgb,
+            px - pill_w / 2,
+            h as i32 - pill_h,
+            &label,
+            is_center,
+        );
         put_tick_v(
             &mut rgb,
             px,
-            h as i32 - if is_center { 11 } else { 7 },
-            h as i32,
+            h as i32 - pill_h - if is_center { 7 } else { 5 },
+            h as i32 - pill_h,
         );
 
-        // Left pill (24x12) centered at py, plus notch pointing right from pill right edge
-        draw_ruler_pill(&mut rgb, 0, py - 6, &label, is_center);
-        put_tick_h(&mut rgb, py, 24, if is_center { 32 } else { 29 });
-        // Right mirrored tick
+        // Left & right Y pills + notches
+        draw_ruler_pill(&mut rgb, 0, py - pill_h / 2, &label, is_center);
+        put_tick_h(&mut rgb, py, pill_w, pill_w + if is_center { 7 } else { 5 });
+        draw_ruler_pill(
+            &mut rgb,
+            w as i32 - pill_w,
+            py - pill_h / 2,
+            &label,
+            is_center,
+        );
         put_tick_h(
             &mut rgb,
             py,
-            w as i32 - if is_center { 11 } else { 7 },
-            w as i32,
+            w as i32 - pill_w - if is_center { 7 } else { 5 },
+            w as i32 - pill_w,
         );
     }
 
     let mut out = Cursor::new(Vec::new());
     let mut enc = JpegEncoder::new_with_quality(&mut out, 88);
+    if enc.encode_image(&rgb).is_ok() {
+        format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+        )
+    } else {
+        data_url.to_string()
+    }
+}
+
+/// Draw crisp fine-grained **GLOBAL `0..1000` window coordinate** dashed grid lines and border
+/// rulers onto a native-resolution cropped window region `[x1, y1, x2, y2]` (normalized `0..1000`).
+/// Adaptive step (`20` for spans <= 320, `50` for <= 650, `100` otherwise) lets VLMs inspect
+/// sub-20px sibling alignment across horizontal/vertical strips and read exact global coordinates
+/// directly into `click_point` / `drag_point` without manual coordinate math.
+pub fn annotate_region_ruler_0_to_1000(data_url: &str, region: [i32; 4]) -> String {
+    let rx1 = region[0].clamp(0, 980);
+    let ry1 = region[1].clamp(0, 980);
+    let rx2 = region[2].clamp(rx1 + 20, 1000);
+    let ry2 = region[3].clamp(ry1 + 20, 1000);
+    let Some((_, b64)) = data_url.split_once(";base64,") else {
+        return data_url.to_string();
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return data_url.to_string();
+    };
+    let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+        return data_url.to_string();
+    };
+    let mut rgb = dyn_img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 160 || h < 100 {
+        return data_url.to_string();
+    }
+
+    let choose_step = |span: i32| -> i32 {
+        if span <= 320 {
+            20
+        } else if span <= 650 {
+            50
+        } else {
+            100
+        }
+    };
+    let step_x = choose_step(rx2 - rx1);
+    let step_y = choose_step(ry2 - ry1);
+    let red = Rgb([235u8, 45u8, 45u8]);
+    let white = Rgb([255u8, 255u8, 255u8]);
+
+    let put_tick_v = |rgb: &mut image::RgbImage, cx: i32, y_start: i32, y_end: i32| {
+        for y in y_start..y_end {
+            if y < 0 || y >= h as i32 {
+                continue;
+            }
+            for dx in -1..=1 {
+                let x = cx + dx;
+                if x >= 0 && x < w as i32 {
+                    rgb.put_pixel(x as u32, y as u32, if dx == 0 { red } else { white });
+                }
+            }
+        }
+    };
+    let put_tick_h = |rgb: &mut image::RgbImage, cy: i32, x_start: i32, x_end: i32| {
+        for x in x_start..x_end {
+            if x < 0 || x >= w as i32 {
+                continue;
+            }
+            for dy in -1..=1 {
+                let y = cy + dy;
+                if y >= 0 && y < h as i32 {
+                    rgb.put_pixel(x as u32, y as u32, if dy == 0 { red } else { white });
+                }
+            }
+        }
+    };
+
+    // Vertical grid lines + bold 3x global X ruler pills on top & bottom edges
+    let pill_w = 37i32;
+    let pill_h = 19i32;
+    let first_x = ((rx1 / step_x) + 1) * step_x;
+    let mut gx = first_x;
+    let mut last_x_pill_px = -100i32;
+    while gx < rx2 {
+        let px = (((gx - rx1) as f64) * (w as f64 - 1.0) / (rx2 - rx1) as f64).round() as i32;
+        let is_major = gx % 100 == 0;
+        let is_center = gx == 500;
+        let color = if is_center {
+            [185u8, 28u8, 28u8]
+        } else {
+            [30u8, 41u8, 59u8]
+        };
+        let alpha = if is_center {
+            0.34
+        } else if is_major {
+            0.24
+        } else {
+            0.16
+        };
+        for y in (pill_h + 4)..(h as i32 - pill_h - 4) {
+            if (y % 8) < 4 {
+                blend_pixel(&mut rgb, px, y, color, alpha);
+            }
+        }
+        if px >= pill_w + 6 && px <= w as i32 - pill_w - 6 && (px - last_x_pill_px) >= pill_w + 8 {
+            draw_ruler_pill(&mut rgb, px - pill_w / 2, 0, &gx.to_string(), is_center);
+            put_tick_v(&mut rgb, px, pill_h, pill_h + 5);
+            draw_ruler_pill(
+                &mut rgb,
+                px - pill_w / 2,
+                h as i32 - pill_h,
+                &gx.to_string(),
+                is_center,
+            );
+            put_tick_v(&mut rgb, px, h as i32 - pill_h - 5, h as i32 - pill_h);
+            last_x_pill_px = px;
+        } else {
+            put_tick_v(&mut rgb, px, 0, 7);
+            put_tick_v(&mut rgb, px, h as i32 - 7, h as i32);
+        }
+        gx += step_x;
+    }
+
+    // Horizontal grid lines + bold 3x global Y ruler pills on left & right edges
+    let first_y = ((ry1 / step_y) + 1) * step_y;
+    let mut gy = first_y;
+    let mut last_y_pill_py = -100i32;
+    while gy < ry2 {
+        let py = (((gy - ry1) as f64) * (h as f64 - 1.0) / (ry2 - ry1) as f64).round() as i32;
+        let is_major = gy % 100 == 0;
+        let is_center = gy == 500;
+        let color = if is_center {
+            [185u8, 28u8, 28u8]
+        } else {
+            [30u8, 41u8, 59u8]
+        };
+        let alpha = if is_center {
+            0.34
+        } else if is_major {
+            0.24
+        } else {
+            0.16
+        };
+        for x in (pill_w + 4)..(w as i32 - pill_w - 4) {
+            if (x % 8) < 4 {
+                blend_pixel(&mut rgb, x, py, color, alpha);
+            }
+        }
+        if py >= pill_h + 4 && py <= h as i32 - pill_h - 4 && (py - last_y_pill_py) >= pill_h + 5 {
+            draw_ruler_pill(&mut rgb, 0, py - pill_h / 2, &gy.to_string(), is_center);
+            put_tick_h(&mut rgb, py, pill_w, pill_w + 5);
+            draw_ruler_pill(
+                &mut rgb,
+                w as i32 - pill_w,
+                py - pill_h / 2,
+                &gy.to_string(),
+                is_center,
+            );
+            put_tick_h(&mut rgb, py, w as i32 - pill_w - 5, w as i32 - pill_w);
+            last_y_pill_py = py;
+        } else {
+            put_tick_h(&mut rgb, py, 0, 7);
+            put_tick_h(&mut rgb, py, w as i32 - 7, w as i32);
+        }
+        gy += step_y;
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 90);
     if enc.encode_image(&rgb).is_ok() {
         format!(
             "data:image/jpeg;base64,{}",
@@ -693,31 +893,77 @@ mod tests {
         )
         .unwrap()
         .to_rgb8();
-        // Top 500 pill notch at x=320, y=15 should be reddish; left 500 notch at x=28, y=200 reddish
-        let top_tick = dec.get_pixel(320, 15);
+        // Bold 3x pills (37x19) sit on all 4 edges: top 500 notch (320, 22), left (40, 200), right (599, 200)
+        let top_tick = dec.get_pixel(320, 22);
         assert!(
             top_tick[0] > 180 && top_tick[1] < 100,
             "top 500 ruler tick missing: {:?}",
             top_tick
         );
-        let left_tick = dec.get_pixel(28, 200);
+        let left_tick = dec.get_pixel(40, 200);
         assert!(
             left_tick[0] > 180 && left_tick[1] < 100,
             "left 500 ruler tick missing: {:?}",
             left_tick
         );
-        // Off-grid window interior (345, 225) must stay untouched light gray, while dashed 500 grid stays faint
+        let right_tick = dec.get_pixel(599, 200);
+        assert!(
+            right_tick[0] > 180 && right_tick[1] < 100,
+            "right 500 ruler tick missing: {:?}",
+            right_tick
+        );
+        // Off-grid window interior (345, 225) must stay untouched light gray, while dashed 500 grid stays subtle
         let interior_px = dec.get_pixel(345, 225);
         assert!(interior_px[0] > 230 && interior_px[1] > 230 && interior_px[2] > 230);
         let grid_px = dec.get_pixel(320, 201);
         assert!(
-            grid_px[0] > 180 && grid_px[1] > 160,
+            grid_px[0] > 165 && grid_px[1] > 140,
             "dashed grid should remain subtle/non-occluding: {:?}",
             grid_px
         );
         // Stub non-JPEG input falls back cleanly
         assert_eq!(
             annotate_window_ruler_0_to_1000("data:image/jpeg;base64,AA=="),
+            "data:image/jpeg;base64,AA=="
+        );
+    }
+
+    #[test]
+    fn annotate_region_ruler_draws_fine_global_grid_and_falls_back_on_stub() {
+        let img = image::RgbImage::from_pixel(640, 320, Rgb([245, 245, 245]));
+        let mut raw = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut raw, 95)
+            .encode_image(&img)
+            .unwrap();
+        let url = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(raw.into_inner())
+        );
+        let ruled = annotate_region_ruler_0_to_1000(&url, [200, 440, 800, 680]);
+        assert!(ruled.starts_with("data:image/jpeg;base64,"));
+        let (_, b64) = ruled.split_once(";base64,").unwrap();
+        let dec = image::load_from_memory(
+            &base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
+        )
+        .unwrap()
+        .to_rgb8();
+        // Global Y=560 is exact vertical midpoint of [440, 680] => py ≈ 160; left & right ticks after 37px pills
+        let left_mid = dec.get_pixel(39, 160);
+        assert!(
+            left_mid[0] > 170 && left_mid[1] < 110,
+            "region global Y=560 left tick missing: {:?}",
+            left_mid
+        );
+        let right_mid = dec.get_pixel(600, 160);
+        assert!(
+            right_mid[0] > 170 && right_mid[1] < 110,
+            "region global Y=560 right tick missing: {:?}",
+            right_mid
+        );
+        assert_eq!(
+            annotate_region_ruler_0_to_1000("data:image/jpeg;base64,AA==", [200, 440, 800, 680]),
             "data:image/jpeg;base64,AA=="
         );
     }

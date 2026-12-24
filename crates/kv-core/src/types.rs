@@ -500,6 +500,57 @@ pub trait DesktopBackend: Send + Sync {
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
 
     async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String>;
+    /// Capture a normalized `[x1, y1, x2, y2]` (`0..1000`) sub-rectangle of `target` at native
+    /// resolution (capped only by `max_edge`), for fine layout inspection and sibling alignment.
+    /// Defaults to cropping `capture_window(target, 0)` when a backend does not override it.
+    async fn capture_window_region(
+        &self,
+        target: &WindowInfo,
+        region_norm: [i32; 4],
+        max_edge: u32,
+    ) -> Result<String> {
+        let full = self.capture_window(target, max_edge).await?;
+        let Some((_, b64)) = full.split_once(";base64,") else {
+            return Ok(full);
+        };
+        let Ok(bytes) =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+        else {
+            return Ok(full);
+        };
+        let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+            return Ok(full);
+        };
+        let rgb = dyn_img.to_rgb8();
+        let (w, h) = rgb.dimensions();
+        if w < 16 || h < 16 {
+            return Ok(full);
+        }
+        let x1 = ((region_norm[0].clamp(0, 998) as f64) * (w as f64) / 1000.0).floor() as u32;
+        let y1 = ((region_norm[1].clamp(0, 998) as f64) * (h as f64) / 1000.0).floor() as u32;
+        let x2 = ((region_norm[2].clamp(x1 as i32 + 1, 1000) as f64) * (w as f64) / 1000.0)
+            .ceil()
+            .min(w as f64) as u32;
+        let y2 = ((region_norm[3].clamp(y1 as i32 + 1, 1000) as f64) * (h as f64) / 1000.0)
+            .ceil()
+            .min(h as f64) as u32;
+        let cw = x2.saturating_sub(x1).max(1);
+        let ch = y2.saturating_sub(y1).max(1);
+        let cropped = image::imageops::crop_imm(&rgb, x1, y1, cw, ch).to_image();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+        if enc.encode_image(&cropped).is_ok() {
+            Ok(format!(
+                "data:image/jpeg;base64,{}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    out.into_inner()
+                )
+            ))
+        } else {
+            Ok(full)
+        }
+    }
     async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture>;
     async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture>;
     async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult>;
