@@ -1,0 +1,753 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use kv_core::engine::DesktopEngine;
+use kv_core::mcp::McpServer;
+use kv_core::types::*;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Default)]
+struct MockMcpState {
+    windows: Vec<WindowInfo>,
+    uia_snapshots: VecDeque<UiaTreeSnapshot>,
+    spawn_modal_on_close: Option<WindowInfo>,
+    actions: Vec<String>,
+    halos: Vec<HaloTarget>,
+    halo_cleared: usize,
+    confirm_decision: Option<ConfirmDecision>,
+}
+
+struct MockMcpBackend {
+    st: Mutex<MockMcpState>,
+}
+
+impl MockMcpBackend {
+    fn new(st: MockMcpState) -> Arc<Self> {
+        Arc::new(Self { st: Mutex::new(st) })
+    }
+}
+
+#[async_trait]
+impl DesktopBackend for MockMcpBackend {
+    async fn list_windows(&self, foreground_only: bool, _: bool) -> Result<Vec<WindowInfo>> {
+        let st = self.st.lock().unwrap();
+        Ok(st
+            .windows
+            .iter()
+            .filter(|w| !foreground_only || w.active)
+            .cloned()
+            .collect())
+    }
+
+    async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("window:{:?}:{}", action, target.id));
+        match action {
+            WindowAction::Close => {
+                if let Some(modal) = st.spawn_modal_on_close.take() {
+                    for w in &mut st.windows {
+                        w.active = false;
+                    }
+                    st.windows.push(modal);
+                } else {
+                    st.windows.retain(|w| w.id != target.id);
+                }
+            }
+            WindowAction::Focus => {
+                for w in &mut st.windows {
+                    w.active = w.id == target.id;
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    async fn send_keys(
+        &self,
+        target: &WindowInfo,
+        chords: &[(String, Vec<String>)],
+    ) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("keys:{}:{}", target.id, chords.len()));
+        Ok(true)
+    }
+
+    async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("paste:{}:{}", target.id, text));
+        Ok(true)
+    }
+
+    async fn scroll_window(&self, target: &WindowInfo, delta: i32) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("scroll:{}:{}", target.id, delta));
+        Ok(true)
+    }
+
+    async fn click_window_relative(&self, target: &WindowInfo, x: i32, y: i32) -> Result<bool> {
+        self.click_window_relative_button(target, x, y, MouseButton::Left)
+            .await
+    }
+
+    async fn click_window_relative_button(
+        &self,
+        target: &WindowInfo,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("click_rel:{}:{:?}:{},{}", target.id, button, x, y));
+        Ok(true)
+    }
+
+    async fn drag_window_relative(
+        &self,
+        target: &WindowInfo,
+        fx: i32,
+        fy: i32,
+        tx: i32,
+        ty: i32,
+    ) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("drag:{}:{},{}->{},{}", target.id, fx, fy, tx, ty));
+        Ok(true)
+    }
+
+    async fn read_uia(
+        &self,
+        target: &WindowInfo,
+        _: usize,
+        _: usize,
+        _: bool,
+    ) -> Result<UiaTreeSnapshot> {
+        let mut st = self.st.lock().unwrap();
+        if st.uia_snapshots.len() > 1 {
+            Ok(st.uia_snapshots.pop_front().unwrap())
+        } else if let Some(s) = st.uia_snapshots.front() {
+            Ok(s.clone())
+        } else {
+            Ok(UiaTreeSnapshot {
+                window_id: target.id.clone(),
+                title: target.title.clone(),
+                bounds: target.bounds.clone().unwrap_or_default(),
+                elements: vec![],
+                truncated: false,
+            })
+        }
+    }
+
+    async fn invoke_uia(&self, target: &WindowInfo, key: &str, sel: bool) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("invoke:{}:{}:sel={}", target.id, key, sel));
+        Ok(true)
+    }
+
+    async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("setval:{}:{}:{}", target.id, key, text));
+        Ok(true)
+    }
+
+    async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("click_uia:{}:{}", target.id, key));
+        Ok(true)
+    }
+
+    async fn capture_window(&self, _: &WindowInfo, _: u32) -> Result<String> {
+        Ok("data:image/jpeg;base64,/9j/4AAQ".into())
+    }
+
+    async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
+        Ok(ScreenCapture {
+            screen: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            protected: vec![],
+            overlays: vec![],
+            image_data_url: "data:image/jpeg;base64,/9j/4AAQ".into(),
+        })
+    }
+
+    async fn crop_screen(&self, x: i32, y: i32, sz: u32) -> Result<CropCapture> {
+        let h = (sz / 2) as i32;
+        Ok(CropCapture {
+            crop_bounds: [x - h, y - h, x + h, y + h],
+            image_data_url: "data:image/jpeg;base64,/9j/4AAQ".into(),
+        })
+    }
+
+    async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("click_screen:{},{}", x, y));
+        Ok(OverlayClickResult {
+            dispatched: true,
+            blocked: None,
+            x,
+            y,
+            changed: true,
+            changed_cells: 12,
+            max_delta: 60,
+            window_gone: false,
+        })
+    }
+
+    async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+        Ok(vec![])
+    }
+
+    async fn launch_app(&self, query: &str, _: Option<&str>) -> Result<Option<WindowInfo>> {
+        let mut st = self.st.lock().unwrap();
+        st.actions.push(format!("launch:{}", query));
+        Ok(Some(WindowInfo {
+            id: "900".into(),
+            pid: 9000,
+            name: query.into(),
+            title: format!("{} - Window", query),
+            active: true,
+            bounds: Some("0,0,1200,800".into()),
+            ..Default::default()
+        }))
+    }
+
+    async fn apply_folder(&self, _: &str, _: &FolderOp) -> Result<String> {
+        Ok("ok".into())
+    }
+
+    fn emit_halo(&self, halo: &HaloTarget) {
+        self.st.lock().unwrap().halos.push(halo.clone());
+    }
+
+    fn clear_halo(&self) {
+        self.st.lock().unwrap().halo_cleared += 1;
+    }
+
+    async fn request_confirmation(&self, _: &ConfirmRequest) -> ConfirmDecision {
+        self.st
+            .lock()
+            .unwrap()
+            .confirm_decision
+            .unwrap_or(ConfirmDecision::Cancelled)
+    }
+}
+
+fn sample_window(id: &str, pid: u32, title: &str, active: bool) -> WindowInfo {
+    WindowInfo {
+        id: id.into(),
+        pid,
+        name: "DemoApp".into(),
+        title: title.into(),
+        active,
+        bounds: Some("0,0,1920,1080".into()),
+        ..Default::default()
+    }
+}
+
+fn make_server(backend: Arc<MockMcpBackend>, kvmem_url: String, confirm: bool) -> McpServer {
+    let cfg = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: true,
+        verify_enabled: false,
+        confirm_destructive: confirm,
+        ..Default::default()
+    };
+    let b: Arc<dyn DesktopBackend> = backend;
+    let engine = Arc::new(DesktopEngine::new(b.clone(), cfg.clone()));
+    McpServer::new(engine, b, cfg)
+}
+
+fn parse_tool_payload(rpc_resp: &Value) -> (Value, bool) {
+    let is_err = rpc_resp["result"]["isError"].as_bool().unwrap_or(false);
+    let txt = rpc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("{}");
+    (serde_json::from_str(txt).unwrap_or(Value::Null), is_err)
+}
+
+async fn spawn_mock_llm(replies: Vec<&'static str>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let q = Arc::new(Mutex::new(VecDeque::from(replies)));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let q = q.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut cl = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                if let Some(rest) =
+                                    line.to_lowercase().strip_prefix("content-length:")
+                                {
+                                    cl = rest.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = hdr_end {
+                        if raw.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw);
+                if head.starts_with("GET /v1/kv/capabilities") || head.starts_with("GET /health") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                let body_bytes = hdr_end.map(|he| &raw[he..]).unwrap_or(&[]);
+                let parsed: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                let is_stream = parsed["stream"].as_bool().unwrap_or(false);
+                // Warmup seed requests are non-streaming; route them cleanly without consuming
+                // turn-level mock replies regardless of tokio::join! concurrency order.
+                let text = if !is_stream {
+                    r#"{"ok":true}"#
+                } else {
+                    q.lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(r#"{"op":"cancel"}"#)
+                };
+                if is_stream {
+                    let ev = format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "choices":[{"delta":{"content":text}}],
+                            "usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":95}}
+                        })
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        ev.len(),
+                        ev
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = json!({
+                        "choices":[{"message":{"content":text}}],
+                        "usage":{"prompt_tokens":100,"completion_tokens":10}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+    format!("http://{}", addr)
+}
+
+#[tokio::test]
+async fn mcp_handshake_tools_list_and_protocol_errors() {
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Editor", true)],
+        ..Default::default()
+    });
+    let srv = make_server(backend, "http://127.0.0.1:1".into(), false);
+
+    // 1. initialize (2025-03-26 negotiation)
+    let init = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "test"}}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "kv-dive");
+
+    // 2. notification emits NO response
+    assert!(srv
+        .handle_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await
+        .is_none());
+
+    // 3. ping
+    let ping = srv
+        .handle_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        .await
+        .unwrap();
+    assert_eq!(ping["id"], 2);
+    assert!(ping["result"].is_object());
+
+    // 4. tools/list exposes all 16 fast/full desktop tools
+    let list = srv
+        .handle_rpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+        .await
+        .unwrap();
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 16);
+    for required in [
+        "desktop_do",
+        "list_windows",
+        "inspect_window",
+        "act_control",
+        "screenshot",
+        "click_point",
+        "drag_point",
+        "send_keys",
+        "paste_text",
+        "scroll",
+        "window_action",
+        "launch_app",
+        "overlay_annotate",
+        "session_status",
+        "session_stop",
+        "session_resume",
+    ] {
+        assert!(names.contains(&required), "missing MCP tool {}", required);
+    }
+
+    // 5. Parse error & unknown method
+    let parse_err = srv.handle_rpc_line("{not valid json").await.unwrap();
+    assert_eq!(parse_err["error"]["code"], -32700);
+    let unknown_method = srv
+        .handle_rpc_line(r#"{"jsonrpc":"2.0","id":4,"method":"no/such"}"#)
+        .await
+        .unwrap();
+    assert_eq!(unknown_method["error"]["code"], -32601);
+}
+
+#[tokio::test]
+async fn mcp_structured_accessibility_screenshot_and_overlay_primitives() {
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Toolbar".into(),
+        bounds: "0,0,1920,1080".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "S12B04".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([400, 260, 412, 272]),
+            },
+            UiaElement {
+                key: "0/2".into(),
+                kind: "Text".into(),
+                name: "last: S12B04".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([100, 80, 220, 96]),
+            },
+        ],
+    };
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Toolbar", true)],
+        uia_snapshots: VecDeque::from(vec![snap.clone(), snap]),
+        ..Default::default()
+    });
+    let srv = make_server(backend.clone(), "http://127.0.0.1:1".into(), false);
+
+    // list_windows
+    let lw = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_windows","arguments":{}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (lw_json, err) = parse_tool_payload(&lw);
+    assert!(!err);
+    assert_eq!(lw_json["count"], 1);
+
+    // inspect_window
+    let iw = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"inspect_window","arguments":{"window_id":"100"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (iw_json, err) = parse_tool_payload(&iw);
+    assert!(!err);
+    assert!(iw_json["controls"].as_str().unwrap().contains("S12B04"));
+    assert_eq!(iw_json["texts"][0], "last: S12B04");
+
+    // act_control
+    let ac = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"act_control","arguments":{"key":"[0/1]","action":"invoke"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (ac_json, err) = parse_tool_payload(&ac);
+    assert!(!err && ac_json["ok"] == true);
+    assert!(backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|a| a == "invoke:100:0/1:sel=false"));
+
+    // screenshot (window + region crop returns native MCP image block)
+    let sc = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"screenshot","arguments":{"region":[500,400,300]}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sc["result"]["content"][1]["type"], "image");
+    assert_eq!(sc["result"]["content"][1]["mimeType"], "image/jpeg");
+    assert_eq!(sc["result"]["content"][1]["data"], "/9j/4AAQ");
+
+    // overlay_annotate + clear
+    let _ = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"overlay_annotate","arguments":{"x":300,"y":200,"label":"Target"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let _ = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"overlay_annotate","arguments":{"clear":true}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.st.lock().unwrap().halos.len(), 1);
+    assert_eq!(backend.st.lock().unwrap().halo_cleared, 1);
+}
+
+#[tokio::test]
+async fn mcp_session_stop_pauses_mutations_releases_inputs_and_resume_restores() {
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "App", true)],
+        ..Default::default()
+    });
+    let release_hits = Arc::new(AtomicUsize::new(0));
+    let clear_hits = Arc::new(AtomicUsize::new(0));
+    let r_c = release_hits.clone();
+    let c_c = clear_hits.clone();
+    let srv = make_server(backend.clone(), "http://127.0.0.1:1".into(), false).with_input_hooks(
+        Arc::new(move || {
+            r_c.fetch_add(1, Ordering::SeqCst);
+        }),
+        Arc::new(move || {
+            c_c.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+
+    // Stop pauses session and invokes OS release hook immediately
+    let stop = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"session_stop","arguments":{"reason":"user_esc"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (stop_json, err) = parse_tool_payload(&stop);
+    assert!(!err && stop_json["paused"] == true);
+    assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+
+    // Mutating tool MUST be blocked while paused
+    let blocked = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"click_point","arguments":{"x":500,"y":500}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (blk_json, err) = parse_tool_payload(&blocked);
+    assert!(err && blk_json["paused"] == true);
+    assert!(backend.st.lock().unwrap().actions.is_empty());
+
+    // Read-only session_status still succeeds while paused
+    let st = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"session_status","arguments":{}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (st_json, err) = parse_tool_payload(&st);
+    assert!(!err && st_json["state"] == "paused");
+
+    // Resume unblocks mutations
+    let res = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"session_resume","arguments":{}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (res_json, err) = parse_tool_payload(&res);
+    assert!(!err && res_json["paused"] == false);
+    assert!(clear_hits.load(Ordering::SeqCst) >= 1);
+
+    let ok_click = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"click_point","arguments":{"x":500,"y":500,"coord_mode":"screen"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (clk_json, err) = parse_tool_payload(&ok_click);
+    assert!(!err && clk_json["ok"] == true);
+    assert!(backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|a| a == "click_screen:500,500"));
+}
+
+#[tokio::test]
+async fn mcp_window_close_surfaces_unsaved_modal_and_desktop_do_runs_fast_lane() {
+    let url = spawn_mock_llm(vec![
+        // desktop_do turn: fast -> controls -> single invoke
+        r#"{"op":"controls","ref":"w0"}"#,
+        r#"{"note":"click Run","invoke":1,"final":true}"#,
+    ])
+    .await;
+
+    let mut modal = sample_window("201", 77, "", true);
+    modal.name = "Editor".into();
+    let editor_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Editor".into(),
+        bounds: "0,0,1920,1080".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "btn_run".into(),
+            kind: "Button".into(),
+            name: "Run".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([100, 100, 180, 130]),
+        }],
+    };
+    let modal_snap = UiaTreeSnapshot {
+        window_id: "201".into(),
+        title: String::new(),
+        bounds: "300,300,700,450".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "0/1".into(),
+            kind: "Button".into(),
+            name: "Close without Saving".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([340, 400, 500, 435]),
+        }],
+    };
+    let mut after_run_snap = editor_snap.clone();
+    after_run_snap.elements[0].focused = true;
+
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 77, "*Draft - Editor", true)],
+        spawn_modal_on_close: Some(modal),
+        uia_snapshots: VecDeque::from(vec![editor_snap, after_run_snap, modal_snap]),
+        ..Default::default()
+    });
+    let srv = make_server(backend.clone(), url, false);
+
+    // 1. desktop_do executes autonomously on controls fast-lane
+    let dd = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"desktop_do","arguments":{"task":"Click Run"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (dd_json, err) = parse_tool_payload(&dd);
+    assert!(!err && dd_json["ok"] == true);
+    assert_eq!(dd_json["route"], "controls");
+    assert!(backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|a| a.contains("btn_run")));
+
+    // 2. window_action(close) on unsaved editor surfaces modal_window_id + dialog_controls
+    let wc = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"window_action","arguments":{"action":"close","window_id":"100"}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (wc_json, err) = parse_tool_payload(&wc);
+    assert!(!err);
+    assert_eq!(wc_json["still_open"], true);
+    assert_eq!(wc_json["closed"], false);
+    assert_eq!(wc_json["modal_window_id"], "201");
+    assert!(wc_json["dialog_controls"]
+        .to_string()
+        .contains("Close without Saving"));
+}

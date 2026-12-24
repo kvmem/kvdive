@@ -145,7 +145,7 @@ pub fn format_visible_controls(snap: &UiaTreeSnapshot, max_items: usize) -> Stri
     lines.join("\n")
 }
 
-pub(super) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, String)> {
+pub(crate) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, String)> {
     let win_rect: Option<[i32; 4]> = snap
         .bounds
         .split(',')
@@ -335,7 +335,7 @@ pub(super) fn extract_focused_control(snap: &UiaTreeSnapshot) -> Option<String> 
     }
 }
 
-pub(super) async fn attach_ui_diff(
+pub(crate) async fn attach_ui_diff(
     backend: &dyn DesktopBackend,
     last_ctrl_map: &mut std::collections::BTreeMap<String, String>,
     last_active_win_id: &mut String,
@@ -417,7 +417,7 @@ pub(super) async fn attach_ui_diff(
     *out_text = parsed.to_string();
 }
 
-pub(super) async fn resolve_window_arg(
+pub(crate) async fn resolve_window_arg(
     backend: &dyn DesktopBackend,
     window_id: Option<&str>,
 ) -> Option<WindowInfo> {

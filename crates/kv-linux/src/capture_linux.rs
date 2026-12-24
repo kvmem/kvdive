@@ -10,11 +10,233 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{crop_imm, FilterType};
 use image::RgbImage;
 use kv_core::types::{CropCapture, OverlayWindow, Rect, ScreenCapture, WindowInfo};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::protocol::shm::{self, ConnectionExt as ShmExt};
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
+
+struct ShmCaptureBuf {
+    conn_id: usize,
+    seg: shm::Seg,
+    ptr: *mut u8,
+    cap: usize,
+}
+
+// Safety: ShmCaptureBuf is strictly guarded by a global Mutex and only read/written
+// synchronously while holding that lock.
+unsafe impl Send for ShmCaptureBuf {}
+
+impl Drop for ShmCaptureBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = libc::shmdt(self.ptr as *const libc::c_void);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+static SHM_BUF: OnceLock<Mutex<Option<ShmCaptureBuf>>> = OnceLock::new();
+static SHM_DISABLED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_shm_buf<'a>(
+    guard: &'a mut Option<ShmCaptureBuf>,
+    conn: &RustConnection,
+    needed_bytes: usize,
+) -> Option<&'a ShmCaptureBuf> {
+    if SHM_DISABLED.load(Ordering::Relaxed)
+        || std::env::var("DIVE_X11_NO_SHM").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let conn_id = conn as *const RustConnection as usize;
+    let needs_realloc = match guard.as_ref() {
+        Some(b) => b.conn_id != conn_id || b.cap < needed_bytes,
+        None => true,
+    };
+    if needs_realloc {
+        if let Some(old) = guard.take() {
+            if old.conn_id == conn_id {
+                let _ = conn.shm_detach(old.seg);
+                let _ = conn.flush();
+            }
+            drop(old);
+        }
+        // Verify MIT-SHM extension once per connection/allocation.
+        if conn
+            .shm_query_version()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_none()
+        {
+            SHM_DISABLED.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let cap = needed_bytes.max(1920 * 1080 * 4);
+        let shmid = unsafe { libc::shmget(libc::IPC_PRIVATE, cap, libc::IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            SHM_DISABLED.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let raw_ptr = unsafe { libc::shmat(shmid, std::ptr::null(), 0) };
+        if raw_ptr == (-1isize as *mut libc::c_void) || raw_ptr.is_null() {
+            unsafe {
+                let _ = libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            SHM_DISABLED.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let Ok(seg) = conn.generate_id() else {
+            unsafe {
+                let _ = libc::shmdt(raw_ptr);
+                let _ = libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+            }
+            return None;
+        };
+        let attached = conn
+            .shm_attach(seg, shmid as u32, false)
+            .ok()
+            .and_then(|c| c.check().ok())
+            .is_some();
+        // Immediately mark segment IPC_RMID after X server attaches so Linux kernel
+        // auto-reclaims it on normal exit OR SIGKILL (zero SysV SHM leaks ever).
+        unsafe {
+            let _ = libc::shmctl(shmid, libc::IPC_RMID, std::ptr::null_mut());
+        }
+        if !attached {
+            unsafe {
+                let _ = libc::shmdt(raw_ptr);
+            }
+            SHM_DISABLED.store(true, Ordering::Relaxed);
+            return None;
+        }
+        *guard = Some(ShmCaptureBuf {
+            conn_id,
+            seg,
+            ptr: raw_ptr as *mut u8,
+            cap,
+        });
+    }
+    guard.as_ref()
+}
+
+fn unpack_x11_pixels_to_rgb(
+    conn: &RustConnection,
+    screen_num: usize,
+    data: &[u8],
+    w: i32,
+    h: i32,
+) -> Result<RgbImage> {
+    let (rm, gm, bm) = find_root_rgb_masks(conn, screen_num);
+    let expected_4 = (w as usize) * (h as usize) * 4;
+    let expected_3 = (w as usize) * (h as usize) * 3;
+    let mut rgb = vec![0u8; expected_3];
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    if data.len() >= expected_4 {
+        if rm == 0x00ff_0000 && gm == 0x0000_ff00 && bm == 0x0000_00ff {
+            // Fast auto-vectorizable path for standard 32bpp little-endian X11 BGRX/BGRA framebuffers.
+            for (dst, px) in rgb
+                .chunks_exact_mut(3)
+                .zip(data[..expected_4].chunks_exact(4))
+            {
+                dst[0] = px[2];
+                dst[1] = px[1];
+                dst[2] = px[0];
+            }
+        } else {
+            let (rs, gs, bs) = (mask_shift(rm), mask_shift(gm), mask_shift(bm));
+            for (dst, px) in rgb
+                .chunks_exact_mut(3)
+                .zip(data[..expected_4].chunks_exact(4))
+            {
+                let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                dst[0] = ((v & rm) >> rs) as u8;
+                dst[1] = ((v & gm) >> gs) as u8;
+                dst[2] = ((v & bm) >> bs) as u8;
+            }
+        }
+    } else if data.len() >= expected_3 {
+        for (dst, px) in rgb
+            .chunks_exact_mut(3)
+            .zip(data[..expected_3].chunks_exact(3))
+        {
+            dst[0] = px[2];
+            dst[1] = px[1];
+            dst[2] = px[0];
+        }
+    } else {
+        return Err(anyhow!(
+            "Unexpected X11 capture byte count {} for {}x{}",
+            data.len(),
+            w,
+            h
+        ));
+    }
+    RgbImage::from_raw(w as u32, h as u32, rgb).ok_or_else(|| anyhow!("Failed to build RgbImage"))
+}
+
+fn grab_region_rgb_shm(
+    conn: &RustConnection,
+    screen_num: usize,
+    root: Window,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Option<RgbImage> {
+    let needed = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let cell = SHM_BUF.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().ok()?;
+    let buf = ensure_shm_buf(&mut guard, conn, needed)?;
+    let rep = conn
+        .shm_get_image(
+            root,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            !0u32,
+            ImageFormat::Z_PIXMAP.into(),
+            buf.seg,
+            0,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let byte_len = (rep.size as usize).min(buf.cap);
+    if byte_len < (w as usize) * (h as usize) * 3 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(buf.ptr, byte_len) };
+    unpack_x11_pixels_to_rgb(conn, screen_num, slice, w, h).ok()
+}
+
+fn grab_region_rgb_get_image(
+    conn: &RustConnection,
+    screen_num: usize,
+    root: Window,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Result<RgbImage> {
+    let reply = conn
+        .get_image(
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+            root,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            !0u32,
+        )?
+        .reply()?;
+    unpack_x11_pixels_to_rgb(conn, screen_num, &reply.data, w, h)
+}
 
 struct CachedScreen {
     captured_at: Instant,
@@ -58,45 +280,37 @@ fn grab_region_rgb(
     if w <= 0 || h <= 0 {
         return Err(anyhow!("Invalid X11 capture region {}x{}", w, h));
     }
-    let reply = conn
-        .get_image(
-            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
-            root,
-            x as i16,
-            y as i16,
-            w as u16,
-            h as u16,
-            !0u32,
-        )?
-        .reply()?;
-    let (rm, gm, bm) = find_root_rgb_masks(conn, screen_num);
-    let (rs, gs, bs) = (mask_shift(rm), mask_shift(gm), mask_shift(bm));
-    let expected_4 = (w as usize) * (h as usize) * 4;
-    let expected_3 = (w as usize) * (h as usize) * 3;
-    let mut rgb = Vec::with_capacity(expected_3);
-    #[allow(clippy::chunks_exact_to_as_chunks)]
-    if reply.data.len() >= expected_4 {
-        for px in reply.data[..expected_4].chunks_exact(4) {
-            let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-            rgb.push(((v & rm) >> rs) as u8);
-            rgb.push(((v & gm) >> gs) as u8);
-            rgb.push(((v & bm) >> bs) as u8);
-        }
-    } else if reply.data.len() >= expected_3 {
-        for px in reply.data[..expected_3].chunks_exact(3) {
-            rgb.push(px[2]);
-            rgb.push(px[1]);
-            rgb.push(px[0]);
-        }
-    } else {
-        return Err(anyhow!(
-            "Unexpected X11 GetImage byte count {} for {}x{}",
-            reply.data.len(),
-            w,
-            h
-        ));
+    if let Some(img) = grab_region_rgb_shm(conn, screen_num, root, x, y, w, h) {
+        return Ok(img);
     }
-    RgbImage::from_raw(w as u32, h as u32, rgb).ok_or_else(|| anyhow!("Failed to build RgbImage"))
+    grab_region_rgb_get_image(conn, screen_num, root, x, y, w, h)
+}
+
+/// Capture raw RGB full-screen pixels and report which X11 transport (`"mit-shm"` or `"get-image"`)
+/// was used. Exposed for OS-level performance & pixel-equivalence benchmarks.
+pub fn grab_screen_raw_with_mode(prefer_shm: bool) -> Result<(i32, i32, Vec<u8>, &'static str)> {
+    with_x11(|conn, screen_num, root, sw, sh, _atoms| {
+        if prefer_shm {
+            if let Some(img) = grab_region_rgb_shm(conn, screen_num, root, 0, 0, sw, sh) {
+                return Ok((sw, sh, img.into_raw(), "mit-shm"));
+            }
+        }
+        let img = grab_region_rgb_get_image(conn, screen_num, root, 0, 0, sw, sh)?;
+        Ok((sw, sh, img.into_raw(), "get-image"))
+    })
+}
+
+pub fn capture_region_sync(x: i32, y: i32, w: i32, h: i32) -> Result<([i32; 4], String)> {
+    let (bounds, img) = with_x11(|conn, screen_num, root, sw, sh, _atoms| {
+        let l = x.clamp(0, (sw - 1).max(0));
+        let t = y.clamp(0, (sh - 1).max(0));
+        let rw = w.max(16).min((sw - l).max(1));
+        let rh = h.max(16).min((sh - t).max(1));
+        let img = grab_region_rgb(conn, screen_num, root, l, t, rw, rh)?;
+        Ok(([l, t, l + rw, t + rh], img))
+    })?;
+    let url = encode_jpeg_data_url(img, 0, 92)?;
+    Ok((bounds, url))
 }
 
 #[allow(clippy::too_many_arguments)]

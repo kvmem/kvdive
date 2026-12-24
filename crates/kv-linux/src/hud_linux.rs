@@ -510,6 +510,28 @@ for line in sys.stdin:
                     let mut halo_win: Option<(Window, Instant)> = None;
                     let mut last_takeover = Instant::now() - Duration::from_secs(5);
                     let mut last_poll = Instant::now();
+                    let mut was_acting = false;
+                    let mut takeover_det = crate::safety_linux::TakeoverDetector::new(28);
+                    let mut esc_det = crate::safety_linux::DoubleEscapeDetector::new(550);
+                    let kc_esc: Option<u8> = {
+                        let min_kc = conn.setup().min_keycode;
+                        let max_kc = conn.setup().max_keycode;
+                        let count = max_kc.saturating_sub(min_kc) + 1;
+                        conn.get_keyboard_mapping(min_kc, count)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .and_then(|rep| {
+                                let per = rep.keysyms_per_keycode as usize;
+                                if per == 0 {
+                                    return None;
+                                }
+                                rep.keysyms
+                                    .chunks(per)
+                                    .enumerate()
+                                    .find(|(_, ch)| ch.first().copied() == Some(0xff1b))
+                                    .map(|(idx, _)| min_kc.wrapping_add(idx as u8))
+                            })
+                    };
 
                     loop {
                         let mut should_close = false;
@@ -663,6 +685,7 @@ for line in sys.stdin:
                             match ev {
                                 Event::KeyPress(kp) => {
                                     if Some(kp.detail) == kc_s {
+                                        let _ = crate::safety_linux::cancel_and_release_inputs_now();
                                         let _ = sig_tx.send(HudSignal::Stop);
                                     } else if Some(kp.detail) == kc_m {
                                         let _ = sig_tx.send(HudSignal::Mute);
@@ -690,23 +713,54 @@ for line in sys.stdin:
                             }
                         }
 
-                        // Manual click/scroll takeover detection while acting
-                        if takeover
-                            && acting_bg.load(Ordering::SeqCst)
-                            && last_poll.elapsed() >= Duration::from_millis(45)
-                        {
+                        // Physical mouse micro-movement, click takeover, and double-Escape instant stop
+                        let is_acting_now = acting_bg.load(Ordering::SeqCst);
+                        if is_acting_now && !was_acting {
+                            takeover_det.reset();
+                            esc_det.reset();
+                        }
+                        was_acting = is_acting_now;
+                        if is_acting_now && last_poll.elapsed() >= Duration::from_millis(20) {
                             last_poll = Instant::now();
-                            if now_ms() > SUPPRESS_TAKEOVER_UNTIL_MS.load(Ordering::SeqCst)
-                                && last_takeover.elapsed() >= Duration::from_millis(600)
-                            {
+                            let ts_ms = now_ms();
+                            // Non-intrusive double-Escape stop (Esc+Esc within 550ms)
+                            if let Some(esc_kc) = kc_esc {
+                                if let Ok(km_c) = conn.query_keymap() {
+                                    if let Ok(km) = km_c.reply() {
+                                        let idx = (esc_kc / 8) as usize;
+                                        let bit = esc_kc % 8;
+                                        let esc_down = idx < km.keys.len()
+                                            && (km.keys[idx] & (1u8 << bit)) != 0;
+                                        if esc_det.observe(ts_ms, esc_down)
+                                            && last_takeover.elapsed() >= Duration::from_millis(500)
+                                        {
+                                            last_takeover = Instant::now();
+                                            let _ = crate::safety_linux::cancel_and_release_inputs_now();
+                                            let _ = sig_tx.send(HudSignal::Stop);
+                                        }
+                                    }
+                                }
+                            }
+                            if takeover && last_takeover.elapsed() >= Duration::from_millis(600) {
+                                let sup_until = SUPPRESS_TAKEOVER_UNTIL_MS
+                                    .load(Ordering::SeqCst)
+                                    .max(crate::safety_linux::takeover_suppressed_until_ms());
                                 if let Ok(c) = conn.query_pointer(root) {
                                     if let Ok(rep) = c.reply() {
                                         let pressed = rep.mask.contains(KeyButMask::BUTTON1)
                                             || rep.mask.contains(KeyButMask::BUTTON3)
                                             || rep.mask.contains(KeyButMask::BUTTON4)
                                             || rep.mask.contains(KeyButMask::BUTTON5);
-                                        if pressed {
+                                        if takeover_det.observe(
+                                            ts_ms,
+                                            sup_until,
+                                            crate::safety_linux::last_synthetic_pointer(),
+                                            rep.root_x as i32,
+                                            rep.root_y as i32,
+                                            pressed,
+                                        ) {
                                             last_takeover = Instant::now();
+                                            let _ = crate::safety_linux::cancel_and_release_inputs_now();
                                             let _ = sig_tx.send(HudSignal::Takeover);
                                         }
                                     }

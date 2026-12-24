@@ -1,6 +1,10 @@
 #![cfg(target_os = "linux")]
 
 use crate::capture_linux::sample_region_luma;
+use crate::safety_linux::{
+    is_input_cancelled, mark_button_held, mark_button_released, mark_key_held, mark_key_released,
+    record_synthetic_pointer, release_all_inputs_on_conn,
+};
 use crate::windows_linux::{
     collect_client_windows, focus_window_x11, is_protected_title, parse_window_id,
     window_rect_root, window_title, with_x11,
@@ -105,7 +109,14 @@ fn xtest_key(conn: &RustConnection, keycode: u8, press: bool) -> Result<()> {
     } else {
         KEY_RELEASE_EVENT
     };
-    conn.xtest_fake_input(ev, keycode, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)?;
+    if press {
+        mark_key_held(keycode);
+    }
+    let res = conn.xtest_fake_input(ev, keycode, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0);
+    if !press {
+        mark_key_released(keycode);
+    }
+    res?;
     Ok(())
 }
 
@@ -264,6 +275,10 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
         let mut dispatched = 0usize;
 
         for (raw_key, raw_mods) in chords {
+            if is_input_cancelled() {
+                let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+                return Ok(false);
+            }
             let (key, mods) = parse_chord(raw_key, raw_mods);
             let Some(sym) = key_name_to_keysym(&key) else {
                 continue;
@@ -537,6 +552,11 @@ pub fn click_abs_x11_button(
     y: i32,
     button: MouseButton,
 ) -> Result<()> {
+    if is_input_cancelled() {
+        let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+        return Err(anyhow!("input cancelled"));
+    }
+    record_synthetic_pointer(x, y, 450);
     crate::hud_linux::suppress_takeover_for(450);
     // Clear any stale held Button1 state so X11 does not swallow the new ButtonPress
     // under an implicit grab or trigger false manual-takeover detection.
@@ -569,6 +589,7 @@ pub fn click_abs_x11_button(
     .check()?;
     std::thread::sleep(Duration::from_millis(18));
     let press_release = |btn: u8| -> Result<()> {
+        mark_button_held(btn);
         conn.xtest_fake_input(
             BUTTON_PRESS_EVENT,
             btn,
@@ -580,7 +601,7 @@ pub fn click_abs_x11_button(
         )?
         .check()?;
         std::thread::sleep(Duration::from_millis(22));
-        conn.xtest_fake_input(
+        let rel = conn.xtest_fake_input(
             BUTTON_RELEASE_EVENT,
             btn,
             x11rb::CURRENT_TIME,
@@ -588,8 +609,9 @@ pub fn click_abs_x11_button(
             0,
             0,
             0,
-        )?
-        .check()?;
+        );
+        mark_button_released(btn);
+        rel?.check()?;
         Ok(())
     };
     match button {
@@ -729,6 +751,11 @@ pub fn drag_window_relative_sync(
         let sy = r.top + (r.height() * from_y_thousandths.clamp(0, 1000)) / 1000;
         let ex = r.left + (r.width() * to_x_thousandths.clamp(0, 1000)) / 1000;
         let ey = r.top + (r.height() * to_y_thousandths.clamp(0, 1000)) / 1000;
+        if is_input_cancelled() {
+            let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+            return Ok(false);
+        }
+        record_synthetic_pointer(sx, sy, 950);
         crate::hud_linux::suppress_takeover_for(950);
         if let Ok(c) = conn.query_pointer(root) {
             if let Ok(rep) = c.reply() {
@@ -742,6 +769,7 @@ pub fn drag_window_relative_sync(
                         0,
                         0,
                     );
+                    mark_button_released(1);
                     let _ = conn.sync();
                     std::thread::sleep(Duration::from_millis(12));
                 }
@@ -758,6 +786,7 @@ pub fn drag_window_relative_sync(
         )?
         .check()?;
         std::thread::sleep(Duration::from_millis(25));
+        mark_button_held(1);
         conn.xtest_fake_input(
             BUTTON_PRESS_EVENT,
             1,
@@ -771,8 +800,13 @@ pub fn drag_window_relative_sync(
         std::thread::sleep(Duration::from_millis(45));
         let steps = 16i32;
         for i in 1..=steps {
+            if is_input_cancelled() {
+                let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+                return Ok(false);
+            }
             let ix = sx + ((ex - sx) * i) / steps;
             let iy = sy + ((ey - sy) * i) / steps;
+            record_synthetic_pointer(ix, iy, 350);
             let _ = conn.xtest_fake_input(
                 MOTION_NOTIFY_EVENT,
                 0,
@@ -786,7 +820,8 @@ pub fn drag_window_relative_sync(
             std::thread::sleep(Duration::from_millis(14));
         }
         std::thread::sleep(Duration::from_millis(45));
-        conn.xtest_fake_input(
+        record_synthetic_pointer(ex, ey, 350);
+        let rel = conn.xtest_fake_input(
             BUTTON_RELEASE_EVENT,
             1,
             x11rb::CURRENT_TIME,
@@ -794,8 +829,9 @@ pub fn drag_window_relative_sync(
             0,
             0,
             0,
-        )?
-        .check()?;
+        );
+        mark_button_released(1);
+        rel?.check()?;
         conn.sync()?;
         Ok(true)
     })
