@@ -213,6 +213,9 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
+        if self.busy.load(Ordering::Acquire) {
+            return Err(anyhow!("UIA worker busy"));
+        }
         let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
@@ -224,7 +227,7 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(3500), rx)
+        tokio::time::timeout(Duration::from_millis(2400), rx)
             .await
             .map_err(|_| anyhow!("UIA read timed out"))?
             .map_err(|_| anyhow!("UIA read canceled"))?
@@ -479,7 +482,7 @@ fn read_tree_sync(
     cache_hwnd: &mut isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<UiaTreeSnapshot> {
-    let deadline = Instant::now() + Duration::from_millis(1600);
+    let deadline = Instant::now() + Duration::from_millis(1200);
     let root = unsafe { auto.ElementFromHandle(hwnd)? };
     let walker: IUIAutomationTreeWalker = unsafe { auto.ControlViewWalker()? };
 
@@ -498,7 +501,7 @@ fn read_tree_sync(
     while let Some((node, depth)) = stack.pop() {
         visited += 1;
         #[allow(clippy::manual_is_multiple_of)]
-        if visited > 1600 || (visited % 32 == 0 && Instant::now() >= deadline) {
+        if visited > 1600 || (visited % 8 == 0 && Instant::now() >= deadline) {
             truncated = true;
             break;
         }
@@ -540,7 +543,7 @@ fn read_tree_sync(
         #[allow(clippy::manual_is_multiple_of)]
         if elements.len() >= max_elements
             || doc_visited > 2800
-            || (doc_visited % 32 == 0 && Instant::now() >= deadline)
+            || (doc_visited % 8 == 0 && Instant::now() >= deadline)
         {
             truncated = true;
             break;

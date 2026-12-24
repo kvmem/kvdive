@@ -151,16 +151,25 @@ fn decode_http_body(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
-    // Fast 250ms connect timeout so closed ports return quickly, then a generous 1500ms
-    // read timeout once connected so an active browser under heavy CPU load never drops.
-    let mut stream = tokio::time::timeout(
-        Duration::from_millis(250),
+    // Generous localhost timeouts so an active Chromium tab under heavy local LLM CPU load
+    // never drops, while closed ports still fail quickly in parallel via `join_all`.
+    let mut stream = match tokio::time::timeout(
+        Duration::from_millis(700),
         TcpStream::connect(("127.0.0.1", port)),
     )
     .await
-    .ok()?
-    .ok()?;
-    tokio::time::timeout(Duration::from_millis(1500), async move {
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            tracing::debug!("cdp port {} connect error: {}", port, e);
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("cdp port {} connect timed out (>700ms)", port);
+            return None;
+        }
+    };
+    match tokio::time::timeout(Duration::from_millis(2500), async move {
         let req = format!(
             "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
             port
@@ -207,8 +216,17 @@ async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
         Some((port, pages))
     })
     .await
-    .ok()
-    .flatten()
+    {
+        Ok(Some(res)) => Some(res),
+        Ok(None) => {
+            tracing::warn!("cdp port {} /json/list parse/empty response", port);
+            None
+        }
+        Err(_) => {
+            tracing::warn!("cdp port {} /json/list read timed out (>2500ms)", port);
+            None
+        }
+    }
 }
 
 async fn discover_cdp_ws_url(target_title: &str, ports: &[u16]) -> Option<(u16, String)> {

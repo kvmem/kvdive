@@ -4255,13 +4255,103 @@ async fn e2e_agent_drag_point_refines_target_and_preserves_horizontal_axis() {
     };
     let engine4 = DesktopEngine::new(backend4.clone(), cfg4);
     let _out4 = engine4.run("把第三个框的文字往下对齐").await;
-    let st4 = backend4.st.lock().unwrap();
-    assert!(
-        st4.actions
+    {
+        let st4 = backend4.st.lock().unwrap();
+        assert!(
+            st4.actions
+                .iter()
+                .any(|a| a == "drag_rel:100:670,574->670,601"),
+            "expected downward aspect-calibrated vertical drag 574->601 (never upward inversion!), got {:?}",
+            st4.actions
+        );
+    }
+
+    // Part E: Repeating the exact same pre-move drag_point after visual_changed=true (even with
+    // a screenshot in between) must be blocked with `stale_duplicate_drag` before touching the mouse!
+    let (url5, rec5) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "d_first".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 668,
+                "from_y": 420,
+                "to_x": 668,
+                "to_y": 450,
+                "target": "label inside third box"
+            }),
+        )]),
+        MockReply::Content(r#"{"point":[500,765],"label":"label"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "s_check".into(),
+            "screenshot".into(),
+            json!({"window_id": "100"}),
+        )]),
+        // Greedy repetition of the exact same pre-move drag_point
+        MockReply::ToolCalls(vec![(
+            "d_dup".into(),
+            "drag_point".into(),
+            json!({
+                "window_id": "100",
+                "from_x": 668,
+                "from_y": 420,
+                "to_x": 668,
+                "to_y": 450,
+                "target": "label inside third box"
+            }),
+        )]),
+        MockReply::Content("已确认对齐完成。".into()),
+    ])
+    .await;
+    let mut win5 = browser_win("Wide Canvas");
+    win5.bounds = Some("0,0,1600,960".into());
+    let backend5 = StatefulMockBackend::new(BackendState {
+        windows: vec![win5],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg5 = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url5,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: true,
+        window_visual_refine: true,
+        ..Default::default()
+    };
+    cfg5.verify_enabled = true;
+    let engine5 = DesktopEngine::new(backend5.clone(), cfg5);
+    let _out5 = engine5.run("对齐第三个框的文字").await;
+    {
+        let st5 = backend5.st.lock().unwrap();
+        let drag_count = st5
+            .actions
             .iter()
-            .any(|a| a == "drag_rel:100:670,574->670,601"),
-        "expected downward aspect-calibrated vertical drag 574->601 (never upward inversion!), got {:?}",
-        st4.actions
+            .filter(|a| a.starts_with("drag_rel:"))
+            .count();
+        assert_eq!(
+            drag_count, 1,
+            "duplicate stale drag must be blocked without a second mouse drag: {:?}",
+            st5.actions
+        );
+    }
+    let tool_msgs5: String = rec5
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.body["messages"].as_array())
+        .flatten()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tool_msgs5.contains("\"stale_duplicate_drag\":true"),
+        "expected stale_duplicate_drag guard receipt in tool msgs: {}",
+        tool_msgs5
     );
 }
 
