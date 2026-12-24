@@ -26,6 +26,7 @@ ROLE_MAP = {
     "push button": "Button",
     "toggle button": "Button",
     "spin button": "Edit",
+    "slider": "Slider",
     "text": "Edit",
     "entry": "Edit",
     "password text": "Edit",
@@ -55,7 +56,7 @@ ROLE_MAP = {
 }
 
 INTERACTIVE = {
-    "Button", "Edit", "TabItem", "Hyperlink", "MenuItem",
+    "Button", "Edit", "Slider", "TabItem", "Hyperlink", "MenuItem",
     "CheckBox", "RadioButton", "ComboBox", "ListItem", "TreeItem", "DataItem",
 }
 
@@ -229,12 +230,21 @@ def walk_tree(root, max_elements, max_depth, include_text):
                     ) if st else False
                     password = (role_raw == "password text")
                     val = None
-                    if kind == "Edit" or editable:
+                    has_value_iface = False
+                    if kind in ("Edit", "Slider") or editable:
                         txt = safe(acc.get_text_iface)
                         if txt:
                             cc = safe(txt.get_character_count, 0) or 0
                             if cc > 0:
                                 val = safe(lambda: txt.get_text(0, min(cc, 240)))
+                        if val is None or role_raw in ("spin button", "slider"):
+                            vif = safe(acc.get_value_iface)
+                            if vif is not None:
+                                has_value_iface = True
+                                if val is None:
+                                    cv = safe(vif.get_current_value)
+                                    if cv is not None:
+                                        val = f"{cv:g}"
                     elements.append({
                         "key": key,
                         "kind": kind,
@@ -242,7 +252,7 @@ def walk_tree(root, max_elements, max_depth, include_text):
                         "value": val,
                         "focused": focused,
                         "enabled": enabled,
-                        "value_writable": editable or (kind == "Edit" and enabled),
+                        "value_writable": editable or has_value_iface or (kind in ("Edit", "Slider") and enabled),
                         "invoke_pattern": n_act > 0,
                         "select_pattern": (kind == "TabItem" or kind == "ListItem" or kind == "TreeItem"),
                         "selected": selected,
@@ -419,9 +429,23 @@ for line in sys.stdin:
                 print(json.dumps({"ok": True, "done": done, "center": ctr}), flush=True)
             elif op == "set_value":
                 done = False
-                ed = safe(acc.get_editable_text_iface)
-                if ed is not None:
-                    done = bool(safe(lambda: ed.set_text_contents(req.get("text", "")), False))
+                role_now = (safe(acc.get_role_name, "") or "").lower()
+                raw_txt = str(req.get("text", ""))
+                # For spinbuttons/sliders (e.g., GTK SpinScale), commit via AT-SPI2 Value interface
+                # so the underlying toolkit Adjustment updates immediately rather than leaving
+                # uncommitted text in the entry buffer.
+                if role_now in ("spin button", "slider"):
+                    vif = safe(acc.get_value_iface)
+                    if vif is not None:
+                        try:
+                            num = float(raw_txt.strip())
+                            done = bool(safe(lambda: vif.set_current_value(num), False))
+                        except Exception:
+                            pass
+                if not done:
+                    ed = safe(acc.get_editable_text_iface)
+                    if ed is not None:
+                        done = bool(safe(lambda: ed.set_text_contents(raw_txt), False))
                 print(json.dumps({"ok": True, "done": done, "center": ctr}), flush=True)
         else:
             print(json.dumps({"ok": False, "error": "unknown-op"}), flush=True)

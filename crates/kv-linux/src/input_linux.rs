@@ -546,6 +546,30 @@ pub fn click_abs_x11_button(
             std::thread::sleep(Duration::from_millis(55));
             press_release(1)?;
         }
+        MouseButton::Hover => {
+            // Nudge pointer slightly into target so GTK/Qt/Web cascading submenus
+            // always receive a fresh MotionNotify/EnterNotify event without clicking.
+            let _ = conn.xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                root,
+                (x - 4).max(0) as i16,
+                y as i16,
+                0,
+            );
+            let _ = conn.sync();
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = conn.xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                root,
+                x as i16,
+                y as i16,
+                0,
+            );
+        }
     }
     conn.sync()?;
     Ok(())
@@ -619,7 +643,9 @@ pub fn click_window_relative_button_sync(
         return false;
     };
     with_x11(|conn, _sn, root, _sw, _sh, atoms| {
-        let _ = focus_window_x11(conn, atoms, root, win);
+        if button != MouseButton::Hover {
+            let _ = focus_window_x11(conn, atoms, root, win);
+        }
         let Some(r) = window_rect_root(conn, root, win) else {
             return Ok(false);
         };
