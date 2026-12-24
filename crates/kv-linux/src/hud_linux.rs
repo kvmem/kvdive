@@ -1,4 +1,4 @@
-use kv_core::types::{ActivityEvent, HaloTarget, HudEvent};
+use kv_core::types::{ActivityEvent, HaloTarget, HudEvent, WorkerHudStatus};
 #[cfg(target_os = "linux")]
 use kv_core::types::{ActivityKind, HaloStyle};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,10 @@ pub enum HudSignal {
     Stop,
     Mute,
     Takeover,
+    CancelWorkers,
+    OpenWorkspace,
+    PowerResume,
+    Quit,
 }
 
 static SUPPRESS_TAKEOVER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
@@ -864,6 +868,10 @@ for line in sys.stdin:
             }
         }
 
+        pub fn set_worker_status(&self, _status: Option<WorkerHudStatus>) {}
+
+        pub fn notify_balloon(&self, _title: &str, _body: &str) {}
+
         pub fn clear_halo(&self) {
             if let Some(tx) = &self.tx {
                 let _ = tx.send(HudCmd::ClearHalo);
@@ -893,6 +901,8 @@ mod stub_hud {
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
+        pub fn set_worker_status(&self, _status: Option<WorkerHudStatus>) {}
+        pub fn notify_balloon(&self, _title: &str, _body: &str) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
         pub fn clear_halo(&self) {}
         pub fn close(&self) {}

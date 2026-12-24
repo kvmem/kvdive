@@ -13,7 +13,7 @@ use kv_core::runtime::intent::{
 use kv_core::types::{
     AppEntry, ConfirmDecision, ConfirmRequest, CropCapture, DesktopBackend, EngineConfig, FolderOp,
     HaloTarget, HudEvent, MouseButton, OverlayClickResult, ScreenCapture, ShellCommandResult,
-    UiaTreeSnapshot, WindowAction, WindowInfo,
+    UiaTreeSnapshot, WindowAction, WindowInfo, WorkerHudStatus,
 };
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal, LinuxDesktopBackend as PlatformBackend};
@@ -373,7 +373,15 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
     println!(
         "  Slow-Brain Worker: {}",
         match &cfg.worker {
-            Some(w) => format!("ENABLED ({}, timeout={}s)", w.cmd, w.timeout_sec),
+            Some(w) => format!(
+                "ENABLED ({}, timeout={}s, showTerminal={}, proxyPort={})",
+                w.cmd,
+                w.timeout_sec,
+                w.show_terminal,
+                w.proxy_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "auto".into())
+            ),
             None => "DISABLED (configure \"worker\" in settings.json)".to_string(),
         }
     );
@@ -766,13 +774,21 @@ async fn run_chat_mode(
     hud_state(&hud, "transcribing", "KV-Dive 启动中", "正在预热模型…");
     let warm_ms = engine.warm().await;
     let caps = engine.capabilities().await;
+    let proxy_info = engine
+        .worker_proxy_url()
+        .await
+        .map(|u| format!("，慢脑让路代理={}", u))
+        .unwrap_or_default();
     println!(
-        "KV-Dive 全双工终端模式就绪（预热 {}ms，KVMem 协同={}）",
+        "KV-Dive 全双工终端模式就绪（预热 {}ms，KVMem 协同={}{}）",
         warm_ms,
-        if caps.has_codesign() { "ON" } else { "STOCK" }
+        if caps.has_codesign() { "ON" } else { "STOCK" },
+        proxy_info
     );
     println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；空行退出。");
     hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
+
+    let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
@@ -860,10 +876,29 @@ async fn run_chat_mode(
                         }
                     }
                     HudSignal::Mute => {}
+                    HudSignal::CancelWorkers => {
+                        let ids = engine.cancel_workers(None).await;
+                        if !ids.is_empty() {
+                            println!("[托盘/HUD] 已取消后台慢脑任务 {:?}", ids);
+                            hud.set_worker_status(None);
+                            hud_state(&hud, "ready", "后台已取消", "慢脑任务已停止");
+                        }
+                    }
+                    HudSignal::OpenWorkspace => {
+                        let _ = kv_core::planner::worker::open_worker_workspace(
+                            engine.config().worker.as_ref(),
+                        );
+                    }
+                    HudSignal::PowerResume => {}
+                    HudSignal::Quit => {
+                        println!("[托盘] 正在退出 KV-Dive…");
+                        break;
+                    }
                 }
             }
         }
     }
+    worker_poller.abort();
     let _ = engine.stop_and_reset_all("chat_exit").await;
     hud.close();
     Ok(())
@@ -891,13 +926,21 @@ async fn run_mic_mode(
     let voice = voice_res?;
 
     let caps = engine.capabilities().await;
+    let proxy_info = engine
+        .worker_proxy_url()
+        .await
+        .map(|u| format!("，慢脑让路代理={}", u))
+        .unwrap_or_default();
     println!(
-        "就绪（预热 {}ms，ASR={}，KVMem 协同={}）！直接说话即可控制电脑；按 Alt+Shift+M 或输入 m 回车静音；Alt+Shift+S 紧急停止；直接按回车退出。",
+        "就绪（预热 {}ms，ASR={}，KVMem 协同={}{}）！直接说话即可控制电脑；按 Alt+Shift+M 或输入 m 回车静音；Alt+Shift+S 紧急停止；右键系统托盘可切换胶囊/取消后台；直接按回车退出。",
         warm_ms,
         voice.backend_name(),
-        if caps.has_codesign() { "ON" } else { "STOCK" }
+        if caps.has_codesign() { "ON" } else { "STOCK" },
+        proxy_info
     );
     hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+
+    let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
@@ -982,6 +1025,40 @@ async fn run_mic_mode(
                             hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
                         }
                     }
+                    HudSignal::CancelWorkers => {
+                        let ids = engine.cancel_workers(None).await;
+                        if !ids.is_empty() {
+                            println!("[托盘/HUD] 已取消后台慢脑任务 {:?}", ids);
+                            hud.set_worker_status(None);
+                            hud_state(&hud, "ready", "后台已取消", "慢脑任务已停止");
+                        }
+                    }
+                    HudSignal::OpenWorkspace => {
+                        let _ = kv_core::planner::worker::open_worker_workspace(
+                            engine.config().worker.as_ref(),
+                        );
+                    }
+                    HudSignal::PowerResume => {
+                        println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与 KVMem…");
+                        hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与本地推理…");
+                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        voice.restart_capture();
+                        let kv_ok = engine.kv().is_idle(Duration::from_secs(3)).await.is_ok();
+                        if kv_ok {
+                            let _ = engine.capabilities().await;
+                            if voice.is_muted() {
+                                hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                            } else {
+                                hud_state(&hud, "ready", "KV-Dive 就绪", "唤醒重连完成，等待指令…");
+                            }
+                        } else {
+                            hud_state(&hud, "error", "KVMem 未就绪", "请检查本地推理服务");
+                        }
+                    }
+                    HudSignal::Quit => {
+                        println!("[托盘] 正在退出 KV-Dive…");
+                        break;
+                    }
                 }
             }
             Some(ev) = ev_rx.recv() => {
@@ -1037,6 +1114,7 @@ async fn run_mic_mode(
                         }
                     }
                     VoiceEvent::SpeechEmpty => {
+                        engine.clear_speech_active();
                         let is_busy = active_task
                             .as_ref()
                             .map(|h| !h.is_finished())
@@ -1114,6 +1192,7 @@ async fn run_mic_mode(
         }
     }
 
+    worker_poller.abort();
     let _ = engine.stop_and_reset_all("mic_exit").await;
     voice.close().await;
     hud.close();
@@ -1345,12 +1424,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         let async_w = std::env::var("DIVE_ASYNC_WORKER")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let show_term = std::env::var("DIVE_WORKER_TERMINAL")
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        let cfg = cfg
-            .with_async_worker(async_w)
-            .with_worker_terminal(show_term);
+        let mut cfg = cfg.with_async_worker(async_w);
+        if let Some(show_term) = worker_terminal_env_override() {
+            cfg = cfg.with_worker_terminal(show_term);
+        }
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
@@ -1372,12 +1449,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let async_w = std::env::var("DIVE_ASYNC_WORKER")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let show_term = std::env::var("DIVE_WORKER_TERMINAL")
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    let cfg = cfg
-        .with_async_worker(async_w)
-        .with_worker_terminal(show_term);
+    let mut cfg = cfg.with_async_worker(async_w);
+    if let Some(show_term) = worker_terminal_env_override() {
+        cfg = cfg.with_worker_terminal(show_term);
+    }
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
@@ -1431,6 +1506,7 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
             let elapsed_ms = ev.outcome.elapsed_ms;
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
+                    hud_c.notify_balloon(&label, &body);
                     let busy = match eng_opt {
                         Some(e) => e.is_busy().await,
                         None => false,
@@ -1442,6 +1518,46 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
             }
         }))
         .await;
+}
+
+fn worker_terminal_env_override() -> Option<bool> {
+    for key in ["DIVE_SHOW_WORKER_TERMINAL", "DIVE_WORKER_TERMINAL"] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed != "0" && !trimmed.eq_ignore_ascii_case("false"));
+            }
+        }
+    }
+    None
+}
+
+fn spawn_worker_hud_poller(
+    engine: Arc<DesktopEngine>,
+    hud: HudHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            let jobs = engine.worker_jobs().await;
+            let running: Vec<_> = jobs.into_iter().filter(|j| j.status == "running").collect();
+            if let Some(first) = running.first() {
+                let yielded = engine.is_worker_proxy_yielding().await;
+                hud.set_worker_status(Some(WorkerHudStatus {
+                    running_count: running.len(),
+                    job_id: first.job_id.clone(),
+                    task_preview: first.task_preview.clone(),
+                    stage: first.live_stage.clone(),
+                    elapsed_sec: first.elapsed_ms / 1000,
+                    recent_step: first.recent_steps.last().cloned().unwrap_or_default(),
+                    yielded_for_fg: yielded,
+                }));
+            } else {
+                hud.set_worker_status(None);
+            }
+        }
+    })
 }
 
 fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {

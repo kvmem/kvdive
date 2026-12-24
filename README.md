@@ -109,6 +109,7 @@ Runtime controls (Windows & Linux X11):
 - **`Alt+Shift+S`** — Emergency stop (cancels local actions + sends `POST /v1/kv/interrupt` in < 1 ms).
 - **`Alt+Shift+M`** (or type `m` + Enter) — Toggle microphone mute.
 - **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn (synthetic clicks are ignored).
+- **Windows system tray & glass HUD** — Left-click tray icon to show/hide the HUD capsule; right-click for Mute, Stop, Cancel Background Worker, Open Workspace, and Quit. Active background slow-brain jobs appear directly inside the HUD capsule with a live elapsed timer, foreground-yield badge, clickable Cancel pill, and tray completion notifications, and audio capture reconnects automatically after OS sleep/wake.
 - **Type a line + Enter** — Run or steer a text command directly; press Enter on an empty line to exit cleanly.
 
 ---
@@ -143,8 +144,9 @@ Runtime controls (Windows & Linux X11):
 | `KVDIVE_WORKER_ARGS` | `[]` | JSON array of extra CLI arguments for `KVDIVE_WORKER_CMD` |
 | `KVDIVE_WORKER_WORKDIR` | `~/KV-Dive-Workspace` | Isolated workspace directory for delegated worker artifacts |
 | `KVDIVE_WORKER_TIMEOUT_SEC` | `240` | Hard timeout (seconds) for a delegated worker turn |
+| `KVDIVE_WORKER_PROXY_PORT` | auto | Optional loopback port for the built-in slow-brain priority proxy (also configurable via `"proxyPort"` in `settings.json`); holds worker LLM requests while foreground voice/GUI is active, tags `kv_tenant="external"` + `X-KV-Cache-Key`, and injects `KVDIVE_KVMEM_PROXY_URL` / `{kvmem_proxy_url}` |
 | `DIVE_ASYNC_WORKER` | `1` (interactive) | Run delegated slow-brain worker jobs asynchronously in the background so fast voice/GUI control stays non-blocking (`0` forces synchronous wait) |
-| `DIVE_SHOW_WORKER_TERMINAL` | `1` (when worker configured) | Open a live foreground terminal window streaming slow-brain thoughts and tool steps (`0` hides it; also configurable via `"showTerminal"` in `settings.json`) |
+| `DIVE_SHOW_WORKER_TERMINAL` | per `settings.json` (`false` default) | Override `"showTerminal"` for delegated slow-brain jobs (`0` hides console window and relies on the glass HUD slow-brain dock strip + system tray notifications) |
 | `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
 
 > **Tip — External slow-brain worker context budgets**: When pointing an external CLI worker (`KVDIVE_WORKER_CMD`) at the same local KVMem endpoint, align the worker's configured `contextWindow`, `maxTokens`, and auto-compaction `headroomTokens` with the server's actual context window so `contextWindow - maxTokens - headroomTokens > 0` (for example, `contextWindow: 65536`, `maxTokens: 8192`, `headroomTokens: 8192`). Otherwise, long multi-step tool runs can disable automatic compaction or clamp output budgets before summarization triggers.
