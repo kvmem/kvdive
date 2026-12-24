@@ -865,7 +865,8 @@ impl AgentSession {
                                         });
                                     if let Some(reg) = region_opt {
                                         last_region = Some(reg);
-                                        model_img = annotate_region_ruler_0_to_1000(&model_img, reg);
+                                        model_img =
+                                            annotate_region_ruler_0_to_1000(&model_img, reg);
                                         img_caption = format!(
                                             "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
                                             screenshot_seq, reg[0], reg[2], reg[1], reg[3]
@@ -876,10 +877,9 @@ impl AgentSession {
                                         .filter(|s| !s.is_empty())
                                         .map(|s| s.to_string())
                                     {
-                                        if let Some((w, h, gray)) = decode_data_url_to_gray(
-                                            &model_img,
-                                            REANCHOR_WORK_WIDTH,
-                                        ) {
+                                        if let Some((w, h, gray)) =
+                                            decode_data_url_to_gray(&model_img, REANCHOR_WORK_WIDTH)
+                                        {
                                             last_visual = Some(LastVisualFrame {
                                                 window_id: wid,
                                                 width: w,
@@ -1314,9 +1314,9 @@ impl AgentSession {
                                             *pw == wid && ts.elapsed() <= Duration::from_secs(15)
                                         })
                                     {
-                                        if let Some(marked) =
-                                            annotate_last_pointer_on_screenshot(&decorated, *lx, *ly)
-                                        {
+                                        if let Some(marked) = annotate_last_pointer_on_screenshot(
+                                            &decorated, *lx, *ly,
+                                        ) {
                                             decorated = marked;
                                             parsed["last_pointer_marked"] =
                                                 json!({"x": lx, "y": ly});
@@ -1348,11 +1348,11 @@ impl AgentSession {
                                 .get("active_window_id")
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("");
-                            let switched_away =
-                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
-                                    || (!active_wid.is_empty()
-                                        && !clicked_wid.is_empty()
-                                        && active_wid != clicked_wid);
+                            let switched_away = v.get("title_changed").and_then(|x| x.as_bool())
+                                == Some(true)
+                                || (!active_wid.is_empty()
+                                    && !clicked_wid.is_empty()
+                                    && active_wid != clicked_wid);
                             if switched_away {
                                 last_visual = None;
                                 last_pointer = None;
@@ -1440,8 +1440,7 @@ impl AgentSession {
                         visual_noop_streak = 0;
                         visual_noop_nudged = false;
                     }
-                    let same_or_noop =
-                        out_text == last_out || (is_mutating_gui && !had_change);
+                    let same_or_noop = out_text == last_out || (is_mutating_gui && !had_change);
                     if sig == last_sig && same_or_noop {
                         repeat_count += 1;
                     } else {

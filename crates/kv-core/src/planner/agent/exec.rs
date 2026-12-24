@@ -287,9 +287,7 @@ fn is_leading_prep_chord(key: &str, mods: &[String]) -> bool {
     let has_ctrl = mods
         .iter()
         .any(|m| matches!(m.trim().to_ascii_lowercase().as_str(), "ctrl" | "control"));
-    let has_shift = mods
-        .iter()
-        .any(|m| m.trim().eq_ignore_ascii_case("shift"));
+    let has_shift = mods.iter().any(|m| m.trim().eq_ignore_ascii_case("shift"));
     let has_other_mod = mods.iter().any(|m| {
         !matches!(
             m.trim().to_ascii_lowercase().as_str(),
@@ -302,7 +300,15 @@ fn is_leading_prep_chord(key: &str, mods: &[String]) -> bool {
     if mods.is_empty() {
         return matches!(
             k.as_str(),
-            "backspace" | "bksp" | "back_space" | "delete" | "del" | "home" | "end" | "esc" | "escape"
+            "backspace"
+                | "bksp"
+                | "back_space"
+                | "delete"
+                | "del"
+                | "home"
+                | "end"
+                | "esc"
+                | "escape"
         );
     }
     if has_ctrl && !has_shift {
@@ -326,7 +332,10 @@ pub(crate) fn assemble_send_keys_chords(
     let Some(lit_raw) = text else {
         return normalized_chords;
     };
-    let lit = (format!("\0lit:{}", unescape_send_keys_text(lit_raw)), vec![]);
+    let lit = (
+        format!("\0lit:{}", unescape_send_keys_text(lit_raw)),
+        vec![],
+    );
     if normalized_chords.is_empty() {
         return vec![lit];
     }
@@ -2871,10 +2880,7 @@ mod tests {
         // Prefix clear chords (Ctrl+A, Delete) MUST run before literal text
         let cleared = assemble_send_keys_chords(
             Some("B6\\n"),
-            vec![
-                ("a".into(), vec!["ctrl".into()]),
-                ("delete".into(), vec![]),
-            ],
+            vec![("a".into(), vec!["ctrl".into()]), ("delete".into(), vec![])],
         );
         assert_eq!(
             cleared,
@@ -2886,8 +2892,7 @@ mod tests {
         );
 
         // Trailing unmodified Enter/Tab MUST run after literal text
-        let submitted =
-            assemble_send_keys_chords(Some("H2O"), vec![("enter".into(), vec![])]);
+        let submitted = assemble_send_keys_chords(Some("H2O"), vec![("enter".into(), vec![])]);
         assert_eq!(
             submitted,
             vec![("\0lit:H2O".into(), vec![]), ("enter".into(), vec![])]
@@ -2913,10 +2918,8 @@ mod tests {
         );
 
         // Save-only chord with text MUST run after text
-        let type_then_save = assemble_send_keys_chords(
-            Some("\\n新行"),
-            vec![("s".into(), vec!["ctrl".into()])],
-        );
+        let type_then_save =
+            assemble_send_keys_chords(Some("\\n新行"), vec![("s".into(), vec!["ctrl".into()])]);
         assert_eq!(
             type_then_save,
             vec![
@@ -2928,7 +2931,9 @@ mod tests {
 
     #[test]
     fn destructive_gui_target_catches_purge_destroy_and_safe_buttons() {
-        assert!(is_destructive_gui_target("Purge All Experiment Checkpoints"));
+        assert!(is_destructive_gui_target(
+            "Purge All Experiment Checkpoints"
+        ));
         assert!(is_destructive_gui_target("Delete All Tasks"));
         assert!(is_destructive_gui_target("彻底清除全部数据"));
         assert!(!is_destructive_gui_target("Save Report"));

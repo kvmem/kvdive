@@ -136,6 +136,7 @@ Runtime controls (Windows & Linux X11):
 | `DIVE_SHELL` | `1` | Enable guarded local workspace/office tools (`list_dir`, `search_files`, `read_file` with zero-Python Windows `.NET` OOXML fallback, `edit_file`, `write_file`, `open_file`, `fetch_url`, `preview_doc` with Windows WinRT PDF fallback, and `run_command`) |
 | `DIVE_PYTHON` | auto | Optional explicit Python interpreter path for office extraction (automatically skips broken Windows Store `WindowsApps` stubs) |
 | `DIVE_WINDOW_REFINE` | `1` | Enable adaptive 520px 1:1 crop refinement for small/dense visual targets (`0` forces single-pass click) |
+| `DIVE_CDP_PORTS` | `9222,9223,9229` | Localhost Chromium DevTools (CDP) ports probed by read-only `inspect_dom` (`DIVE_CDP_PORT` also accepted); non-CDP browsers fall back cleanly to UIA/AT-SPI2 and native-resolution `screenshot(region=...)` |
 | `DIVE_VISUAL_MAX_EDGE` | `1024` | Maximum image edge (px) for window screenshots sent to the multimodal model |
 | `DIVE_OVERLAY_MAX_EDGE` | `1024` | Maximum image edge (px) for full-screen desktop overlay screenshots |
 | `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / office / coding tasks (also configurable via `"worker"` in `settings.json`) |
@@ -145,6 +146,8 @@ Runtime controls (Windows & Linux X11):
 | `DIVE_ASYNC_WORKER` | `1` (interactive) | Run delegated slow-brain worker jobs asynchronously in the background so fast voice/GUI control stays non-blocking (`0` forces synchronous wait) |
 | `DIVE_SHOW_WORKER_TERMINAL` | `1` (when worker configured) | Open a live foreground terminal window streaming slow-brain thoughts and tool steps (`0` hides it; also configurable via `"showTerminal"` in `settings.json`) |
 | `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
+
+> **Tip — External slow-brain worker context budgets**: When pointing an external CLI worker (`KVDIVE_WORKER_CMD`) at the same local KVMem endpoint, align the worker's configured `contextWindow`, `maxTokens`, and auto-compaction `headroomTokens` with the server's actual context window so `contextWindow - maxTokens - headroomTokens > 0` (for example, `contextWindow: 65536`, `maxTokens: 8192`, `headroomTokens: 8192`). Otherwise, long multi-step tool runs can disable automatic compaction or clamp output budgets before summarization triggers.
 
 ---
 
