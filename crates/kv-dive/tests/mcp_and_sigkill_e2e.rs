@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+use std::time::Instant;
 
 #[test]
 fn cold_version_and_help_start_under_25ms() {
@@ -18,7 +20,10 @@ fn cold_version_and_help_start_under_25ms() {
     }
     times_ms.sort_by(|a, b| a.total_cmp(b));
     let p50 = times_ms[times_ms.len() / 2];
-    eprintln!("[CLI-BENCH] kv-dive --version p50={:.2}ms (all={:?})", p50, times_ms);
+    eprintln!(
+        "[CLI-BENCH] kv-dive --version p50={:.2}ms (all={:?})",
+        p50, times_ms
+    );
     assert!(
         p50 < 25.0,
         "cold --version startup must skip Tokio/audio init (<25ms), got {:.2}ms",
@@ -72,12 +77,19 @@ fn mcp_stdio_real_binary_handshake_tools_and_safety_roundtrip() {
         }),
     );
     let handshake_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("[MCP-BENCH] spawn + initialize handshake = {:.2}ms", handshake_ms);
+    eprintln!(
+        "[MCP-BENCH] spawn + initialize handshake = {:.2}ms",
+        handshake_ms
+    );
     assert_eq!(init["result"]["serverInfo"]["name"], "kv-dive");
     assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
 
     // 2. Notification emits nothing; ping responds immediately
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
     stdin.flush().unwrap();
     let ping = rpc(
         &mut stdin,
@@ -207,12 +219,36 @@ fn sigkill_mid_hold_reaper_recovers_zero_stuck_keys_across_five_cycles() {
         std::thread::sleep(Duration::from_millis(30));
 
         // Inject stuck Shift_L + Control_L + Button1 right before SIGKILL
-        conn.xtest_fake_input(KEY_PRESS_EVENT, shift_kc, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
-            .unwrap();
-        conn.xtest_fake_input(KEY_PRESS_EVENT, ctrl_kc, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
-            .unwrap();
-        conn.xtest_fake_input(BUTTON_PRESS_EVENT, 1, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0)
-            .unwrap();
+        conn.xtest_fake_input(
+            KEY_PRESS_EVENT,
+            shift_kc,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        conn.xtest_fake_input(
+            KEY_PRESS_EVENT,
+            ctrl_kc,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        conn.xtest_fake_input(
+            BUTTON_PRESS_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
         conn.sync().unwrap();
 
         let (k0, b0) = kv_linux::query_active_x11_inputs().unwrap();
@@ -252,5 +288,9 @@ fn sigkill_mid_hold_reaper_recovers_zero_stuck_keys_across_five_cycles() {
         "[OS-BENCH] 5/5 SIGKILL recovery times (ms): {:?} | final KEYS={:?} BTNS={:?}",
         recovery_ms_samples, final_keys, final_btns
     );
-    assert!(final_btns.is_empty(), "stuck buttons left: {:?}", final_btns);
+    assert!(
+        final_btns.is_empty(),
+        "stuck buttons left: {:?}",
+        final_btns
+    );
 }
