@@ -233,12 +233,20 @@ pub fn is_destructive_gui_target(label: &str) -> bool {
         "format disk",
         "factory reset",
         "wipe ",
+        "wipe all",
+        "purge",
+        "destroy all",
+        "erase all",
+        "drop all",
         "uninstall",
         "清空画布",
         "重置画布",
         "全部删除",
         "全部清空",
         "永久删除",
+        "彻底删除",
+        "彻底清除",
+        "销毁",
         "清空回收站",
         "格式化",
         "恢复出厂",
@@ -2178,5 +2186,14 @@ mod tests {
             unescape_send_keys_text("C:\\notes\\new.txt\\n"),
             "C:\\notes\\new.txt\n"
         );
+    }
+
+    #[test]
+    fn destructive_gui_target_catches_purge_destroy_and_safe_buttons() {
+        assert!(is_destructive_gui_target("Purge All Experiment Checkpoints"));
+        assert!(is_destructive_gui_target("Delete All Tasks"));
+        assert!(is_destructive_gui_target("彻底清除全部数据"));
+        assert!(!is_destructive_gui_target("Save Report"));
+        assert!(!is_destructive_gui_target("Add Task"));
     }
 }
