@@ -1,6 +1,6 @@
+use kv_core::types::{ActivityEvent, HaloTarget, HudEvent};
 #[cfg(target_os = "linux")]
 use kv_core::types::{ActivityKind, HaloStyle};
-use kv_core::types::{ActivityEvent, HaloTarget, HudEvent};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;

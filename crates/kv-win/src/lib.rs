@@ -174,7 +174,11 @@ mod win_impl {
         ) -> Result<bool> {
             let t = target.clone();
             let c = chords.to_vec();
-            Ok(tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c)).await?)
+            let ok = tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c)).await?;
+            if ok {
+                capture_win::invalidate_capture_cache();
+            }
+            Ok(ok)
         }
 
         async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
@@ -212,7 +216,7 @@ mod win_impl {
             button: MouseButton,
         ) -> Result<bool> {
             let t = target.clone();
-            Ok(tokio::task::spawn_blocking(move || {
+            let ok = tokio::task::spawn_blocking(move || {
                 input_win::click_window_relative_button_sync(
                     &t,
                     x_thousandths,
@@ -220,7 +224,11 @@ mod win_impl {
                     button,
                 )
             })
-            .await?)
+            .await?;
+            if ok {
+                capture_win::invalidate_capture_cache();
+            }
+            Ok(ok)
         }
 
         async fn drag_window_relative(
@@ -232,7 +240,7 @@ mod win_impl {
             to_y_thousandths: i32,
         ) -> Result<bool> {
             let t = target.clone();
-            Ok(tokio::task::spawn_blocking(move || {
+            let ok = tokio::task::spawn_blocking(move || {
                 input_win::drag_window_relative_sync(
                     &t,
                     from_x_thousandths,
@@ -241,7 +249,11 @@ mod win_impl {
                     to_y_thousandths,
                 )
             })
-            .await?)
+            .await?;
+            if ok {
+                capture_win::invalidate_capture_cache();
+            }
+            Ok(ok)
         }
 
         async fn read_uia(
@@ -295,6 +307,19 @@ mod win_impl {
             let t = target.clone();
             tokio::task::spawn_blocking(move || capture_win::capture_window_sync(&t, max_edge))
                 .await?
+        }
+
+        async fn capture_window_region(
+            &self,
+            target: &WindowInfo,
+            region_norm: [i32; 4],
+            max_edge: u32,
+        ) -> Result<String> {
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || {
+                capture_win::capture_window_region_sync(&t, region_norm, max_edge)
+            })
+            .await?
         }
 
         async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture> {

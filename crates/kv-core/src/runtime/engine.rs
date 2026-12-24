@@ -4,9 +4,7 @@ use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
 use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
 };
-use crate::planner::worker::{
-    BackgroundJobInfo, BackgroundWorkerManager, WorkerCompletionSink,
-};
+use crate::planner::worker::{BackgroundJobInfo, BackgroundWorkerManager, WorkerCompletionSink};
 use crate::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };

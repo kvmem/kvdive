@@ -136,6 +136,16 @@ fn store_cached_region(ox: i32, oy: i32, sw: i32, sh: i32, img: RgbImage) {
     });
 }
 
+/// Drop the cached native capture framebuffer whenever input mutates the screen so subsequent
+/// `capture_window_region` or `crop_screen` calls never return a stale pre-action frame.
+pub fn invalidate_capture_cache() {
+    if let Some(cache) = LAST_CAPTURED_REGION.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub fn sample_region_luma(sx: i32, sy: i32, sw: i32, sh: i32, gw: i32, gh: i32) -> Option<Vec<u8>> {
     unsafe {
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -284,6 +294,62 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     let img = capture_region_rgb(left, top, w, h)?;
     store_cached_region(left, top, w, h, img.clone());
     encode_jpeg_data_url(img, max_edge, 85)
+}
+
+/// Capture a normalized `[x1, y1, x2, y2]` (`0..1000`) sub-region of `target` directly at
+/// native screen DPI (reusing the cached native framebuffer when fresh), preserving full detail
+/// for horizontal/vertical sibling alignment and dense web UI inspection.
+pub fn capture_window_region_sync(
+    target: &WindowInfo,
+    region_norm: [i32; 4],
+    max_edge: u32,
+) -> Result<String> {
+    let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
+    let r = window_rect_dpi(hwnd).ok_or_else(|| anyhow!("GetWindowRect failed"))?;
+    let (sw, sh) = screen_dimensions();
+    let left = r.left.max(0);
+    let top = r.top.max(0);
+    let right = r.right.min(sw);
+    let bottom = r.bottom.min(sh);
+    let ww = (right - left).max(1) as f64;
+    let wh = (bottom - top).max(1) as f64;
+    let rx1 = region_norm[0].clamp(0, 980);
+    let ry1 = region_norm[1].clamp(0, 980);
+    let rx2 = region_norm[2].clamp(rx1 + 20, 1000);
+    let ry2 = region_norm[3].clamp(ry1 + 20, 1000);
+    let cl = (left + (ww * rx1 as f64 / 1000.0).floor() as i32).clamp(0, sw - 1);
+    let ct = (top + (wh * ry1 as f64 / 1000.0).floor() as i32).clamp(0, sh - 1);
+    let cr = (left + (ww * rx2 as f64 / 1000.0).ceil() as i32).clamp(cl + 16, sw);
+    let cb = (top + (wh * ry2 as f64 / 1000.0).ceil() as i32).clamp(ct + 16, sh);
+    let cw = cr - cl;
+    let ch = cb - ct;
+    let cached_sub = {
+        let cache = LAST_CAPTURED_REGION.get_or_init(|| Mutex::new(None));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|c| {
+            if c.captured_at.elapsed() > Duration::from_millis(2500) {
+                return None;
+            }
+            if cl < c.ox || ct < c.oy || cl + cw > c.ox + c.sw || ct + ch > c.oy + c.sh {
+                return None;
+            }
+            Some(
+                crop_imm(
+                    &c.img,
+                    (cl - c.ox) as u32,
+                    (ct - c.oy) as u32,
+                    cw as u32,
+                    ch as u32,
+                )
+                .to_image(),
+            )
+        })
+    };
+    let img = match cached_sub {
+        Some(sub) => sub,
+        None => capture_region_rgb(cl, ct, cw, ch)?,
+    };
+    encode_jpeg_data_url(img, max_edge, 90)
 }
 
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
