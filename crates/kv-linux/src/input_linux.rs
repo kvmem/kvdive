@@ -26,17 +26,17 @@ fn key_name_to_keysym(raw: &str) -> Option<u32> {
         "enter" | "return" => 0xff0d,
         "tab" => 0xff09,
         "esc" | "escape" => 0xff1b,
-        "backspace" | "bksp" => 0xff08,
+        "backspace" | "bksp" | "back_space" => 0xff08,
         "delete" | "del" => 0xffff,
         "space" => 0x0020,
-        "up" => 0xff52,
-        "down" => 0xff54,
-        "left" => 0xff51,
-        "right" => 0xff53,
+        "up" | "arrowup" => 0xff52,
+        "down" | "arrowdown" => 0xff54,
+        "left" | "arrowleft" => 0xff51,
+        "right" | "arrowright" => 0xff53,
         "home" => 0xff50,
         "end" => 0xff57,
-        "pageup" | "pgup" => 0xff55,
-        "pagedown" | "pgdn" => 0xff56,
+        "pageup" | "pgup" | "page_up" | "prior" => 0xff55,
+        "pagedown" | "pgdn" | "page_down" | "next" => 0xff56,
         "insert" | "ins" => 0xff63,
         "f1" => 0xffbe,
         "f2" => 0xffbf,
@@ -109,31 +109,85 @@ fn xtest_key(conn: &RustConnection, keycode: u8, press: bool) -> Result<()> {
     Ok(())
 }
 
-/// Normalize chord syntax so both `("s", ["ctrl"])` and `("ctrl+s", [])` work cleanly.
+/// Normalize chord syntax so both `("s", ["ctrl"])` and `("ctrl+s", [])` work cleanly,
+/// and avoid injecting a spurious Shift when a shortcut uses a capitalized key letter
+/// (e.g. `Ctrl+A` / `("A", ["ctrl"])` must send `Ctrl+a`, not `Ctrl+Shift+a`).
 fn parse_chord(key: &str, mods: &[String]) -> (String, Vec<String>) {
-    if !mods.is_empty() || !key.contains('+') || key.trim() == "+" {
-        return (key.to_string(), mods.to_vec());
-    }
-    let parts: Vec<&str> = key
-        .split('+')
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.len() >= 2
-        && parts[..parts.len() - 1].iter().all(|m| {
-            matches!(
-                m.to_lowercase().as_str(),
-                "ctrl" | "control" | "alt" | "menu" | "shift" | "win" | "meta" | "super"
-            )
-        })
-    {
-        let parsed_mods = parts[..parts.len() - 1]
-            .iter()
-            .map(|s| s.to_lowercase())
+    let (mut out_key, out_mods) = if !mods.is_empty() || !key.contains('+') || key.trim() == "+" {
+        (key.to_string(), mods.to_vec())
+    } else if let Some(prefix) = key.trim().strip_suffix("++") {
+        let parts: Vec<&str> = prefix
+            .split('+')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
             .collect();
-        return (parts[parts.len() - 1].to_string(), parsed_mods);
+        if !parts.is_empty()
+            && parts.iter().all(|m| {
+                matches!(
+                    m.to_lowercase().as_str(),
+                    "ctrl"
+                        | "control"
+                        | "alt"
+                        | "option"
+                        | "menu"
+                        | "shift"
+                        | "win"
+                        | "meta"
+                        | "super"
+                )
+            })
+        {
+            (
+                "+".to_string(),
+                parts.iter().map(|s| s.to_lowercase()).collect(),
+            )
+        } else {
+            (key.to_string(), mods.to_vec())
+        }
+    } else {
+        let parts: Vec<&str> = key
+            .split('+')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 2
+            && parts[..parts.len() - 1].iter().all(|m| {
+                matches!(
+                    m.to_lowercase().as_str(),
+                    "ctrl"
+                        | "control"
+                        | "alt"
+                        | "option"
+                        | "menu"
+                        | "shift"
+                        | "win"
+                        | "meta"
+                        | "super"
+                )
+            })
+        {
+            let parsed_mods = parts[..parts.len() - 1]
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect();
+            (parts[parts.len() - 1].to_string(), parsed_mods)
+        } else {
+            (key.to_string(), mods.to_vec())
+        }
+    };
+    let has_non_shift_mod = out_mods.iter().any(|m| {
+        matches!(
+            m.trim().to_lowercase().as_str(),
+            "ctrl" | "control" | "alt" | "option" | "menu" | "win" | "meta" | "super" | "cmd"
+        )
+    });
+    if has_non_shift_mod {
+        let trimmed = out_key.trim();
+        if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_uppercase() {
+            out_key = trimmed.to_ascii_lowercase();
+        }
     }
-    (key.to_string(), mods.to_vec())
+    (out_key, out_mods)
 }
 
 fn dispatch_keysym(
@@ -861,4 +915,34 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
         max_delta: 0,
         window_gone: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chord_lowercases_uppercase_shortcut_keys_to_avoid_spurious_shift() {
+        assert_eq!(
+            parse_chord("Ctrl+A", &[]),
+            ("a".to_string(), vec!["ctrl".to_string()])
+        );
+        assert_eq!(
+            parse_chord("A", &["ctrl".to_string()]),
+            ("a".to_string(), vec!["ctrl".to_string()])
+        );
+        assert_eq!(
+            parse_chord("Ctrl+Shift+T", &[]),
+            (
+                "t".to_string(),
+                vec!["ctrl".to_string(), "shift".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_chord("Ctrl++", &[]),
+            ("+".to_string(), vec!["ctrl".to_string()])
+        );
+        // Bare uppercase letter without Ctrl/Alt/Win stays uppercase so Shift types 'A'.
+        assert_eq!(parse_chord("A", &[]), ("A".to_string(), vec![]));
+    }
 }

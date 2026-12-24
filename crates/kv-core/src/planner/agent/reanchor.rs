@@ -128,6 +128,12 @@ pub(super) fn reanchor_point(
     let same_pos_mad = (same_sad as f64 / n) as f32;
     // Static UI fast-path: pixels at target did not move.
     if same_pos_mad < 10.0 {
+        tracing::debug!(
+            "reanchor skip: static same_pos_mad={:.1} at ({},{})",
+            same_pos_mad,
+            norm_x,
+            norm_y
+        );
         return None;
     }
 
@@ -141,6 +147,13 @@ pub(super) fn reanchor_point(
     }
     let std_t = (var_t / n).sqrt();
     if std_t < 10.0 {
+        tracing::debug!(
+            "reanchor skip: low texture std_t={:.1} same_pos_mad={:.1} at ({},{})",
+            std_t,
+            same_pos_mad,
+            norm_x,
+            norm_y
+        );
         return None;
     }
     let norm_t = var_t.sqrt();
@@ -211,6 +224,13 @@ pub(super) fn reanchor_point(
         }
     }
     if coarse.is_empty() {
+        tracing::debug!(
+            "reanchor skip: coarse empty (same_pos_mad={:.1}, std_t={:.1}) at ({},{})",
+            same_pos_mad,
+            std_t,
+            norm_x,
+            norm_y
+        );
         return None;
     }
     coarse.sort_unstable_by_key(|c| c.0);
@@ -288,6 +308,14 @@ pub(super) fn reanchor_point(
     let (best_zncc, best_mad, bx0, by0) = *refined.first()?;
 
     if best_zncc < 0.82 || best_mad > 22.0 || best_mad > same_pos_mad * 0.45 {
+        tracing::debug!(
+            "reanchor skip: weak match zncc={:.3} mad={:.1} same_pos_mad={:.1} at ({},{})",
+            best_zncc,
+            best_mad,
+            same_pos_mad,
+            norm_x,
+            norm_y
+        );
         return None;
     }
 
@@ -295,6 +323,13 @@ pub(super) fn reanchor_point(
     let by = by0 as i32 + off_y;
     let disp_px = (((bx - px) as f32).powi(2) + ((by - py) as f32).powi(2)).sqrt();
     if disp_px < 4.0 {
+        tracing::debug!(
+            "reanchor skip: small disp={:.1} zncc={:.3} at ({},{})",
+            disp_px,
+            best_zncc,
+            norm_x,
+            norm_y
+        );
         return None;
     }
 
@@ -304,6 +339,14 @@ pub(super) fn reanchor_point(
         let rby = ry0 as i32 + off_y;
         let dist = (((rbx - bx) as f32).powi(2) + ((rby - by) as f32).powi(2)).sqrt();
         if dist >= 16.0 && rz >= best_zncc - 0.05 {
+            tracing::debug!(
+                "reanchor skip: rival peak dist={:.1} rz={:.3} best={:.3} at ({},{})",
+                dist,
+                rz,
+                best_zncc,
+                norm_x,
+                norm_y
+            );
             return None;
         }
     }

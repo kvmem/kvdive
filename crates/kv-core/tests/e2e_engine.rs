@@ -3081,3 +3081,82 @@ async fn e2e_click_point_hover_dispatches_hover_without_clicking() {
         actions
     );
 }
+
+#[tokio::test]
+async fn e2e_zoom_region_and_screenshot_mark_last_pointer_feedback() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |w: u32, h: u32| -> String {
+        let img = RgbImage::from_pixel(w, h, Rgb([48, 52, 60]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 140, "y": 175, "button": "hover"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "zoom_region".into(),
+            json!({"x": 140, "y": 175, "size": 480}),
+        )]),
+        MockReply::Content("已完成放大与落点确认。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Editor — Window")],
+        capture_frames: vec![make_png(640, 360)].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("放大核对菜单落点").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["click_point", "screenshot", "zoom_region"]);
+
+    let reqs = rec.lock().unwrap();
+    // Screenshot receipt (before tc3) must report last_pointer_marked=(140, 175)
+    let msgs_after_shot = reqs[3].body["messages"].as_array().unwrap();
+    let shot_tool_msg = msgs_after_shot
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        shot_tool_msg.contains("\"last_pointer_marked\":{\"x\":140,\"y\":175}"),
+        "expected last_pointer_marked in screenshot receipt, got: {}",
+        shot_tool_msg
+    );
+    // Zoom receipt (before final reply) must include crop_norm_bounds and ruler hint
+    let msgs_after_zoom = reqs[4].body["messages"].as_array().unwrap();
+    let zoom_tool_msg = msgs_after_zoom
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        zoom_tool_msg.contains("crop_norm_bounds") && zoom_tool_msg.contains("top cyan ticks"),
+        "expected zoom_region ruler receipt, got: {}",
+        zoom_tool_msg
+    );
+}

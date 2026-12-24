@@ -7,6 +7,7 @@ use super::tools_io::{
     tool_read_file, tool_search_files, tool_write_file,
 };
 use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
+use super::visual_annotate::annotate_zoom_crop;
 use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
 use crate::planner::worker::{run_worker_with_options, BackgroundWorkerManager};
@@ -215,6 +216,7 @@ pub(super) async fn execute_agent_tool(
     open_doc_paths: &[String],
     last_ctrl_map: &std::collections::BTreeMap<String, String>,
     last_visual: Option<&LastVisualFrame>,
+    last_pointer: Option<(&str, i32, i32)>,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -1001,6 +1003,66 @@ pub(super) async fn execute_agent_tool(
                 }
             }
         }
+        "zoom_region" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let (Some(x), Some(y)) = (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+            ) else {
+                return ("error: missing x/y".into(), None, true);
+            };
+            let size = args
+                .get("size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(520)
+                .clamp(240, 900) as u32;
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            let Some(nums) = w.bounds.as_deref().and_then(|b| {
+                let v: Vec<i32> = b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                (v.len() == 4 && v[2] > v[0] && v[3] > v[1]).then_some([v[0], v[1], v[2], v[3]])
+            }) else {
+                return (
+                    "error: window bounds unavailable for zoom_region; use screenshot instead"
+                        .into(),
+                    None,
+                    true,
+                );
+            };
+            let ww = (nums[2] - nums[0]) as f64;
+            let wh = (nums[3] - nums[1]) as f64;
+            let abs_x = nums[0] + (ww * (x.clamp(0, 1000) as f64 / 1000.0)).round() as i32;
+            let abs_y = nums[1] + (wh * (y.clamp(0, 1000) as f64 / 1000.0)).round() as i32;
+            match backend.crop_screen(abs_x, abs_y, size).await {
+                Ok(cap) => {
+                    let [cl, ct, cr, cb] = cap.crop_bounds;
+                    let nx1 = (((cl - nums[0]) as f64 * 1000.0 / ww).round() as i32).clamp(0, 1000);
+                    let ny1 = (((ct - nums[1]) as f64 * 1000.0 / wh).round() as i32).clamp(0, 1000);
+                    let nx2 = (((cr - nums[0]) as f64 * 1000.0 / ww).round() as i32).clamp(0, 1000);
+                    let ny2 = (((cb - nums[1]) as f64 * 1000.0 / wh).round() as i32).clamp(0, 1000);
+                    let ptr_xy = last_pointer
+                        .filter(|(pwid, _, _)| *pwid == w.id)
+                        .map(|(_, lx, ly)| (lx, ly));
+                    let annotated =
+                        annotate_zoom_crop(&cap.image_data_url, nums, cap.crop_bounds, ptr_xy)
+                            .unwrap_or(cap.image_data_url);
+                    (
+                        json!({
+                            "ok": true,
+                            "window_id": w.id,
+                            "title": w.title,
+                            "crop_norm_bounds": {"x1": nx1, "y1": ny1, "x2": nx2, "y2": ny2},
+                            "ruler": "top cyan ticks = window X (0..1000), left yellow ticks = window Y (0..1000); pass exact ruler (x, y) to click_point",
+                        })
+                        .to_string(),
+                        Some(annotated),
+                        false,
+                    )
+                }
+                Err(e) => (format!("error: {}", e), None, true),
+            }
+        }
         "click_point" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
             let (Some(x), Some(y)) = (
@@ -1198,6 +1260,8 @@ pub(super) async fn execute_agent_tool(
             let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
             let mut receipt = json!({
                 "ok": ok,
+                "window_id": before_win.id,
+                "clicked": [click_x, click_y],
                 "button": button,
                 "before_title": before_win.title,
                 "active_title": after_title,
