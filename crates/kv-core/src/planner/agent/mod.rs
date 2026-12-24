@@ -129,6 +129,10 @@ impl AgentSession {
                 std::env::consts::OS
             ));
         }
+        lines.push(format!(
+            "Current date: {} (use this when judging whether dates or expirations on screen are past or future).",
+            current_date_ymd()
+        ));
         if !include_vision {
             lines.push(String::new());
             lines.push(
@@ -1118,7 +1122,51 @@ impl AgentSession {
                         is_err,
                         out_text.chars().take(160).collect::<String>()
                     );
-                    if sig == last_sig && out_text == last_out {
+                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
+                    let focused_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("focused_control"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let focused_changed =
+                        !focused_now.is_empty() && focused_now != last_focused_ctrl;
+                    if !focused_now.is_empty() {
+                        last_focused_ctrl = focused_now.to_string();
+                    }
+                    let is_mutating_gui = matches!(
+                        tc.name.as_str(),
+                        "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
+                    );
+                    let had_change = if is_mutating_gui {
+                        focused_changed
+                            || parsed_receipt.as_ref().is_some_and(|v| {
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                    || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("visual_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("screen_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("ui_added")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                                    || v.get("ui_changed")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                            })
+                    } else {
+                        false
+                    };
+                    if is_mutating_gui {
+                        if had_change {
+                            no_change_streak = 0;
+                        } else {
+                            no_change_streak += 1;
+                        }
+                    }
+                    let same_or_noop =
+                        out_text == last_out || (is_mutating_gui && !had_change);
+                    if sig == last_sig && same_or_noop {
                         repeat_count += 1;
                     } else {
                         last_sig = sig;
@@ -1144,44 +1192,6 @@ impl AgentSession {
                     // Update adaptive short-thinking signals: keep fast steps thinking-free
                     // while engaging a bounded 256-token reflection on errors, stuck streaks,
                     // zoomed coordinate inspection, crosshair verification, or deep checkpoints.
-                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
-                    let focused_now = parsed_receipt
-                        .as_ref()
-                        .and_then(|v| v.get("focused_control"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("");
-                    let focused_changed =
-                        !focused_now.is_empty() && focused_now != last_focused_ctrl;
-                    if !focused_now.is_empty() {
-                        last_focused_ctrl = focused_now.to_string();
-                    }
-                    let is_mutating_gui = matches!(
-                        tc.name.as_str(),
-                        "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
-                    );
-                    if is_mutating_gui {
-                        let had_change = focused_changed
-                            || parsed_receipt.as_ref().is_some_and(|v| {
-                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
-                                    || v.get("active_window_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("visual_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("screen_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("ui_added")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
-                                    || v.get("ui_changed")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
-                            });
-                        if had_change {
-                            no_change_streak = 0;
-                        } else {
-                            no_change_streak += 1;
-                        }
-                    }
                     if is_err {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
@@ -1383,6 +1393,28 @@ fn estimate_message_budget_chars(m: &Value) -> usize {
 
 fn estimate_history_budget_chars(history: &[Value]) -> usize {
     history.iter().map(estimate_message_budget_chars).sum()
+}
+
+fn civil_from_unix_days(days: i64) -> String {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}", year, m, d)
+}
+
+fn current_date_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    civil_from_unix_days(secs / 86_400)
 }
 
 fn is_parallel_readonly_tool(name: &str) -> bool {
@@ -2066,5 +2098,12 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert!(detect_stuck_two_step_cycle(&steps[..6], &osc_sigs, 0));
+    }
+
+    #[test]
+    fn civil_date_formatter_handles_epoch_and_leap_years() {
+        assert_eq!(civil_from_unix_days(0), "1970-01-01");
+        assert_eq!(civil_from_unix_days(11_016), "2000-02-29");
+        assert_eq!(civil_from_unix_days(19_782), "2024-02-29");
     }
 }
