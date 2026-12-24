@@ -455,7 +455,13 @@ impl AgentSession {
         let mut worker_timed_out = false;
         let mut worker_attempts = 0usize;
         let mut post_worker_steps = 0usize;
+        let mut adaptive_think_reason: Option<&'static str> = None;
+        let mut think_steps_used = 0usize;
+        let mut last_think_call: Option<usize> = None;
+        let mut no_change_streak = 0usize;
+        let mut last_focused_ctrl = String::new();
         let mut final_reply = String::new();
+        const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
         for _iter in 0..28 {
             if cancel.is_cancelled() {
@@ -466,8 +472,8 @@ impl AgentSession {
                     steps,
                 };
             }
-            // Estimate budget using text size + fixed token-equivalent per image (~512 vision
-            // tokens = 1,600 chars) instead of raw base64 length, and compact only in one-shot
+            // Estimate budget using text size + fixed token-equivalent per image (~1000 vision
+            // tokens = 3,000 chars) instead of raw base64 length, and compact only in one-shot
             // epochs so multi-image turns (e.g. preview_doc) keep high KVMem prefix cache hits.
             let est_chars = estimate_history_budget_chars(&self.history);
             if est_chars > 68_000 && self.history.len() >= self.compacted_up_to + 6 {
@@ -479,14 +485,41 @@ impl AgentSession {
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
+            let think_reason_now = adaptive_think_reason.take();
+            let cooldown_ok = last_think_call
+                .map(|prev| calls.saturating_sub(prev) >= 2)
+                .unwrap_or(true);
+            let bypass_cooldown =
+                matches!(think_reason_now, Some("zoom_inspect") | Some("tool_error"));
+            let use_short_think = cfg.adaptive_think_budget > 0
+                && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
+                && think_reason_now.is_some()
+                && (cooldown_ok || bypass_cooldown);
+            if use_short_think {
+                think_steps_used += 1;
+                last_think_call = Some(calls);
+                if think_reason_now == Some("stuck_recovery") {
+                    no_change_streak = 0;
+                }
+                tracing::info!(
+                    "agent adaptive short-thinking (reason={}, budget={}, used={}/{})",
+                    think_reason_now.unwrap_or("unknown"),
+                    cfg.adaptive_think_budget,
+                    think_steps_used,
+                    ADAPTIVE_THINK_MAX_STEPS
+                );
+            }
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
                 "max_tokens": max_toks,
                 "tools": tools,
-                "chat_template_kwargs": {"enable_thinking": false},
+                "chat_template_kwargs": {"enable_thinking": use_short_think},
                 "messages": messages,
             });
+            if use_short_think {
+                payload["reasoning_budget_tokens"] = json!(cfg.adaptive_think_budget);
+            }
             let cache_lane = if use_live_agent_anchor && calls == 0 {
                 "agent-live"
             } else {
@@ -496,7 +529,11 @@ impl AgentSession {
                 payload["prompt_cache_key"] = Value::String(k);
             }
 
-            telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
+            if use_short_think {
+                telemetry.thinking(format!("第 {} 步短思考排障…", calls + 1));
+            } else {
+                telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
+            }
             let res = match kv
                 .complete_stream_with_progress(
                     &payload,
@@ -513,6 +550,8 @@ impl AgentSession {
                             ));
                         } else if prog.content_bytes >= 60 {
                             telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
+                        } else if prog.reasoning_bytes >= 80 && prog.tool_name.is_empty() {
+                            telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
                         }
                     },
                 )
@@ -713,35 +752,63 @@ impl AgentSession {
                     } else {
                         consecutive_errors = 0;
                     }
+                    // Update adaptive short-thinking signals: keep fast steps thinking-free
+                    // while engaging a bounded 256-token reflection on errors, stuck streaks,
+                    // zoomed coordinate inspection, crosshair verification, or deep checkpoints.
+                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
+                    let focused_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("focused_control"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let focused_changed =
+                        !focused_now.is_empty() && focused_now != last_focused_ctrl;
+                    if !focused_now.is_empty() {
+                        last_focused_ctrl = focused_now.to_string();
+                    }
+                    let is_mutating_gui = matches!(
+                        tc.name.as_str(),
+                        "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
+                    );
+                    if is_mutating_gui {
+                        let had_change = focused_changed
+                            || parsed_receipt.as_ref().is_some_and(|v| {
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                    || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("visual_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("screen_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("ui_added")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                                    || v.get("ui_changed")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                            });
+                        if had_change {
+                            no_change_streak = 0;
+                        } else {
+                            no_change_streak += 1;
+                        }
+                    }
+                    if is_err {
+                        adaptive_think_reason = Some("tool_error");
+                    } else if tc.name == "zoom_region" {
+                        adaptive_think_reason = Some("zoom_inspect");
+                    } else if repeat_count == 1
+                        || no_change_streak >= 2
+                        || (is_mutating_gui && same_out_streak >= 2)
+                    {
+                        adaptive_think_reason = Some("stuck_recovery");
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
-                        if tc.name == "screenshot" && !is_err {
-                            if let Some(wid) = serde_json::from_str::<Value>(&out_text)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("window_id")
-                                        .and_then(|s| s.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                                .filter(|s| !s.is_empty())
-                            {
-                                if let Some((w, h, gray)) =
-                                    decode_data_url_to_gray(&img, REANCHOR_WORK_WIDTH)
-                                {
-                                    last_visual = Some(LastVisualFrame {
-                                        window_id: wid,
-                                        width: w,
-                                        height: h,
-                                        gray,
-                                        captured_at: Instant::now(),
-                                    });
-                                }
-                            }
-                        }
                         pending_images.push(img);
                     }
                 }
@@ -1037,35 +1104,63 @@ impl AgentSession {
                     } else {
                         consecutive_errors = 0;
                     }
+                    // Update adaptive short-thinking signals: keep fast steps thinking-free
+                    // while engaging a bounded 256-token reflection on errors, stuck streaks,
+                    // zoomed coordinate inspection, crosshair verification, or deep checkpoints.
+                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
+                    let focused_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("focused_control"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let focused_changed =
+                        !focused_now.is_empty() && focused_now != last_focused_ctrl;
+                    if !focused_now.is_empty() {
+                        last_focused_ctrl = focused_now.to_string();
+                    }
+                    let is_mutating_gui = matches!(
+                        tc.name.as_str(),
+                        "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
+                    );
+                    if is_mutating_gui {
+                        let had_change = focused_changed
+                            || parsed_receipt.as_ref().is_some_and(|v| {
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                    || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("visual_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("screen_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                    || v.get("ui_added")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                                    || v.get("ui_changed")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                            });
+                        if had_change {
+                            no_change_streak = 0;
+                        } else {
+                            no_change_streak += 1;
+                        }
+                    }
+                    if is_err {
+                        adaptive_think_reason = Some("tool_error");
+                    } else if tc.name == "zoom_region" {
+                        adaptive_think_reason = Some("zoom_inspect");
+                    } else if repeat_count == 1
+                        || no_change_streak >= 2
+                        || (is_mutating_gui && same_out_streak >= 2)
+                    {
+                        adaptive_think_reason = Some("stuck_recovery");
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
-                        if tc.name == "screenshot" && !is_err {
-                            if let Some(wid) = serde_json::from_str::<Value>(&out_text)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("window_id")
-                                        .and_then(|s| s.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                                .filter(|s| !s.is_empty())
-                            {
-                                if let Some((w, h, gray)) =
-                                    decode_data_url_to_gray(&img, REANCHOR_WORK_WIDTH)
-                                {
-                                    last_visual = Some(LastVisualFrame {
-                                        window_id: wid,
-                                        width: w,
-                                        height: h,
-                                        gray,
-                                        captured_at: Instant::now(),
-                                    });
-                                }
-                            }
-                        }
                         pending_images.push(img);
                     }
                     if consecutive_errors >= 5 {

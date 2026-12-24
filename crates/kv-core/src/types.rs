@@ -291,6 +291,8 @@ pub struct EngineConfig {
     pub visual_max_edge: u32,
     pub overlay_max_edge: u32,
     #[serde(default)]
+    pub adaptive_think_budget: u32,
+    #[serde(default)]
     pub worker: Option<WorkerConfig>,
     #[serde(default)]
     pub async_worker: bool,
@@ -329,6 +331,11 @@ impl EngineConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024);
+        let adaptive_think_budget = std::env::var("DIVE_ADAPTIVE_THINK_BUDGET")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(1024);
         let env_worker = std::env::var("KVDIVE_WORKER_CMD")
             .ok()
             .map(|s| s.trim().to_string())
@@ -374,6 +381,7 @@ impl EngineConfig {
             screen_prewarm: env_on("DIVE_SCREEN_PREWARM"),
             visual_max_edge,
             overlay_max_edge,
+            adaptive_think_budget,
             worker: env_worker,
             async_worker: std::env::var("DIVE_ASYNC_WORKER")
                 .map(|v| v == "1")

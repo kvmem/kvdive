@@ -3160,3 +3160,116 @@ async fn e2e_zoom_region_and_screenshot_mark_last_pointer_feedback() {
         zoom_tool_msg
     );
 }
+
+#[tokio::test]
+async fn e2e_adaptive_short_thinking_and_focused_control_receipt() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |w: u32, h: u32| -> String {
+        let img = RgbImage::from_pixel(w, h, Rgb([48, 52, 60]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let focused_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Editor — Window".into(),
+        bounds: "0,0,1280,720".into(),
+        elements: vec![UiaElement {
+            key: "0/2".into(),
+            kind: "Edit".into(),
+            name: "Name Box".into(),
+            value: Some("E3".into()),
+            focused: true,
+            enabled: true,
+            value_writable: true,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([10, 80, 140, 108]),
+        }],
+        truncated: false,
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "zoom_region".into(),
+            json!({"x": 60, "y": 130, "size": 400}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 60, "y": 130}),
+        )]),
+        MockReply::Content("已确认焦点进入 Name Box (E3)。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Editor — Window")],
+        uia_snapshots: VecDeque::from(vec![focused_snap.clone(), focused_snap]),
+        capture_frames: vec![make_png(640, 360)].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.adaptive_think_budget = 256;
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("检查焦点并点击输入框").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["zoom_region", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    assert_eq!(
+        reqs[1].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false),
+        "step 1 must stay thinking-free"
+    );
+    assert!(
+        reqs[1].body.get("reasoning_budget_tokens").is_none(),
+        "step 1 must not send reasoning_budget_tokens"
+    );
+    assert_eq!(
+        reqs[2].body["chat_template_kwargs"]["enable_thinking"],
+        json!(true),
+        "post-zoom step 2 must enable adaptive short thinking when opt-in budget > 0"
+    );
+    assert_eq!(
+        reqs[2].body["reasoning_budget_tokens"],
+        json!(256),
+        "post-zoom step 2 must send 256 reasoning budget"
+    );
+    assert_eq!(
+        reqs[3].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false),
+        "step 3 after healthy click must return to thinking-free"
+    );
+    let msgs_step3 = reqs[3].body["messages"].as_array().unwrap();
+    let click_tool_msg = msgs_step3
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        click_tool_msg.contains(
+            "\"focused_control\":\"[0/2] Edit \\\"Name Box\\\" value=\\\"E3\\\" (len=2)\""
+        ),
+        "expected focused_control receipt after click_point, got: {}",
+        click_tool_msg
+    );
+}

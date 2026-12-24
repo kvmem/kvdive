@@ -106,6 +106,7 @@ pub struct StreamProgress {
     pub tool_name: String,
     pub args_bytes: usize,
     pub content_bytes: usize,
+    pub reasoning_bytes: usize,
     pub elapsed_ms: u64,
 }
 
@@ -1123,6 +1124,7 @@ impl KvMemClient {
         let mut last_progress_at = Instant::now();
         let mut active_tool_name = String::new();
         let mut total_args_bytes = 0usize;
+        let mut total_reasoning_bytes = 0usize;
 
         loop {
             let next = tokio::select! {
@@ -1153,6 +1155,11 @@ impl KvMemClient {
                     usage = parse_usage(u);
                 }
                 let delta = &v["choices"][0]["delta"];
+                if let Some(rc) = delta["reasoning_content"].as_str() {
+                    if !rc.is_empty() {
+                        total_reasoning_bytes += rc.len();
+                    }
+                }
                 if let Some(c) = delta["content"].as_str() {
                     if !c.is_empty() {
                         if ttft_ms == 0 {
@@ -1186,13 +1193,14 @@ impl KvMemClient {
             }
             if !saw_done
                 && last_progress_at.elapsed() >= Duration::from_millis(350)
-                && (total_args_bytes >= 120 || content.len() >= 60)
+                && (total_args_bytes >= 120 || content.len() >= 60 || total_reasoning_bytes >= 80)
             {
                 last_progress_at = Instant::now();
                 on_progress(StreamProgress {
                     tool_name: active_tool_name.clone(),
                     args_bytes: total_args_bytes,
                     content_bytes: content.len(),
+                    reasoning_bytes: total_reasoning_bytes,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                 });
             }
