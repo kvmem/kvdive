@@ -53,6 +53,7 @@ ROLE_MAP = {
     "scroll pane": "Pane",
     "frame": "Window",
     "dialog": "Window",
+    "alert": "Window",
 }
 
 INTERACTIVE = {
@@ -69,6 +70,16 @@ def safe(fn, default=None):
 APP_BY_PID = {}
 LAST_ROOT = None
 
+def _win_states(win):
+    st = safe(win.get_state_set)
+    if not st:
+        return True, False, False
+    return (
+        bool(st.contains(Atspi.StateType.SHOWING)),
+        bool(st.contains(Atspi.StateType.ACTIVE)),
+        bool(st.contains(Atspi.StateType.MODAL)),
+    )
+
 def _best_window_in_app(app, title_l, pid_match):
     best = None
     best_score = -1
@@ -79,27 +90,48 @@ def _best_window_in_app(app, title_l, pid_match):
             continue
         wname = (safe(win.get_name, "") or "").strip()
         wname_l = wname.lower()
-        score = 100 if pid_match else 0
+        title_pts = 0
         if title_l and wname_l == title_l:
-            score += 60
+            title_pts = 60
         elif title_l and (title_l in wname_l or wname_l in title_l) and wname_l:
-            score += 30
+            title_pts = 30
+        if not pid_match and title_pts == 0:
+            continue
+        role = (safe(win.get_role_name, "") or "").lower()
+        showing, active, modal = _win_states(win)
+        is_dialog = role in ("dialog", "alert")
+        score = (100 if pid_match else 0) + title_pts
+        if showing:
+            score += 10
+        if active:
+            score += 20
+        # Active/modal confirmation dialogs (e.g. GTK3 GtkMessageDialog role="alert")
+        # block the parent frame and often carry an empty X11 title; prioritize them so
+        # their action buttons surface immediately instead of the blocked parent window.
+        if pid_match and is_dialog and showing:
+            if modal and active:
+                score += 100
+            elif modal:
+                score += 75
+            elif not title_l and active:
+                score += 70
         if score > best_score:
             best_score = score
             best = win
-            if pid_match and score >= 160:
-                return best, best_score
     return best, best_score
 
 def find_root_frame(pid, title):
     global LAST_ROOT
     title_l = (title or "").strip().lower()
     now = time.monotonic()
-    # Fast cache hit for consecutive read -> invoke/set_value/click on the same window
+    # Fast cache hit for consecutive read -> invoke/set_value/click on the same window,
+    # invalidated immediately whenever the app's top-level window count changes (e.g. a modal
+    # dialog opened or closed).
     if LAST_ROOT is not None:
-        c_pid, c_title, c_win, c_ts = LAST_ROOT
-        if c_pid == pid and c_title == title_l and (now - c_ts) <= 2.0:
-            if safe(c_win.get_child_count, None) is not None:
+        c_pid, c_title, c_win, c_app, c_app_n, c_ts = LAST_ROOT
+        if c_pid == pid and c_title == title_l and (now - c_ts) <= 1.5:
+            same_app_n = (c_app is None) or (safe(c_app.get_child_count, -1) == c_app_n)
+            if same_app_n and safe(c_win.get_child_count, None) is not None:
                 return c_win
         LAST_ROOT = None
 
@@ -109,7 +141,7 @@ def find_root_frame(pid, title):
         if (safe(cached_app.get_process_id, 0) or 0) == pid:
             win, sc = _best_window_in_app(cached_app, title_l, True)
             if win is not None and sc > 0:
-                LAST_ROOT = (pid, title_l, win, now)
+                LAST_ROOT = (pid, title_l, win, cached_app, safe(cached_app.get_child_count, 0) or 0, now)
                 return win
         APP_BY_PID.pop(pid, None)
 
@@ -130,7 +162,7 @@ def find_root_frame(pid, title):
                 APP_BY_PID[pid] = app
                 win, sc = _best_window_in_app(app, title_l, True)
                 if win is not None and sc > 0:
-                    LAST_ROOT = (pid, title_l, win, now)
+                    LAST_ROOT = (pid, title_l, win, app, safe(app.get_child_count, 0) or 0, now)
                     return win
             else:
                 apps.append(app)
@@ -142,16 +174,18 @@ def find_root_frame(pid, title):
 
     # Pass 2: Title fallback only if PID pass found no matching frame
     best = None
+    best_app = None
     best_score = -1
     for app in apps:
         win, sc = _best_window_in_app(app, title_l, False)
         if sc > best_score:
             best_score = sc
             best = win
+            best_app = app
             if sc >= 60:
                 break
     if best is not None and best_score > 0:
-        LAST_ROOT = (pid, title_l, best, now)
+        LAST_ROOT = (pid, title_l, best, best_app, safe(best_app.get_child_count, 0) or 0 if best_app else 0, now)
         return best
     return None
 

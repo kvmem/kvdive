@@ -261,15 +261,35 @@ pub(super) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, Strin
         }
     }
 
-    surface_items.sort_by_key(|(xy, ord, _, _)| match xy {
-        Some((cx, cy)) => (0u8, *cy / 45, *cx, *ord),
-        None => (1u8, 0, 0, *ord),
-    });
+    // Adaptive 2D reading-order sort: cluster controls whose vertical center y lies
+    // within 18/1000 of the row anchor into one visual row, then sort left-to-right by x.
+    // Avoids interleaving adjacent dense toolbar/table rows (~28-46px apart on 1080p).
+    let mut with_xy: Vec<((i32, i32), usize, String, String)> = Vec::new();
+    let mut without_xy: Vec<(usize, String, String)> = Vec::new();
+    for (xy, ord, k, r) in surface_items {
+        if let Some(p) = xy {
+            with_xy.push((p, ord, k, r));
+        } else {
+            without_xy.push((ord, k, r));
+        }
+    }
+    with_xy.sort_by_key(|&((cx, cy), ord, _, _)| (cy, cx, ord));
+    let mut i = 0usize;
+    while i < with_xy.len() {
+        let row_y = with_xy[i].0 .1;
+        let mut j = i + 1;
+        while j < with_xy.len() && (with_xy[j].0 .1 - row_y).abs() <= 18 {
+            j += 1;
+        }
+        with_xy[i..j].sort_by_key(|&((cx, _), ord, _, _)| (cx, ord));
+        i = j;
+    }
 
     frame_top
         .into_iter()
         .take(24)
-        .chain(surface_items.into_iter().map(|(_, _, k, r)| (k, r)))
+        .chain(with_xy.into_iter().map(|(_, _, k, r)| (k, r)))
+        .chain(without_xy.into_iter().map(|(_, k, r)| (k, r)))
         .chain(frame_rest)
         .collect()
 }
