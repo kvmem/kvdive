@@ -1169,12 +1169,13 @@ async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
         );
     }
 
-    // 2. Identical tool-call loop guard stops cleanly
+    // 2. Identical tool-call loop guard stops cleanly after 3 repeats and synthesizes a summary
     let (url_loop, _) = spawn_mock_kvmem(vec![
         MockReply::Content(r#"{"op":"delegate"}"#.into()),
         MockReply::ToolCalls(vec![("c1".into(), "list_windows".into(), json!({}))]),
         MockReply::ToolCalls(vec![("c2".into(), "list_windows".into(), json!({}))]),
         MockReply::ToolCalls(vec![("c3".into(), "list_windows".into(), json!({}))]),
+        MockReply::Content("当前仅打开窗口 X，已停止重复查询。".into()),
     ])
     .await;
     let engine_loop = make_engine(
@@ -1186,7 +1187,8 @@ async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
         false,
     );
     let loop_out = engine_loop.run("一直查窗口").await;
-    assert!(loop_out.reply.contains("多次重复同一操作"));
+    assert_eq!(loop_out.steps.len(), 3);
+    assert!(loop_out.reply.contains("窗口 X"));
 
     // 3. Mid-stream barge-in cancellation via pause()
     let (url_cancel, _) = spawn_mock_kvmem(vec![
@@ -3697,5 +3699,98 @@ fn visible_controls_preserves_80_plus_dense_toolbar_buttons() {
     assert!(
         ctx.contains("BTN_83"),
         "missing 84th button (12px row must not be truncated!)"
+    );
+}
+
+#[tokio::test]
+async fn e2e_launch_app_preserves_last_pointer_and_repeat_click_steers_to_grounded_summary() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |w: u32, h: u32| -> String {
+        let img = RgbImage::from_pixel(w, h, Rgb([48, 52, 60]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Fast -> delegate
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        // Step 1: launch app (switches from browser window 100 to app window 500)
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "launch_app".into(),
+            json!({"name": "ProxyClient"}),
+        )]),
+        // Step 2: screenshot the newly launched window 500
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "screenshot".into(),
+            json!({"window_id": "500"}),
+        )]),
+        // Step 3: first click_point(55, 185) inside window 500
+        MockReply::ToolCalls(vec![(
+            "c3".into(),
+            "click_point".into(),
+            json!({"window_id": "500", "x": 55, "y": 185}),
+        )]),
+        // Step 4: screenshot immediately after -> MUST carry last_pointer_marked (55, 185)!
+        MockReply::ToolCalls(vec![(
+            "c4".into(),
+            "screenshot".into(),
+            json!({"window_id": "500"}),
+        )]),
+        // Step 5: 1st click at (55, 185) after screenshot
+        MockReply::ToolCalls(vec![(
+            "c5".into(),
+            "click_point".into(),
+            json!({"window_id": "500", "x": 55, "y": 185}),
+        )]),
+        // Step 6: 2nd identical click at (55, 185) -> repeat_count == 1 -> MUST inject SYSTEM CHECK!
+        MockReply::ToolCalls(vec![(
+            "c6".into(),
+            "click_point".into(),
+            json!({"window_id": "500", "x": 55, "y": 185}),
+        )]),
+        // Step 7: 3rd identical click -> repeat_count == 2 -> breaks to grounded agent-summary!
+        MockReply::ToolCalls(vec![(
+            "c7".into(),
+            "click_point".into(),
+            json!({"window_id": "500", "x": 55, "y": 185}),
+        )]),
+        // Step 8: grounded summary pass (no tool calls)
+        MockReply::Content("已查明：代理界面处于空配置状态，无可用代理组。".into()),
+    ])
+    .await;
+    let frame = make_png(640, 360);
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Load Error")],
+        capture_frames: vec![frame; 12].into(),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("帮我看一下代理为什么连不上").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(
+        out.reply.contains("空配置状态"),
+        "repeat-stop must synthesize grounded summary from observed screen, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    // Request after c4 screenshot must show last_pointer_marked (not wiped by stale active_window_changed)
+    let all_bodies: String = reqs.iter().map(|r| r.body.to_string()).collect();
+    assert!(
+        all_bodies.contains("last_pointer_marked"),
+        "screenshot after launch_app + click_point must preserve red crosshair last_pointer_marked"
+    );
+    assert!(
+        all_bodies.contains("Do NOT click the same `(x, y)` again"),
+        "repeat_count==1 on click_point must inject steering nudge before hard-stopping"
     );
 }

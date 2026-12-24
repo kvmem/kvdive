@@ -446,6 +446,8 @@ impl AgentSession {
         let mut last_tool_name = String::new();
         let mut last_out = String::new();
         let mut repeat_count = 0usize;
+        let mut repeat_nudged = false;
+        let mut stopped_by_repeat = false;
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
         let mut retried_ctx_compact = false;
@@ -465,7 +467,7 @@ impl AgentSession {
         let mut final_reply = String::new();
         const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
-        for _iter in 0..28 {
+        'agent_loop: for _iter in 0..28 {
             if cancel.is_cancelled() {
                 self.repair_interrupted_history();
                 return AgentRunResult {
@@ -985,6 +987,24 @@ impl AgentSession {
                                     .map(|s| matches!(s, "close" | "closeAll" | "minimize"))
                             })
                             .unwrap_or(false);
+                    if !is_err && tc.name == "launch_app" {
+                        if let Some(wid) = serde_json::from_str::<Value>(&out_text)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("window_id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .filter(|s| !s.is_empty())
+                        {
+                            if wid != last_active_win_id {
+                                last_active_win_id = wid;
+                                last_ctrl_map.clear();
+                                last_visual = None;
+                                last_pointer = None;
+                            }
+                        }
+                    }
                     if !is_err
                         && is_last_in_batch
                         && !is_closing_window_action
@@ -1056,11 +1076,18 @@ impl AgentSession {
                         }
                     } else if tc.name == "click_point" && !is_err {
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
-                            let switched = v.get("title_changed").and_then(|x| x.as_bool())
-                                == Some(true)
-                                || v.get("active_window_changed").and_then(|x| x.as_bool())
-                                    == Some(true);
-                            if switched {
+                            let clicked_wid =
+                                v.get("window_id").and_then(|x| x.as_str()).unwrap_or("");
+                            let active_wid = v
+                                .get("active_window_id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let switched_away =
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                    || (!active_wid.is_empty()
+                                        && !clicked_wid.is_empty()
+                                        && active_wid != clicked_wid);
+                            if switched_away {
                                 last_visual = None;
                                 last_pointer = None;
                             } else if let (Some(wid), Some(arr)) = (
@@ -1093,6 +1120,7 @@ impl AgentSession {
                     } else {
                         last_sig = sig;
                         repeat_count = 0;
+                        repeat_nudged = false;
                     }
                     if tc.name == last_tool_name && out_text == last_out && !out_text.is_empty() {
                         same_out_streak += 1;
@@ -1103,12 +1131,7 @@ impl AgentSession {
                         same_out_nudged = false;
                     }
                     if repeat_count >= 2 {
-                        self.reset();
-                        return AgentRunResult {
-                            reply: "多次重复同一操作且状态未变化，已停止本轮。".into(),
-                            calls,
-                            steps,
-                        };
+                        stopped_by_repeat = true;
                     }
                     if is_err {
                         consecutive_errors += 1;
@@ -1212,6 +1235,30 @@ impl AgentSession {
                 break;
             }
 
+            if stopped_by_repeat {
+                tracing::info!(
+                    "agent detected repeated identical call '{}' with unchanged state; synthesizing grounded reply",
+                    last_tool_name
+                );
+                break 'agent_loop;
+            }
+
+            if repeat_count == 1 && !repeat_nudged {
+                repeat_nudged = true;
+                let nudge = if last_tool_name == "click_point" {
+                    "SYSTEM CHECK: Your last two `click_point` calls at the exact same coordinates produced unchanged state. You likely clicked an already-active tab, missed the intended label, or hit non-clickable space. Do NOT click the same `(x, y)` again — either pass `target=\"<exact visible label>\"` to `click_point` (for 1:1 native zoom refinement), call `zoom_region(x, y)` to read exact 0..1000 ruler coordinates, switch to `run_command` for system/network diagnostics, or answer directly with what you have already verified on screen.".to_string()
+                } else {
+                    format!(
+                        "SYSTEM CHECK: Your last two identical calls to `{}` produced unchanged state. Do NOT repeat the exact same call again — switch to a different tool/diagnostic method or reply concisely with what you have already verified.",
+                        last_tool_name
+                    )
+                };
+                self.history.push(json!({
+                    "role": "user",
+                    "content": nudge
+                }));
+            }
+
             if same_out_streak >= 4 {
                 tracing::info!(
                     "agent detected {} consecutive identical outputs from '{}'; synthesizing final reply",
@@ -1307,7 +1354,11 @@ impl AgentSession {
         }
 
         if final_reply.is_empty() {
-            final_reply = "已达到本轮桌面工具调用上限，请确认当前状态。".into();
+            if stopped_by_repeat {
+                final_reply = "多次重复同一操作且状态未变化，已停止本轮。".into();
+            } else {
+                final_reply = "已达到本轮桌面工具调用上限，请确认当前状态。".into();
+            }
             self.reset();
         }
         kv.schedule_keepalive(cfg.model.clone(), 450);
