@@ -86,32 +86,38 @@ pub async fn prefill_active_screen(
             .capture_window(window, cfg.visual_max_edge)
             .await
             .ok();
-        let mut vision_preencoded = false;
-        if let Some(ref img) = img_opt {
-            if caps.vision_preencode {
-                if let Ok(true) = kv.preencode_vision(img, CancellationToken::new()).await {
-                    vision_preencoded = true;
+        let vis_fut = async {
+            if let Some(ref img) = img_opt {
+                if caps.vision_preencode {
+                    return matches!(
+                        kv.preencode_vision(img, CancellationToken::new()).await,
+                        Ok(true)
+                    );
                 }
             }
-        }
-        let mut agent_prefilled = false;
-        if caps.prefill_only && kv.is_lane_warmed("agent").await {
-            if let Some(ref ctx) = agent_ctx_opt {
-                if let Ok(pr) = kv
-                    .prefill_agent_anchor(
-                        &cfg.model,
-                        agent_sys_prompt,
-                        agent_tools,
-                        &window.id,
-                        &window.title,
-                        ctx.clone(),
-                    )
-                    .await
-                {
-                    agent_prefilled = pr.status == "prefilled" && pr.prompt_tokens > 0;
+            false
+        };
+        let agent_fut = async {
+            if caps.prefill_only && kv.is_lane_warmed("agent").await {
+                if let Some(ref ctx) = agent_ctx_opt {
+                    if let Ok(pr) = kv
+                        .prefill_agent_anchor(
+                            &cfg.model,
+                            agent_sys_prompt,
+                            agent_tools,
+                            &window.id,
+                            &window.title,
+                            ctx.clone(),
+                        )
+                        .await
+                    {
+                        return pr.status == "prefilled" && pr.prompt_tokens > 0;
+                    }
                 }
             }
-        }
+            false
+        };
+        let (vision_preencoded, agent_prefilled) = tokio::join!(vis_fut, agent_fut);
         return Some(PrewarmedScreen {
             window_id: window.id.clone(),
             window_title: window.title.clone(),
@@ -127,33 +133,60 @@ pub async fn prefill_active_screen(
         });
     }
 
+    // Sparse-UIA windows (<= 32 controls, e.g. browser tabs hosting a canvas/diagram/web app
+    // that only expose browser toolbar buttons via UIA) benefit from lock-free CPU vision
+    // pre-encoding overlapped concurrently with GPU text prefill during SpeechStart.
+    let want_sparse_vision =
+        caps.vision_preencode && vision_ok && !is_folder_win && patch.order.len() <= 32;
+
     if cfg.compact_enabled && !is_folder_win && !patch.order.is_empty() {
         let screen_user_msg = json!({"screen": &patch}).to_string();
-        let prefilled_compact = if caps.prefill_only {
-            matches!(
-                kv.prefill_screen_anchor(
-                    &cfg.model,
-                    COMPACT_POLICY,
-                    &window.id,
-                    &window.title,
-                    screen_user_msg,
+        let text_fut = async {
+            if caps.prefill_only {
+                matches!(
+                    kv.prefill_screen_anchor(
+                        &cfg.model,
+                        COMPACT_POLICY,
+                        &window.id,
+                        &window.title,
+                        screen_user_msg,
+                    )
+                    .await,
+                    Ok(res) if res.status == "prefilled"
                 )
-                .await,
-                Ok(res) if res.status == "prefilled"
-            )
-        } else {
-            false
+            } else {
+                false
+            }
         };
-        if prefilled_compact {
+        let vis_fut = async {
+            if !want_sparse_vision {
+                return (None, false);
+            }
+            let img_opt = backend
+                .capture_window(window, cfg.visual_max_edge)
+                .await
+                .ok();
+            let ok = match img_opt.as_deref() {
+                Some(img) => matches!(
+                    kv.preencode_vision(img, CancellationToken::new()).await,
+                    Ok(true)
+                ),
+                None => false,
+            };
+            (img_opt, ok)
+        };
+        let (prefilled_compact, (image_data_url, vision_preencoded)) =
+            tokio::join!(text_fut, vis_fut);
+        if prefilled_compact || vision_preencoded {
             return Some(PrewarmedScreen {
                 window_id: window.id.clone(),
                 window_title: window.title.clone(),
                 snap,
                 patch,
                 projector,
-                prefilled_compact: true,
-                image_data_url: None,
-                vision_preencoded: false,
+                prefilled_compact,
+                image_data_url,
+                vision_preencoded,
                 agent_context: agent_ctx_opt,
                 agent_prefilled: false,
                 prefilled_at: Instant::now(),
@@ -162,35 +195,60 @@ pub async fn prefill_active_screen(
         return None;
     }
 
-    if !cfg.compact_enabled && caps.prefill_only && kv.is_lane_warmed("agent").await {
-        if let Some(ref ctx) = agent_ctx_opt {
-            if let Ok(pr) = kv
-                .prefill_agent_anchor(
-                    &cfg.model,
-                    agent_sys_prompt,
-                    agent_tools,
-                    &window.id,
-                    &window.title,
-                    ctx.clone(),
-                )
-                .await
-            {
-                if pr.status == "prefilled" && pr.prompt_tokens > 0 {
-                    return Some(PrewarmedScreen {
-                        window_id: window.id.clone(),
-                        window_title: window.title.clone(),
-                        snap,
-                        patch,
-                        projector,
-                        prefilled_compact: false,
-                        image_data_url: None,
-                        vision_preencoded: false,
-                        agent_context: agent_ctx_opt,
-                        agent_prefilled: true,
-                        prefilled_at: Instant::now(),
-                    });
+    if !cfg.compact_enabled && (caps.prefill_only || want_sparse_vision) {
+        let text_fut = async {
+            if caps.prefill_only && kv.is_lane_warmed("agent").await {
+                if let Some(ref ctx) = agent_ctx_opt {
+                    if let Ok(pr) = kv
+                        .prefill_agent_anchor(
+                            &cfg.model,
+                            agent_sys_prompt,
+                            agent_tools,
+                            &window.id,
+                            &window.title,
+                            ctx.clone(),
+                        )
+                        .await
+                    {
+                        return pr.status == "prefilled" && pr.prompt_tokens > 0;
+                    }
                 }
             }
+            false
+        };
+        let vis_fut = async {
+            if !want_sparse_vision {
+                return (None, false);
+            }
+            let img_opt = backend
+                .capture_window(window, cfg.visual_max_edge)
+                .await
+                .ok();
+            let ok = match img_opt.as_deref() {
+                Some(img) => matches!(
+                    kv.preencode_vision(img, CancellationToken::new()).await,
+                    Ok(true)
+                ),
+                None => false,
+            };
+            (img_opt, ok)
+        };
+        let (agent_prefilled, (image_data_url, vision_preencoded)) =
+            tokio::join!(text_fut, vis_fut);
+        if agent_prefilled || vision_preencoded {
+            return Some(PrewarmedScreen {
+                window_id: window.id.clone(),
+                window_title: window.title.clone(),
+                snap,
+                patch,
+                projector,
+                prefilled_compact: false,
+                image_data_url,
+                vision_preencoded,
+                agent_context: agent_ctx_opt,
+                agent_prefilled,
+                prefilled_at: Instant::now(),
+            });
         }
     }
     None
@@ -1229,14 +1287,12 @@ pub async fn run_compact_loop(
         let mut verify_tag = "uncertain".to_string();
         if let Some(aw) = &after_win {
             let check = assess_change(&before_win, aw);
-            let effective_verdict = if already_selected_invoke
-                || check.verdict == Verdict::Confirmed
-                || a11y_changed
-            {
-                Verdict::Confirmed
-            } else {
-                check.verdict
-            };
+            let effective_verdict =
+                if already_selected_invoke || check.verdict == Verdict::Confirmed || a11y_changed {
+                    Verdict::Confirmed
+                } else {
+                    check.verdict
+                };
             let effective_signal = if check.verdict != Verdict::Confirmed && a11y_changed {
                 "uia"
             } else {

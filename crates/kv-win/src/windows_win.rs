@@ -44,8 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, IsZoomed,
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, ASFW_ANY,
-    GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOW, WM_CLOSE,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -460,22 +460,67 @@ pub fn sample_window_luma_grid(hwnd: HWND, gw: i32, gh: i32) -> Option<String> {
     }
 }
 
+/// Keep titled visible windows and untitled foreground/owned modal confirmation dialogs
+/// (e.g. Electron/Qt/Office unsaved-changes alerts), while filtering tiny helper popups
+/// and non-activating tool/overlay bars.
+pub(crate) fn should_keep_top_level_window(
+    title_empty: bool,
+    is_fg: bool,
+    has_owner: bool,
+    is_tool_or_noactivate: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    if !title_empty {
+        return true;
+    }
+    (is_fg || has_owner) && !is_tool_or_noactivate && width >= 120 && height >= 60
+}
+
 pub fn enum_visible_hwnds() -> Vec<HWND> {
+    struct EnumState {
+        fg: HWND,
+        out: Vec<HWND>,
+    }
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) && GetWindowTextLengthW(hwnd) > 0 {
-            let title = window_title(hwnd);
-            if !is_overlay_title(&title) {
-                let list = &mut *(lp.0 as *mut Vec<HWND>);
-                list.push(hwnd);
+        if IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) {
+            let state = &mut *(lp.0 as *mut EnumState);
+            let title_empty = GetWindowTextLengthW(hwnd) <= 0;
+            let keep = if !title_empty {
+                let title = window_title(hwnd);
+                !is_overlay_title(&title)
+            } else {
+                let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                let is_tool_or_noactivate = (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
+                let has_owner = GetWindow(hwnd, GW_OWNER)
+                    .map(|h| !h.0.is_null())
+                    .unwrap_or(false);
+                let (w, h) = window_rect_dpi(hwnd)
+                    .map(|r| (r.right - r.left, r.bottom - r.top))
+                    .unwrap_or((0, 0));
+                should_keep_top_level_window(
+                    true,
+                    hwnd == state.fg,
+                    has_owner,
+                    is_tool_or_noactivate,
+                    w,
+                    h,
+                )
+            };
+            if keep {
+                state.out.push(hwnd);
             }
         }
         BOOL(1)
     }
-    let mut out = Vec::new();
+    let mut state = EnumState {
+        fg: unsafe { GetForegroundWindow() },
+        out: Vec::new(),
+    };
     unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut Vec<HWND> as isize));
+        let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut EnumState as isize));
     }
-    out
+    state.out
 }
 
 pub fn list_windows_sync(
@@ -811,5 +856,36 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
             }
             Ok(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_keep_top_level_window;
+
+    #[test]
+    fn untitled_modal_dialog_filter_keeps_active_or_owned_modals_and_drops_tool_overlays() {
+        // Normal titled window is always kept
+        assert!(should_keep_top_level_window(
+            false, false, false, false, 800, 600
+        ));
+        // Untitled foreground or owned modal confirmation dialog (>= 120x60) is kept
+        assert!(should_keep_top_level_window(
+            true, true, false, false, 420, 180
+        ));
+        assert!(should_keep_top_level_window(
+            true, false, true, false, 360, 140
+        ));
+        // Floating toolwindow / non-activating overlay bar is dropped
+        assert!(!should_keep_top_level_window(
+            true, true, true, true, 400, 160
+        ));
+        // Tiny untitled helper popup (< 120x60) or unowned background window is dropped
+        assert!(!should_keep_top_level_window(
+            true, true, false, false, 80, 40
+        ));
+        assert!(!should_keep_top_level_window(
+            true, false, false, false, 400, 200
+        ));
     }
 }

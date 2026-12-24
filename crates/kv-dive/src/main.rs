@@ -1263,7 +1263,13 @@ async fn run_mcp_mode(
                     let _ = srv_sig.pause_external("physical_takeover").await;
                     hud_state(&hud_sig, "takeover", "MCP 已暂停", "检测到物理键鼠接管");
                 }
-                HudSignal::Mute => {}
+                HudSignal::OpenWorkspace => {
+                    let _ = kv_core::planner::worker::open_worker_workspace(None);
+                }
+                HudSignal::Mute
+                | HudSignal::CancelWorkers
+                | HudSignal::PowerResume
+                | HudSignal::Quit => {}
             }
         }
     });

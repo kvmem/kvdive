@@ -2470,6 +2470,12 @@ async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
                     "application/json",
                     json!({"status": "ok", "images": true, "loaded": true}).to_string(),
                 )
+            } else if path == "/v1/vision/preencode" {
+                (
+                    "application/json",
+                    json!({"ok": true, "preempted": false, "tokens": 64, "elapsed_ms": 42.0, "on_cpu": true})
+                        .to_string(),
+                )
             } else if body_json["prefill_only"].as_bool() == Some(true) {
                 (
                     "application/json",
@@ -2574,6 +2580,10 @@ async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
         && b["prefill_only"] == Value::Bool(true)
         && b["prompt_cache_key"] == "dive-agent-live"));
+    assert!(
+        logged.iter().any(|(p, _)| p == "/v1/vision/preencode"),
+        "expected sparse-UIA SpeechStart to fire concurrent /v1/vision/preencode"
+    );
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
         && b["kv_priority"] == "interactive"
         && b["prompt_cache_key"] == "dive-agent-live"));
