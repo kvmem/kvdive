@@ -456,6 +456,7 @@ impl AgentSession {
         let mut missing_crop_streak = 0usize;
         let mut missing_crop_nudged = false;
         let mut last_missing_crop_pt: Option<(i32, i32)> = None;
+        let mut last_succeeded_drag: Option<(i32, i32, i32, i32, i32, i32)> = None;
         let mut last_region: Option<[i32; 4]> = None;
         let mut action_since_last_shot = false;
         let mut moved_this_turn = false;
@@ -1000,7 +1001,46 @@ impl AgentSession {
                                 } else {
                                     false
                                 };
-                                if blocked_empty_retry {
+                                let blocked_stale_dup_drag = if tc.name == "drag_point" {
+                                    if let Some((pfx, pfy, ptx, pty, mx, my)) = last_succeeded_drag
+                                    {
+                                        let fx = args.get("from_x").and_then(|v| v.as_i64());
+                                        let fy = args.get("from_y").and_then(|v| v.as_i64());
+                                        let tx = args.get("to_x").and_then(|v| v.as_i64());
+                                        let ty = args.get("to_y").and_then(|v| v.as_i64());
+                                        match (fx, fy, tx, ty) {
+                                            (Some(fx), Some(fy), Some(tx), Some(ty))
+                                                if (fx as i32 - pfx).abs() <= 6
+                                                    && (fy as i32 - pfy).abs() <= 6
+                                                    && (tx as i32 - ptx).abs() <= 6
+                                                    && (ty as i32 - pty).abs() <= 6 =>
+                                            {
+                                                Some((mx, my))
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((mx, my)) = blocked_stale_dup_drag {
+                                    (
+                                        json!({
+                                            "ok": false,
+                                            "stale_duplicate_drag": true,
+                                            "already_moved_to": [mx, my],
+                                            "hint": format!(
+                                                "BLOCKED: You JUST executed this exact drag_point and it ALREADY moved the element to [{}, {}] (visual_changed=true)! Do NOT repeat identical pre-move coordinates. Look carefully at the LATEST screenshot (or call screenshot(region=[...]) centered around y={} if you want a closer look): if the element is now aligned or in place, STOP and reply concisely to the user now; only drag again starting from its NEW position [{}, {}] if a clear remaining offset is genuinely visible.",
+                                                mx, my, my, mx, my
+                                            )
+                                        })
+                                        .to_string(),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_empty_retry {
                                     (
                                         "error: those exact coordinates were JUST verified EMPTY by 1:1 zoomed crop — do NOT retry the same empty spot with refine=false! Re-read X from the top/bottom 100..900 rulers and Y from the left/right 100..900 rulers (or call screenshot(region=...) to inspect the area) and target the real coordinates.".into(),
                                         None,
@@ -1120,6 +1160,34 @@ impl AgentSession {
                         {
                             moved_this_turn = true;
                         }
+                        if tc.name == "drag_point" {
+                            if let (Ok(v), Ok(a)) = (
+                                serde_json::from_str::<Value>(&out_text),
+                                serde_json::from_str::<Value>(&tc.arguments),
+                            ) {
+                                if v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true) {
+                                    if let (Some(fx), Some(fy), Some(tx), Some(ty), Some(mv)) = (
+                                        a.get("from_x").and_then(|x| x.as_i64()),
+                                        a.get("from_y").and_then(|x| x.as_i64()),
+                                        a.get("to_x").and_then(|x| x.as_i64()),
+                                        a.get("to_y").and_then(|x| x.as_i64()),
+                                        v.get("moved_to").and_then(|x| x.as_array()),
+                                    ) {
+                                        if let (Some(mx), Some(my)) = (
+                                            mv.first().and_then(|x| x.as_i64()),
+                                            mv.get(1).and_then(|x| x.as_i64()),
+                                        ) {
+                                            last_succeeded_drag = Some((
+                                                fx as i32, fy as i32, tx as i32, ty as i32,
+                                                mx as i32, my as i32,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            last_succeeded_drag = None;
+                        }
                     }
                     let is_last_in_batch = tc_idx + 1 == batch_len;
                     let is_closing_window_action = tc.name == "window_action"
@@ -1167,19 +1235,21 @@ impl AgentSession {
                             }
                         }
                     }
+                    let drag_switched_win = tc.name == "drag_point"
+                        && out_text.contains("\"active_window_changed\":true");
                     if !is_err
                         && is_last_in_batch
                         && !skip_ui_diff
-                        && matches!(
-                            tc.name.as_str(),
-                            "act_control"
-                                | "click_point"
-                                | "drag_point"
-                                | "send_keys"
-                                | "paste_text"
-                                | "scroll"
-                                | "window_action"
-                        )
+                        && (drag_switched_win
+                            || matches!(
+                                tc.name.as_str(),
+                                "act_control"
+                                    | "click_point"
+                                    | "send_keys"
+                                    | "paste_text"
+                                    | "scroll"
+                                    | "window_action"
+                            ))
                     {
                         attach_ui_diff(
                             backend,
@@ -1309,7 +1379,7 @@ impl AgentSession {
                         tc.name,
                         tool_ms,
                         is_err,
-                        out_text.chars().take(160).collect::<String>()
+                        out_text.chars().take(600).collect::<String>()
                     );
                     let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
                     let focused_now = parsed_receipt

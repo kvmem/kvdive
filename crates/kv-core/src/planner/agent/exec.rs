@@ -1465,7 +1465,7 @@ pub(super) async fn execute_agent_tool(
                             let rx2 = nums[2].clamp(rx1 + 20, 1000);
                             let ry2 = nums[3].clamp(ry1 + 20, 1000);
                             let region = [rx1, ry1, rx2, ry2];
-                            let reg_max_edge = cfg.visual_max_edge.max(1280);
+                            let reg_max_edge = cfg.visual_max_edge;
                             return match backend
                                 .capture_window_region(&w, region, reg_max_edge)
                                 .await
@@ -2143,7 +2143,7 @@ pub(super) async fn execute_agent_tool(
                                     end_x = (orig_tx + (rx - orig_fx)).clamp(2, 998);
                                     if (orig_ty - ry).signum() != signed_dy.signum()
                                         || (orig_ty - ry).abs() < (req_dy / 2)
-                                        || (ry - orig_fy).abs() > 25
+                                        || (ry - orig_fy).abs() > 12
                                     {
                                         let scale_y = if win_w > win_h
                                             && orig_fy >= 40
@@ -2198,6 +2198,10 @@ pub(super) async fn execute_agent_tool(
                                     "crop_size": crop_sz,
                                     "label": fine_lbl,
                                 }));
+                                tracing::info!(
+                                    "drag_point 1:1 refine: ({},{})->({},{}) [crop={:?} fine_pt={:?}] => drag ({},{})->({},{}) label={:?}",
+                                    orig_fx, orig_fy, rx, ry, crop.crop_bounds, fine_pt, rx, ry, end_x, end_y, fine_lbl
+                                );
                                 start_x = rx;
                                 start_y = ry;
                                 if !fine_lbl.is_empty() {
@@ -2244,6 +2248,16 @@ pub(super) async fn execute_agent_tool(
                 });
             }
 
+            let before_drag_gray = if cfg.verify_enabled {
+                backend
+                    .capture_window(&w, REANCHOR_WORK_WIDTH)
+                    .await
+                    .ok()
+                    .and_then(|url| decode_data_url_to_gray(&url, REANCHOR_WORK_WIDTH))
+            } else {
+                None
+            };
+
             let ok = backend
                 .drag_window_relative(&w, start_x, start_y, end_x, end_y)
                 .await
@@ -2271,8 +2285,9 @@ pub(super) async fn execute_agent_tool(
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
             let mut visual_changed = false;
+            let mut drag_visual_px = 0usize;
             if ok {
-                for delay_ms in [80u64, 120, 160] {
+                for delay_ms in [150u64, 140, 160] {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)
@@ -2290,20 +2305,54 @@ pub(super) async fn execute_agent_tool(
                             break;
                         }
                     }
+                    if let Some((bw, bh, ref bgray)) = before_drag_gray {
+                        if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await
+                        {
+                            if let Some((aw, ah, agray)) =
+                                decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
+                            {
+                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                {
+                                    let (hi_changed, px) =
+                                        super::reanchor::detect_drag_visual_change(
+                                            bw, bh, bgray, &aligned,
+                                        );
+                                    drag_visual_px = px;
+                                    if hi_changed {
+                                        visual_changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let title_changed = after_title != before_win.title;
             let (screen_changed, verify_str) = match after_win {
                 Some(ref aw) => {
                     let chk = assess_change(&before_win, aw);
-                    let v = match chk.verdict {
-                        Verdict::Confirmed => format!("confirmed/{}", chk.signal),
-                        Verdict::Unchanged => format!("unchanged/{}", chk.signal),
-                        Verdict::Uncertain => format!("uncertain/{}", chk.signal),
-                    };
-                    (chk.verdict == Verdict::Confirmed || visual_changed, v)
+                    if chk.verdict == Verdict::Confirmed {
+                        (true, format!("confirmed/{}", chk.signal))
+                    } else if visual_changed {
+                        (true, format!("confirmed/drag_visual({}px)", drag_visual_px))
+                    } else {
+                        let v = match chk.verdict {
+                            Verdict::Confirmed => format!("confirmed/{}", chk.signal),
+                            Verdict::Unchanged => format!("unchanged/{}", chk.signal),
+                            Verdict::Uncertain => format!("uncertain/{}", chk.signal),
+                        };
+                        (false, v)
+                    }
                 }
-                None => (visual_changed, "uncertain/none".into()),
+                None => (
+                    visual_changed,
+                    if visual_changed {
+                        format!("confirmed/drag_visual({}px)", drag_visual_px)
+                    } else {
+                        "uncertain/none".into()
+                    },
+                ),
             };
             let after_wid = after_win
                 .as_ref()
