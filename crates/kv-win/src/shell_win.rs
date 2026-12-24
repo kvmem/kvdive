@@ -5,10 +5,43 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_OUTPUT_CHARS: usize = 4000;
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let Some(mut reader) = pipe else {
+        let _ = tx.send(());
+        return (buf, rx);
+    };
+    let buf_cl = Arc::clone(&buf);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = buf_cl.lock() {
+                        if guard.len() < MAX_CAPTURE_BYTES {
+                            let avail = MAX_CAPTURE_BYTES - guard.len();
+                            guard.extend_from_slice(&chunk[..n.min(avail)]);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    (buf, rx)
+}
 
 fn clip_output(raw: &[u8]) -> (String, bool) {
     let text = String::from_utf8_lossy(raw)
@@ -81,22 +114,9 @@ pub fn run_command_sync(
         .spawn()
         .context("failed to spawn powershell.exe")?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let child_pid = child.id();
+    let (out_buf, out_done) = spawn_bounded_pipe_reader(child.stdout.take());
+    let (err_buf, err_done) = spawn_bounded_pipe_reader(child.stderr.take());
 
     let deadline = Instant::now() + eff_timeout;
     let status = loop {
@@ -104,6 +124,13 @@ pub fn run_command_sync(
             break Some(st);
         }
         if Instant::now() >= deadline {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -111,8 +138,15 @@ pub fn run_command_sync(
         std::thread::sleep(Duration::from_millis(35));
     };
 
-    let out_bytes = t_out.join().unwrap_or_default();
-    let err_bytes = t_err.join().unwrap_or_default();
+    let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    for rx in [&out_done, &err_done] {
+        if let Some(rem) = drain_deadline.checked_duration_since(Instant::now()) {
+            let _ = rx.recv_timeout(rem);
+        }
+    }
+
+    let out_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let err_bytes = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let (stdout, tr_out) = clip_output(&out_bytes);
     let (mut stderr, tr_err) = clip_output(&err_bytes);
     if stderr.trim_start().starts_with("#< CLIXML") {
