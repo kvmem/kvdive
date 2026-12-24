@@ -177,7 +177,7 @@ impl AgentSession {
                 lines.push(format!("- Installed local office/data toolchain: {}.", tc));
             }
             lines.push(
-                "- Use `list_dir` / `search_files` / `read_file` (natively extracts `.pdf`/`.xlsx`/`.docx`/`.pptx` as well as plain text!) for fast inspection, `edit_file` for surgical multi-turn updates to existing text/HTML/Markdown/scripts, `write_file` for creating clean new files, `fetch_url` for public web/API lookups, `preview_doc` to visually check generated slides/PDFs/charts, and `open_file` to display the finished deliverable."
+                "- Use `list_dir` / `search_files` / `read_file` (natively extracts `.pdf`/`.xlsx`/`.docx`/`.pptx`/`.ods`/`.odt`/`.odp` including formulas and subscript/superscript tags, as well as plain text!) for fast inspection, `edit_file` for surgical multi-turn updates to existing text/HTML/Markdown/scripts, `write_file` for creating clean new files, `fetch_url` for public web/API lookups, `preview_doc` to visually check generated slides/PDFs/charts, and `open_file` to display the finished deliverable."
                     .into(),
             );
             lines.push(
@@ -185,7 +185,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Conversely, when a local document (`file=\"...\"`) is open in a GUI app and `write_locked_by_app` is false (advisory lock files like `.~lock.*#` on Linux/POSIX do NOT block disk writes), prefer clean atomic structured disk edits (preserving existing formula functions like `=SUM(...)`), IMMEDIATELY verify the saved file via `read_file`, and NEVER send `Ctrl+S` from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
+                "- Conversely, when the active window already exposes a local office/document path (`file=\"...\"`) on POSIX/Linux (where advisory lock files like `.~lock.*#` do NOT block disk writes) and the user asks for structured document/spreadsheet/slide edits (formulas, appending rows, sorting, find/replace, rich-text formatting such as subscript/superscript, PDF export), DO NOT wrestle with multi-step GUI dialogs first — read via `read_file`, apply clean atomic structured disk edits (preserving existing formulas, `office:value` numeric attributes, styles, and rows, and using proper rich-text formatting styles rather than literal `~`/`^`/`*` characters), IMMEDIATELY verify EVERY modified and exported output file (including `.ods`/`.odt`/`.odp`/`.pdf`) via `read_file` (which displays formulas, mismatched `office:value`, and `<sub>`/`<sup>` tags) before replying, and NEVER send `Ctrl+S` from that stale GUI window afterwards — saving from the stale GUI buffer will overwrite your disk changes with the old content!"
                     .into(),
             );
         }
@@ -1314,7 +1314,7 @@ impl AgentSession {
             let mut sum_hist = self.history.clone();
             sum_hist.push(json!({
                 "role": "user",
-                "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools."
+                "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success."
             }));
             let messages = kv.anchored_messages("agent", &sys, sum_hist).await;
             let mut payload = json!({
@@ -1433,6 +1433,18 @@ fn detect_stuck_two_step_cycle(
     if n < 2 || step_sigs.len() != n {
         return false;
     }
+    // Exact 3-step signature oscillation: (A, B, C) repeating 3x in a row
+    // (checked before the 2-step distinct-tool guard because e.g. click -> clear -> type
+    // can share consecutive tool names like send_keys -> send_keys).
+    let exact_sig_cycle_3 = n >= 9
+        && (step_sigs[n - 3] != step_sigs[n - 2] || step_sigs[n - 2] != step_sigs[n - 1])
+        && (0..3).all(|k| {
+            step_sigs[n - 9 + k] == step_sigs[n - 6 + k]
+                && step_sigs[n - 6 + k] == step_sigs[n - 3 + k]
+        });
+    if exact_sig_cycle_3 {
+        return true;
+    }
     let is_distinct_pair = steps[n - 2] != steps[n - 1];
     if !is_distinct_pair {
         return false;
@@ -1449,13 +1461,13 @@ fn detect_stuck_two_step_cycle(
             && steps[n - 5] == steps[n - 3]
             && steps[n - 3] == steps[n - 1];
     }
-    // Exact signature oscillation (same two tool calls + same args repeating 3x in a row)
-    let exact_sig_cycle = n >= 6
+    // Exact 2-step signature oscillation: (A, B) repeating 3x in a row
+    let exact_sig_cycle_2 = n >= 6
         && step_sigs[n - 6] == step_sigs[n - 4]
         && step_sigs[n - 4] == step_sigs[n - 2]
         && step_sigs[n - 5] == step_sigs[n - 3]
         && step_sigs[n - 3] == step_sigs[n - 1];
-    if exact_sig_cycle {
+    if exact_sig_cycle_2 {
         return true;
     }
     // Tool-name oscillation only counts as stuck when GUI actions stopped producing changes
@@ -2098,6 +2110,33 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert!(detect_stuck_two_step_cycle(&steps[..6], &osc_sigs, 0));
+
+        // Exact 3-step cycle (click -> clear -> type) repeating 3x IS stuck
+        let steps3: Vec<String> = [
+            "act_control",
+            "send_keys",
+            "send_keys",
+            "act_control",
+            "send_keys",
+            "send_keys",
+            "act_control",
+            "send_keys",
+            "send_keys",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let sigs3: Vec<String> = [
+            "act_control:{\"key\":\"0/0\"}",
+            "send_keys:{\"chords\":[{\"key\":\"a\",\"mods\":[\"ctrl\"]}]}",
+            "send_keys:{\"text\":\"H2O\"}",
+        ]
+        .iter()
+        .cycle()
+        .take(9)
+        .map(|s| s.to_string())
+        .collect();
+        assert!(detect_stuck_two_step_cycle(&steps3, &sigs3, 0));
     }
 
     #[test]

@@ -236,6 +236,13 @@ for tbl in root.findall(".//table:table", ns):
             formula = tc.attrib.get(f"{{{ns['table']}}}formula")
             if formula:
                 disp = f"{formula} [{txt or val or ''}]".strip()
+            elif txt and val is not None:
+                same_num = False
+                try:
+                    same_num = abs(float(txt) - float(val)) < 1e-9
+                except Exception:
+                    same_num = (txt == val)
+                disp = txt if same_num else f"{txt} [office:value={val}]"
             elif txt:
                 disp = txt
             elif val is not None:
@@ -718,6 +725,13 @@ for tbl in root.findall(".//table:table", ns):
             formula = tc.attrib.get(f"{{{ns['table']}}}formula")
             if formula:
                 disp = f"{formula} [{txt or val or ''}]".strip()
+            elif txt and val is not None:
+                same_num = False
+                try:
+                    same_num = abs(float(txt) - float(val)) < 1e-9
+                except Exception:
+                    same_num = (txt == val)
+                disp = txt if same_num else f"{txt} [office:value={val}]"
             elif txt:
                 disp = txt
             elif val is not None:
@@ -2250,6 +2264,10 @@ wzip(d / "sheet.ods", "application/vnd.oasis.opendocument.spreadsheet", '''<?xml
    <table:table-cell office:value-type="string"><text:p>合计</text:p></table:table-cell>
    <table:table-cell office:value-type="float" office:value="420" table:formula="of:=SUM([.B2:.B5])"><text:p>420</text:p></table:table-cell>
   </table:table-row>
+  <table:table-row>
+   <table:table-cell office:value-type="string"><text:p>工时</text:p></table:table-cell>
+   <table:table-cell office:value-type="float" office:value="38"><text:p>52</text:p></table:table-cell>
+  </table:table-row>
  </table:table></office:spreadsheet></office:body>
 </office:document-content>''')
 wzip(d / "chem.odt", "application/vnd.oasis.opendocument.text", '''<?xml version="1.0" encoding="UTF-8"?>
@@ -2275,7 +2293,10 @@ wzip(d / "deck.odp", "application/vnd.oasis.opendocument.presentation", '''<?xml
         let (sout, serr) = tool_read_file(&json!({"path": "sheet.ods"}), Some(&dir_s));
         assert!(!serr, "ods failed: {sout}");
         assert!(
-            sout.contains("Budget") && sout.contains("SUM") && sout.contains("420"),
+            sout.contains("Budget")
+                && sout.contains("SUM")
+                && sout.contains("420")
+                && sout.contains("52 [office:value=38]"),
             "ods: {sout}"
         );
 

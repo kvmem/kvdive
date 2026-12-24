@@ -192,11 +192,11 @@ fn snapshot_dir(dir: &str) -> std::collections::BTreeMap<String, (bool, u64, u12
     out
 }
 
-/// Convert double-escaped literal `\n` / `\r\n` sequences emitted by LLMs inside
-/// `send_keys(text=...)` (e.g. `"=SUM(B2:B5)\\n"`) into real Enter newlines while
-/// leaving Windows drive paths like `C:\notes\a.txt` untouched.
+/// Convert double-escaped literal `\n`, `\r\n`, and `\t` sequences emitted by LLMs inside
+/// `send_keys(text=...)` (e.g. `"=SUM(B2:B5)\\n"` or `"col1\\tcol2\\n"`) into real Enter/Tab
+/// keys while leaving Windows drive paths like `C:\notes\new_file.txt` untouched.
 pub(crate) fn unescape_send_keys_text(text: &str) -> String {
-    if !text.contains("\\n") && !text.contains("\\r") {
+    if !text.contains("\\n") && !text.contains("\\r") && !text.contains("\\t") {
         return text.to_string();
     }
     let bytes = text.as_bytes();
@@ -208,7 +208,72 @@ pub(crate) fn unescape_send_keys_text(text: &str) -> String {
         }
         return text.to_string();
     }
-    text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    text.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+}
+
+fn is_leading_prep_chord(key: &str, mods: &[String]) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    let has_ctrl = mods
+        .iter()
+        .any(|m| matches!(m.trim().to_ascii_lowercase().as_str(), "ctrl" | "control"));
+    let has_shift = mods
+        .iter()
+        .any(|m| m.trim().eq_ignore_ascii_case("shift"));
+    let has_other_mod = mods.iter().any(|m| {
+        !matches!(
+            m.trim().to_ascii_lowercase().as_str(),
+            "ctrl" | "control" | "shift"
+        )
+    });
+    if has_other_mod {
+        return false;
+    }
+    if mods.is_empty() {
+        return matches!(
+            k.as_str(),
+            "backspace" | "bksp" | "back_space" | "delete" | "del" | "home" | "end" | "esc" | "escape"
+        );
+    }
+    if has_ctrl && !has_shift {
+        return matches!(k.as_str(), "a" | "l" | "home" | "end");
+    }
+    if has_ctrl && has_shift {
+        return matches!(k.as_str(), "t" | "home" | "end");
+    }
+    false
+}
+
+/// Assemble `send_keys(text=..., chords=...)` in natural execution order:
+/// leading focus/clear/cursor chords (e.g. `Ctrl+A`, `Delete`, `BackSpace`, `Ctrl+L`,
+/// `Ctrl+Shift+T`, `Ctrl+End`) run BEFORE literal `text`, while all subsequent chords
+/// (including `Enter`, `Tab`, `Ctrl+S`, etc.) run AFTER `text`.
+pub(crate) fn assemble_send_keys_chords(
+    text: Option<&str>,
+    raw_chords: Vec<(String, Vec<String>)>,
+) -> Vec<(String, Vec<String>)> {
+    let mut normalized_chords = normalize_chords(raw_chords);
+    let Some(lit_raw) = text else {
+        return normalized_chords;
+    };
+    let lit = (format!("\0lit:{}", unescape_send_keys_text(lit_raw)), vec![]);
+    if normalized_chords.is_empty() {
+        return vec![lit];
+    }
+    let mut split_at = 0usize;
+    while split_at < normalized_chords.len()
+        && is_leading_prep_chord(
+            &normalized_chords[split_at].0,
+            &normalized_chords[split_at].1,
+        )
+    {
+        split_at += 1;
+    }
+    let trailing = normalized_chords.split_off(split_at);
+    normalized_chords.push(lit);
+    normalized_chords.extend(trailing);
+    normalized_chords
 }
 
 /// Generic high-risk/destructive GUI control matcher (zero app-specific names).
@@ -843,14 +908,15 @@ pub(super) async fn execute_agent_tool(
                     let via_val = backend.set_value_uia(&w, key, text).await.unwrap_or(false);
                     let typed = if via_val {
                         true
-                    } else {
-                        let _ = backend.click_uia(&w, key).await;
+                    } else if backend.click_uia(&w, key).await.unwrap_or(false) {
                         tokio::time::sleep(Duration::from_millis(45)).await;
                         let _ = backend
                             .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
                             .await;
                         tokio::time::sleep(Duration::from_millis(35)).await;
                         backend.paste_text(&w, text).await.unwrap_or(false)
+                    } else {
+                        false
                     };
                     if typed && submit {
                         tokio::time::sleep(Duration::from_millis(55)).await;
@@ -936,12 +1002,8 @@ pub(super) async fn execute_agent_tool(
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let mut chords: Vec<(String, Vec<String>)> = Vec::new();
-            if let Some(text) = args.get("text").and_then(|v| v.as_str()) {
-                // Pass text as one unicode literal chunk prefixed with `\0lit:` so input_win bypasses IME
-                let normalized = unescape_send_keys_text(text);
-                chords.push((format!("\0lit:{}", normalized), vec![]));
-            }
+            let text_arg = args.get("text").and_then(|v| v.as_str());
+            let mut raw_chords: Vec<(String, Vec<String>)> = Vec::new();
             if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
                 for c in arr {
                     if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
@@ -954,14 +1016,14 @@ pub(super) async fn execute_agent_tool(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        chords.push((k.to_string(), mods));
+                        raw_chords.push((k.to_string(), mods));
                     }
                 }
             }
+            let chords = assemble_send_keys_chords(text_arg, raw_chords);
             if chords.is_empty() {
                 return ("error: missing text or chords".into(), None, true);
             }
-            let chords = normalize_chords(chords);
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
@@ -2175,16 +2237,80 @@ mod tests {
     }
 
     #[test]
-    fn unescape_send_keys_text_handles_escaped_newlines_without_breaking_win_paths() {
+    fn unescape_send_keys_text_handles_escaped_newlines_and_tabs_without_breaking_win_paths() {
         assert_eq!(unescape_send_keys_text("=SUM(B2:B5)\\n"), "=SUM(B2:B5)\n");
         assert_eq!(unescape_send_keys_text("\\n新行\\n"), "\n新行\n");
         assert_eq!(
-            unescape_send_keys_text(r"C:\notes\new_file.txt"),
-            r"C:\notes\new_file.txt"
+            unescape_send_keys_text("安全审计\\t林川\\t5\\t待开始\\n"),
+            "安全审计\t林川\t5\t待开始\n"
+        );
+        assert_eq!(
+            unescape_send_keys_text(r"C:\notes\temp\new_file.txt"),
+            r"C:\notes\temp\new_file.txt"
         );
         assert_eq!(
             unescape_send_keys_text("C:\\notes\\new.txt\\n"),
             "C:\\notes\\new.txt\n"
+        );
+    }
+
+    #[test]
+    fn assemble_send_keys_chords_orders_prefix_clear_before_text_and_commit_after() {
+        // Prefix clear chords (Ctrl+A, Delete) MUST run before literal text
+        let cleared = assemble_send_keys_chords(
+            Some("B6\\n"),
+            vec![
+                ("a".into(), vec!["ctrl".into()]),
+                ("delete".into(), vec![]),
+            ],
+        );
+        assert_eq!(
+            cleared,
+            vec![
+                ("a".into(), vec!["ctrl".into()]),
+                ("delete".into(), vec![]),
+                ("\0lit:B6\n".into(), vec![]),
+            ]
+        );
+
+        // Trailing unmodified Enter/Tab MUST run after literal text
+        let submitted =
+            assemble_send_keys_chords(Some("H2O"), vec![("enter".into(), vec![])]);
+        assert_eq!(
+            submitted,
+            vec![("\0lit:H2O".into(), vec![]), ("enter".into(), vec![])]
+        );
+
+        // Mixed prefix + text + trailing submit/save (Ctrl+S MUST stay after text!)
+        let mixed = assemble_send_keys_chords(
+            Some("B6"),
+            vec![
+                ("a".into(), vec!["ctrl".into()]),
+                ("enter".into(), vec![]),
+                ("s".into(), vec!["ctrl".into()]),
+            ],
+        );
+        assert_eq!(
+            mixed,
+            vec![
+                ("a".into(), vec!["ctrl".into()]),
+                ("\0lit:B6".into(), vec![]),
+                ("enter".into(), vec![]),
+                ("s".into(), vec!["ctrl".into()]),
+            ]
+        );
+
+        // Save-only chord with text MUST run after text
+        let type_then_save = assemble_send_keys_chords(
+            Some("\\n新行"),
+            vec![("s".into(), vec!["ctrl".into()])],
+        );
+        assert_eq!(
+            type_then_save,
+            vec![
+                ("\0lit:\n新行".into(), vec![]),
+                ("s".into(), vec!["ctrl".into()]),
+            ]
         );
     }
 

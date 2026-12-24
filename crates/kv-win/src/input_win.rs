@@ -501,6 +501,10 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                         send_vk_event(VK_RETURN, false);
                         std::thread::sleep(Duration::from_millis(16));
                         send_vk_event(VK_RETURN, true);
+                    } else if ch == '\t' {
+                        send_vk_event(VK_TAB, false);
+                        std::thread::sleep(Duration::from_millis(16));
+                        send_vk_event(VK_TAB, true);
                     } else {
                         let mut buf = [0u16; 2];
                         for &u in ch.encode_utf16(&mut buf).iter() {
