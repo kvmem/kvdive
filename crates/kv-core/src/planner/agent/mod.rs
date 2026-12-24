@@ -442,6 +442,7 @@ impl AgentSession {
 
         let mut calls = 0usize;
         let mut steps = Vec::new();
+        let mut step_sigs = Vec::new();
         let mut last_sig = String::new();
         let mut last_tool_name = String::new();
         let mut last_out = String::new();
@@ -746,6 +747,7 @@ impl AgentSession {
                 let outcomes = join_all(futs).await;
                 for (tc, out_text, img_opt, is_err, tool_ms) in outcomes {
                     steps.push(tc.name.clone());
+                    step_sigs.push(format!("{}:{}", tc.name, tc.arguments));
                     telemetry.record_tool_call(&tc.name, tool_ms, !is_err, batch_n);
                     tracing::info!(
                         "agent parallel tool result: {} ({}ms) err={} out={}",
@@ -876,6 +878,7 @@ impl AgentSession {
                     }
                     let sig = format!("{}:{}", tc.name, tc.arguments);
                     steps.push(tc.name.clone());
+                    step_sigs.push(sig.clone());
                     let tool_t0 = Instant::now();
                     let (mut out_text, img_opt, is_err) = if tc.name == "delegate_worker"
                         && (worker_deliverables_done || worker_attempts >= 2)
@@ -1281,39 +1284,17 @@ impl AgentSession {
                 }));
             }
 
-            // Detect 2-step alternating tool oscillation (two distinct tools alternating 4x,
-            // or scroll+inspect alternating 5x) and transition straight to grounded final summary.
-            // Consecutive calls of the same tool with different args (e.g. multi-step run_command)
-            // are NOT an oscillation cycle (identical repeats are already caught by repeat_count).
-            let n = steps.len();
-            let is_distinct_pair = n >= 2 && steps[n - 2] != steps[n - 1];
-            let is_scroll_pair =
-                is_distinct_pair && (steps[n - 1] == "scroll" || steps[n - 2] == "scroll");
-            let stuck_cycle = if !is_distinct_pair {
-                false
-            } else if is_scroll_pair {
-                n >= 10
-                    && steps[n - 10] == steps[n - 8]
-                    && steps[n - 8] == steps[n - 6]
-                    && steps[n - 6] == steps[n - 4]
-                    && steps[n - 4] == steps[n - 2]
-                    && steps[n - 9] == steps[n - 7]
-                    && steps[n - 7] == steps[n - 5]
-                    && steps[n - 5] == steps[n - 3]
-                    && steps[n - 3] == steps[n - 1]
-            } else {
-                n >= 8
-                    && steps[n - 8] == steps[n - 6]
-                    && steps[n - 6] == steps[n - 4]
-                    && steps[n - 4] == steps[n - 2]
-                    && steps[n - 7] == steps[n - 5]
-                    && steps[n - 5] == steps[n - 3]
-                    && steps[n - 3] == steps[n - 1]
-            };
+            // Detect genuine 2-step oscillation (scroll loops, repeated identical (A,B)
+            // tool-argument pairs, or alternating tool names with >=3 consecutive no-change
+            // GUI steps) without false-killing normal multi-step screenshot -> click_point
+            // navigation across distinct targets.
+            let stuck_cycle = detect_stuck_two_step_cycle(&steps, &step_sigs, no_change_streak);
             if stuck_cycle {
+                let n = steps.len();
                 tracing::info!(
-                    "agent detected 2-step tool cycle {:?}; synthesizing final reply",
-                    &steps[n - 2..n]
+                    "agent detected 2-step tool cycle {:?} (no_change_streak={}); synthesizing final reply",
+                    &steps[n - 2..n],
+                    no_change_streak
                 );
                 break;
             }
@@ -1409,6 +1390,52 @@ fn is_parallel_readonly_tool(name: &str) -> bool {
         name,
         "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows"
     )
+}
+
+fn detect_stuck_two_step_cycle(
+    steps: &[String],
+    step_sigs: &[String],
+    no_change_streak: usize,
+) -> bool {
+    let n = steps.len();
+    if n < 2 || step_sigs.len() != n {
+        return false;
+    }
+    let is_distinct_pair = steps[n - 2] != steps[n - 1];
+    if !is_distinct_pair {
+        return false;
+    }
+    let is_scroll_pair = steps[n - 1] == "scroll" || steps[n - 2] == "scroll";
+    if is_scroll_pair {
+        return n >= 10
+            && steps[n - 10] == steps[n - 8]
+            && steps[n - 8] == steps[n - 6]
+            && steps[n - 6] == steps[n - 4]
+            && steps[n - 4] == steps[n - 2]
+            && steps[n - 9] == steps[n - 7]
+            && steps[n - 7] == steps[n - 5]
+            && steps[n - 5] == steps[n - 3]
+            && steps[n - 3] == steps[n - 1];
+    }
+    // Exact signature oscillation (same two tool calls + same args repeating 3x in a row)
+    let exact_sig_cycle = n >= 6
+        && step_sigs[n - 6] == step_sigs[n - 4]
+        && step_sigs[n - 4] == step_sigs[n - 2]
+        && step_sigs[n - 5] == step_sigs[n - 3]
+        && step_sigs[n - 3] == step_sigs[n - 1];
+    if exact_sig_cycle {
+        return true;
+    }
+    // Tool-name oscillation only counts as stuck when GUI actions stopped producing changes
+    // (prevents false-killing normal multi-step screenshot -> click_point across distinct UI targets).
+    let name_cycle = n >= 8
+        && steps[n - 8] == steps[n - 6]
+        && steps[n - 6] == steps[n - 4]
+        && steps[n - 4] == steps[n - 2]
+        && steps[n - 7] == steps[n - 5]
+        && steps[n - 5] == steps[n - 3]
+        && steps[n - 3] == steps[n - 1];
+    name_cycle && no_change_streak >= 3
 }
 
 fn friendly_stream_tool_label(name: &str) -> &'static str {
@@ -1991,5 +2018,53 @@ mod tests {
         assert!(!is_parallel_readonly_tool("edit_file"));
         assert!(!is_parallel_readonly_tool("run_command"));
         assert!(!is_parallel_readonly_tool("click_point"));
+    }
+
+    #[test]
+    fn stuck_cycle_allows_distinct_visual_clicks_but_catches_identical_oscillation() {
+        let steps: Vec<String> = [
+            "screenshot",
+            "click_point",
+            "screenshot",
+            "click_point",
+            "screenshot",
+            "click_point",
+            "screenshot",
+            "click_point",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let distinct_sigs: Vec<String> = [
+            "screenshot:{}",
+            "click_point:{\"x\":373,\"y\":150}",
+            "screenshot:{}",
+            "click_point:{\"x\":45,\"y\":133}",
+            "screenshot:{}",
+            "click_point:{\"x\":45,\"y\":238}",
+            "screenshot:{}",
+            "click_point:{\"x\":725,\"y\":150}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Distinct visual clicks with screen changes MUST NOT be falsely killed
+        assert!(!detect_stuck_two_step_cycle(&steps, &distinct_sigs, 0));
+        // Same tool-name alternation WITH >=3 consecutive no-change GUI steps IS stuck
+        assert!(detect_stuck_two_step_cycle(&steps, &distinct_sigs, 3));
+
+        // Identical (screenshot, click_point(same_xy)) repeating 3x IS stuck even at streak=0
+        let osc_sigs: Vec<String> = [
+            "screenshot:{}",
+            "click_point:{\"x\":55,\"y\":185}",
+            "screenshot:{}",
+            "click_point:{\"x\":55,\"y\":185}",
+            "screenshot:{}",
+            "click_point:{\"x\":55,\"y\":185}",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(detect_stuck_two_step_cycle(&steps[..6], &osc_sigs, 0));
     }
 }
