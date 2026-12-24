@@ -34,6 +34,23 @@ pub struct PrewarmedScreen {
     pub prefilled_at: Instant,
 }
 
+fn uia_snapshot_fingerprint(snap: &UiaTreeSnapshot) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    snap.title.hash(&mut h);
+    snap.elements.len().hash(&mut h);
+    for el in &snap.elements {
+        el.key.hash(&mut h);
+        el.kind.hash(&mut h);
+        el.name.hash(&mut h);
+        el.value.hash(&mut h);
+        el.focused.hash(&mut h);
+        el.enabled.hash(&mut h);
+        el.selected.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Capture the focused window's UIA/AT-SPI2 projection (and weak-UIA screenshot if needed)
 /// and fire a preemptible zero-decode `prefill_only` request while the user is speaking.
 pub async fn prefill_active_screen(
@@ -346,18 +363,20 @@ pub async fn run_compact_loop(
     let screen_anchor = kv
         .take_screen_anchor(&window.id, &window.title, Duration::from_secs(15))
         .await;
-    let (mut projector, initial_patch, live_anchor_msg, prewarm_image) =
+    let (mut projector, initial_patch, live_anchor_msg, prewarm_image, mut last_uia_sig) =
         match (prewarmed, screen_anchor) {
             (Some(pw), Some(anchor))
                 if pw.window_id == window.id
                     && pw.window_title == window.title
                     && pw.prefilled_at.elapsed() <= Duration::from_secs(15) =>
             {
+                let sig = uia_snapshot_fingerprint(&pw.snap);
                 (
                     pw.projector,
                     pw.patch,
                     Some(anchor.screen_user_msg),
                     pw.image_data_url,
+                    sig,
                 )
             }
             (Some(pw), None)
@@ -365,7 +384,8 @@ pub async fn run_compact_loop(
                     && pw.window_title == window.title
                     && pw.prefilled_at.elapsed() <= Duration::from_secs(15) =>
             {
-                (pw.projector, pw.patch, None, pw.image_data_url)
+                let sig = uia_snapshot_fingerprint(&pw.snap);
+                (pw.projector, pw.patch, None, pw.image_data_url, sig)
             }
             _ => {
                 telemetry.observe(format!(
@@ -381,10 +401,11 @@ pub async fn run_compact_loop(
                         handoff_image: None,
                     };
                 };
+                let sig = uia_snapshot_fingerprint(&initial_snap);
                 let mut proj = SurfaceProjector::new();
                 let patch = proj.project(&initial_snap, false);
                 telemetry.observe(format!("已读取界面控件（{} 个）", patch.order.len()));
-                (proj, patch, None, None)
+                (proj, patch, None, None, sig)
             }
         };
     if !has_substantive_controls(&initial_patch) {
@@ -667,12 +688,15 @@ pub async fn run_compact_loop(
         let is_final;
         let mut expects_navigation = false;
         let mut fast_tab_key = false;
+        let mut before_text_sig: Option<u64> = None;
+        let mut uia_confirmed_after_action = false;
+        let mut uia_confirmed_win: Option<WindowInfo> = None;
 
         let dispatched = match &action {
             CompactAction::Invoke { ref_id, final_step } => {
                 is_final = *final_step;
-                expects_navigation = true;
                 if let Some(item) = projector.find_ref(*ref_id).cloned() {
+                    expects_navigation = matches!(item.kind.as_str(), "Hyperlink" | "TabItem");
                     let short_lbl: String = item.label.chars().take(28).collect();
                     let halo_opt =
                         item.bounds
@@ -730,6 +754,13 @@ pub async fn run_compact_loop(
                     }
                     let already_sel = item.label.contains("[selected]");
                     target_sig = Some((item.kind.clone(), item.label.clone()));
+                    if cfg.verify_enabled && !expects_navigation && !already_sel {
+                        before_text_sig = backend
+                            .read_uia(&before_win, 400, 28, true)
+                            .await
+                            .ok()
+                            .map(|s| uia_snapshot_fingerprint(&s));
+                    }
                     let ok = backend
                         .invoke_uia(&before_win, &item.key, item.select_only)
                         .await
@@ -741,18 +772,43 @@ pub async fn run_compact_loop(
                             .unwrap_or(false)
                     } else if cfg.verify_enabled && !already_sel {
                         // Some Electron/WebView controls return S_OK on UIA Invoke/Select without
-                        // firing their JS click handler; probe for visual/title change and fall
-                        // back to a real pointer click when unchanged.
+                        // firing their JS click handler; probe for visual/title OR accessibility
+                        // tree change before falling back to a real pointer click (avoids
+                        // double-clicking small buttons whose pixel delta is below 48x32 luma).
                         tokio::time::sleep(Duration::from_millis(140)).await;
-                        let unchanged = backend
+                        let active_after = backend
                             .list_windows(true, true)
                             .await
                             .ok()
-                            .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
-                            .map(|aw| assess_change(&before_win, &aw).verdict == Verdict::Unchanged)
-                            .unwrap_or(false);
-                        if unchanged {
-                            let _ = backend.click_uia(&before_win, &item.key).await;
+                            .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
+                        let verdict = active_after
+                            .as_ref()
+                            .map(|aw| assess_change(&before_win, aw).verdict);
+                        if verdict == Some(Verdict::Unchanged) {
+                            let aw_ref = active_after.as_ref().unwrap_or(&before_win);
+                            let a11y_changed = if let Some(prev_tsig) = before_text_sig {
+                                backend
+                                    .read_uia(aw_ref, 400, 28, true)
+                                    .await
+                                    .ok()
+                                    .map(|s| uia_snapshot_fingerprint(&s) != prev_tsig)
+                                    .unwrap_or(false)
+                            } else {
+                                backend
+                                    .read_uia(aw_ref, 700, 42, false)
+                                    .await
+                                    .ok()
+                                    .map(|s| uia_snapshot_fingerprint(&s) != last_uia_sig)
+                                    .unwrap_or(false)
+                            };
+                            if a11y_changed {
+                                uia_confirmed_after_action = true;
+                                uia_confirmed_win = active_after;
+                            } else {
+                                let _ = backend.click_uia(&before_win, &item.key).await;
+                            }
+                        } else if verdict == Some(Verdict::Confirmed) {
+                            uia_confirmed_win = active_after;
                         }
                         true
                     } else {
@@ -935,7 +991,24 @@ pub async fn run_compact_loop(
         let is_web_doc = projector.has_doc;
         if is_final {
             if !expects_navigation {
-                tokio::time::sleep(Duration::from_millis(if is_web_doc { 200 } else { 70 })).await;
+                if uia_confirmed_after_action {
+                    let title = uia_confirmed_win
+                        .as_ref()
+                        .map(|w| w.title.as_str())
+                        .unwrap_or(before_win.title.as_str());
+                    if !is_transient_title(title) {
+                        compact_final_hits += 1;
+                        kv.schedule_keepalive(cfg.model.clone(), 450);
+                        return CompactOutcome::Completed {
+                            reply: format!("已完成操作（{}）。", title),
+                            verify: Some("confirmed/uia".into()),
+                            compact_calls,
+                            compact_final_hits,
+                            visual_calls,
+                        };
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(if is_web_doc { 180 } else { 70 })).await;
                 if let Some(after_win) = backend
                     .list_windows(true, cfg.verify_enabled)
                     .await
@@ -944,7 +1017,9 @@ pub async fn run_compact_loop(
                 {
                     let check = assess_change(&before_win, &after_win);
                     let vstr = format!("{}/{}", verdict_str(check.verdict), check.signal);
-                    if check.verdict == Verdict::Confirmed || filled_text.is_some() {
+                    if !is_transient_title(&after_win.title)
+                        && (check.verdict == Verdict::Confirmed || filled_text.is_some())
+                    {
                         compact_final_hits += 1;
                         kv.schedule_keepalive(cfg.model.clone(), 450);
                         return CompactOutcome::Completed {
@@ -954,6 +1029,38 @@ pub async fn run_compact_loop(
                             compact_final_hits,
                             visual_calls,
                         };
+                    }
+                    // Small buttons / toggles may update DOM/UIA text or focus without moving
+                    // enough cells in the 48x32 luma grid; confirm via accessibility tree diff.
+                    if !is_transient_title(&after_win.title) {
+                        let a11y_changed = if let Some(prev_tsig) = before_text_sig {
+                            backend
+                                .read_uia(&after_win, 400, 28, true)
+                                .await
+                                .ok()
+                                .map(|s| uia_snapshot_fingerprint(&s) != prev_tsig)
+                                .unwrap_or(false)
+                        } else if matches!(&action, CompactAction::Invoke { .. }) {
+                            backend
+                                .read_uia(&after_win, 700, 42, false)
+                                .await
+                                .ok()
+                                .map(|s| uia_snapshot_fingerprint(&s) != last_uia_sig)
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if a11y_changed {
+                            compact_final_hits += 1;
+                            kv.schedule_keepalive(cfg.model.clone(), 450);
+                            return CompactOutcome::Completed {
+                                reply: format!("已完成操作（{}）。", after_win.title),
+                                verify: Some("confirmed/uia".into()),
+                                compact_calls,
+                                compact_final_hits,
+                                visual_calls,
+                            };
+                        }
                     }
                 }
             } else {
@@ -1064,39 +1171,6 @@ pub async fn run_compact_loop(
             .await
             .ok()
             .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
-        let already_selected_invoke = matches!(&action, CompactAction::Invoke { .. })
-            && target_sig
-                .as_ref()
-                .map(|(_, l)| l.contains("[selected]"))
-                .unwrap_or(false);
-        let mut visual_changed = false;
-        let mut verify_tag = "uncertain".to_string();
-        if let Some(aw) = &after_win {
-            let check = assess_change(&before_win, aw);
-            verify_tag = if already_selected_invoke {
-                "confirmed".to_string()
-            } else {
-                verdict_str(check.verdict).to_string()
-            };
-            visual_changed = check.verdict == Verdict::Confirmed;
-            last_verify = Some(format!("{}/{}", verify_tag, check.signal));
-            if !already_selected_invoke && budget.record(check.verdict) {
-                return CompactOutcome::Delegate {
-                    compact_calls,
-                    compact_final_hits,
-                    visual_calls,
-                    handoff: build_compact_handoff(
-                        window,
-                        &projector,
-                        &executed_ledger,
-                        &action_counts,
-                        "verify-budget",
-                    ),
-                    handoff_image: None,
-                };
-            }
-        }
-
         let target_for_uia = after_win.as_ref().unwrap_or(&before_win);
         let Ok(next_snap) = backend.read_uia(target_for_uia, 700, 42, false).await else {
             return CompactOutcome::Delegate {
@@ -1113,8 +1187,55 @@ pub async fn run_compact_loop(
                 handoff_image: None,
             };
         };
+        let next_uia_sig = uia_snapshot_fingerprint(&next_snap);
+        let uia_sig_changed = uia_confirmed_after_action || next_uia_sig != last_uia_sig;
+        last_uia_sig = next_uia_sig;
         let mut next_patch = projector.project(&next_snap, false);
-        if next_patch.changed != Some(true) && visual_changed {
+        let a11y_changed = uia_sig_changed || next_patch.changed == Some(true);
+
+        let already_selected_invoke = matches!(&action, CompactAction::Invoke { .. })
+            && target_sig
+                .as_ref()
+                .map(|(_, l)| l.contains("[selected]"))
+                .unwrap_or(false);
+        let mut visual_changed = false;
+        let mut verify_tag = "uncertain".to_string();
+        if let Some(aw) = &after_win {
+            let check = assess_change(&before_win, aw);
+            let effective_verdict = if already_selected_invoke
+                || check.verdict == Verdict::Confirmed
+                || a11y_changed
+            {
+                Verdict::Confirmed
+            } else {
+                check.verdict
+            };
+            let effective_signal = if check.verdict != Verdict::Confirmed && a11y_changed {
+                "uia"
+            } else {
+                check.signal.as_str()
+            };
+            verify_tag = verdict_str(effective_verdict).to_string();
+            visual_changed = check.verdict == Verdict::Confirmed;
+            last_verify = Some(format!("{}/{}", verify_tag, effective_signal));
+            if !already_selected_invoke && budget.record(effective_verdict) {
+                return CompactOutcome::Delegate {
+                    compact_calls,
+                    compact_final_hits,
+                    visual_calls,
+                    handoff: build_compact_handoff(
+                        window,
+                        &projector,
+                        &executed_ledger,
+                        &action_counts,
+                        "verify-budget",
+                    ),
+                    handoff_image: None,
+                };
+            }
+        }
+
+        if next_patch.changed != Some(true) && (visual_changed || uia_sig_changed) {
             next_patch.changed = Some(true);
         }
         next_patch.filled = filled_text.clone();

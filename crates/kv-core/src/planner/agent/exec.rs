@@ -529,12 +529,103 @@ pub(super) async fn execute_agent_tool(
             if matches!(act, WindowAction::Close | WindowAction::CloseAll) && w.is_self_window() {
                 return ("error: protected assistant window".into(), None, true);
             }
+            let pre_close_ids: std::collections::HashSet<String> = if act == WindowAction::Close {
+                backend
+                    .list_windows(false, false)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
             match backend.window_action(&w, act).await {
-                Ok(ok) => (
-                    json!({"ok": ok, "window_id": w.id, "title": w.title}).to_string(),
-                    None,
-                    !ok,
-                ),
+                Ok(ok) => {
+                    if ok && act == WindowAction::Close {
+                        let mut still_open = true;
+                        let mut active_win: Option<WindowInfo> = None;
+                        let mut modal_win: Option<WindowInfo> = None;
+                        for wait_ms in [110u64, 120, 140] {
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            let rows = backend.list_windows(false, false).await.unwrap_or_default();
+                            still_open = rows.iter().any(|r| r.id == w.id);
+                            active_win = rows.iter().find(|r| r.active && !r.min).cloned();
+                            modal_win = rows
+                                .iter()
+                                .find(|r| {
+                                    !pre_close_ids.contains(&r.id)
+                                        && !r.min
+                                        && ((w.pid != 0 && r.pid == w.pid) || r.active)
+                                })
+                                .cloned();
+                            if !still_open || modal_win.is_some() {
+                                break;
+                            }
+                        }
+                        if still_open {
+                            if let Some(ref mw) = modal_win {
+                                if !mw.active {
+                                    let _ = backend.window_action(mw, WindowAction::Focus).await;
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                    if let Ok(rows) = backend.list_windows(true, false).await {
+                                        active_win = rows.into_iter().find(|r| r.active && !r.min);
+                                    }
+                                }
+                            }
+                            let mut obj = json!({
+                                "ok": true,
+                                "closed": false,
+                                "still_open": true,
+                                "window_id": w.id,
+                                "title": w.title,
+                            });
+                            if let Some(ref aw) = active_win {
+                                obj["active_window_id"] = json!(aw.id);
+                                obj["active_window_title"] = json!(aw.title);
+                            }
+                            if let Some(ref mw) = modal_win {
+                                obj["modal_window_id"] = json!(mw.id);
+                                obj["modal_window_title"] = json!(mw.title);
+                            } else if active_win
+                                .as_ref()
+                                .map(|a| a.id != w.id && (w.pid == 0 || a.pid != w.pid))
+                                .unwrap_or(true)
+                            {
+                                // Background window stayed open (e.g. in-window unsaved prompt)
+                                // without stealing focus: read its accessibility controls directly.
+                                if let Ok(snap) = backend.read_uia(&w, 360, 28, false).await {
+                                    let ctrls: Vec<String> = super::ui::project_control_rows(&snap)
+                                        .into_iter()
+                                        .take(24)
+                                        .map(|(_, row)| row)
+                                        .collect();
+                                    if !ctrls.is_empty() {
+                                        obj["dialog_controls"] = json!(ctrls);
+                                    }
+                                }
+                            }
+                            return (obj.to_string(), None, false);
+                        }
+                        return (
+                            json!({
+                                "ok": true,
+                                "closed": true,
+                                "still_open": false,
+                                "window_id": w.id,
+                                "title": w.title,
+                            })
+                            .to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                    (
+                        json!({"ok": ok, "window_id": w.id, "title": w.title}).to_string(),
+                        None,
+                        !ok,
+                    )
+                }
                 Err(e) => (format!("error: {}", e), None, true),
             }
         }

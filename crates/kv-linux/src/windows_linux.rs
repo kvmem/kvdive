@@ -23,9 +23,11 @@ pub struct XAtoms {
     pub net_wm_state_hidden: Atom,
     pub net_wm_state_above: Atom,
     pub net_wm_state_skip_taskbar: Atom,
+    pub net_wm_state_modal: Atom,
     pub net_wm_state_max_vert: Atom,
     pub net_wm_state_max_horz: Atom,
     pub net_wm_window_type: Atom,
+    pub net_wm_window_type_dialog: Atom,
     pub net_wm_window_type_desktop: Atom,
     pub net_wm_window_type_dock: Atom,
     pub net_wm_window_type_toolbar: Atom,
@@ -78,6 +80,8 @@ impl XAtoms {
         let c28 = conn.intern_atom(false, b"WM_DELETE_WINDOW")?;
         let c29 = conn.intern_atom(false, b"WM_CHANGE_STATE")?;
         let c30 = conn.intern_atom(false, b"WM_STATE")?;
+        let c31 = conn.intern_atom(false, b"_NET_WM_STATE_MODAL")?;
+        let c32 = conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")?;
         conn.flush()?;
         Ok(Self {
             net_client_list_stacking: c01.reply()?.atom,
@@ -90,9 +94,11 @@ impl XAtoms {
             net_wm_state_hidden: c08.reply()?.atom,
             net_wm_state_above: c09.reply()?.atom,
             net_wm_state_skip_taskbar: c10.reply()?.atom,
+            net_wm_state_modal: c31.reply()?.atom,
             net_wm_state_max_vert: c11.reply()?.atom,
             net_wm_state_max_horz: c12.reply()?.atom,
             net_wm_window_type: c13.reply()?.atom,
+            net_wm_window_type_dialog: c32.reply()?.atom,
             net_wm_window_type_desktop: c14.reply()?.atom,
             net_wm_window_type_dock: c15.reply()?.atom,
             net_wm_window_type_toolbar: c16.reply()?.atom,
@@ -519,9 +525,28 @@ pub fn window_types(conn: &RustConnection, atoms: &XAtoms, win: Window) -> Vec<A
     prop_u32_list(conn, win, atoms.net_wm_window_type, AtomEnum::ATOM.into())
 }
 
+fn is_shell_or_ghost_flags(
+    has_shell_type: bool,
+    is_dialog_or_modal: bool,
+    skip_taskbar: bool,
+    title: &str,
+) -> bool {
+    if has_shell_type {
+        return true;
+    }
+    // Keep untitled modal / dialog prompts (e.g. GTK3 GtkMessageDialog or Qt save alerts
+    // which set _NET_WM_STATE_SKIP_TASKBAR with an empty _NET_WM_NAME), while still filtering
+    // floating shell widgets and remote-desktop overlay bars.
+    if skip_taskbar && title.trim().is_empty() && !is_dialog_or_modal {
+        return true;
+    }
+    false
+}
+
 /// Filter out desktop/dock/menu/tooltip/splash shell surfaces and untitled skip-taskbar
 /// floating widgets (e.g. remote-desktop toolbars or desktop icon layers)
-/// so they never pollute the normal application window list or hijack focus.
+/// so they never pollute the normal application window list or hijack focus,
+/// while preserving untitled modal/dialog confirmation prompts.
 pub fn is_shell_or_ghost_window(
     conn: &RustConnection,
     atoms: &XAtoms,
@@ -530,7 +555,7 @@ pub fn is_shell_or_ghost_window(
     states: &[Atom],
 ) -> bool {
     let types = window_types(conn, atoms, win);
-    if types.iter().any(|t| {
+    let has_shell_type = types.iter().any(|t| {
         *t == atoms.net_wm_window_type_desktop
             || *t == atoms.net_wm_window_type_dock
             || *t == atoms.net_wm_window_type_toolbar
@@ -540,13 +565,11 @@ pub fn is_shell_or_ghost_window(
             || *t == atoms.net_wm_window_type_tooltip
             || *t == atoms.net_wm_window_type_notification
             || *t == atoms.net_wm_window_type_splash
-    }) {
-        return true;
-    }
-    if states.contains(&atoms.net_wm_state_skip_taskbar) && title.trim().is_empty() {
-        return true;
-    }
-    false
+    });
+    let is_dialog_or_modal = states.contains(&atoms.net_wm_state_modal)
+        || types.contains(&atoms.net_wm_window_type_dialog);
+    let skip_taskbar = states.contains(&atoms.net_wm_state_skip_taskbar);
+    is_shell_or_ghost_flags(has_shell_type, is_dialog_or_modal, skip_taskbar, title)
 }
 
 fn read_user_time(conn: &RustConnection, atoms: &XAtoms, win: Window) -> u32 {
@@ -1163,5 +1186,19 @@ mod tests {
         let _ = fs::remove_file(&lock);
         let _ = fs::remove_file(&doc);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ghost_window_filter_keeps_untitled_modals_and_drops_floating_shell_bars() {
+        // Untitled GTK3/Qt save confirmation modal with SKIP_TASKBAR must be preserved
+        assert!(!is_shell_or_ghost_flags(false, true, true, ""));
+        assert!(!is_shell_or_ghost_flags(false, true, true, "   "));
+        // Untitled floating remote-desktop / shell widget without dialog/modal must be filtered
+        assert!(is_shell_or_ghost_flags(false, false, true, ""));
+        // Explicit shell surfaces (dock/tooltip/splash) are always filtered
+        assert!(is_shell_or_ghost_flags(true, false, false, "Panel"));
+        assert!(is_shell_or_ghost_flags(true, true, true, ""));
+        // Normal titled windows remain visible
+        assert!(!is_shell_or_ghost_flags(false, false, false, "Editor"));
     }
 }

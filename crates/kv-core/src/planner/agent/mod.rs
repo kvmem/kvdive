@@ -994,6 +994,24 @@ impl AgentSession {
                                     .map(|s| matches!(s, "close" | "closeAll" | "minimize"))
                             })
                             .unwrap_or(false);
+                    // Only skip post-close UI diff when the close succeeded cleanly; if the
+                    // target stayed open (e.g. unsaved-changes confirmation modal), run
+                    // attach_ui_diff so `dialog_controls` surfaces the modal's buttons right away.
+                    let skip_ui_diff = is_closing_window_action
+                        && serde_json::from_str::<Value>(&out_text)
+                            .ok()
+                            .map(|v| {
+                                let still_open = v
+                                    .get("still_open")
+                                    .and_then(|b| b.as_bool())
+                                    .unwrap_or(false);
+                                let rem = v
+                                    .get("remaining_count")
+                                    .and_then(|n| n.as_u64())
+                                    .unwrap_or(0);
+                                !still_open && rem == 0
+                            })
+                            .unwrap_or(true);
                     if !is_err && tc.name == "launch_app" {
                         if let Some(wid) = serde_json::from_str::<Value>(&out_text)
                             .ok()
@@ -1014,7 +1032,7 @@ impl AgentSession {
                     }
                     if !is_err
                         && is_last_in_batch
-                        && !is_closing_window_action
+                        && !skip_ui_diff
                         && matches!(
                             tc.name.as_str(),
                             "act_control"

@@ -257,6 +257,7 @@ struct BackendState {
     title_sequence_on_poll: VecDeque<String>,
     capture_frames: VecDeque<String>,
     spawn_modal_on_save: Option<WindowInfo>,
+    spawn_modal_on_close: Option<WindowInfo>,
     frame_fill: u8,
     clip_seq: u32,
     mutate_on_action: bool,
@@ -322,7 +323,14 @@ impl DesktopBackend for StatefulMockBackend {
             .push(format!("window:{:?}:{}", action, target.id));
         match action {
             WindowAction::Close => {
-                st.windows.retain(|w| w.id != target.id);
+                if let Some(modal) = st.spawn_modal_on_close.take() {
+                    for w in &mut st.windows {
+                        w.active = false;
+                    }
+                    st.windows.push(modal);
+                } else {
+                    st.windows.retain(|w| w.id != target.id);
+                }
             }
             WindowAction::CloseAll => {
                 st.windows
@@ -3792,5 +3800,222 @@ async fn e2e_launch_app_preserves_last_pointer_and_repeat_click_steers_to_ground
     assert!(
         all_bodies.contains("Do NOT click the same `(x, y)` again"),
         "repeat_count==1 on click_point must inject steering nudge before hard-stopping"
+    );
+}
+
+#[tokio::test]
+async fn e2e_window_close_on_unsaved_window_surfaces_untitled_modal_controls() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "window_action".into(),
+            json!({"window_id": "101", "action": "close"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "act_control".into(),
+            json!({"window_id": "102", "key": "0/1", "action": "click"}),
+        )]),
+        MockReply::Content("已选择不保存并关闭未保存的编辑器，计算器保持打开。".into()),
+    ])
+    .await;
+
+    let mut calc = browser_win("计算器");
+    calc.id = "100".into();
+    calc.pid = 500;
+    calc.name = "gnome-calculator".into();
+    calc.active = true;
+
+    let mut editor = browser_win("*无标题文档 1 - gedit");
+    editor.id = "101".into();
+    editor.pid = 777;
+    editor.name = "Gedit".into();
+    editor.active = false;
+
+    let mut modal = browser_win("");
+    modal.id = "102".into();
+    modal.pid = 777;
+    modal.name = "Gedit".into();
+    modal.active = true;
+
+    let calc_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "计算器".into(),
+        bounds: "0,0,400,500".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let modal_snap = UiaTreeSnapshot {
+        window_id: "102".into(),
+        title: String::new(),
+        bounds: "300,300,760,460".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "不保存退出(W)".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([330, 410, 460, 445]),
+            },
+            UiaElement {
+                key: "0/2".into(),
+                kind: "Button".into(),
+                name: "取消".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([470, 410, 560, 445]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![calc, editor],
+        spawn_modal_on_close: Some(modal),
+        uia_snapshots: vec![calc_snap, modal_snap.clone(), modal_snap].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine
+        .run("把未保存的文本编辑器关掉，弹出保存提示时选择不保存，不要关计算器")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["window_action", "act_control"]);
+
+    let reqs = rec.lock().unwrap();
+    let step2_msg = reqs[2].body["messages"].to_string();
+    assert!(
+        step2_msg.contains("still_open") && step2_msg.contains("true"),
+        "close receipt must report still_open=true when modal blocks close: {}",
+        step2_msg
+    );
+    assert!(
+        step2_msg.contains("dialog_controls") && step2_msg.contains("不保存退出(W)"),
+        "close receipt must immediately surface untitled modal buttons via dialog_controls: {}",
+        step2_msg
+    );
+}
+
+#[tokio::test]
+async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_handoff() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        // SurfaceProjector sorts by 2D reading order (y then x): S24A01 (y=132) is ref 1, S12B04 (y=266) is ref 2.
+        MockReply::Content(r#"{"note":"click S12B04","invoke":2,"final":true}"#.into()),
+    ])
+    .await;
+
+    let make_toolbar_snap = |last_text: &str| UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Phase 5 Toolbar Grounding Test — Mozilla Firefox".into(),
+        bounds: "0,0,1920,1040".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "btn_s12b04".into(),
+                kind: "Button".into(),
+                name: "S12B04".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([440, 260, 452, 272]),
+            },
+            UiaElement {
+                key: "btn_other".into(),
+                kind: "Button".into(),
+                name: "S24A01".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([150, 120, 174, 144]),
+            },
+            UiaElement {
+                key: "txt_last".into(),
+                kind: "Text".into(),
+                name: last_text.into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([300, 80, 420, 96]),
+            },
+        ],
+    };
+
+    // mutate_on_action=false simulates a 12x12px button click whose pixel delta is below
+    // the 48x32 luma grid threshold (assess_change returns Unchanged), while DOM Text updates.
+    // Snap 1: initial scan; Snap 2: pre-invoke text fingerprint; Snap 3: post-invoke text update.
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win(
+            "Phase 5 Toolbar Grounding Test — Mozilla Firefox",
+        )],
+        uia_snapshots: VecDeque::from(vec![
+            make_toolbar_snap("last: —"),
+            make_toolbar_snap("last: —"),
+            make_toolbar_snap("last: S12B04"),
+        ]),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, true);
+    let out = engine.run("Click button S12B04").await;
+    assert_eq!(
+        out.route, "controls",
+        "micro-button click confirmed via UIA must stay on controls without agent handoff"
+    );
+    assert_eq!(out.compact_calls, 1);
+    assert_eq!(out.compact_final_hits, 1);
+    assert_eq!(out.verify.as_deref(), Some("confirmed/uia"));
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert_eq!(
+        actions.iter().filter(|a| a.contains("btn_s12b04")).count(),
+        1,
+        "must NOT fire redundant click_uia double-click when UIA tree already changed: {:?}",
+        actions
+    );
+    assert!(
+        !actions.iter().any(|a| a.starts_with("click_uia:")),
+        "expected clean single invoke_uia with zero click_uia fallback: {:?}",
+        actions
     );
 }
