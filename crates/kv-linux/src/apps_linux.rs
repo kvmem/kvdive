@@ -165,10 +165,11 @@ fn score_alias_match(haystack: &str, query: &str) -> i32 {
             return 0;
         }
         // Multi-word ASCII query (e.g. "visual studio code"): require every token to match a word.
-        if q_tokens
-            .iter()
-            .all(|qt| h_tokens.iter().any(|ht| *ht == *qt || (qt.len() >= 4 && ht.starts_with(qt))))
-        {
+        if q_tokens.iter().all(|qt| {
+            h_tokens
+                .iter()
+                .any(|ht| *ht == *qt || (qt.len() >= 4 && ht.starts_with(qt)))
+        }) {
             return 90;
         }
         return 0;

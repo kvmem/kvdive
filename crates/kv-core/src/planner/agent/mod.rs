@@ -11,7 +11,7 @@ pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
 
-use crate::grounding::overlay::annotate_window_ruler_0_to_1000;
+use crate::grounding::overlay::{annotate_region_ruler_0_to_1000, annotate_window_ruler_0_to_1000};
 use crate::planner::loop_engine::PrewarmedScreen;
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
@@ -150,7 +150,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- YOU are the fast desktop/voice/GUI brain: use GUI tools (`inspect_window`, `act_control`, `click_point`, `drag_point`, `send_keys`, `paste_text`, `scroll`, `screenshot`, `window_action`, `launch_app`, `open_file`, `preview_doc`) for live window interaction, browser navigation/tab control, and visual screen tasks."
+                "- YOU are the fast desktop/voice/GUI brain: use GUI tools (`inspect_window`, `inspect_dom`, `act_control`, `click_point`, `drag_point`, `send_keys`, `paste_text`, `scroll`, `screenshot`, `window_action`, `launch_app`, `open_file`, `preview_doc`) for live window interaction, browser navigation/tab control, webpage layout adjustments, and visual screen tasks."
                     .into(),
             );
             lines.push(
@@ -455,6 +455,13 @@ impl AgentSession {
         let mut last_visual_action_sig = String::new();
         let mut visual_noop_streak = 0usize;
         let mut visual_noop_nudged = false;
+        let mut missing_crop_streak = 0usize;
+        let mut missing_crop_nudged = false;
+        let mut last_missing_crop_pt: Option<(i32, i32)> = None;
+        let mut last_region: Option<[i32; 4]> = None;
+        let mut action_since_last_shot = false;
+        let mut moved_this_turn = false;
+        let mut screenshot_seq = 0usize;
         let mut last_tool_name = String::new();
         let mut last_out = String::new();
         let mut repeat_count = 0usize;
@@ -497,7 +504,13 @@ impl AgentSession {
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
             }
-            let max_toks = if est_chars > 72_000 { 2048 } else { 4096 };
+            let max_toks = if !cfg.shell_actions {
+                1024
+            } else if est_chars > 72_000 {
+                2048
+            } else {
+                4096
+            };
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
@@ -687,7 +700,7 @@ impl AgentSession {
                 "tool_calls": tc_json,
             }));
 
-            let mut pending_images: Vec<String> = Vec::new();
+            let mut pending_images: Vec<(String, String)> = Vec::new();
             let batch_parallel = res.tool_calls.len() >= 2
                 && res
                     .tool_calls
@@ -831,34 +844,64 @@ impl AgentSession {
                     }));
                     if let Some(img) = img_opt {
                         let mut model_img = img;
+                        let mut img_caption =
+                            "Here is the captured screenshot from the tool call above.".to_string();
                         if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
                             took_screenshot_this_turn = true;
+                            last_missing_crop_pt = None;
                             if tc.name == "screenshot" {
-                                if let Some(wid) = serde_json::from_str::<Value>(&out_text)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.get("window_id")
-                                            .and_then(|s| s.as_str())
-                                            .map(|s| s.to_string())
-                                    })
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    if let Some((w, h, gray)) =
-                                        decode_data_url_to_gray(&model_img, REANCHOR_WORK_WIDTH)
-                                    {
-                                        last_visual = Some(LastVisualFrame {
-                                            window_id: wid,
-                                            width: w,
-                                            height: h,
-                                            gray,
-                                            captured_at: Instant::now(),
+                                screenshot_seq += 1;
+                                if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
+                                    let region_opt = v
+                                        .get("region")
+                                        .and_then(|r| r.as_array())
+                                        .filter(|a| a.len() == 4)
+                                        .and_then(|a| {
+                                            Some([
+                                                a[0].as_i64()? as i32,
+                                                a[1].as_i64()? as i32,
+                                                a[2].as_i64()? as i32,
+                                                a[3].as_i64()? as i32,
+                                            ])
                                         });
+                                    if let Some(reg) = region_opt {
+                                        last_region = Some(reg);
+                                        model_img = annotate_region_ruler_0_to_1000(&model_img, reg);
+                                        img_caption = format!(
+                                            "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            screenshot_seq, reg[0], reg[2], reg[1], reg[3]
+                                        );
+                                    } else if let Some(wid) = v
+                                        .get("window_id")
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                    {
+                                        if let Some((w, h, gray)) = decode_data_url_to_gray(
+                                            &model_img,
+                                            REANCHOR_WORK_WIDTH,
+                                        ) {
+                                            last_visual = Some(LastVisualFrame {
+                                                window_id: wid,
+                                                width: w,
+                                                height: h,
+                                                gray,
+                                                captured_at: Instant::now(),
+                                            });
+                                        }
+                                        model_img = annotate_window_ruler_0_to_1000(&model_img);
+                                        last_region = None;
+                                        img_caption = format!(
+                                            "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            screenshot_seq
+                                        );
+                                    } else {
+                                        last_region = None;
                                     }
-                                    model_img = annotate_window_ruler_0_to_1000(&model_img);
                                 }
                             }
                         }
-                        pending_images.push(model_img);
+                        pending_images.push((model_img, img_caption));
                     }
                 }
                 if cancel.is_cancelled() {
@@ -917,7 +960,7 @@ impl AgentSession {
                     steps.push(tc.name.clone());
                     step_sigs.push(sig.clone());
                     let tool_t0 = Instant::now();
-                    let (mut out_text, img_opt, is_err) = if tc.name == "delegate_worker"
+                    let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
                         && (worker_deliverables_done || worker_attempts >= 2)
                     {
                         (
@@ -927,39 +970,80 @@ impl AgentSession {
                         )
                     } else {
                         match serde_json::from_str::<Value>(&tc.arguments) {
-                            Ok(args) => {
-                                let (act_kind, act_summary) =
-                                    describe_agent_tool_step(&tc.name, &args);
-                                telemetry.emit(act_kind, act_summary, "");
-                                tracing::info!(
-                                    "agent tool call: {} args={}",
-                                    tc.name,
-                                    tc.arguments
-                                );
-                                let ptr_ref = last_pointer
-                                    .as_ref()
-                                    .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(15))
-                                    .map(|(w, x, y, _)| (w.as_str(), *x, *y));
-                                execute_agent_tool(
-                                    backend,
-                                    kv,
-                                    cfg,
-                                    &tc.name,
-                                    &args,
-                                    prompt,
-                                    default_cwd.as_deref(),
-                                    &open_doc_paths,
-                                    &last_ctrl_map,
-                                    last_visual.as_ref(),
-                                    ptr_ref,
-                                    (had_prior_turn_history || handoff.is_some())
-                                        && !took_screenshot_this_turn,
-                                    workers,
-                                    async_worker_enabled,
-                                    telemetry,
-                                    cancel.clone(),
-                                )
-                                .await
+                            Ok(mut args) => {
+                                if let Some(reg) = last_region {
+                                    if matches!(tc.name.as_str(), "click_point" | "drag_point") {
+                                        remap_out_of_region_local_coords(&mut args, reg);
+                                    }
+                                }
+                                let blocked_empty_retry = if matches!(
+                                    tc.name.as_str(),
+                                    "click_point" | "drag_point"
+                                ) && args
+                                    .get("refine")
+                                    .and_then(|v| v.as_bool())
+                                    == Some(false)
+                                {
+                                    if let Some((mx, my)) = last_missing_crop_pt {
+                                        let px = args
+                                            .get("x")
+                                            .or_else(|| args.get("from_x"))
+                                            .and_then(|v| v.as_i64())
+                                            .map(|v| v as i32);
+                                        let py = args
+                                            .get("y")
+                                            .or_else(|| args.get("from_y"))
+                                            .and_then(|v| v.as_i64())
+                                            .map(|v| v as i32);
+                                        matches!((px, py), (Some(x), Some(y)) if (x - mx).abs() <= 20 && (y - my).abs() <= 20)
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if blocked_empty_retry {
+                                    (
+                                        "error: those exact coordinates were JUST verified EMPTY by 1:1 zoomed crop — do NOT retry the same empty spot with refine=false! Re-read X from the top/bottom 100..900 rulers and Y from the left/right 100..900 rulers (or call screenshot(region=...) to inspect the area) and target the real coordinates.".into(),
+                                        None,
+                                        true,
+                                    )
+                                } else {
+                                    let (act_kind, act_summary) =
+                                        describe_agent_tool_step(&tc.name, &args);
+                                    telemetry.emit(act_kind, act_summary, "");
+                                    tracing::info!(
+                                        "agent tool call: {} args={}",
+                                        tc.name,
+                                        tc.arguments
+                                    );
+                                    let ptr_ref = last_pointer
+                                        .as_ref()
+                                        .filter(|(_, _, _, ts)| {
+                                            ts.elapsed() <= Duration::from_secs(15)
+                                        })
+                                        .map(|(w, x, y, _)| (w.as_str(), *x, *y));
+                                    execute_agent_tool(
+                                        backend,
+                                        kv,
+                                        cfg,
+                                        &tc.name,
+                                        &args,
+                                        prompt,
+                                        default_cwd.as_deref(),
+                                        &open_doc_paths,
+                                        &last_ctrl_map,
+                                        last_visual.as_ref(),
+                                        ptr_ref,
+                                        (had_prior_turn_history || handoff.is_some())
+                                            && !took_screenshot_this_turn,
+                                        workers,
+                                        async_worker_enabled,
+                                        telemetry,
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -1015,8 +1099,29 @@ impl AgentSession {
                     } else if worker_deliverables_done {
                         post_worker_steps += 1;
                     }
+                    if tc.name == "drag_point"
+                        && is_err
+                        && moved_this_turn
+                        && out_text.contains("\"no_op\":true")
+                    {
+                        is_err = false;
+                        out_text = json!({
+                            "ok": true,
+                            "no_op": true,
+                            "already_aligned": true,
+                            "hint": "from == to (zero-distance drag) AFTER an earlier move already succeeded in this turn — the element is already in place. STOP calling drag_point and reply concisely to the user now."
+                        })
+                        .to_string();
+                    }
                     if is_action_tool && !is_err {
                         telemetry.record_action();
+                        action_since_last_shot = true;
+                        last_missing_crop_pt = None;
+                        if matches!(tc.name.as_str(), "drag_point" | "send_keys")
+                            && !out_text.contains("\"no_op\":true")
+                        {
+                            moved_this_turn = true;
+                        }
                     }
                     let is_last_in_batch = tc_idx + 1 == batch_len;
                     let is_closing_window_action = tc.name == "window_action"
@@ -1087,54 +1192,86 @@ impl AgentSession {
                         .await;
                     }
                     let mut img_opt = img_opt;
+                    let mut img_caption =
+                        "Here is the captured screenshot from the tool call above.".to_string();
                     if tc.name == "screenshot" && !is_err {
                         took_screenshot_this_turn = true;
-                        if let Some(ref raw_img) = img_opt {
-                            if let Some(wid) = serde_json::from_str::<Value>(&out_text)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("window_id")
-                                        .and_then(|s| s.as_str())
-                                        .map(|s| s.to_string())
-                                })
-                                .filter(|s| !s.is_empty())
-                            {
-                                // Always cache UNANNOTATED reference pixels for moving-target re-anchoring.
-                                if let Some((w, h, gray)) =
-                                    decode_data_url_to_gray(raw_img, REANCHOR_WORK_WIDTH)
-                                {
-                                    last_visual = Some(LastVisualFrame {
-                                        window_id: wid.clone(),
-                                        width: w,
-                                        height: h,
-                                        gray,
-                                        captured_at: Instant::now(),
+                        last_missing_crop_pt = None;
+                        screenshot_seq += 1;
+                        if let Some(raw_img) = img_opt.take() {
+                            if let Ok(mut parsed) = serde_json::from_str::<Value>(&out_text) {
+                                let region_opt = parsed
+                                    .get("region")
+                                    .and_then(|r| r.as_array())
+                                    .filter(|a| a.len() == 4)
+                                    .and_then(|a| {
+                                        Some([
+                                            a[0].as_i64()? as i32,
+                                            a[1].as_i64()? as i32,
+                                            a[2].as_i64()? as i32,
+                                            a[3].as_i64()? as i32,
+                                        ])
                                     });
-                                }
-                                let mut decorated = annotate_window_ruler_0_to_1000(raw_img);
-                                // Mark the most recent click/hover crosshair on the VLM-facing screenshot
-                                // so the model sees exactly where its previous pointer action landed.
-                                if let Some((_, lx, ly, _)) =
-                                    last_pointer.as_ref().filter(|(pw, _, _, ts)| {
-                                        *pw == wid && ts.elapsed() <= Duration::from_secs(15)
-                                    })
+                                if let Some(reg) = region_opt {
+                                    last_region = Some(reg);
+                                    let decorated = annotate_region_ruler_0_to_1000(&raw_img, reg);
+                                    img_caption = format!(
+                                        "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                        screenshot_seq, reg[0], reg[2], reg[1], reg[3]
+                                    );
+                                    img_opt = Some(decorated);
+                                } else if let Some(wid) = parsed
+                                    .get("window_id")
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string())
                                 {
-                                    if let Some(marked) =
-                                        annotate_last_pointer_on_screenshot(&decorated, *lx, *ly)
+                                    // Always cache UNANNOTATED reference pixels for moving-target re-anchoring.
+                                    if let Some((w, h, gray)) =
+                                        decode_data_url_to_gray(&raw_img, REANCHOR_WORK_WIDTH)
                                     {
-                                        decorated = marked;
-                                        if let Ok(mut parsed) =
-                                            serde_json::from_str::<Value>(&out_text)
+                                        last_visual = Some(LastVisualFrame {
+                                            window_id: wid.clone(),
+                                            width: w,
+                                            height: h,
+                                            gray,
+                                            captured_at: Instant::now(),
+                                        });
+                                    }
+                                    let mut decorated = annotate_window_ruler_0_to_1000(&raw_img);
+                                    // Mark the most recent click/hover crosshair on the VLM-facing screenshot
+                                    // so the model sees exactly where its previous pointer action landed.
+                                    if let Some((_, lx, ly, _)) =
+                                        last_pointer.as_ref().filter(|(pw, _, _, ts)| {
+                                            *pw == wid && ts.elapsed() <= Duration::from_secs(15)
+                                        })
+                                    {
+                                        if let Some(marked) =
+                                            annotate_last_pointer_on_screenshot(&decorated, *lx, *ly)
                                         {
+                                            decorated = marked;
                                             parsed["last_pointer_marked"] =
                                                 json!({"x": lx, "y": ly});
                                             out_text = parsed.to_string();
                                         }
                                     }
+                                    last_region = None;
+                                    img_caption = format!(
+                                        "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                        screenshot_seq
+                                    );
+                                    img_opt = Some(decorated);
+                                } else {
+                                    last_region = None;
+                                    img_opt = Some(raw_img);
                                 }
-                                img_opt = Some(decorated);
+                            } else {
+                                img_opt = Some(raw_img);
                             }
                         }
+                    } else if tc.name == "zoom_region" && !is_err {
+                        took_screenshot_this_turn = true;
+                        last_missing_crop_pt = None;
                     } else if matches!(tc.name.as_str(), "click_point" | "drag_point") && !is_err {
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
                             let clicked_wid =
@@ -1252,13 +1389,31 @@ impl AgentSession {
                         same_out_streak = 0;
                         same_out_nudged = false;
                     }
-                    if repeat_count >= 2 || visual_noop_streak >= 3 {
+                    if repeat_count >= 2 || visual_noop_streak >= 4 {
                         stopped_by_repeat = true;
                     }
                     if is_err {
                         consecutive_errors += 1;
+                        if out_text.contains("\"target_missing_in_crop\":true") {
+                            missing_crop_streak += 1;
+                            if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
+                                if let Some(arr) = v.get("coarse").and_then(|c| c.as_array()) {
+                                    if let (Some(cx), Some(cy)) = (
+                                        arr.first().and_then(|x| x.as_i64()),
+                                        arr.get(1).and_then(|y| y.as_i64()),
+                                    ) {
+                                        last_missing_crop_pt = Some((cx as i32, cy as i32));
+                                    }
+                                }
+                            }
+                        } else {
+                            missing_crop_streak = 0;
+                            missing_crop_nudged = false;
+                        }
                     } else {
                         consecutive_errors = 0;
+                        missing_crop_streak = 0;
+                        missing_crop_nudged = false;
                     }
                     // Update adaptive short-thinking signals: keep fast steps thinking-free
                     // while engaging a bounded 256-token reflection on errors, stuck streaks,
@@ -1282,7 +1437,7 @@ impl AgentSession {
                         if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
                             took_screenshot_this_turn = true;
                         }
-                        pending_images.push(img);
+                        pending_images.push((img, img_caption));
                     }
                     if consecutive_errors >= 5 {
                         self.reset();
@@ -1296,19 +1451,36 @@ impl AgentSession {
             }
 
             if !pending_images.is_empty() {
-                let mut parts: Vec<Value> = pending_images
-                    .into_iter()
-                    .map(|url| json!({"type": "image_url", "image_url": {"url": url}}))
-                    .collect();
-                parts.push(json!({"type": "text", "text": "Here is the captured screenshot from the tool call above."}));
+                let has_live_screenshot = pending_images
+                    .iter()
+                    .any(|(_, cap)| cap.starts_with("[LIVE "));
+                if has_live_screenshot {
+                    let keep_prior = if action_since_last_shot { 0 } else { 1 };
+                    prune_stale_screenshots(&mut self.history, keep_prior);
+                    action_since_last_shot = false;
+                }
+                let mut parts: Vec<Value> = Vec::with_capacity(pending_images.len() * 2);
+                let mut captions: Vec<String> = Vec::with_capacity(pending_images.len());
+                for (url, cap) in pending_images {
+                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                    captions.push(cap);
+                }
+                parts.push(json!({"type": "text", "text": captions.join("\n")}));
                 self.history.push(json!({"role": "user", "content": parts}));
             }
 
-            if visual_noop_streak == 2 && !visual_noop_nudged {
+            if visual_noop_streak == 2 && !visual_noop_nudged && repeat_count == 0 {
                 visual_noop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
                     "content": "SYSTEM CHECK: Your last 2 identical visual clicks/drags produced `visual_changed=false` (likely landing on empty space). Do NOT repeat the same coordinates again — re-read X from the top 100..900 ruler and Y from the left 100..900 ruler, pass `target` for 1:1 refinement, or adjust your approach."
+                }));
+            }
+            if missing_crop_streak >= 2 && !missing_crop_nudged {
+                missing_crop_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: The target was NOT visible at those coordinates twice in a row (it may have already moved in an earlier drag). Stop retrying old coordinates — call screenshot(full_screen=false) NOW to locate where the element currently sits, or reply if it is already in place."
                 }));
             }
 
@@ -1499,7 +1671,7 @@ fn current_date_ymd() -> String {
 fn is_parallel_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows"
+        "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows" | "inspect_dom"
     )
 }
 
@@ -1571,6 +1743,145 @@ fn friendly_stream_tool_label(name: &str) -> &'static str {
         "search_files" => "检索条件",
         "preview_doc" => "文档预览",
         _ => "工具参数",
+    }
+}
+
+/// Safety guard for `screenshot(region=[rx1, ry1, rx2, ry2])`: VLMs pretrained on image-relative
+/// `0..1000` coordinates occasionally emit local crop coordinates (e.g. `x=830` inside a
+/// `[250..750]` crop instead of global `x=665`). Whenever a coordinate falls strictly outside the
+/// active cropped region (`< lo - 15` or `> hi + 15`), project it cleanly back into global
+/// `0..1000` window coordinates.
+fn remap_out_of_region_local_coords(args: &mut Value, reg: [i32; 4]) {
+    let [rx1, ry1, rx2, ry2] = reg;
+    let map_axis = |v: i32, lo: i32, hi: i32| -> i32 {
+        (lo as f64 + (v.clamp(0, 1000) as f64 * (hi - lo) as f64) / 1000.0)
+            .round()
+            .clamp(1.0, 999.0) as i32
+    };
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(x) = obj.get("x").and_then(|v| v.as_i64()).map(|v| v as i32) {
+        if x < rx1 - 15 || x > rx2 + 15 {
+            let gx = map_axis(x, rx1, rx2);
+            tracing::info!(
+                "remapped out-of-region click x={} -> global {} (region X={}..{})",
+                x,
+                gx,
+                rx1,
+                rx2
+            );
+            obj.insert("x".into(), json!(gx));
+        }
+    }
+    if let Some(y) = obj.get("y").and_then(|v| v.as_i64()).map(|v| v as i32) {
+        if y < ry1 - 15 || y > ry2 + 15 {
+            let gy = map_axis(y, ry1, ry2);
+            tracing::info!(
+                "remapped out-of-region click y={} -> global {} (region Y={}..{})",
+                y,
+                gy,
+                ry1,
+                ry2
+            );
+            obj.insert("y".into(), json!(gy));
+        }
+    }
+    if let Some(fx) = obj.get("from_x").and_then(|v| v.as_i64()).map(|v| v as i32) {
+        if fx < rx1 - 15 || fx > rx2 + 15 {
+            let gfx = map_axis(fx, rx1, rx2);
+            tracing::info!(
+                "remapped out-of-region drag from_x={} -> global {} (region X={}..{})",
+                fx,
+                gfx,
+                rx1,
+                rx2
+            );
+            obj.insert("from_x".into(), json!(gfx));
+            if let Some(tx) = obj.get("to_x").and_then(|v| v.as_i64()).map(|v| v as i32) {
+                if tx < rx1 - 15 || tx > rx2 + 15 || (tx - fx).abs() <= 5 {
+                    let gtx = map_axis(tx, rx1, rx2);
+                    obj.insert("to_x".into(), json!(gtx));
+                }
+            }
+        }
+    }
+    if let Some(fy) = obj.get("from_y").and_then(|v| v.as_i64()).map(|v| v as i32) {
+        if fy < ry1 - 15 || fy > ry2 + 15 {
+            let gfy = map_axis(fy, ry1, ry2);
+            tracing::info!(
+                "remapped out-of-region drag from_y={} -> global {} (region Y={}..{})",
+                fy,
+                gfy,
+                ry1,
+                ry2
+            );
+            obj.insert("from_y".into(), json!(gfy));
+            if let Some(ty) = obj.get("to_y").and_then(|v| v.as_i64()).map(|v| v as i32) {
+                if ty < ry1 - 15 || ty > ry2 + 15 || (ty - fy).abs() <= 5 {
+                    let gty = map_axis(ty, ry1, ry2);
+                    obj.insert("to_y".into(), json!(gty));
+                }
+            }
+        }
+    }
+}
+
+fn prune_stale_screenshots(history: &mut [Value], keep_latest: usize) {
+    let mut shot_indices: Vec<usize> = Vec::new();
+    for (idx, m) in history.iter().enumerate() {
+        if m["role"] != "user" {
+            continue;
+        }
+        let Some(arr) = m["content"].as_array() else {
+            continue;
+        };
+        if !arr.iter().any(|p| p["type"] == "image_url") {
+            continue;
+        }
+        let is_live_shot = arr.iter().any(|p| {
+            p["type"] == "text"
+                && p["text"]
+                    .as_str()
+                    .map(|t| {
+                        t.contains("[LIVE SCREENSHOT")
+                            || t.contains("[LIVE HD REGION ZOOM")
+                            || t.contains("Here is the captured screenshot")
+                            || t.contains("live screenshot")
+                    })
+                    .unwrap_or(false)
+        });
+        if is_live_shot {
+            shot_indices.push(idx);
+        }
+    }
+    let drop_n = shot_indices.len().saturating_sub(keep_latest);
+    for &idx in &shot_indices[..drop_n] {
+        let kept_text: Vec<String> = history[idx]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["type"] == "text")
+            .filter_map(|p| p["text"].as_str())
+            .filter(|t| {
+                let s = t.trim();
+                !s.is_empty()
+                    && !s.starts_with("[LIVE SCREENSHOT")
+                    && !s.starts_with("[LIVE HD REGION ZOOM")
+                    && s != "Here is the captured screenshot from the tool call above."
+            })
+            .map(|s| s.to_string())
+            .collect();
+        let replacement = if kept_text.is_empty() {
+            "[Earlier screenshot omitted — inspect ONLY the latest live screenshot below]"
+                .to_string()
+        } else {
+            format!(
+                "{}\n[Earlier screenshot omitted — inspect ONLY the latest live screenshot below]",
+                kept_text.join("\n")
+            )
+        };
+        history[idx]["content"] = Value::String(replacement);
     }
 }
 
@@ -1656,15 +1967,36 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
                 (ActivityKind::Observe, "读取窗口控件与文本".into())
             }
         }
+        "inspect_dom" => {
+            if let Some(flt) = args
+                .get("filter")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                (
+                    ActivityKind::Observe,
+                    format!("读取网页 DOM 布局 · {}", clip(flt, 18)),
+                )
+            } else {
+                (ActivityKind::Observe, "读取网页 DOM 布局与坐标".into())
+            }
+        }
         "screenshot" => {
             let full = args
                 .get("full_screen")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let has_region = args
+                .get("region")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len() == 4)
+                .unwrap_or(false);
             (
                 ActivityKind::Observe,
                 if full {
                     "截取全屏画面".into()
+                } else if has_region {
+                    "高清局部放大核对对齐".into()
                 } else {
                     "截取当前窗口画面".into()
                 },
@@ -2130,6 +2462,62 @@ mod tests {
             hist[3]["content"].is_array(),
             "tail image must remain intact"
         );
+    }
+
+    #[test]
+    fn prune_stale_screenshots_strips_old_live_shots_while_keeping_doc_previews() {
+        let mut hist = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,DOC"}},
+                    {"type": "text", "text": "Rendered PDF page 1"}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,SHOT1"}},
+                    {"type": "text", "text": "[LIVE SCREENSHOT #1 — current window state]"}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,SHOT2"}},
+                    {"type": "text", "text": "[LIVE HD REGION ZOOM #2 — global coords]"}
+                ]
+            }),
+        ];
+        prune_stale_screenshots(&mut hist, 1);
+        assert!(
+            hist[0]["content"].is_array(),
+            "doc preview must stay intact"
+        );
+        assert!(
+            hist[1]["content"].is_string(),
+            "older live shot must be pruned"
+        );
+        assert!(
+            hist[2]["content"].is_array(),
+            "latest 1 shot must stay when keep_latest=1"
+        );
+        prune_stale_screenshots(&mut hist, 0);
+        assert!(
+            hist[2]["content"].is_string(),
+            "all pre-action shots must be pruned when keep_latest=0"
+        );
+        assert!(hist[0]["content"].is_array(), "doc preview still intact");
+    }
+
+    #[test]
+    fn remap_out_of_region_local_coords_projects_local_crop_x_to_global() {
+        let mut drag = json!({"from_x": 830, "from_y": 570, "to_x": 830, "to_y": 610});
+        remap_out_of_region_local_coords(&mut drag, [250, 450, 750, 700]);
+        assert_eq!(drag["from_x"], 665);
+        assert_eq!(drag["to_x"], 665);
+        assert_eq!(drag["from_y"], 570);
+        assert_eq!(drag["to_y"], 610);
     }
 
     #[test]
