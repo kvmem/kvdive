@@ -9,6 +9,7 @@ pub use exec::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locke
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 
+use crate::grounding::overlay::annotate_window_ruler_0_to_1000;
 use crate::planner::loop_engine::PrewarmedScreen;
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
@@ -386,7 +387,7 @@ impl AgentSession {
         }
         task_parts.push(prompt.to_string());
         if turn1_image.is_some() {
-            task_parts.push("[Live screenshot of the focused window is attached below (coordinates 0..1000); inspect it directly without re-calling screenshot unless the screen changes, or use click_point(x, y) to click a visible target.]".to_string());
+            task_parts.push("[Live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along the top (X) and left (Y) borders; read 0..1000 coordinates directly from those rulers without re-calling screenshot unless the screen changes, and pass `target` in click_point/drag_point.]".to_string());
         }
         let task_msg = task_parts.join("\n");
 
@@ -395,9 +396,10 @@ impl AgentSession {
         let had_prior_tool_obs =
             self.history.iter().any(|m| m["role"] == "tool") || turn1_image.is_some();
         let task_content: Value = if let Some(img_url) = turn1_image {
+            let ruled_url = annotate_window_ruler_0_to_1000(&img_url);
             json!([
                 {"type": "text", "text": task_msg},
-                {"type": "image_url", "image_url": {"url": img_url}}
+                {"type": "image_url", "image_url": {"url": ruled_url}}
             ])
         } else {
             Value::String(task_msg.clone())
@@ -448,6 +450,9 @@ impl AgentSession {
         let mut steps = Vec::new();
         let mut step_sigs = Vec::new();
         let mut last_sig = String::new();
+        let mut last_visual_action_sig = String::new();
+        let mut visual_noop_streak = 0usize;
+        let mut visual_noop_nudged = false;
         let mut last_tool_name = String::new();
         let mut last_out = String::new();
         let mut repeat_count = 0usize;
@@ -699,7 +704,8 @@ impl AgentSession {
                         .as_ref()
                         .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(15))
                         .map(|(w, x, y, _)| (w.as_str(), *x, *y));
-                    let need_fresh_shot = had_prior_turn_history && !took_screenshot_this_turn;
+                    let need_fresh_shot =
+                        (had_prior_turn_history || handoff.is_some()) && !took_screenshot_this_turn;
                     let cancel_c = cancel.clone();
                     async move {
                         let t0 = Instant::now();
@@ -822,10 +828,35 @@ impl AgentSession {
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
+                        let mut model_img = img;
                         if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
                             took_screenshot_this_turn = true;
+                            if tc.name == "screenshot" {
+                                if let Some(wid) = serde_json::from_str::<Value>(&out_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("window_id")
+                                            .and_then(|s| s.as_str())
+                                            .map(|s| s.to_string())
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if let Some((w, h, gray)) =
+                                        decode_data_url_to_gray(&model_img, REANCHOR_WORK_WIDTH)
+                                    {
+                                        last_visual = Some(LastVisualFrame {
+                                            window_id: wid,
+                                            width: w,
+                                            height: h,
+                                            gray,
+                                            captured_at: Instant::now(),
+                                        });
+                                    }
+                                    model_img = annotate_window_ruler_0_to_1000(&model_img);
+                                }
+                            }
                         }
-                        pending_images.push(img);
+                        pending_images.push(model_img);
                     }
                 }
                 if cancel.is_cancelled() {
@@ -919,7 +950,8 @@ impl AgentSession {
                                     &last_ctrl_map,
                                     last_visual.as_ref(),
                                     ptr_ref,
-                                    had_prior_turn_history && !took_screenshot_this_turn,
+                                    (had_prior_turn_history || handoff.is_some())
+                                        && !took_screenshot_this_turn,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -1077,6 +1109,7 @@ impl AgentSession {
                                         captured_at: Instant::now(),
                                     });
                                 }
+                                let mut decorated = annotate_window_ruler_0_to_1000(raw_img);
                                 // Mark the most recent click/hover crosshair on the VLM-facing screenshot
                                 // so the model sees exactly where its previous pointer action landed.
                                 if let Some((_, lx, ly, _)) =
@@ -1085,9 +1118,9 @@ impl AgentSession {
                                     })
                                 {
                                     if let Some(marked) =
-                                        annotate_last_pointer_on_screenshot(raw_img, *lx, *ly)
+                                        annotate_last_pointer_on_screenshot(&decorated, *lx, *ly)
                                     {
-                                        img_opt = Some(marked);
+                                        decorated = marked;
                                         if let Ok(mut parsed) =
                                             serde_json::from_str::<Value>(&out_text)
                                         {
@@ -1097,9 +1130,10 @@ impl AgentSession {
                                         }
                                     }
                                 }
+                                img_opt = Some(decorated);
                             }
                         }
-                    } else if tc.name == "click_point" && !is_err {
+                    } else if matches!(tc.name.as_str(), "click_point" | "drag_point") && !is_err {
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
                             let clicked_wid =
                                 v.get("window_id").and_then(|x| x.as_str()).unwrap_or("");
@@ -1182,6 +1216,23 @@ impl AgentSession {
                             no_change_streak += 1;
                         }
                     }
+                    let parsed_visual_noop =
+                        matches!(tc.name.as_str(), "click_point" | "drag_point")
+                            && !is_err
+                            && !had_change;
+                    if parsed_visual_noop {
+                        if sig == last_visual_action_sig {
+                            visual_noop_streak += 1;
+                        } else {
+                            last_visual_action_sig = sig.clone();
+                            visual_noop_streak = 1;
+                            visual_noop_nudged = false;
+                        }
+                    } else if is_action_tool {
+                        last_visual_action_sig.clear();
+                        visual_noop_streak = 0;
+                        visual_noop_nudged = false;
+                    }
                     let same_or_noop =
                         out_text == last_out || (is_mutating_gui && !had_change);
                     if sig == last_sig && same_or_noop {
@@ -1199,7 +1250,7 @@ impl AgentSession {
                         same_out_streak = 0;
                         same_out_nudged = false;
                     }
-                    if repeat_count >= 2 {
+                    if repeat_count >= 2 || visual_noop_streak >= 3 {
                         stopped_by_repeat = true;
                     }
                     if is_err {
@@ -1249,6 +1300,14 @@ impl AgentSession {
                     .collect();
                 parts.push(json!({"type": "text", "text": "Here is the captured screenshot from the tool call above."}));
                 self.history.push(json!({"role": "user", "content": parts}));
+            }
+
+            if visual_noop_streak == 2 && !visual_noop_nudged {
+                visual_noop_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: Your last 2 identical visual clicks/drags produced `visual_changed=false` (likely landing on empty space). Do NOT repeat the same coordinates again — re-read X from the top 100..900 ruler and Y from the left 100..900 ruler, pass `target` for 1:1 refinement, or adjust your approach."
+                }));
             }
 
             if worker_async_started

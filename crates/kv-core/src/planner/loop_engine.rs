@@ -1,6 +1,6 @@
 use crate::grounding::overlay::{
-    annotate_crop_anchor_ticks, map_point, needs_crop_refinement, query_vision_hit,
-    query_vision_point, WINDOW_REFINE_POLICY, WINDOW_VISUAL_POLICY,
+    annotate_crop_anchor_ticks, annotate_window_ruler_0_to_1000, map_point, needs_crop_refinement,
+    query_vision_hit, query_vision_point, WINDOW_REFINE_POLICY, WINDOW_VISUAL_POLICY,
 };
 use crate::grounding::surface::{
     has_substantive_controls, is_open_only_request, is_search_results_title, lookup_compact_key,
@@ -1352,13 +1352,14 @@ async fn try_window_visual(
         serde_json::to_string(spoken).unwrap_or_default(),
         serde_json::to_string(&window.title).unwrap_or_default(),
     );
+    let ruled_img = annotate_window_ruler_0_to_1000(&img);
     *visual_calls += 1;
     let Some(hit) = query_vision_hit(
         kv,
         &cfg.model,
         WINDOW_VISUAL_POLICY,
         &prompt,
-        &img,
+        &ruled_img,
         8,
         992,
         cancel.clone(),
@@ -1621,7 +1622,7 @@ async fn try_window_visual(
             )
         }
     } else {
-        (None, None)
+        (None, Some(img))
     }
 }
 
