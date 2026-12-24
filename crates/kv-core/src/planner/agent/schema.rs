@@ -26,6 +26,8 @@ Efficiency rules:
 - If `ui_added` or `ui_changed` already confirms the new menu/state/selection, proceed or reply immediately without a redundant `inspect_window` call.
 - Whenever a tool receipt reports `active_window_changed: true` or `dialog_controls` (a confirmation, Save/Export, or Preferences dialog took focus), immediately act on that new `active_window_id` using its listed `[key]` controls instead of sending keys or clicks to the blocked parent window.
 - Before typing a fresh search query or numeric value into a focused search/spinbox field, clear existing text first (`Ctrl+A` then type/paste, or `act_control(action="fill")`) so inputs never concatenate; when a setting is missing from a simplified Preferences view, look for an `All` / `Advanced` toggle; and after visual canvas/image edits or dialog saves, inspect the final window (`screenshot`) before claiming completion.
+- For cascading submenus (`>` arrow) or hover-revealed controls, use `click_point(x, y, button="hover")` (or `Right` arrow key) instead of clicking so the menu stays open. When left-clicking or invoking a tree/list/folder item only selects or expands it without showing the needed action (e.g. New Folder, Rename, Properties), call `click_point(x, y, button="right")` on its `@(x,y)` coordinates to open its context menu.
+- In spreadsheet grids, NEVER guess a specific cell address (e.g. `E3`) by raw pixel click alone — jump to the target cell via the Name Box (`Ctrl+Shift+T` or clicking the Name Box control, typing the cell address + Enter) and confirm the active cell address before typing a formula. After Find & Replace, verify zero remaining matches (`No results`) in `inspect_window` or `screenshot` (click the visible `Replace All` button directly if matches like `1 of 9` remain) before saving.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached screenshot directly without re-calling `screenshot`.
 - Stop immediately once the user's request is verified complete."#;
 
@@ -186,14 +188,14 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "click_point",
-                "description": "Click a visual point (x, y in 0..1000 thousandths relative to THAT window — always take screenshot(full_screen=false, window_id=...) first unless exact @(x,y) coordinates were already given; NEVER reuse full_screen=true coordinates for click_point). Supports left, right (context menu), and double clicks.",
+                "description": "Click or hover at a visual point (x, y in 0..1000 thousandths relative to THAT window — always take screenshot(full_screen=false, window_id=...) first unless exact @(x,y) coordinates were already given; NEVER reuse full_screen=true coordinates for click_point). Supports left, right (context menu), double, and hover (expand cascading submenus/popovers without clicking).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
                         "x": {"type": "integer"},
                         "y": {"type": "integer"},
-                        "button": {"type": "string", "enum": ["left", "right", "double"], "description": "Mouse button action (default 'left'; use 'right' for context menus, 'double' to double-click)"}
+                        "button": {"type": "string", "enum": ["left", "right", "double", "hover"], "description": "Mouse pointer action (default 'left'; use 'right' for context menus, 'double' to double-click, 'hover' to move without clicking and expand cascading submenus)"}
                     },
                     "required": ["x", "y"]
                 }

@@ -430,6 +430,7 @@ pub(super) async fn execute_agent_tool(
                                 "Button"
                                     | "Hyperlink"
                                     | "Edit"
+                                    | "Slider"
                                     | "Document"
                                     | "TabItem"
                                     | "MenuItem"
@@ -1016,10 +1017,11 @@ pub(super) async fn execute_agent_tool(
                 "left" => MouseButton::Left,
                 "right" => MouseButton::Right,
                 "double" => MouseButton::Double,
+                "hover" => MouseButton::Hover,
                 other => {
                     return (
                         format!(
-                            "error: unsupported button '{}' (use left|right|double)",
+                            "error: unsupported button '{}' (use left|right|double|hover)",
                             other
                         ),
                         None,
@@ -1030,7 +1032,7 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
-            if !w.active {
+            if !w.active && button != MouseButton::Hover {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
@@ -1117,7 +1119,9 @@ pub(super) async fn execute_agent_tool(
                             y: hy,
                             width: Some(36),
                             height: Some(36),
-                            label: if reanchored_json.is_some() {
+                            label: if button == MouseButton::Hover {
+                                "悬停展开".into()
+                            } else if reanchored_json.is_some() {
                                 "动态重定位点击".into()
                             } else {
                                 "视觉点击".into()
@@ -1130,8 +1134,13 @@ pub(super) async fn execute_agent_tool(
             let mut after_title = w.title.clone();
             let mut visual_changed = false;
             if ok {
-                // Adaptive early-exit settle: return as soon as the title or frame changes.
-                for delay_ms in [80u64, 100, 140, 180] {
+                // Adaptive early-exit settle: hover needs a bit longer for cascading submenus to appear.
+                let waits: &[u64] = if button == MouseButton::Hover {
+                    &[140u64, 140]
+                } else {
+                    &[80u64, 100, 140, 180]
+                };
+                for &delay_ms in waits {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)

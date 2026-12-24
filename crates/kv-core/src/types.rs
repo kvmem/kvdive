@@ -176,6 +176,7 @@ pub enum MouseButton {
     Left,
     Right,
     Double,
+    Hover,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

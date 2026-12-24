@@ -131,6 +131,7 @@ pub fn click_point_raw_button(x: i32, y: i32, button: MouseButton) -> bool {
             std::thread::sleep(Duration::from_millis(30));
             send(abs | MOUSEEVENTF_LEFTUP)
         }
+        MouseButton::Hover => true,
     }
 }
 

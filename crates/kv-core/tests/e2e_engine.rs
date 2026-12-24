@@ -427,6 +427,7 @@ impl DesktopBackend for StatefulMockBackend {
             MouseButton::Left => format!("click_rel:{}:{},{}", target.id, x, y),
             MouseButton::Right => format!("click_rel:{}:right:{},{}", target.id, x, y),
             MouseButton::Double => format!("click_rel:{}:double:{},{}", target.id, x, y),
+            MouseButton::Hover => format!("click_rel:{}:hover:{},{}", target.id, x, y),
         };
         st.actions.push(entry);
         if st.mutate_on_action {
@@ -3047,5 +3048,36 @@ async fn e2e_click_point_reanchors_moving_target_before_click() {
         msg_after_click.contains("\"reanchored\""),
         "expected reanchored telemetry in click receipt, got: {}",
         msg_after_click
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_hover_dispatches_hover_without_clicking() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 140, "y": 175, "button": "hover"}),
+        )]),
+        MockReply::Content("已展开级联子菜单。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Editor — Window")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("悬停展开子菜单").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["click_point"]);
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        actions.iter().any(|a| a == "click_rel:100:hover:140,175"),
+        "expected hover action, got: {:?}",
+        actions
     );
 }
