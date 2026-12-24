@@ -656,13 +656,40 @@ pub async fn run_compact_loop(
             };
         }
 
-        // Verify window is still the exact foreground target before acting
-        let before_win = backend
+        // Verify window is still the exact foreground target before acting.
+        // If a same-PID modal/child dialog took focus (e.g. unsaved close or save-as prompt),
+        // project the new modal's controls and hand off to the agent instead of aborting.
+        let active_now = backend
             .list_windows(true, cfg.verify_enabled)
             .await
             .ok()
-            .and_then(|v| v.into_iter().find(|w| w.active && w.same_identity(window)));
-        let Some(before_win) = before_win else {
+            .and_then(|v| v.into_iter().find(|w| w.active));
+        let Some(before_win) = active_now
+            .as_ref()
+            .filter(|w| w.same_identity(window))
+            .cloned()
+        else {
+            if let Some(aw) = active_now {
+                if window.pid != 0 && aw.pid == window.pid {
+                    let mut modal_proj = SurfaceProjector::new();
+                    if let Ok(snap) = backend.read_uia(&aw, 360, 28, false).await {
+                        let _ = modal_proj.project(&snap, false);
+                    }
+                    return CompactOutcome::Delegate {
+                        compact_calls,
+                        compact_final_hits,
+                        visual_calls,
+                        handoff: build_compact_handoff(
+                            &aw,
+                            &modal_proj,
+                            &executed_ledger,
+                            &action_counts,
+                            "same-app-modal-opened",
+                        ),
+                        handoff_image: None,
+                    };
+                }
+            }
             return CompactOutcome::Completed {
                 reply: "操作期间前台窗口发生变化，已停止本轮。".into(),
                 verify: last_verify,

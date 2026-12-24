@@ -26,5 +26,9 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 kv-linux = { path = "../kv-linux" }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+x11rb = { version = "0.13", features = ["xtest"] }
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 kv-win = { path = "../kv-win" }

@@ -4,13 +4,15 @@ pub mod hud_linux;
 #[cfg(target_os = "linux")]
 mod a11y_linux;
 #[cfg(target_os = "linux")]
-mod capture_linux;
+pub mod capture_linux;
 #[cfg(target_os = "linux")]
-mod input_linux;
+pub mod input_linux;
+#[cfg(target_os = "linux")]
+pub mod safety_linux;
 #[cfg(target_os = "linux")]
 mod shell_linux;
 #[cfg(target_os = "linux")]
-mod windows_linux;
+pub mod windows_linux;
 
 pub use hud_linux::{HudHandle, HudSignal};
 
@@ -337,3 +339,8 @@ mod linux_impl {
 
 #[cfg(target_os = "linux")]
 pub use linux_impl::{x11_available, LinuxDesktopBackend};
+#[cfg(target_os = "linux")]
+pub use safety_linux::{
+    cancel_and_release_inputs_now, clear_input_cancel, query_active_x11_inputs,
+    release_all_inputs_on_fresh_x11, run_input_reaper_stdin_loop, InputReaperGuard, ReleaseReport,
+};

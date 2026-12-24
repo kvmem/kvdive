@@ -1,5 +1,6 @@
 pub mod folder;
 pub mod grounding;
+pub mod mcp;
 pub mod planner;
 pub mod prefs;
 pub mod runtime;

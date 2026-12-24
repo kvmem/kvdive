@@ -4,6 +4,7 @@ use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
 use kv_audio::{VoiceEvent, VoicePipeline};
 use kv_client::KvMemClient;
+use kv_core::mcp::McpServer;
 use kv_core::prefs::load_preferences;
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
 use kv_core::runtime::intent::{
@@ -814,6 +815,7 @@ async fn run_chat_mode(
                 }
                 let eng = engine.clone();
                 let hud_c = hud.clone();
+                clear_os_input_cancel();
                 active_task = Some(tokio::spawn(async move {
                     hud_c.begin_turn(&line);
                     let res = eng.run(&line).await;
@@ -828,20 +830,22 @@ async fn run_chat_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
+                        emergency_release_os_inputs();
                         let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
                         }
-                        println!("[紧急停止 {}ms] 已中断前后台所有操作", stop_ms);
+                        println!("[紧急停止 {}ms] 已中断前后台所有操作并释放按键", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     }
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            emergency_release_os_inputs();
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
                                 drain_or_abort(h, 150).await;
                             }
-                            println!("[接管 {}ms] 检测到手动鼠标操作，已暂停助手", stop_ms);
+                            println!("[接管 {}ms] 检测到手动鼠标操作，已暂停助手并释放按键", stop_ms);
                             hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
                         }
                     }
@@ -938,11 +942,12 @@ async fn run_mic_mode(
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
+                        emergency_release_os_inputs();
                         let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
                         }
-                        println!("[紧急停止 {}ms] 已中断前后台所有操作", stop_ms);
+                        println!("[紧急停止 {}ms] 已中断前后台所有操作并释放按键", stop_ms);
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     }
                     HudSignal::Mute => {
@@ -958,11 +963,12 @@ async fn run_mic_mode(
                     }
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            emergency_release_os_inputs();
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
                                 drain_or_abort(h, 150).await;
                             }
-                            println!("[接管 {}ms] 检测到手动键鼠操作，已暂停助手", stop_ms);
+                            println!("[接管 {}ms] 检测到手动键鼠操作，已暂停助手并释放按键", stop_ms);
                             hud_state(&hud, "takeover", "已暂停", "检测到手动操作");
                         }
                     }
@@ -1077,6 +1083,7 @@ async fn run_mic_mode(
                         }
                         let eng = engine.clone();
                         let hud_c = hud.clone();
+                        clear_os_input_cancel();
                         active_task = Some(tokio::spawn(async move {
                             hud_c.begin_turn(&text);
                             let res = eng.run(&text).await;
@@ -1103,8 +1110,121 @@ async fn run_mic_mode(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn print_usage() {
+    println!(
+        "kv-dive {} — Native Rust local voice & MCP desktop agent\n\
+         \n\
+         USAGE:\n\
+           kv-dive [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+           --mic                  Start full-duplex local voice assistant (default)\n\
+           --chat                 Start interactive non-blocking terminal chat mode\n\
+           --mcp                  Start stdio JSON-RPC 2.0 MCP server (16 fast/full desktop tools)\n\
+           --run <TASK> [--warm]  Execute a single natural-language desktop command\n\
+           --eval-server          Start line-delimited JSON evaluation server\n\
+           --check                Verify KVMem endpoint, display, and local audio assets\n\
+           --list-inputs          List available microphone input devices\n\
+           --test-audio [WAV]     Run local VAD + ASR probe on a WAV file\n\
+           --headless             Disable desktop HUD overlay\n\
+           --version, -V          Print version and exit immediately\n\
+           --help, -h             Print this help and exit immediately",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn emergency_release_os_inputs() {
+    let _ = kv_linux::cancel_and_release_inputs_now();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn emergency_release_os_inputs() {}
+
+#[cfg(target_os = "linux")]
+fn clear_os_input_cancel() {
+    kv_linux::clear_input_cancel();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn clear_os_input_cancel() {}
+
+async fn run_mcp_mode(
+    engine: Arc<DesktopEngine>,
+    backend: Arc<dyn DesktopBackend>,
+    cfg: EngineConfig,
+    hud: HudHandle,
+    mut sig_rx: mpsc::UnboundedReceiver<HudSignal>,
+) -> Result<()> {
+    let server = Arc::new(McpServer::new(engine, backend, cfg).with_input_hooks(
+        Arc::new(emergency_release_os_inputs),
+        Arc::new(clear_os_input_cancel),
+    ));
+
+    let srv_sig = server.clone();
+    let hud_sig = hud.clone();
+    let sig_task = tokio::spawn(async move {
+        while let Some(sig) = sig_rx.recv().await {
+            match sig {
+                HudSignal::Stop => {
+                    let _ = srv_sig.pause_external("hotkey_or_double_escape_stop").await;
+                    hud_state(&hud_sig, "ready", "MCP 已急停", "已释放按键并暂停操作");
+                }
+                HudSignal::Takeover => {
+                    let _ = srv_sig.pause_external("physical_takeover").await;
+                    hud_state(&hud_sig, "takeover", "MCP 已暂停", "检测到物理键鼠接管");
+                }
+                HudSignal::Mute => {}
+            }
+        }
+    });
+
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut line = String::new();
+        while stdin.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+            let _ = line_tx.send(std::mem::take(&mut line));
+        }
+    });
+
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    while let Some(line) = line_rx.recv().await {
+        if let Some(resp) = server.handle_rpc_line(&line).await {
+            writeln!(out, "{}", resp)?;
+            out.flush()?;
+        }
+    }
+    sig_task.abort();
+    hud.close();
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Instant zero-runtime CLI paths (~1-2ms cold start, zero Tokio/audio/KVMem init).
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("kv-dive {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if args.iter().any(|a| a == "--input-reaper") {
+        return kv_linux::run_input_reaper_stdin_loop();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(args))
+}
+
+async fn async_main(args: Vec<String>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1112,8 +1232,6 @@ async fn main() -> Result<()> {
         )
         .with_writer(io::stderr)
         .init();
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--list-inputs") {
         for (name, id) in list_inputs()? {
@@ -1132,6 +1250,33 @@ async fn main() -> Result<()> {
 
     if args.iter().any(|a| a == "--check") {
         return run_check(&cfg).await;
+    }
+
+    if args.iter().any(|a| a == "--mcp") {
+        #[cfg(target_os = "linux")]
+        let _reaper = if std::env::var("DIVE_NO_REAPER").as_deref() != Ok("1") {
+            kv_linux::InputReaperGuard::spawn_current_exe().ok()
+        } else {
+            None
+        };
+        let mut mcp_cfg = cfg;
+        mcp_cfg.allow_apps = true;
+        mcp_cfg.allow_system_input = true;
+        let env_not_zero = |k: &str| std::env::var(k).map(|v| v != "0").unwrap_or(true);
+        mcp_cfg.folder_actions = env_not_zero("DIVE_FILES");
+        mcp_cfg.overlay_actions = env_not_zero("DIVE_OVERLAY");
+        mcp_cfg.shell_actions = env_not_zero("DIVE_SHELL");
+        mcp_cfg.confirm_destructive = std::env::var("DIVE_CONFIRM_GATE")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let headless = std::env::var("DIVE_HUD").as_deref() == Ok("0")
+            || args.iter().any(|a| a == "--headless");
+        let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
+        let (sig_tx, sig_rx) = mpsc::unbounded_channel();
+        let hud = HudHandle::start(headless, takeover, sig_tx);
+        let backend: Arc<dyn DesktopBackend> = Arc::new(PlatformBackend::new(Some(hud.clone())));
+        let engine = Arc::new(DesktopEngine::new(backend.clone(), mcp_cfg.clone()));
+        return run_mcp_mode(engine, backend, mcp_cfg, hud, sig_rx).await;
     }
 
     if args.iter().any(|a| a == "--eval-server") {
@@ -1178,6 +1323,12 @@ async fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--chat") {
+        #[cfg(target_os = "linux")]
+        let _reaper = if std::env::var("DIVE_NO_REAPER").as_deref() != Ok("1") {
+            kv_linux::InputReaperGuard::spawn_current_exe().ok()
+        } else {
+            None
+        };
         let headless = std::env::var("DIVE_HUD").as_deref() == Ok("0")
             || args.iter().any(|a| a == "--headless");
         let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
@@ -1199,6 +1350,12 @@ async fn main() -> Result<()> {
         return run_chat_mode(engine, hud, sig_rx).await;
     }
 
+    #[cfg(target_os = "linux")]
+    let _reaper = if std::env::var("DIVE_NO_REAPER").as_deref() != Ok("1") {
+        kv_linux::InputReaperGuard::spawn_current_exe().ok()
+    } else {
+        None
+    };
     let headless =
         std::env::var("DIVE_HUD").as_deref() == Ok("0") || args.iter().any(|a| a == "--headless");
     let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");

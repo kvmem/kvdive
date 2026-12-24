@@ -6,8 +6,10 @@ mod ui;
 mod visual_annotate;
 
 pub use exec::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
+pub(crate) use exec::assemble_send_keys_chords;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
+pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
 
 use crate::planner::loop_engine::PrewarmedScreen;
 use crate::planner::worker::BackgroundWorkerManager;
@@ -23,7 +25,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use ui::{attach_ui_diff, has_substantive_controls_in_snap, snapshot_control_map};
+use ui::{has_substantive_controls_in_snap, snapshot_control_map};
 use visual_annotate::annotate_last_pointer_on_screenshot;
 
 static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
