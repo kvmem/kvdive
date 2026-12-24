@@ -487,10 +487,7 @@ async fn run_eval_server(engine: Arc<DesktopEngine>) -> Result<()> {
                 out.flush()?;
             }
             "set_async_worker" => {
-                let enabled = req
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let enabled = req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
                 engine.set_async_worker(enabled);
                 writeln!(out, "{}", json!({"ok": true, "async_worker": enabled}))?;
                 out.flush()?;
@@ -964,13 +961,15 @@ async fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--eval-server") {
-        // Eval mode pre-authorizes folder & overlay actions matching benchmark withConsent(true)
+        // Eval mode pre-authorizes consent-gated actions matching benchmark withConsent(true),
+        // while honoring explicit `DIVE_SHELL=0`, `DIVE_FILES=0`, `DIVE_OVERLAY=0` overrides.
         let mut eval_cfg = cfg;
         eval_cfg.allow_apps = true;
         eval_cfg.allow_system_input = true;
-        eval_cfg.folder_actions = true;
-        eval_cfg.overlay_actions = true;
-        eval_cfg.shell_actions = true;
+        let env_not_zero = |k: &str| std::env::var(k).map(|v| v != "0").unwrap_or(true);
+        eval_cfg.folder_actions = env_not_zero("DIVE_FILES");
+        eval_cfg.overlay_actions = env_not_zero("DIVE_OVERLAY");
+        eval_cfg.shell_actions = env_not_zero("DIVE_SHELL");
         let backend = Arc::new(PlatformBackend::new(None));
         let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
         return run_eval_server(engine).await;
@@ -1007,7 +1006,9 @@ async fn main() -> Result<()> {
         let show_term = std::env::var("DIVE_WORKER_TERMINAL")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let cfg = cfg.with_async_worker(async_w).with_worker_terminal(show_term);
+        let cfg = cfg
+            .with_async_worker(async_w)
+            .with_worker_terminal(show_term);
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
@@ -1026,7 +1027,9 @@ async fn main() -> Result<()> {
     let show_term = std::env::var("DIVE_WORKER_TERMINAL")
         .map(|v| v != "0")
         .unwrap_or(true);
-    let cfg = cfg.with_async_worker(async_w).with_worker_terminal(show_term);
+    let cfg = cfg
+        .with_async_worker(async_w)
+        .with_worker_terminal(show_term);
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));

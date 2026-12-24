@@ -1,3 +1,7 @@
+use super::reanchor::{
+    decode_data_url_to_gray, reanchor_point, resize_gray_if_needed, LastVisualFrame,
+    REANCHOR_WORK_WIDTH,
+};
 use super::tools_io::{
     tool_edit_file, tool_fetch_url, tool_list_dir, tool_open_file, tool_preview_doc,
     tool_read_file, tool_search_files, tool_write_file,
@@ -210,6 +214,7 @@ pub(super) async fn execute_agent_tool(
     default_cwd: Option<&str>,
     open_doc_paths: &[String],
     last_ctrl_map: &std::collections::BTreeMap<String, String>,
+    last_visual: Option<&LastVisualFrame>,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -320,9 +325,7 @@ pub(super) async fn execute_agent_tool(
                 let rows = backend.list_windows(false, false).await.unwrap_or_default();
                 let targets: Vec<WindowInfo> = rows
                     .into_iter()
-                    .filter(|w| {
-                        !w.id.is_empty() && !w.is_self_window() && !exclude.contains(&w.id)
-                    })
+                    .filter(|w| !w.id.is_empty() && !w.is_self_window() && !exclude.contains(&w.id))
                     .collect();
                 let mut acted = Vec::new();
                 for w in &targets {
@@ -562,8 +565,8 @@ pub(super) async fn execute_agent_tool(
                 w.clone()
             };
             let ctrl_row_before = last_ctrl_map.get(key).map(|s| s.as_str()).unwrap_or("");
-            let is_toggle_ctrl = ctrl_row_before.contains(" CheckBox ")
-                || ctrl_row_before.contains(" RadioButton ");
+            let is_toggle_ctrl =
+                ctrl_row_before.contains(" CheckBox ") || ctrl_row_before.contains(" RadioButton ");
             let prev_toggle_checked = if ctrl_row_before.contains("[checked]")
                 || ctrl_row_before.contains("[selected]")
             {
@@ -732,6 +735,11 @@ pub(super) async fn execute_agent_tool(
                 .as_ref()
                 .map(|x| x.title.clone())
                 .unwrap_or_default();
+            let after_wid = after_win
+                .as_ref()
+                .map(|x| x.id.clone())
+                .unwrap_or_else(|| before_win.id.clone());
+            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
             let (screen_changed, verify_str) = match after_win {
                 Some(ref aw) => {
                     let chk = assess_change(&before_win, aw);
@@ -741,7 +749,9 @@ pub(super) async fn execute_agent_tool(
                         Verdict::Uncertain => format!("uncertain/{}", chk.signal),
                     };
                     (
-                        aw.title != before_win.title || chk.verdict == Verdict::Confirmed,
+                        aw.title != before_win.title
+                            || active_window_changed
+                            || chk.verdict == Verdict::Confirmed,
                         v,
                     )
                 }
@@ -752,6 +762,8 @@ pub(super) async fn execute_agent_tool(
                     "ok": ok,
                     "before_title": before_win.title,
                     "active_title": after_title,
+                    "active_window_id": after_wid,
+                    "active_window_changed": active_window_changed,
                     "screen_changed": screen_changed,
                     "verify": verify_str,
                     "click_fallback": fell_back_to_click,
@@ -802,39 +814,64 @@ pub(super) async fn execute_agent_tool(
             });
             let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
             let mut after_title = w.title.clone();
+            let mut after_wid = w.id.clone();
             if is_save {
-                tokio::time::sleep(Duration::from_millis(320)).await;
-                after_title = backend
-                    .list_windows(true, false)
-                    .await
-                    .ok()
-                    .and_then(|v| v.into_iter().find(|x| x.active))
-                    .map(|x| x.title)
-                    .unwrap_or_default();
-            } else {
-                for wait_ms in [55u64, 80, 105] {
+                for wait_ms in [150u64, 200, 250] {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    after_title = backend
+                    if let Some(aw) = backend
                         .list_windows(true, false)
                         .await
                         .ok()
                         .and_then(|v| v.into_iter().find(|x| x.active))
-                        .map(|x| x.title)
-                        .unwrap_or_default();
-                    if after_title != w.title && !is_transient_nav_title(&after_title) {
+                    {
+                        after_title = aw.title;
+                        after_wid = aw.id;
+                    }
+                    if after_wid != w.id || after_title != w.title {
+                        break;
+                    }
+                }
+            } else {
+                for wait_ms in [55u64, 80, 105] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    if let Some(aw) = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active))
+                    {
+                        after_title = aw.title;
+                        after_wid = aw.id;
+                    }
+                    if (after_wid != w.id || after_title != w.title)
+                        && !is_transient_nav_title(&after_title)
+                    {
                         break;
                     }
                 }
             }
+            let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
             (
-                json!({"ok": ok, "sent": chords.len(), "before_title": w.title, "active_title": after_title}).to_string(),
+                json!({
+                    "ok": ok,
+                    "sent": chords.len(),
+                    "before_title": w.title,
+                    "active_title": after_title,
+                    "active_window_id": after_wid,
+                    "active_window_changed": active_window_changed,
+                })
+                .to_string(),
                 None,
                 !ok,
             )
         }
         "paste_text" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
-            let Some(text) = args.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let Some(text) = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            else {
                 return (
                     "error: paste_text requires a non-empty `text` argument (e.g. paste_text(text=\"https://...\", submit=true))".into(),
                     None,
@@ -856,9 +893,10 @@ pub(super) async fn execute_agent_tool(
             // focus is on a non-editable window frame (`w.control.is_some()` and not Edit/Document).
             // When `w.control` is `None` (e.g. Linux X11), trust the live keyboard focus placed by
             // `Ctrl+T` / `Ctrl+L` / `act_control` so we never steal focus away from an address bar or cell.
-            let known_non_text_focus = w.control.as_deref().is_some_and(|c| {
-                !matches!(c, "ControlType.Edit" | "ControlType.Document")
-            });
+            let known_non_text_focus = w
+                .control
+                .as_deref()
+                .is_some_and(|c| !matches!(c, "ControlType.Edit" | "ControlType.Document"));
             if known_non_text_focus {
                 if let Ok(snap) = backend.read_uia(&w, 120, 12, false).await {
                     if let Some(doc) = snap
@@ -1006,8 +1044,61 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
+            // Pre-click visual patch re-anchoring (visual servoing): if the target pixels around
+            // (x, y) moved since the last screenshot of this window, track the exact visual patch
+            // in a fresh live frame (<10 ms) so clicks land on moving modals/popups instead of stale
+            // coordinates. Static UI targets exit in <0.1 ms with zero coordinate change.
+            let mut click_x = x as i32;
+            let mut click_y = y as i32;
+            let mut reanchored_json: Option<Value> = None;
+            if matches!(button, MouseButton::Left | MouseButton::Double) {
+                if let Some(ref_frame) = last_visual.filter(|f| {
+                    f.window_id == w.id && f.captured_at.elapsed() <= Duration::from_secs(10)
+                }) {
+                    let rt0 = std::time::Instant::now();
+                    if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await {
+                        if let Some((cw, ch, cgray)) =
+                            decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
+                        {
+                            if let Some(aligned) = resize_gray_if_needed(
+                                cgray,
+                                cw,
+                                ch,
+                                ref_frame.width,
+                                ref_frame.height,
+                            ) {
+                                if let Some(m) =
+                                    reanchor_point(ref_frame, &aligned, click_x, click_y)
+                                {
+                                    let elapsed_ms = rt0.elapsed().as_millis() as u64;
+                                    tracing::info!(
+                                        "click_point re-anchored ({},{}) -> ({},{}) zncc={:.3} mad={:.1}->{:.1} disp={:.1}px ({}ms)",
+                                        click_x,
+                                        click_y,
+                                        m.x,
+                                        m.y,
+                                        m.zncc,
+                                        m.same_pos_mad,
+                                        m.mad,
+                                        m.disp_px,
+                                        elapsed_ms
+                                    );
+                                    reanchored_json = Some(json!({
+                                        "from": [click_x, click_y],
+                                        "to": [m.x, m.y],
+                                        "zncc": (m.zncc * 1000.0).round() / 1000.0,
+                                        "elapsed_ms": elapsed_ms,
+                                    }));
+                                    click_x = m.x;
+                                    click_y = m.y;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let ok = backend
-                .click_window_relative_button(&w, x as i32, y as i32, button)
+                .click_window_relative_button(&w, click_x, click_y, button)
                 .await
                 .unwrap_or(false);
             if ok {
@@ -1016,15 +1107,21 @@ pub(super) async fn execute_agent_tool(
                         b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
                     if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
                         let hx = nums[0]
-                            + (((nums[2] - nums[0]) as f64) * (x as f64 / 1000.0)).round() as i32;
+                            + (((nums[2] - nums[0]) as f64) * (click_x as f64 / 1000.0)).round()
+                                as i32;
                         let hy = nums[1]
-                            + (((nums[3] - nums[1]) as f64) * (y as f64 / 1000.0)).round() as i32;
+                            + (((nums[3] - nums[1]) as f64) * (click_y as f64 / 1000.0)).round()
+                                as i32;
                         backend.emit_halo(&crate::types::HaloTarget {
                             x: hx,
                             y: hy,
                             width: Some(36),
                             height: Some(36),
-                            label: "视觉点击".into(),
+                            label: if reanchored_json.is_some() {
+                                "动态重定位点击".into()
+                            } else {
+                                "视觉点击".into()
+                            },
                         });
                     }
                 }
@@ -1085,21 +1182,27 @@ pub(super) async fn execute_agent_tool(
                 }
                 None => (visual_changed, "uncertain/none".into()),
             };
-            (
-                json!({
-                    "ok": ok,
-                    "button": button,
-                    "before_title": before_win.title,
-                    "active_title": after_title,
-                    "title_changed": title_changed,
-                    "visual_changed": visual_changed || screen_changed,
-                    "screen_changed": screen_changed,
-                    "verify": verify_str,
-                })
-                .to_string(),
-                None,
-                !ok,
-            )
+            let after_wid = after_win
+                .as_ref()
+                .map(|x| x.id.clone())
+                .unwrap_or_else(|| before_win.id.clone());
+            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            let mut receipt = json!({
+                "ok": ok,
+                "button": button,
+                "before_title": before_win.title,
+                "active_title": after_title,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+                "title_changed": title_changed,
+                "visual_changed": visual_changed || screen_changed,
+                "screen_changed": screen_changed,
+                "verify": verify_str,
+            });
+            if let Some(re) = reanchored_json {
+                receipt["reanchored"] = re;
+            }
+            (receipt.to_string(), None, !ok)
         }
         "drag_point" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());

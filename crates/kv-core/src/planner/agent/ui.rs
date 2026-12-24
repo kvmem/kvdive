@@ -273,6 +273,7 @@ pub(super) fn snapshot_control_map(
 pub(super) async fn attach_ui_diff(
     backend: &dyn DesktopBackend,
     last_ctrl_map: &mut std::collections::BTreeMap<String, String>,
+    last_active_win_id: &mut String,
     out_text: &mut String,
 ) {
     let Ok(mut parsed) = serde_json::from_str::<Value>(out_text) else {
@@ -287,13 +288,45 @@ pub(super) async fn attach_ui_diff(
     }) else {
         return;
     };
+    let window_switched = !last_active_win_id.is_empty() && active_win.id != *last_active_win_id;
+    *last_active_win_id = active_win.id.clone();
+
+    if window_switched {
+        obj.insert("active_window_id".into(), json!(active_win.id));
+        obj.insert("active_window_title".into(), json!(active_win.title));
+        obj.insert("active_window_changed".into(), json!(true));
+    } else if !obj.contains_key("active_window_id") {
+        obj.insert("active_window_id".into(), json!(active_win.id));
+    }
+
     let Ok(snap) = backend.read_uia(&active_win, 360, 28, false).await else {
+        if window_switched {
+            *out_text = parsed.to_string();
+        }
         return;
     };
     let cur_rows = project_control_rows(&snap);
+    let mut next_map = std::collections::BTreeMap::new();
+    if window_switched {
+        // A new dialog, modal, or child window took focus — surface its interactive controls
+        // immediately so the agent acts directly on the new window instead of the blocked parent.
+        let mut dialog_ctrls = Vec::new();
+        for (k, row) in cur_rows {
+            if dialog_ctrls.len() < 32 {
+                dialog_ctrls.push(row.clone());
+            }
+            next_map.insert(k, row);
+        }
+        *last_ctrl_map = next_map;
+        if !dialog_ctrls.is_empty() {
+            obj.insert("dialog_controls".into(), json!(dialog_ctrls));
+        }
+        *out_text = parsed.to_string();
+        return;
+    }
+
     let mut added = Vec::new();
     let mut changed = Vec::new();
-    let mut next_map = std::collections::BTreeMap::new();
     for (k, row) in cur_rows {
         match last_ctrl_map.get(&k) {
             None if added.len() < 20 => {
