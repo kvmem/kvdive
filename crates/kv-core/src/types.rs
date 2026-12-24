@@ -228,6 +228,19 @@ pub struct HudEvent {
     pub tts: String,
 }
 
+/// Live snapshot of background slow-brain worker activity rendered inside the
+/// floating HUD capsule and system tray menu.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHudStatus {
+    pub running_count: usize,
+    pub job_id: String,
+    pub task_preview: String,
+    pub stage: String,
+    pub elapsed_sec: u64,
+    pub recent_step: String,
+    pub yielded_for_fg: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HaloStyle {
@@ -297,6 +310,8 @@ pub struct WorkerConfig {
     pub env: HashMap<String, String>,
     #[serde(default, rename = "showTerminal")]
     pub show_terminal: bool,
+    #[serde(default, rename = "proxyPort")]
+    pub proxy_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -383,6 +398,10 @@ impl EngineConfig {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(240);
+                let proxy_port = std::env::var("KVDIVE_WORKER_PROXY_PORT")
+                    .ok()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|&p| p > 0);
                 WorkerConfig {
                     cmd,
                     args,
@@ -390,6 +409,7 @@ impl EngineConfig {
                     timeout_sec,
                     env: HashMap::new(),
                     show_terminal: false,
+                    proxy_port,
                 }
             });
         Self {
@@ -422,7 +442,16 @@ impl EngineConfig {
 
     pub fn with_worker(mut self, worker: Option<WorkerConfig>) -> Self {
         if self.worker.is_none() {
-            self.worker = worker.filter(|w| !w.cmd.trim().is_empty());
+            let mut w = worker.filter(|w| !w.cmd.trim().is_empty());
+            if let Some(ref mut wc) = w {
+                if wc.proxy_port.is_none() {
+                    wc.proxy_port = std::env::var("KVDIVE_WORKER_PROXY_PORT")
+                        .ok()
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .filter(|&p| p > 0);
+                }
+            }
+            self.worker = w;
         }
         self
     }

@@ -3,6 +3,7 @@
 use crate::hud_render::{state_accent, Canvas, Rgba};
 use kv_core::types::{
     ActivityEvent, ActivityKind, ConfirmDecision, ConfirmRequest, HaloStyle, HaloTarget, HudEvent,
+    WorkerHudStatus,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,16 +11,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
-    GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT,
-    LOGPIXELSX, TRANSPARENT,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    HBITMAP, HDC, HFONT, LOGPIXELSX, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -28,18 +29,25 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
 };
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow,
-    GWL_EXSTYLE, HHOOK, HTCLIENT, HTTRANSPARENT, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MSG,
-    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
+    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON,
+    HTCLIENT, HTTRANSPARENT, ICONINFO, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_UPDATE: u32 = WM_APP + 1;
@@ -49,6 +57,20 @@ const WM_HALO_TRIGGER: u32 = WM_APP + 4;
 const WM_HALO_CLEAR: u32 = WM_APP + 5;
 const WM_DOUBLE_ESC: u32 = WM_APP + 6;
 const WM_CONFIRM_START: u32 = WM_APP + 7;
+const WM_TRAY_ICON: u32 = WM_APP + 8;
+const WM_HUD_BALLOON: u32 = WM_APP + 9;
+
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x0012;
+
+const TRAY_UID: u32 = 1;
+const MENU_MUTE: u32 = 1001;
+const MENU_STOP: u32 = 1002;
+const MENU_CANCEL_WORKER: u32 = 1003;
+const MENU_TOGGLE_HUD: u32 = 1004;
+const MENU_OPEN_WORKSPACE: u32 = 1005;
+const MENU_QUIT: u32 = 1006;
 
 const TIMER_ANIM: usize = 101;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
@@ -67,6 +89,10 @@ pub enum HudSignal {
     Stop,
     Mute,
     Takeover,
+    CancelWorkers,
+    OpenWorkspace,
+    PowerResume,
+    Quit,
 }
 
 #[derive(Clone)]
@@ -88,6 +114,8 @@ struct HudVisualState {
     final_elapsed_ms: Option<u64>,
     finished_at: Option<Instant>,
     steps: VecDeque<StepRow>,
+    worker: Option<WorkerHudStatus>,
+    user_hidden: bool,
     headless: bool,
     border_alpha: f32,
 }
@@ -104,10 +132,18 @@ impl Default for HudVisualState {
             final_elapsed_ms: None,
             finished_at: None,
             steps: VecDeque::new(),
+            worker: None,
+            user_hidden: false,
             headless: false,
             border_alpha: 0.0,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct HudActionRects {
+    worker_cancel: [i32; 4],
+    worker_cancel_valid: bool,
 }
 
 #[derive(Clone)]
@@ -145,6 +181,9 @@ struct HudRuntimeWindows {
     halo_visible: bool,
     interactive: bool,
     anim_running: bool,
+    tray_added: bool,
+    tray_icon: Option<HICON>,
+    tray_sig: String,
     boot_at: Instant,
 }
 
@@ -153,6 +192,8 @@ static GLOBAL_HUD_STATE: OnceLock<Mutex<HudVisualState>> = OnceLock::new();
 static GLOBAL_HALO_STATE: OnceLock<Mutex<Option<HaloAnimState>>> = OnceLock::new();
 static GLOBAL_CONFIRM_STATE: OnceLock<Mutex<Option<PendingConfirm>>> = OnceLock::new();
 static GLOBAL_CONFIRM_RECTS: OnceLock<Mutex<ConfirmButtonRects>> = OnceLock::new();
+static GLOBAL_ACTION_RECTS: OnceLock<Mutex<HudActionRects>> = OnceLock::new();
+static GLOBAL_BALLOON: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static GLOBAL_SIGNAL_TX: OnceLock<Mutex<Option<UnboundedSender<HudSignal>>>> = OnceLock::new();
 static GLOBAL_WINDOWS: OnceLock<Mutex<Option<HudRuntimeWindows>>> = OnceLock::new();
 static HOOK_BOOT_TIME: OnceLock<Instant> = OnceLock::new();
@@ -161,6 +202,320 @@ static TAKEOVER_ENABLED: AtomicBool = AtomicBool::new(false);
 static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 unsafe impl Send for HudRuntimeWindows {}
+
+fn lock_action_rects() -> std::sync::MutexGuard<'static, HudActionRects> {
+    GLOBAL_ACTION_RECTS
+        .get_or_init(|| Mutex::new(HudActionRects::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_balloon() -> std::sync::MutexGuard<'static, Option<(String, String)>> {
+    GLOBAL_BALLOON
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn emit_hud_signal(sig: HudSignal) {
+    if let Some(tx) = GLOBAL_SIGNAL_TX
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+    {
+        let _ = tx.send(sig);
+    }
+}
+
+fn write_wide_buf(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let max_len = dst.len() - 1;
+    for (slot, unit) in dst.iter_mut().take(max_len).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+unsafe fn create_tray_hicon(accent: Rgba, worker_active: bool) -> Option<HICON> {
+    const SZ: i32 = 32;
+    let mut canvas = Canvas::new(SZ, SZ);
+    canvas.draw_tray_badge(accent, worker_active);
+
+    let screen_dc = GetDC(HWND::default());
+    if screen_dc.is_invalid() {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SZ,
+            biHeight: -SZ,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let Ok(color_bmp) = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut ptr,
+        HANDLE::default(),
+        0,
+    ) else {
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return None;
+    };
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+    if ptr.is_null() {
+        let _ = DeleteObject(color_bmp);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(canvas.pixels.as_ptr(), ptr as *mut u32, (SZ * SZ) as usize);
+    let mask_bmp = CreateBitmap(SZ, SZ, 1, 1, None);
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let hicon = CreateIconIndirect(&info).ok();
+    let _ = DeleteObject(color_bmp);
+    if !mask_bmp.is_invalid() {
+        let _ = DeleteObject(mask_bmp);
+    }
+    hicon
+}
+
+unsafe fn sync_tray_icon(hwnd: HWND, wins: &mut HudRuntimeWindows, st: &HudVisualState) {
+    if st.headless {
+        return;
+    }
+    let worker_active = st.worker.is_some();
+    let tip = if let Some(ref w) = st.worker {
+        let yield_tag = if w.yielded_for_fg {
+            " · 让路中"
+        } else {
+            ""
+        };
+        format!(
+            "KV-Dive · {} | 慢脑 {} ({}s{})",
+            st.label, w.job_id, w.elapsed_sec, yield_tag
+        )
+    } else {
+        format!("KV-Dive · {}", st.label)
+    };
+    let sig = format!("{}|{}|{}", st.state, worker_active, tip);
+    if wins.tray_added && wins.tray_sig == sig {
+        return;
+    }
+    let accent = state_accent(&st.state);
+    let new_icon = create_tray_hicon(accent, worker_active);
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE
+            | NIF_TIP
+            | if new_icon.is_some() {
+                NIF_ICON
+            } else {
+                Default::default()
+            },
+        uCallbackMessage: WM_TRAY_ICON,
+        hIcon: new_icon.unwrap_or_default(),
+        ..Default::default()
+    };
+    write_wide_buf(&mut nid.szTip, &tip);
+    let ok = if !wins.tray_added {
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    } else {
+        Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+    };
+    if ok {
+        wins.tray_added = true;
+        wins.tray_sig = sig;
+        if let Some(old) = wins.tray_icon.replace(new_icon.unwrap_or_default()) {
+            if !old.is_invalid() {
+                let _ = DestroyIcon(old);
+            }
+        }
+    } else if let Some(ic) = new_icon {
+        if !ic.is_invalid() {
+            let _ = DestroyIcon(ic);
+        }
+    }
+}
+
+unsafe fn show_tray_balloon(hwnd: HWND, wins: &HudRuntimeWindows, title: &str, body: &str) {
+    if !wins.tray_added {
+        return;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    write_wide_buf(&mut nid.szInfoTitle, title);
+    write_wide_buf(&mut nid.szInfo, body);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND, wins: &mut HudRuntimeWindows) {
+    if wins.tray_added {
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        wins.tray_added = false;
+    }
+    if let Some(ic) = wins.tray_icon.take() {
+        if !ic.is_invalid() {
+            let _ = DestroyIcon(ic);
+        }
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let st = lock_state().clone();
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+    let status_text = if let Some(ref w) = st.worker {
+        format!(
+            "KV-Dive · {} | 慢脑 {} ({}s)",
+            st.label, w.job_id, w.elapsed_sec
+        )
+    } else {
+        format!("KV-Dive · {}", st.label)
+    };
+    let h_status = HSTRING::from(status_text);
+    let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(h_status.as_ptr()));
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let mute_label = if st.state == "muted" {
+        "恢复语音监听 (Alt+Shift+M)"
+    } else {
+        "静音麦克风 (Alt+Shift+M)"
+    };
+    let h_mute = HSTRING::from(mute_label);
+    let mute_flags = if st.state == "muted" {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(
+        hmenu,
+        mute_flags,
+        MENU_MUTE as usize,
+        PCWSTR(h_mute.as_ptr()),
+    );
+
+    let h_stop = HSTRING::from("紧急停止所有任务 (Alt+Shift+S)");
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_STOP as usize,
+        PCWSTR(h_stop.as_ptr()),
+    );
+
+    let cancel_w_label = if let Some(ref w) = st.worker {
+        format!("取消后台慢脑 ({})", w.job_id)
+    } else {
+        "取消后台慢脑 (空闲)".to_string()
+    };
+    let h_cw = HSTRING::from(cancel_w_label);
+    let cw_flags = if st.worker.is_some() {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
+    let _ = AppendMenuW(
+        hmenu,
+        cw_flags,
+        MENU_CANCEL_WORKER as usize,
+        PCWSTR(h_cw.as_ptr()),
+    );
+
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let hud_label = if st.user_hidden {
+        "显示悬浮胶囊"
+    } else {
+        "隐藏悬浮胶囊"
+    };
+    let h_hud = HSTRING::from(hud_label);
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_TOGGLE_HUD as usize,
+        PCWSTR(h_hud.as_ptr()),
+    );
+
+    let h_ws = HSTRING::from("打开慢脑工作区");
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_OPEN_WORKSPACE as usize,
+        PCWSTR(h_ws.as_ptr()),
+    );
+
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let h_quit = HSTRING::from("退出 KV-Dive");
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_QUIT as usize,
+        PCWSTR(h_quit.as_ptr()),
+    );
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let chosen = TrackPopupMenuEx(
+        hmenu,
+        (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
+        pt.x,
+        pt.y,
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(hmenu);
+
+    match chosen.0 as u32 {
+        MENU_MUTE => emit_hud_signal(HudSignal::Mute),
+        MENU_STOP => {
+            let _ = resolve_active_confirm(ConfirmDecision::Stopped);
+            emit_hud_signal(HudSignal::Stop);
+            tick_visuals(hwnd);
+        }
+        MENU_CANCEL_WORKER => emit_hud_signal(HudSignal::CancelWorkers),
+        MENU_TOGGLE_HUD => {
+            {
+                let mut g = lock_state();
+                g.user_hidden = !g.user_hidden;
+            }
+            tick_visuals(hwnd);
+        }
+        MENU_OPEN_WORKSPACE => emit_hud_signal(HudSignal::OpenWorkspace),
+        MENU_QUIT => emit_hud_signal(HudSignal::Quit),
+        _ => {}
+    }
+}
 
 fn lock_state() -> std::sync::MutexGuard<'static, HudVisualState> {
     GLOBAL_HUD_STATE
@@ -548,6 +903,12 @@ fn is_animated_state(state: &str) -> bool {
 
 unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     if st.headless || hwnd.0 as isize == 0 {
+        lock_action_rects().worker_cancel_valid = false;
+        return;
+    }
+    if st.user_hidden {
+        lock_action_rects().worker_cancel_valid = false;
+        let _ = ShowWindow(hwnd, SW_HIDE);
         return;
     }
     let scale = hud_dpi_scale(hwnd);
@@ -560,8 +921,9 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
         .unwrap_or(false);
     let has_feed = !st.steps.is_empty() || !st.prompt.is_empty() || !st.reply.is_empty();
     let expanded = is_animated_state(&st.state) || (recently_finished && has_feed);
+    let has_worker = st.worker.is_some();
 
-    let card_w_dp: f32 = if expanded { 436.0 } else { 368.0 };
+    let card_w_dp: f32 = if expanded || has_worker { 436.0 } else { 368.0 };
     let pad_dp: f32 = 14.0;
 
     let step_count = if expanded { st.steps.len().min(5) } else { 0 };
@@ -583,7 +945,8 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     if expanded && !show_prompt && step_count == 0 && !show_reply {
         card_h_dp = 74.0;
     }
-    card_h_dp += 10.0;
+    let worker_strip_dp: f32 = if has_worker { 58.0 } else { 0.0 };
+    card_h_dp += worker_strip_dp + 10.0;
 
     let total_w = sp(card_w_dp + pad_dp * 2.0, scale);
     let total_h = sp(card_h_dp + pad_dp * 2.0 + 4.0, scale);
@@ -967,7 +1330,12 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
         // Wrapped multi-line reply card when done / clarifying
         if show_reply {
             cursor_y += sp(4.0, scale);
-            let box_bot = (card_y + card_h) as i32 - sp(12.0, scale);
+            let worker_reserve = if has_worker {
+                sp(worker_strip_dp + 4.0, scale)
+            } else {
+                0
+            };
+            let box_bot = (card_y + card_h) as i32 - sp(12.0, scale) - worker_reserve;
             let box_h = (box_bot - cursor_y).max(sp(30.0, scale));
             canvas.fill_round_rect(
                 inner_l as f32,
@@ -995,6 +1363,144 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
                 wrap_left,
             );
         }
+    }
+
+    // Integrated Slow-Brain Live Dock Strip (always visible when a background worker runs)
+    if let Some(ref w) = st.worker {
+        let strip_h = sp(48.0, scale);
+        let strip_y = (card_y + card_h) as i32 - sp(10.0, scale) - strip_h;
+        let strip_x = inner_l;
+        let strip_w = inner_r - inner_l;
+
+        // Hairline divider above dock strip
+        canvas.fill_round_rect(
+            strip_x as f32,
+            (strip_y - sp(6.0, scale)) as f32,
+            strip_w as f32,
+            sp(1.0, scale).max(1) as f32,
+            0.5,
+            Rgba::new(255, 255, 255, 22),
+            None,
+        );
+
+        let w_accent = if w.yielded_for_fg {
+            Rgba::new(251, 191, 36, 255) // Warm amber when yielding to foreground voice/GUI
+        } else {
+            Rgba::new(129, 140, 248, 255) // Soft indigo while running
+        };
+        let w_pulse = 0.5 + 0.5 * (phase_sec * 3.0).sin();
+        canvas.fill_round_rect(
+            strip_x as f32,
+            strip_y as f32,
+            strip_w as f32,
+            strip_h as f32,
+            sp(10.0, scale) as f32,
+            w_accent.with_alpha(20),
+            Some(w_accent.with_alpha(66)),
+        );
+        canvas.draw_glow_dot(
+            strip_x as f32 + sp(14.0, scale) as f32,
+            strip_y as f32 + sp(14.0, scale) as f32,
+            sp(3.6, scale) as f32,
+            sp(8.0 + 2.5 * w_pulse, scale) as f32,
+            w_accent,
+            0.70 + 0.30 * w_pulse,
+        );
+
+        // Clickable Cancel pill on the right
+        let btn_w = sp(48.0, scale);
+        let btn_h = sp(24.0, scale);
+        let btn_l = strip_x + strip_w - btn_w - sp(8.0, scale);
+        let btn_t = strip_y + (strip_h - btn_h) / 2;
+        let btn_r = btn_l + btn_w;
+        let btn_b = btn_t + btn_h;
+        canvas.fill_round_rect(
+            btn_l as f32,
+            btn_t as f32,
+            btn_w as f32,
+            btn_h as f32,
+            sp(7.0, scale) as f32,
+            Rgba::new(251, 113, 133, 38),
+            Some(Rgba::new(251, 113, 133, 130)),
+        );
+        let btn_rect = RECT {
+            left: btn_l,
+            top: btn_t,
+            right: btn_r,
+            bottom: btn_b,
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            btn_rect,
+            "取消",
+            Rgba::new(254, 205, 211, 255),
+            (DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CENTER).0,
+        );
+        {
+            let mut ar = lock_action_rects();
+            ar.worker_cancel = [btn_l, btn_t, btn_r, btn_b];
+            ar.worker_cancel_valid = true;
+        }
+
+        let extra_cnt = if w.running_count > 1 {
+            format!(" (+{})", w.running_count - 1)
+        } else {
+            String::new()
+        };
+        let yield_badge = if w.yielded_for_fg {
+            " · 让路前台"
+        } else {
+            ""
+        };
+        let header_txt = format!(
+            "慢脑 {}{} · {}s{}",
+            w.job_id, extra_cnt, w.elapsed_sec, yield_badge
+        );
+        let wh_r = RECT {
+            left: strip_x + sp(26.0, scale),
+            top: strip_y + sp(4.0, scale),
+            right: btn_l - sp(6.0, scale),
+            bottom: strip_y + sp(23.0, scale),
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_step_bold,
+            wh_r,
+            &header_txt,
+            Rgba::new(238, 242, 255, 250),
+            single_left,
+        );
+
+        let detail_txt = if !w.stage.trim().is_empty() {
+            w.stage.as_str()
+        } else if !w.recent_step.trim().is_empty() {
+            w.recent_step.as_str()
+        } else {
+            w.task_preview.as_str()
+        };
+        let wd_r = RECT {
+            left: strip_x + sp(26.0, scale),
+            top: strip_y + sp(24.0, scale),
+            right: btn_l - sp(6.0, scale),
+            bottom: strip_y + strip_h - sp(4.0, scale),
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            wd_r,
+            detail_txt,
+            Rgba::new(199, 210, 254, 225),
+            single_left,
+        );
+    } else {
+        lock_action_rects().worker_cancel_valid = false;
     }
 
     let _ = DeleteObject(f_title);
@@ -1583,8 +2089,12 @@ unsafe fn tick_visuals(hwnd: HWND) {
     };
     let phase_sec = wins.boot_at.elapsed().as_secs_f32();
 
-    set_hud_interactive(hwnd, wins, confirm_snap.is_some());
+    sync_tray_icon(hwnd, wins, &st_snap);
+    let worker_interactive =
+        confirm_snap.is_none() && st_snap.worker.is_some() && !st_snap.user_hidden;
+    set_hud_interactive(hwnd, wins, confirm_snap.is_some() || worker_interactive);
     if let Some(ref cv) = confirm_snap {
+        lock_action_rects().worker_cancel_valid = false;
         render_confirm_hud(hwnd, cv, phase_sec);
         render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
     } else {
@@ -1611,6 +2121,7 @@ unsafe fn tick_visuals(hwnd: HWND) {
         .unwrap_or(false);
     let need_timer = confirm_snap.is_some()
         || is_animated_state(&st_snap.state)
+        || st_snap.worker.is_some()
         || halo_active
         || st_snap.border_alpha > 0.015
         || waiting_collapse;
@@ -1644,19 +2155,58 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             tick_visuals(hwnd);
             LRESULT(0)
         }
+        WM_HUD_BALLOON => {
+            if let Some((title, body)) = lock_balloon().take() {
+                if let Some(wins) = GLOBAL_WINDOWS
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    show_tray_balloon(hwnd, wins, &title, &body);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_ICON => {
+            let ev = (lp.0 as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP {
+                {
+                    let mut g = lock_state();
+                    g.user_hidden = !g.user_hidden;
+                }
+                tick_visuals(hwnd);
+            } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                show_tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST_MSG => {
+            if wp.0 == PBT_APMRESUMEAUTOMATIC_CODE || wp.0 == PBT_APMRESUMESUSPEND_CODE {
+                emit_hud_signal(HudSignal::PowerResume);
+            }
+            LRESULT(1)
+        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             let rects = *lock_confirm_rects();
-            if rects.valid {
+            let action_rects = *lock_action_rects();
+            if rects.valid || action_rects.worker_cancel_valid {
                 let sx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
                 let sy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
                 let mut wr = RECT::default();
                 if GetWindowRect(hwnd, &mut wr).is_ok() {
                     let cx = sx - wr.left;
                     let cy = sy - wr.top;
-                    if point_in_rect(cx, cy, rects.confirm)
-                        || point_in_rect(cx, cy, rects.cancel)
-                        || point_in_rect(cx, cy, rects.stop)
+                    if rects.valid
+                        && (point_in_rect(cx, cy, rects.confirm)
+                            || point_in_rect(cx, cy, rects.cancel)
+                            || point_in_rect(cx, cy, rects.stop))
+                    {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                    if action_rects.worker_cancel_valid
+                        && point_in_rect(cx, cy, action_rects.worker_cancel)
                     {
                         return LRESULT(HTCLIENT as isize);
                     }
@@ -1666,9 +2216,10 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_LBUTTONUP => {
             let rects = *lock_confirm_rects();
+            let action_rects = *lock_action_rects();
+            let cx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
+            let cy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
             if rects.valid {
-                let cx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
-                let cy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
                 if point_in_rect(cx, cy, rects.confirm) {
                     let _ = resolve_active_confirm(ConfirmDecision::Confirmed);
                     tick_visuals(hwnd);
@@ -1677,15 +2228,13 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     tick_visuals(hwnd);
                 } else if point_in_rect(cx, cy, rects.stop) {
                     let _ = resolve_active_confirm(ConfirmDecision::Stopped);
-                    if let Some(tx) = GLOBAL_SIGNAL_TX
-                        .get()
-                        .and_then(|m| m.lock().ok())
-                        .and_then(|g| g.clone())
-                    {
-                        let _ = tx.send(HudSignal::Stop);
-                    }
+                    emit_hud_signal(HudSignal::Stop);
                     tick_visuals(hwnd);
                 }
+            } else if action_rects.worker_cancel_valid
+                && point_in_rect(cx, cy, action_rects.worker_cancel)
+            {
+                emit_hud_signal(HudSignal::CancelWorkers);
             }
             LRESULT(0)
         }
@@ -1704,12 +2253,13 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_HUD_QUIT => {
             let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
             let _ = KillTimer(hwnd, TIMER_ANIM);
-            if let Some(wins) = GLOBAL_WINDOWS
+            if let Some(mut wins) = GLOBAL_WINDOWS
                 .get_or_init(|| Mutex::new(None))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
             {
+                remove_tray_icon(hwnd, &mut wins);
                 let _ = DestroyWindow(wins.halo);
                 for eh in wins.edges {
                     let _ = DestroyWindow(eh);
@@ -1780,6 +2330,8 @@ impl HudHandle {
         *lock_halo() = None;
         *lock_confirm() = None;
         *lock_confirm_rects() = ConfirmButtonRects::default();
+        *lock_action_rects() = HudActionRects::default();
+        *lock_balloon() = None;
         *GLOBAL_SIGNAL_TX
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -1887,6 +2439,9 @@ impl HudHandle {
                     halo_visible: false,
                     interactive: false,
                     anim_running: false,
+                    tray_added: false,
+                    tray_icon: None,
+                    tray_sig: String::new(),
                     boot_at: Instant::now(),
                 });
 
@@ -2049,6 +2604,35 @@ impl HudHandle {
             st.finished_at = Some(Instant::now());
         }
         self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Update the integrated slow-brain worker dock strip inside the glass capsule HUD
+    /// and system tray tooltip/badge.
+    pub fn set_worker_status(&self, status: Option<WorkerHudStatus>) {
+        let changed = {
+            let mut st = lock_state();
+            if st.worker == status {
+                false
+            } else {
+                st.worker = status;
+                true
+            }
+        };
+        if changed {
+            self.notify(WM_HUD_UPDATE);
+        }
+    }
+
+    /// Show a native Windows system tray balloon notification (e.g., slow-brain job complete).
+    pub fn notify_balloon(&self, title: &str, body: &str) {
+        if lock_state().headless {
+            return;
+        }
+        *lock_balloon() = Some((
+            title.chars().take(60).collect(),
+            body.chars().take(240).collect(),
+        ));
+        self.notify(WM_HUD_BALLOON);
     }
 
     /// Flash an anti-aliased expanding click-ripple ring + target box + label pill at `(x, y)`.

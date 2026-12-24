@@ -13,7 +13,7 @@ use crate::grounding::overlay::{
     WINDOW_REFINE_POLICY,
 };
 use crate::planner::verify::{assess_change, Verdict};
-use crate::planner::worker::{run_worker_with_options, BackgroundWorkerManager};
+use crate::planner::worker::{run_worker_with_proxy, BackgroundWorkerManager};
 use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{
@@ -2699,7 +2699,8 @@ pub(super) async fn execute_agent_tool(
             let progress_cb = |elapsed_ms: u64| {
                 telemetry.thinking(format!("后台慢脑执行中 ({}s)…", elapsed_ms / 1000));
             };
-            let outcome = run_worker_with_options(
+            let proxy_url = workers.proxy_base_url().await;
+            let outcome = run_worker_with_proxy(
                 worker_cfg,
                 task,
                 workdir_override,
@@ -2707,6 +2708,7 @@ pub(super) async fn execute_agent_tool(
                 kv,
                 cancel,
                 Some(&progress_cb),
+                proxy_url.as_deref(),
             )
             .await;
             let is_err = !outcome.ok;
