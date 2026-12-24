@@ -466,12 +466,56 @@ for line in sys.stdin:
                         done = bool(safe(lambda: ed.set_text_contents(raw_txt), False))
                         if done and comp is not None:
                             safe(comp.grab_focus)
+                combo_readonly = False
                 if not done and role_now == "combo box":
-                    b = node_bounds(acc)
-                    if b:
-                        w = max(1, b[2] - b[0])
-                        ctr = [b[0] + min(max(w // 3, 12), min(48, w - 1)), (b[1] + b[3]) // 2]
-                print(json.dumps({"ok": True, "done": done, "center": ctr}), flush=True)
+                    # Read-only dropdowns (HTML <select>, GTK/Qt ComboBox) expose option items
+                    # as child menu/list items instead of EditableText. Select a matching option
+                    # directly via AT-SPI2 Selection / Action before falling back to keystrokes.
+                    want_l = raw_txt.strip().lower()
+                    exact_hit = None
+                    prefix_hits = []
+                    if want_l:
+                        q = [(acc, 0)]
+                        visited = 0
+                        while q and visited < 96:
+                            node, depth = q.pop(0)
+                            visited += 1
+                            if depth >= 3:
+                                continue
+                            nc = safe(node.get_child_count, 0) or 0
+                            for ci in range(min(nc, 64)):
+                                ch = safe(lambda node=node, ci=ci: node.get_child_at_index(ci))
+                                if ch is None:
+                                    continue
+                                ch_role = (safe(ch.get_role_name, "") or "").lower()
+                                ch_name = (safe(ch.get_name, "") or "").strip()
+                                ch_l = ch_name.lower()
+                                if ch_role in ("menu item", "list item", "radio menu item", "check menu item"):
+                                    if ch_l == want_l:
+                                        exact_hit = (node, ci, ch)
+                                        break
+                                    elif ch_l.startswith(want_l):
+                                        prefix_hits.append((node, ci, ch))
+                                q.append((ch, depth + 1))
+                            if exact_hit is not None:
+                                break
+                    chosen = exact_hit if exact_hit is not None else (prefix_hits[0] if len(prefix_hits) == 1 else None)
+                    if chosen is not None:
+                        p_node, p_idx, item = chosen
+                        sel = safe(p_node.get_selection_iface)
+                        if sel is not None:
+                            done = bool(safe(lambda: sel.select_child(p_idx), False))
+                        if not done:
+                            act = safe(item.get_action_iface)
+                            if act and (safe(act.get_n_actions, 0) or 0) > 0:
+                                done = bool(safe(lambda: act.do_action(0), False))
+                    if not done:
+                        combo_readonly = True
+                        b = node_bounds(acc)
+                        if b:
+                            w = max(1, b[2] - b[0])
+                            ctr = [b[0] + min(max(w // 3, 12), min(48, w - 1)), (b[1] + b[3]) // 2]
+                print(json.dumps({"ok": True, "done": done, "center": ctr, "combo_readonly": combo_readonly}), flush=True)
         else:
             print(json.dumps({"ok": False, "error": "unknown-op"}), flush=True)
     except Exception as e:
@@ -664,6 +708,34 @@ impl A11yWorker {
         let center = parse_center(&resp);
         if !self.click_center(target, center) {
             return Ok(false);
+        }
+        if resp
+            .get("combo_readonly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            // Read-only dropdowns (<select>, GTK/Qt ComboBox) ignore Ctrl+V paste;
+            // use real XTest type-ahead keystrokes + Enter after opening the popup.
+            std::thread::sleep(std::time::Duration::from_millis(90));
+            let mut chords: Vec<(String, Vec<String>)> = text
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                .take(16)
+                .map(|c| {
+                    let k = if c == ' ' {
+                        "space".to_string()
+                    } else {
+                        c.to_ascii_lowercase().to_string()
+                    };
+                    (k, Vec::new())
+                })
+                .collect();
+            if !chords.is_empty() {
+                chords.push(("enter".to_string(), Vec::new()));
+                return Ok(send_keys_sync(target, &chords));
+            }
+            return Ok(true);
         }
         std::thread::sleep(std::time::Duration::from_millis(35));
         let _ = send_keys_sync(target, &[("a".into(), vec!["ctrl".into()])]);
