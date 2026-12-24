@@ -5,7 +5,7 @@ mod tools_io;
 mod ui;
 mod visual_annotate;
 
-pub use exec::{has_gui_lock_file, is_file_write_locked};
+pub use exec::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 
@@ -386,6 +386,8 @@ impl AgentSession {
         }
         let task_msg = task_parts.join("\n");
 
+        let had_prior_turn_history = !self.history.is_empty();
+        let mut took_screenshot_this_turn = turn1_image.is_some();
         let had_prior_tool_obs =
             self.history.iter().any(|m| m["role"] == "tool") || turn1_image.is_some();
         let task_content: Value = if let Some(img_url) = turn1_image {
@@ -690,6 +692,7 @@ impl AgentSession {
                         .as_ref()
                         .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(15))
                         .map(|(w, x, y, _)| (w.as_str(), *x, *y));
+                    let need_fresh_shot = had_prior_turn_history && !took_screenshot_this_turn;
                     let cancel_c = cancel.clone();
                     async move {
                         let t0 = Instant::now();
@@ -706,11 +709,13 @@ impl AgentSession {
                                     cfg,
                                     &tc.name,
                                     &args,
+                                    prompt,
                                     cwd,
                                     open_docs,
                                     ctrl_map_ref,
                                     visual_ref,
                                     ptr_ref,
+                                    need_fresh_shot,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -809,6 +814,9 @@ impl AgentSession {
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
+                        if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
+                            took_screenshot_this_turn = true;
+                        }
                         pending_images.push(img);
                     }
                 }
@@ -896,11 +904,13 @@ impl AgentSession {
                                     cfg,
                                     &tc.name,
                                     &args,
+                                    prompt,
                                     default_cwd.as_deref(),
                                     &open_doc_paths,
                                     &last_ctrl_map,
                                     last_visual.as_ref(),
                                     ptr_ref,
+                                    had_prior_turn_history && !took_screenshot_this_turn,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -999,6 +1009,7 @@ impl AgentSession {
                     }
                     let mut img_opt = img_opt;
                     if tc.name == "screenshot" && !is_err {
+                        took_screenshot_this_turn = true;
                         if let Some(ref raw_img) = img_opt {
                             if let Some(wid) = serde_json::from_str::<Value>(&out_text)
                                 .ok()
@@ -1161,6 +1172,9 @@ impl AgentSession {
                         "content": out_text,
                     }));
                     if let Some(img) = img_opt {
+                        if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
+                            took_screenshot_this_turn = true;
+                        }
                         pending_images.push(img);
                     }
                     if consecutive_errors >= 5 {

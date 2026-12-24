@@ -6,7 +6,7 @@ use kv_core::types::{WindowAction, WindowInfo};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
-use windows::core::{Interface, GUID, PWSTR, VARIANT};
+use windows::core::{w, Interface, GUID, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
@@ -28,6 +28,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    VK_MENU,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
@@ -36,11 +40,12 @@ use windows::Win32::UI::Shell::{
     SHGetPathFromIDListW, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CLOSE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowExW,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, IsZoomed,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, ASFW_ANY,
+    GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, WM_CLOSE,
 };
 
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -578,6 +583,11 @@ pub fn list_windows_sync(
     rows
 }
 
+unsafe fn is_hwnd_foreground(hwnd: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    fg == hwnd || (!fg.0.is_null() && IsChild(hwnd, fg).as_bool())
+}
+
 pub fn bring_to_front(hwnd: HWND) -> bool {
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -585,7 +595,7 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
         } else if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
-        if GetForegroundWindow() == hwnd {
+        if is_hwnd_foreground(hwnd) {
             return true;
         }
         let cur = GetCurrentThreadId();
@@ -596,20 +606,63 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
             0
         };
         let target_tid = GetWindowThreadProcessId(hwnd, None);
+        // Windows 11 UWP ApplicationFrameHost hosts its active UI inside a child CoreWindow
+        // owned by the app process (e.g. CalculatorApp.exe) on a separate thread.
+        let core_child = FindWindowExW(
+            hwnd,
+            HWND::default(),
+            w!("Windows.UI.Core.CoreWindow"),
+            PCWSTR::null(),
+        )
+        .ok()
+        .filter(|h| !h.0.is_null());
+        let core_tid = core_child
+            .map(|ch| GetWindowThreadProcessId(ch, None))
+            .unwrap_or(0);
         let a1 = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, true).as_bool();
         let a2 = target_tid != 0
             && target_tid != cur
             && target_tid != fg_tid
             && AttachThreadInput(cur, target_tid, true).as_bool();
+        let a3 = core_tid != 0
+            && core_tid != cur
+            && core_tid != fg_tid
+            && core_tid != target_tid
+            && AttachThreadInput(cur, core_tid, true).as_bool();
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        if a3 {
+            let _ = AttachThreadInput(cur, core_tid, false);
+        }
         if a2 {
             let _ = AttachThreadInput(cur, target_tid, false);
         }
         if a1 {
             let _ = AttachThreadInput(cur, fg_tid, false);
         }
-        GetForegroundWindow() == hwnd
+        if is_hwnd_foreground(hwnd) {
+            return true;
+        }
+        // Fallback for Windows 11 UWP ApplicationFrameHost / ForegroundLockTimeout:
+        // a benign Alt key-up unlocks foreground handoff without activating any app menu.
+        let unlock = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_MENU,
+                    dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        };
+        let _ = SendInput(&[unlock], std::mem::size_of::<INPUT>() as i32);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        SwitchToThisWindow(hwnd, true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        is_hwnd_foreground(hwnd)
     }
 }
 
@@ -698,7 +751,7 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 let _ = bring_to_front(hwnd);
             }
-            Ok(unsafe { GetForegroundWindow() == hwnd })
+            Ok(unsafe { is_hwnd_foreground(hwnd) })
         }
         WindowAction::Fit => {
             fit_small(hwnd, actual_pid);
@@ -719,6 +772,10 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
         WindowAction::Restore => {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            if !bring_to_front(hwnd) {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let _ = bring_to_front(hwnd);
             }
             Ok(true)
         }

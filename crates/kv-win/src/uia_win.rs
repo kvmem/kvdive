@@ -3,7 +3,7 @@
 use crate::input_win::click_point_raw;
 use crate::windows_win::{id_to_hwnd, window_rect_dpi, window_title};
 use anyhow::{anyhow, Result};
-use kv_core::types::{HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
+use kv_core::types::{HaloStyle, HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
@@ -621,6 +621,7 @@ fn element_halo(el: &IUIAutomationElement, verb: &str) -> Option<HaloTarget> {
             width: Some(w),
             height: Some(h),
             label,
+            style: HaloStyle::Click,
         })
     }
 }

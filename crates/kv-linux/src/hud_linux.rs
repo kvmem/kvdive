@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use kv_core::types::ActivityKind;
+use kv_core::types::{ActivityKind, HaloStyle};
 use kv_core::types::{ActivityEvent, HaloTarget, HudEvent};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -232,6 +232,7 @@ for line in sys.stdin:
     enum HudCmd {
         State(HudEvent),
         Halo(HaloTarget),
+        ClearHalo,
         Close,
     }
 
@@ -523,19 +524,31 @@ for line in sys.stdin:
                                     acting_bg.store(ev.state == "acting", Ordering::SeqCst);
                                     pending_state = Some(ev);
                                 }
+                                HudCmd::ClearHalo => {
+                                    if let Some((old, _)) = halo_win.take() {
+                                        let _ = conn.destroy_window(old);
+                                        let _ = conn.flush();
+                                    }
+                                }
                                 HudCmd::Halo(h) => {
                                     if !headless {
                                         if let Some((old, _)) = halo_win.take() {
                                             let _ = conn.destroy_window(old);
                                         }
                                         if let Ok(hw) = conn.generate_id() {
-                                            let sz = 36u16;
+                                            let w_px = h.width.unwrap_or(36).clamp(36, 260) as u16;
+                                            let h_px = h.height.unwrap_or(36).clamp(28, 120) as u16;
                                             let t = 3u16;
-                                            let hx = (h.x - (sz as i32 / 2)).max(0) as i16;
-                                            let hy = (h.y - (sz as i32 / 2)).max(0) as i16;
+                                            let hx = (h.x - (w_px as i32 / 2)).max(0) as i16;
+                                            let hy = (h.y - (h_px as i32 / 2)).max(0) as i16;
+                                            let color = match h.style {
+                                                HaloStyle::Risky => 0xD94E28,
+                                                HaloStyle::Preview => 0x38BDF8,
+                                                HaloStyle::Click => 0x10B981,
+                                            };
                                             let aux = CreateWindowAux::new()
                                                 .override_redirect(1)
-                                                .background_pixel(0x10B981);
+                                                .background_pixel(color);
                                             if conn
                                                 .create_window(
                                                     x11rb::COPY_FROM_PARENT as u8,
@@ -543,8 +556,8 @@ for line in sys.stdin:
                                                     root,
                                                     hx,
                                                     hy,
-                                                    sz,
-                                                    sz,
+                                                    w_px,
+                                                    h_px,
                                                     0,
                                                     WindowClass::INPUT_OUTPUT,
                                                     0,
@@ -563,26 +576,26 @@ for line in sys.stdin:
                                                     Rectangle {
                                                         x: 0,
                                                         y: 0,
-                                                        width: sz,
+                                                        width: w_px,
                                                         height: t,
                                                     },
                                                     Rectangle {
                                                         x: 0,
-                                                        y: (sz - t) as i16,
-                                                        width: sz,
+                                                        y: (h_px - t) as i16,
+                                                        width: w_px,
                                                         height: t,
                                                     },
                                                     Rectangle {
                                                         x: 0,
                                                         y: t as i16,
                                                         width: t,
-                                                        height: sz - 2 * t,
+                                                        height: h_px - 2 * t,
                                                     },
                                                     Rectangle {
-                                                        x: (sz - t) as i16,
+                                                        x: (w_px - t) as i16,
                                                         y: t as i16,
                                                         width: t,
-                                                        height: sz - 2 * t,
+                                                        height: h_px - 2 * t,
                                                     },
                                                 ];
                                                 let _ = conn.shape_rectangles(
@@ -597,9 +610,14 @@ for line in sys.stdin:
                                                 make_click_through(&conn, hw);
                                                 let _ = conn.map_window(hw);
                                                 let _ = conn.flush();
+                                                let dur_ms = match h.style {
+                                                    HaloStyle::Risky => 12_000,
+                                                    HaloStyle::Preview => 500,
+                                                    HaloStyle::Click => 260,
+                                                };
                                                 halo_win = Some((
                                                     hw,
-                                                    Instant::now() + Duration::from_millis(260),
+                                                    Instant::now() + Duration::from_millis(dur_ms),
                                                 ));
                                             }
                                         }
@@ -792,6 +810,12 @@ for line in sys.stdin:
             }
         }
 
+        pub fn clear_halo(&self) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(HudCmd::ClearHalo);
+            }
+        }
+
         pub fn close(&self) {
             if let Some(tx) = &self.tx {
                 let _ = tx.send(HudCmd::Close);
@@ -816,6 +840,7 @@ mod stub_hud {
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
+        pub fn clear_halo(&self) {}
         pub fn close(&self) {}
     }
 }

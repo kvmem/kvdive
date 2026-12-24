@@ -72,7 +72,7 @@ pub fn format_agent_prewarm_context(
     let Some(s) = snap else {
         return base;
     };
-    let ctrls = format_visible_controls(s, 64);
+    let ctrls = format_visible_controls(s, 128);
     if ctrls.is_empty() {
         return base;
     }
@@ -132,7 +132,15 @@ pub fn format_visible_controls(snap: &UiaTreeSnapshot, max_items: usize) -> Stri
         .map(|(_, line)| line)
         .collect();
     if total > max_items || snap.truncated {
-        lines.push("...(more controls; call inspect_window(filter=...) or scroll)".into());
+        let extra = total.saturating_sub(max_items);
+        if extra > 0 {
+            lines.push(format!(
+                "...({} more controls truncated out of {}; call inspect_window(filter=...) or screenshot()+click_point() for elements below)",
+                extra, total
+            ));
+        } else {
+            lines.push("...(more controls; call inspect_window(filter=...) or scroll)".into());
+        }
     }
     lines.join("\n")
 }

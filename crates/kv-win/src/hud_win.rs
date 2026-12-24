@@ -1,11 +1,15 @@
 #![cfg(windows)]
 
 use crate::hud_render::{state_accent, Canvas, Rgba};
-use kv_core::types::{ActivityEvent, ActivityKind, HaloTarget, HudEvent};
+use kv_core::types::{
+    ActivityEvent, ActivityKind, ConfirmDecision, ConfirmRequest, HaloStyle, HaloTarget, HudEvent,
+};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -26,25 +30,34 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowDisplayAffinity, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow,
+    GWL_EXSTYLE, HHOOK, HTCLIENT, HTTRANSPARENT, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MSG,
     MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WH_MOUSE_LL, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_UPDATE: u32 = WM_APP + 1;
 const WM_HUD_QUIT: u32 = WM_APP + 2;
 const WM_PHYSICAL_INPUT: u32 = WM_APP + 3;
 const WM_HALO_TRIGGER: u32 = WM_APP + 4;
+const WM_HALO_CLEAR: u32 = WM_APP + 5;
+const WM_DOUBLE_ESC: u32 = WM_APP + 6;
+const WM_CONFIRM_START: u32 = WM_APP + 7;
 
 const TIMER_ANIM: usize = 101;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
 const HALO_DURATION_MS: f32 = 760.0;
+const PREVIEW_DURATION_MS: f32 = 650.0;
+const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
+
+const VK_ESCAPE_CODE: u32 = 0x1B;
 
 const HK_STOP: i32 = 1;
 const HK_MUTE: i32 = 2;
@@ -103,12 +116,34 @@ struct HaloAnimState {
     started_at: Instant,
 }
 
+#[derive(Clone)]
+struct ConfirmOverlayView {
+    action_label: String,
+    detail: String,
+    deadline: Instant,
+}
+
+struct PendingConfirm {
+    view: ConfirmOverlayView,
+    reply: Option<oneshot::Sender<ConfirmDecision>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ConfirmButtonRects {
+    confirm: [i32; 4],
+    cancel: [i32; 4],
+    stop: [i32; 4],
+    win_origin: [i32; 2],
+    valid: bool,
+}
+
 struct HudRuntimeWindows {
     hud: HWND,
     halo: HWND,
     edges: [HWND; 4],
     edges_visible: bool,
     halo_visible: bool,
+    interactive: bool,
     anim_running: bool,
     boot_at: Instant,
 }
@@ -116,8 +151,14 @@ struct HudRuntimeWindows {
 static GLOBAL_HUD_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
 static GLOBAL_HUD_STATE: OnceLock<Mutex<HudVisualState>> = OnceLock::new();
 static GLOBAL_HALO_STATE: OnceLock<Mutex<Option<HaloAnimState>>> = OnceLock::new();
+static GLOBAL_CONFIRM_STATE: OnceLock<Mutex<Option<PendingConfirm>>> = OnceLock::new();
+static GLOBAL_CONFIRM_RECTS: OnceLock<Mutex<ConfirmButtonRects>> = OnceLock::new();
 static GLOBAL_SIGNAL_TX: OnceLock<Mutex<Option<UnboundedSender<HudSignal>>>> = OnceLock::new();
 static GLOBAL_WINDOWS: OnceLock<Mutex<Option<HudRuntimeWindows>>> = OnceLock::new();
+static HOOK_BOOT_TIME: OnceLock<Instant> = OnceLock::new();
+static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
+static TAKEOVER_ENABLED: AtomicBool = AtomicBool::new(false);
+static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 unsafe impl Send for HudRuntimeWindows {}
 
@@ -135,6 +176,81 @@ fn lock_halo() -> std::sync::MutexGuard<'static, Option<HaloAnimState>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn lock_confirm() -> std::sync::MutexGuard<'static, Option<PendingConfirm>> {
+    GLOBAL_CONFIRM_STATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_confirm_rects() -> std::sync::MutexGuard<'static, ConfirmButtonRects> {
+    GLOBAL_CONFIRM_RECTS
+        .get_or_init(|| Mutex::new(ConfirmButtonRects::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn resolve_active_confirm(decision: ConfirmDecision) -> bool {
+    let taken = lock_confirm().take();
+    CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
+    lock_confirm_rects().valid = false;
+    if let Some(mut pc) = taken {
+        if let Some(tx) = pc.reply.take() {
+            let _ = tx.send(decision);
+        }
+        {
+            let mut st = lock_state();
+            match decision {
+                ConfirmDecision::Confirmed => {
+                    st.state = "acting".into();
+                    st.label = "已确认 · 继续执行".into();
+                    st.detail = pc.view.action_label;
+                }
+                ConfirmDecision::Cancelled | ConfirmDecision::TimedOut => {
+                    st.state = "takeover".into();
+                    st.label = if decision == ConfirmDecision::TimedOut {
+                        "已超时取消 · 你已接管".into()
+                    } else {
+                        "已取消 · 你已接管".into()
+                    };
+                    st.detail = pc.view.action_label;
+                    st.finished_at = Some(Instant::now());
+                }
+                ConfirmDecision::Stopped => {
+                    st.state = "ready".into();
+                    st.label = "已停止".into();
+                    st.detail = "等待下一条指令".into();
+                    st.finished_at = Some(Instant::now());
+                }
+            }
+        }
+        *lock_halo() = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn point_in_rect(x: i32, y: i32, r: [i32; 4]) -> bool {
+    x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+}
+
+unsafe fn set_hud_interactive(hwnd: HWND, wins: &mut HudRuntimeWindows, interactive: bool) {
+    if wins.interactive == interactive {
+        return;
+    }
+    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    let next = if interactive {
+        cur & !(WS_EX_TRANSPARENT.0 as i32)
+    } else {
+        cur | (WS_EX_TRANSPARENT.0 as i32)
+    };
+    if next != cur {
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+    }
+    wins.interactive = interactive;
+}
+
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == 0 && lp.0 != 0 && (wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN) {
         let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
@@ -146,12 +262,34 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                 .map(|g| *g)
             {
                 if h != 0 {
-                    let _ = PostMessageW(
-                        HWND(h as *mut core::ffi::c_void),
-                        WM_PHYSICAL_INPUT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    // Double-Escape instant stop (Esc x2 within 450 ms)
+                    if info.vkCode == VK_ESCAPE_CODE {
+                        let now = HOOK_BOOT_TIME
+                            .get_or_init(Instant::now)
+                            .elapsed()
+                            .as_millis() as u64;
+                        let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
+                        if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
+                            LAST_ESC_MS.store(0, Ordering::SeqCst);
+                            let _ = PostMessageW(
+                                HWND(h as *mut core::ffi::c_void),
+                                WM_DOUBLE_ESC,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                        }
+                    }
+                    if TAKEOVER_ENABLED.load(Ordering::Relaxed)
+                        && !CONFIRM_ACTIVE.load(Ordering::Relaxed)
+                    {
+                        let _ = PostMessageW(
+                            HWND(h as *mut core::ffi::c_void),
+                            WM_PHYSICAL_INPUT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
         }
@@ -171,18 +309,23 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let injected = (info.flags & 0x01) != 0;
         if !injected {
-            if let Some(h) = GLOBAL_HUD_HWND
-                .get()
-                .and_then(|m| m.lock().ok())
-                .map(|g| *g)
-            {
-                if h != 0 {
-                    let _ = PostMessageW(
-                        HWND(h as *mut core::ffi::c_void),
-                        WM_PHYSICAL_INPUT,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+            if CONFIRM_ACTIVE.load(Ordering::Relaxed) {
+                return CallNextHookEx(HHOOK::default(), code, wp, lp);
+            }
+            if TAKEOVER_ENABLED.load(Ordering::Relaxed) {
+                if let Some(h) = GLOBAL_HUD_HWND
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .map(|g| *g)
+                {
+                    if h != 0 {
+                        let _ = PostMessageW(
+                            HWND(h as *mut core::ffi::c_void),
+                            WM_PHYSICAL_INPUT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
         }
@@ -872,25 +1015,339 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
 
+unsafe fn render_confirm_hud(hwnd: HWND, cv: &ConfirmOverlayView, phase_sec: f32) {
+    let scale = hud_dpi_scale(hwnd);
+    let work = primary_work_area();
+    let amber = Rgba::new(245, 158, 11, 255);
+    let terracotta = Rgba::new(217, 78, 40, 255);
+    let pulse = 0.5 + 0.5 * (phase_sec * 4.5).sin();
+
+    let card_w_dp: f32 = 448.0;
+    let card_h_dp: f32 = 136.0;
+    let pad_dp: f32 = 14.0;
+
+    let total_w = sp(card_w_dp + pad_dp * 2.0, scale);
+    let total_h = sp(card_h_dp + pad_dp * 2.0 + 4.0, scale);
+    let card_x = sp(pad_dp, scale) as f32;
+    let card_y = sp(pad_dp, scale) as f32;
+    let card_w = sp(card_w_dp, scale) as f32;
+    let card_h = sp(card_h_dp, scale) as f32;
+
+    let mut canvas = Canvas::new(total_w, total_h);
+    let dot_cx = card_x + sp(24.0, scale) as f32;
+    let dot_cy = card_y + sp(25.0, scale) as f32;
+
+    canvas.draw_glass_card(
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        sp(16.0, scale) as f32,
+        sp(12.0, scale) as f32,
+        amber,
+        dot_cx,
+        dot_cy,
+        sp(150.0, scale) as f32,
+        0.18 + 0.08 * pulse,
+    );
+    canvas.draw_glow_dot(
+        dot_cx,
+        dot_cy,
+        sp(5.4, scale) as f32,
+        sp(14.0 + 4.0 * pulse, scale) as f32,
+        amber,
+        0.65 + 0.35 * pulse,
+    );
+
+    let inner_l = card_x as i32 + sp(16.0, scale);
+    let inner_r = (card_x + card_w) as i32 - sp(16.0, scale);
+    let text_l = card_x as i32 + sp(42.0, scale);
+
+    let btn_h = sp(34.0, scale);
+    let btn_y = (card_y + card_h) as i32 - sp(14.0, scale) - btn_h;
+    let gap = sp(10.0, scale);
+    let stop_w = sp(78.0, scale);
+    let cancel_w = sp(90.0, scale);
+    let confirm_w = sp(120.0, scale);
+
+    let stop_x = inner_r - stop_w;
+    let cancel_x = stop_x - gap - cancel_w;
+    let confirm_x = cancel_x - gap - confirm_w;
+
+    let r_confirm = [confirm_x, btn_y, confirm_x + confirm_w, btn_y + btn_h];
+    let r_cancel = [cancel_x, btn_y, cancel_x + cancel_w, btn_y + btn_h];
+    let r_stop = [stop_x, btn_y, stop_x + stop_w, btn_y + btn_h];
+
+    let btn_rad = sp(9.0, scale) as f32;
+    canvas.fill_round_rect(
+        r_confirm[0] as f32,
+        r_confirm[1] as f32,
+        confirm_w as f32,
+        btn_h as f32,
+        btn_rad,
+        Rgba::new(248, 250, 252, 248),
+        Some(Rgba::new(255, 255, 255, 255)),
+    );
+    canvas.fill_round_rect(
+        r_cancel[0] as f32,
+        r_cancel[1] as f32,
+        cancel_w as f32,
+        btn_h as f32,
+        btn_rad,
+        Rgba::new(30, 41, 59, 235),
+        Some(Rgba::new(148, 163, 184, 130)),
+    );
+    canvas.fill_round_rect(
+        r_stop[0] as f32,
+        r_stop[1] as f32,
+        stop_w as f32,
+        btn_h as f32,
+        btn_rad,
+        terracotta.with_alpha(242),
+        Some(Rgba::new(252, 165, 165, 130)),
+    );
+
+    let screen_dc = GetDC(HWND::default());
+    if !screen_dc.is_invalid() {
+        if let Some((sdc, sbmp, sptr)) = create_scratch_dib(screen_dc, total_w, total_h) {
+            let sslice =
+                std::slice::from_raw_parts_mut(sptr, (total_w as usize) * (total_h as usize));
+            let yahei = w!("Microsoft YaHei UI");
+            let mono = w!("Consolas");
+            let f_title = make_font(sp(17.5, scale), 700, &yahei);
+            let f_sub = make_font(sp(13.5, scale), 500, &yahei);
+            let f_hint = make_font(sp(12.0, scale), 400, &yahei);
+            let f_btn = make_font(sp(13.5, scale), 700, &yahei);
+            let f_mono = make_font(sp(12.5, scale), 600, &mono);
+            let single_left =
+                (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+            let single_right =
+                (DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+            let single_center = (DT_VCENTER
+                | DT_SINGLELINE
+                | DT_NOPREFIX
+                | windows::Win32::Graphics::Gdi::DT_CENTER)
+                .0;
+
+            let rem_secs = cv
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil()
+                .max(0.0) as u64;
+            let header_top = card_y as i32 + sp(12.0, scale);
+            let header_bot = card_y as i32 + sp(38.0, scale);
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_title,
+                RECT {
+                    left: text_l,
+                    top: header_top,
+                    right: inner_r - sp(124.0, scale),
+                    bottom: header_bot,
+                },
+                "确认高危操作？",
+                Rgba::new(254, 243, 199, 255),
+                single_left,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_mono,
+                RECT {
+                    left: inner_r - sp(132.0, scale),
+                    top: header_top,
+                    right: inner_r,
+                    bottom: header_bot,
+                },
+                &format!("{}s 后自动取消", rem_secs),
+                amber.with_alpha(245),
+                single_right,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_sub,
+                RECT {
+                    left: inner_l,
+                    top: card_y as i32 + sp(42.0, scale),
+                    right: inner_r,
+                    bottom: card_y as i32 + sp(64.0, scale),
+                },
+                &cv.action_label,
+                Rgba::new(248, 250, 252, 255),
+                single_left,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_hint,
+                RECT {
+                    left: inner_l,
+                    top: card_y as i32 + sp(64.0, scale),
+                    right: inner_r,
+                    bottom: card_y as i32 + sp(84.0, scale),
+                },
+                &cv.detail,
+                Rgba::new(186, 198, 214, 225),
+                single_left,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_hint,
+                RECT {
+                    left: inner_l,
+                    top: btn_y,
+                    right: confirm_x - sp(8.0, scale),
+                    bottom: btn_y + btn_h,
+                },
+                "Esc×2 急停",
+                Rgba::new(148, 163, 184, 220),
+                single_left,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_btn,
+                RECT {
+                    left: r_confirm[0],
+                    top: r_confirm[1],
+                    right: r_confirm[2],
+                    bottom: r_confirm[3],
+                },
+                "确认执行",
+                Rgba::new(15, 23, 42, 255),
+                single_center,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_btn,
+                RECT {
+                    left: r_cancel[0],
+                    top: r_cancel[1],
+                    right: r_cancel[2],
+                    bottom: r_cancel[3],
+                },
+                "取消",
+                Rgba::new(241, 245, 249, 250),
+                single_center,
+            );
+            draw_canvas_text(
+                &mut canvas,
+                sdc,
+                sslice,
+                f_btn,
+                RECT {
+                    left: r_stop[0],
+                    top: r_stop[1],
+                    right: r_stop[2],
+                    bottom: r_stop[3],
+                },
+                "停止",
+                Rgba::new(255, 255, 255, 255),
+                single_center,
+            );
+            let _ = DeleteObject(f_title);
+            let _ = DeleteObject(f_sub);
+            let _ = DeleteObject(f_hint);
+            let _ = DeleteObject(f_btn);
+            let _ = DeleteObject(f_mono);
+            let _ = DeleteObject(sbmp);
+            let _ = DeleteDC(sdc);
+        }
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+    }
+
+    let margin = sp(18.0, scale);
+    let pad = sp(pad_dp, scale);
+    let dst_x = (work.right - (card_w as i32) - margin - pad).max(work.left);
+    let dst_y = (work.top + margin - pad).max(0);
+    *lock_confirm_rects() = ConfirmButtonRects {
+        confirm: r_confirm,
+        cancel: r_cancel,
+        stop: r_stop,
+        win_origin: [dst_x, dst_y],
+        valid: true,
+    };
+    present_canvas(hwnd, dst_x, dst_y, &canvas);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
+
 unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
     let elapsed = anim.started_at.elapsed().as_secs_f32() * 1000.0;
-    if elapsed >= HALO_DURATION_MS {
-        let _ = ShowWindow(halo_hwnd, SW_HIDE);
-        return false;
+    let is_risky = anim.target.style == HaloStyle::Risky;
+    let is_preview = anim.target.style == HaloStyle::Preview;
+    if !is_risky {
+        let dur = if is_preview {
+            PREVIEW_DURATION_MS
+        } else {
+            HALO_DURATION_MS
+        };
+        if elapsed >= dur {
+            let _ = ShowWindow(halo_hwnd, SW_HIDE);
+            return false;
+        }
     }
     let scale = hud_dpi_scale(halo_hwnd);
-    let t = (elapsed / HALO_DURATION_MS).clamp(0.0, 1.0);
-    let ease_out = 1.0 - (1.0 - t).powi(3);
-    let fade = if t < 0.12 {
-        t / 0.12
+    let (ease_out, fade) = if is_risky {
+        let pulse = 0.72 + 0.28 * ((elapsed / 1000.0) * 4.5).sin();
+        (0.0, pulse)
+    } else if is_preview {
+        let tt = (elapsed / PREVIEW_DURATION_MS).clamp(0.0, 1.0);
+        let f = if tt < 0.15 {
+            tt / 0.15
+        } else if tt > 0.75 {
+            1.0 - (tt - 0.75) / 0.25
+        } else {
+            1.0
+        };
+        (0.0, f.clamp(0.0, 1.0))
     } else {
-        (1.0 - ((t - 0.12) / 0.88)).powf(1.35)
-    }
-    .clamp(0.0, 1.0);
+        let tt = (elapsed / HALO_DURATION_MS).clamp(0.0, 1.0);
+        let eo = 1.0 - (1.0 - tt).powi(3);
+        let f = if tt < 0.12 {
+            tt / 0.12
+        } else {
+            (1.0 - ((tt - 0.12) / 0.88)).powf(1.35)
+        };
+        (eo, f.clamp(0.0, 1.0))
+    };
 
-    let tw = anim.target.width.unwrap_or(0).clamp(0, sp(420.0, scale));
-    let th = anim.target.height.unwrap_or(0).clamp(0, sp(160.0, scale));
-    let has_box = tw >= sp(28.0, scale) && th >= sp(20.0, scale);
+    let min_box_w = if is_risky {
+        sp(64.0, scale)
+    } else if is_preview {
+        sp(46.0, scale)
+    } else {
+        0
+    };
+    let min_box_h = if is_risky || is_preview {
+        sp(34.0, scale)
+    } else {
+        0
+    };
+    let tw = anim
+        .target
+        .width
+        .unwrap_or(min_box_w)
+        .max(min_box_w)
+        .clamp(0, sp(420.0, scale));
+    let th = anim
+        .target
+        .height
+        .unwrap_or(min_box_h)
+        .max(min_box_h)
+        .clamp(0, sp(160.0, scale));
+    let has_box = is_risky || is_preview || (tw >= sp(28.0, scale) && th >= sp(20.0, scale));
 
     let pad = sp(44.0, scale);
     let label_h = if anim.target.label.trim().is_empty() {
@@ -900,7 +1357,7 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
     };
     let label_w = if label_h > 0 {
         sp(
-            (anim.target.label.chars().take(18).count() as f32 * 13.0 + 36.0).clamp(96.0, 230.0),
+            (anim.target.label.chars().take(20).count() as f32 * 13.0 + 38.0).clamp(104.0, 260.0),
             scale,
         )
     } else {
@@ -916,52 +1373,66 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
     let cy = (win_h - label_h) as f32 * 0.5;
 
     let mut canvas = Canvas::new(win_w, win_h);
-    let cyan = Rgba::new(56, 189, 248, 255);
+    let accent = if is_risky {
+        Rgba::new(217, 78, 40, 255)
+    } else {
+        Rgba::new(56, 189, 248, 255)
+    };
     let white = Rgba::new(248, 250, 252, 255);
 
-    // Optional UIA control rounded highlight box
     if has_box {
         let expand = ease_out * sp(5.0, scale) as f32;
         let bw = tw as f32 + expand * 2.0;
         let bh = th as f32 + expand * 2.0;
+        if is_risky || is_preview {
+            canvas.fill_round_rect(
+                cx - bw * 0.5,
+                cy - bh * 0.5,
+                bw,
+                bh,
+                sp(8.0, scale) as f32,
+                accent.with_alpha((if is_risky { 42.0 } else { 28.0 } * fade) as u8),
+                None,
+            );
+        }
         canvas.draw_target_box(
             cx - bw * 0.5,
             cy - bh * 0.5,
             bw,
             bh,
             sp(8.0, scale) as f32,
-            sp(2.4, scale) as f32,
-            cyan.with_alpha((220.0 * fade) as u8),
+            sp(if is_risky { 3.0 } else { 2.4 }, scale) as f32,
+            accent.with_alpha((240.0 * fade) as u8),
         );
     }
 
-    // Double expanding ripple rings + pinpoint center glow
-    let r1 = sp(10.0, scale) as f32 + ease_out * sp(26.0, scale) as f32;
-    let r2 = sp(6.0, scale) as f32 + ease_out * sp(14.0, scale) as f32;
-    canvas.draw_ripple_ring(
-        cx,
-        cy,
-        r1,
-        sp(2.6, scale) as f32,
-        cyan.with_alpha((210.0 * fade) as u8),
-    );
-    canvas.draw_ripple_ring(
-        cx,
-        cy,
-        r2,
-        sp(1.8, scale) as f32,
-        white.with_alpha((175.0 * fade) as u8),
-    );
-    canvas.draw_glow_dot(
-        cx,
-        cy,
-        sp(3.8, scale) as f32,
-        sp(12.0, scale) as f32,
-        cyan.with_alpha((240.0 * fade) as u8),
-        fade,
-    );
+    if !is_risky && !is_preview {
+        let r1 = sp(10.0, scale) as f32 + ease_out * sp(26.0, scale) as f32;
+        let r2 = sp(6.0, scale) as f32 + ease_out * sp(14.0, scale) as f32;
+        canvas.draw_ripple_ring(
+            cx,
+            cy,
+            r1,
+            sp(2.6, scale) as f32,
+            accent.with_alpha((210.0 * fade) as u8),
+        );
+        canvas.draw_ripple_ring(
+            cx,
+            cy,
+            r2,
+            sp(1.8, scale) as f32,
+            white.with_alpha((175.0 * fade) as u8),
+        );
+        canvas.draw_glow_dot(
+            cx,
+            cy,
+            sp(3.8, scale) as f32,
+            sp(12.0, scale) as f32,
+            accent.with_alpha((240.0 * fade) as u8),
+            fade,
+        );
+    }
 
-    // Crisp floating frosted tag pill right beneath the target
     if label_h > 0 {
         let pill_w = label_w as f32;
         let pill_h = sp(24.0, scale) as f32;
@@ -973,8 +1444,8 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
             pill_w,
             pill_h,
             sp(11.0, scale) as f32,
-            Rgba::new(15, 20, 32, (226.0 * fade) as u8),
-            Some(cyan.with_alpha((145.0 * fade) as u8)),
+            Rgba::new(15, 20, 32, (232.0 * fade) as u8),
+            Some(accent.with_alpha((180.0 * fade) as u8)),
         );
 
         let screen_dc = GetDC(HWND::default());
@@ -984,7 +1455,7 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
                     std::slice::from_raw_parts_mut(sptr, (win_w as usize) * (win_h as usize));
                 let yahei = w!("Microsoft YaHei UI");
                 let font = make_font(sp(13.0, scale), 600, &yahei);
-                let lbl: String = anim.target.label.chars().take(18).collect();
+                let lbl: String = anim.target.label.chars().take(20).collect();
                 let r = RECT {
                     left: pill_x as i32 + sp(8.0, scale),
                     top: pill_y as i32,
@@ -1072,12 +1543,24 @@ unsafe fn render_edge_aura(wins: &mut HudRuntimeWindows, state: &str, alpha: f32
 }
 
 unsafe fn tick_visuals(hwnd: HWND) {
+    let expired = {
+        lock_confirm()
+            .as_ref()
+            .map(|pc| Instant::now() >= pc.view.deadline)
+            .unwrap_or(false)
+    };
+    if expired {
+        let _ = resolve_active_confirm(ConfirmDecision::TimedOut);
+    }
+
+    let confirm_snap = lock_confirm().as_ref().map(|pc| pc.view.clone());
+
     let mut st = lock_state();
     let headless = st.headless;
     if headless {
         return;
     }
-    let want_border = is_active_work_state(&st.state);
+    let want_border = confirm_snap.is_some() || is_active_work_state(&st.state);
     let target_alpha = if want_border { 1.0 } else { 0.0 };
     if (st.border_alpha - target_alpha).abs() < 0.08 {
         st.border_alpha = target_alpha;
@@ -1100,8 +1583,15 @@ unsafe fn tick_visuals(hwnd: HWND) {
     };
     let phase_sec = wins.boot_at.elapsed().as_secs_f32();
 
-    render_main_hud(hwnd, &st_snap, phase_sec);
-    render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+    set_hud_interactive(hwnd, wins, confirm_snap.is_some());
+    if let Some(ref cv) = confirm_snap {
+        render_confirm_hud(hwnd, cv, phase_sec);
+        render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
+    } else {
+        lock_confirm_rects().valid = false;
+        render_main_hud(hwnd, &st_snap, phase_sec);
+        render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+    }
 
     let mut halo_active = false;
     if let Some(ref ha) = halo_snap {
@@ -1119,7 +1609,8 @@ unsafe fn tick_visuals(hwnd: HWND) {
         .finished_at
         .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS + 1))
         .unwrap_or(false);
-    let need_timer = is_animated_state(&st_snap.state)
+    let need_timer = confirm_snap.is_some()
+        || is_animated_state(&st_snap.state)
         || halo_active
         || st_snap.border_alpha > 0.015
         || waiting_collapse;
@@ -1144,11 +1635,74 @@ unsafe extern "system" fn passive_wnd_proc(
 
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_TIMER => {
+        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_CONFIRM_START | WM_TIMER => {
+            tick_visuals(hwnd);
+            LRESULT(0)
+        }
+        WM_HALO_CLEAR => {
+            *lock_halo() = None;
+            tick_visuals(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let rects = *lock_confirm_rects();
+            if rects.valid {
+                let sx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
+                let sy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let mut wr = RECT::default();
+                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                    let cx = sx - wr.left;
+                    let cy = sy - wr.top;
+                    if point_in_rect(cx, cy, rects.confirm)
+                        || point_in_rect(cx, cy, rects.cancel)
+                        || point_in_rect(cx, cy, rects.stop)
+                    {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                }
+            }
+            LRESULT(HTTRANSPARENT as isize)
+        }
+        WM_LBUTTONUP => {
+            let rects = *lock_confirm_rects();
+            if rects.valid {
+                let cx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
+                let cy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
+                if point_in_rect(cx, cy, rects.confirm) {
+                    let _ = resolve_active_confirm(ConfirmDecision::Confirmed);
+                    tick_visuals(hwnd);
+                } else if point_in_rect(cx, cy, rects.cancel) {
+                    let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
+                    tick_visuals(hwnd);
+                } else if point_in_rect(cx, cy, rects.stop) {
+                    let _ = resolve_active_confirm(ConfirmDecision::Stopped);
+                    if let Some(tx) = GLOBAL_SIGNAL_TX
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .and_then(|g| g.clone())
+                    {
+                        let _ = tx.send(HudSignal::Stop);
+                    }
+                    tick_visuals(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DOUBLE_ESC => {
+            let _ = resolve_active_confirm(ConfirmDecision::Stopped);
+            if let Some(tx) = GLOBAL_SIGNAL_TX
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.clone())
+            {
+                let _ = tx.send(HudSignal::Stop);
+            }
             tick_visuals(hwnd);
             LRESULT(0)
         }
         WM_HUD_QUIT => {
+            let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
             let _ = KillTimer(hwnd, TIMER_ANIM);
             if let Some(wins) = GLOBAL_WINDOWS
                 .get_or_init(|| Mutex::new(None))
@@ -1182,7 +1736,9 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             {
                 match wp.0 as i32 {
                     HK_STOP => {
+                        let _ = resolve_active_confirm(ConfirmDecision::Stopped);
                         let _ = tx.send(HudSignal::Stop);
+                        tick_visuals(hwnd);
                     }
                     HK_MUTE => {
                         let _ = tx.send(HudSignal::Mute);
@@ -1217,7 +1773,13 @@ impl HudHandle {
                 ..Default::default()
             };
         }
+        TAKEOVER_ENABLED.store(takeover, Ordering::SeqCst);
+        CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
+        LAST_ESC_MS.store(0, Ordering::SeqCst);
+        let _ = HOOK_BOOT_TIME.get_or_init(Instant::now);
         *lock_halo() = None;
+        *lock_confirm() = None;
+        *lock_confirm_rects() = ConfirmButtonRects::default();
         *GLOBAL_SIGNAL_TX
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -1323,6 +1885,7 @@ impl HudHandle {
                     edges,
                     edges_visible: false,
                     halo_visible: false,
+                    interactive: false,
                     anim_running: false,
                     boot_at: Instant::now(),
                 });
@@ -1342,7 +1905,7 @@ impl HudHandle {
                 let _ = RegisterHotKey(hwnd, HK_STOP, mods, b'S' as u32);
                 let _ = RegisterHotKey(hwnd, HK_MUTE, mods, b'M' as u32);
 
-                let hk_kb = if takeover {
+                let hk_kb = if takeover || !headless {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).ok()
                 } else {
                     None
@@ -1495,6 +2058,65 @@ impl HudHandle {
             started_at: Instant::now(),
         });
         self.notify(WM_HALO_TRIGGER);
+    }
+
+    /// Clear any active target highlight overlay (e.g. persistent risky confirmation box).
+    pub fn clear_halo(&self) {
+        *lock_halo() = None;
+        self.notify(WM_HALO_CLEAR);
+    }
+
+    /// Display a non-focus-stealing local `Confirm action?` overlay on the HUD (kept under
+    /// `WDA_EXCLUDEFROMCAPTURE`) and wait for Confirm / Cancel / Stop / timeout.
+    pub async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        let headless = lock_state().headless;
+        if h == 0 || headless {
+            return ConfirmDecision::Cancelled;
+        }
+        let timeout_secs = req.timeout_secs.clamp(2, 60);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = lock_confirm();
+            if let Some(mut prev) = guard.take() {
+                if let Some(ptx) = prev.reply.take() {
+                    let _ = ptx.send(ConfirmDecision::Cancelled);
+                }
+            }
+            *guard = Some(PendingConfirm {
+                view: ConfirmOverlayView {
+                    action_label: req.action_label.clone(),
+                    detail: req.detail.clone(),
+                    deadline: Instant::now() + Duration::from_secs(timeout_secs),
+                },
+                reply: Some(tx),
+            });
+            CONFIRM_ACTIVE.store(true, Ordering::SeqCst);
+        }
+        if let Some(ref target) = req.target {
+            self.emit_halo(target);
+        }
+        self.notify(WM_CONFIRM_START);
+        match tokio::time::timeout(Duration::from_secs(timeout_secs + 1), rx).await {
+            Ok(Ok(dec)) => dec,
+            _ => {
+                let _ = resolve_active_confirm(ConfirmDecision::TimedOut);
+                self.notify(WM_HUD_UPDATE);
+                ConfirmDecision::TimedOut
+            }
+        }
+    }
+
+    /// Return current screen-space `[left, top, right, bottom]` rects for `(Confirm, Cancel, Stop)`
+    /// while the interactive local Confirm card is visible (for automated Session 1 GUI verification).
+    pub fn confirm_button_rects_screen(&self) -> Option<([i32; 4], [i32; 4], [i32; 4])> {
+        let r = *lock_confirm_rects();
+        if !r.valid {
+            return None;
+        }
+        let [ox, oy] = r.win_origin;
+        let shift = |b: [i32; 4]| [b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy];
+        Some((shift(r.confirm), shift(r.cancel), shift(r.stop)))
     }
 
     pub fn close(&self) {

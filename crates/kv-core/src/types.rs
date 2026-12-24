@@ -228,6 +228,15 @@ pub struct HudEvent {
     pub tts: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaloStyle {
+    #[default]
+    Click,
+    Preview,
+    Risky,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HaloTarget {
     pub x: i32,
@@ -235,6 +244,25 @@ pub struct HaloTarget {
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub label: String,
+    #[serde(default)]
+    pub style: HaloStyle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmRequest {
+    pub action_label: String,
+    pub detail: String,
+    pub timeout_secs: u64,
+    pub target: Option<HaloTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmDecision {
+    Confirmed,
+    Cancelled,
+    Stopped,
+    TimedOut,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +316,8 @@ pub struct EngineConfig {
     pub verify_enabled: bool,
     pub kvcache_enabled: bool,
     pub screen_prewarm: bool,
+    #[serde(default)]
+    pub confirm_destructive: bool,
     pub visual_max_edge: u32,
     pub overlay_max_edge: u32,
     #[serde(default)]
@@ -379,6 +409,7 @@ impl EngineConfig {
             verify_enabled: env_on("DIVE_VERIFY"),
             kvcache_enabled: env_on("DIVE_KVCACHE"),
             screen_prewarm: env_on("DIVE_SCREEN_PREWARM"),
+            confirm_destructive: env_on("DIVE_CONFIRM_GATE"),
             visual_max_edge,
             overlay_max_edge,
             adaptive_think_budget,
@@ -489,4 +520,13 @@ pub trait DesktopBackend: Send + Sync {
     }
 
     fn emit_halo(&self, _halo: &HaloTarget) {}
+
+    fn clear_halo(&self) {}
+
+    /// Request explicit local confirmation before executing a high-risk/destructive GUI action.
+    /// Interactive desktop backends show a non-focus-stealing Confirm / Cancel / Stop overlay;
+    /// headless/mock backends default to `Confirmed` unless overridden.
+    async fn request_confirmation(&self, _req: &ConfirmRequest) -> ConfirmDecision {
+        ConfirmDecision::Confirmed
+    }
 }

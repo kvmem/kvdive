@@ -85,6 +85,8 @@ pub struct ProjectedItem {
     pub select_only: bool,
     pub inside_doc: bool,
     pub shallow: bool,
+    #[serde(default)]
+    pub bounds: Option<[i32; 4]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,7 +156,7 @@ impl SurfaceProjector {
     }
 
     pub fn project(&mut self, snap: &UiaTreeSnapshot, expanded: bool) -> ScreenPatch {
-        let cap: usize = if expanded { 72 } else { 58 };
+        let cap: usize = if expanded { 128 } else { 104 };
         let has_doc = snap.elements.iter().any(|e| e.inside_doc);
         self.has_doc = has_doc;
         let win_rect: Option<[i32; 4]> = snap
@@ -246,6 +248,7 @@ impl SurfaceProjector {
                 is_tab && el.select_pattern && !el.invoke_pattern,
                 el.inside_doc,
                 el.shallow,
+                el.bounds,
             );
             if !is_surface {
                 if is_edit {
@@ -321,7 +324,7 @@ impl SurfaceProjector {
         let mut order = Vec::with_capacity(selected.len());
         let mut kept_refs = HashMap::new();
 
-        for (key, kind, label, edit, select_only, inside_doc, shallow) in selected {
+        for (key, kind, label, edit, select_only, inside_doc, shallow, bounds) in selected {
             let sig = format!("{}\0{}\0{}", key, kind, label);
             let ref_id = if let Some(&existing) = prev_refs.get(&sig) {
                 kept_refs.insert(existing, true);
@@ -342,6 +345,7 @@ impl SurfaceProjector {
                 select_only,
                 inside_doc,
                 shallow,
+                bounds,
             };
             self.by_key.insert(key, proj.clone());
             next_items.push(proj);
