@@ -5,6 +5,7 @@ use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
 };
 use crate::planner::worker::{BackgroundJobInfo, BackgroundWorkerManager, WorkerCompletionSink};
+use crate::planner::worker_proxy::{ForegroundGate, WorkerPriorityProxy, WorkerProxyStats};
 use crate::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };
@@ -290,6 +291,8 @@ pub struct DesktopEngine {
     recent_turns: Mutex<VecDeque<TurnLedgerEntry>>,
     agent: Mutex<AgentSession>,
     workers: Arc<BackgroundWorkerManager>,
+    foreground_gate: Arc<ForegroundGate>,
+    worker_proxy: Mutex<Option<WorkerPriorityProxy>>,
     async_worker: Arc<AtomicBool>,
     active_cancel: Mutex<Option<CancellationToken>>,
     active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
@@ -312,6 +315,8 @@ impl DesktopEngine {
             recent_turns: Mutex::new(VecDeque::with_capacity(MAX_RECENT_TURNS)),
             agent: Mutex::new(AgentSession::new()),
             workers: Arc::new(BackgroundWorkerManager::new()),
+            foreground_gate: Arc::new(ForegroundGate::new()),
+            worker_proxy: Mutex::new(None),
             async_worker,
             active_cancel: Mutex::new(None),
             active_telemetry: Mutex::new(None),
@@ -354,6 +359,61 @@ impl DesktopEngine {
 
     pub async fn cancel_workers(&self, job_id: Option<&str>) -> Vec<String> {
         self.workers.cancel_job(job_id, &self.kv).await
+    }
+
+    /// Start (idempotently) the loopback priority proxy for external slow-brain CLI workers
+    /// so foreground voice/GUI turns strictly preempt background worker LLM requests.
+    pub async fn ensure_worker_proxy(&self) -> Option<String> {
+        let worker_cfg = self.cfg.worker.as_ref()?;
+        let mut guard = self.worker_proxy.lock().await;
+        if let Some(ref existing) = *guard {
+            return Some(existing.base_url());
+        }
+        match WorkerPriorityProxy::start(
+            self.cfg.kvmem_url.clone(),
+            worker_cfg.proxy_port,
+            Arc::clone(&self.foreground_gate),
+        )
+        .await
+        {
+            Ok(proxy) => {
+                let base_url = proxy.base_url();
+                self.workers
+                    .set_proxy_base_url(Some(base_url.clone()))
+                    .await;
+                *guard = Some(proxy);
+                Some(base_url)
+            }
+            Err(e) => {
+                tracing::warn!("failed to start worker priority proxy: {}", e);
+                None
+            }
+        }
+    }
+
+    pub async fn worker_proxy_url(&self) -> Option<String> {
+        self.worker_proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| p.base_url())
+    }
+
+    pub async fn worker_proxy_stats(&self) -> Option<WorkerProxyStats> {
+        self.worker_proxy.lock().await.as_ref().map(|p| p.stats())
+    }
+
+    pub async fn is_worker_proxy_yielding(&self) -> bool {
+        self.worker_proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| p.is_yielding())
+            .unwrap_or(false)
+    }
+
+    pub fn clear_speech_active(&self) {
+        self.foreground_gate.clear_speech_active();
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -418,6 +478,7 @@ impl DesktopEngine {
 
     pub async fn warm(&self) -> u64 {
         let t0 = Instant::now();
+        let _ = self.ensure_worker_proxy().await;
         let _ = self.kv.probe_capabilities().await;
         let cancel = CancellationToken::new();
         warm_fast(&self.kv, &self.cfg, cancel.clone()).await;
@@ -430,6 +491,8 @@ impl DesktopEngine {
     /// active window's UIA/AT-SPI2 projection (or weak-UIA screenshot) and fires
     /// preemptible zero-decode `prefill_only` / `vision/preencode` while the user speaks.
     pub async fn on_speech_start(&self) -> bool {
+        self.foreground_gate
+            .mark_speech_active(Duration::from_secs(6));
         if !self.cfg.screen_prewarm {
             return false;
         }
@@ -525,6 +588,7 @@ impl DesktopEngine {
     /// tenants sharing the GPU (such as slow-brain workers or an open Web UI session).
     pub async fn interrupt(&self, reason: &str) -> u64 {
         let t0 = Instant::now();
+        self.foreground_gate.clear_speech_active();
         self.set_soft_hold(false);
         if let Some(h) = self.prewarm_handle.lock().await.take() {
             h.abort();
@@ -604,6 +668,8 @@ impl DesktopEngine {
             };
         }
 
+        let _ = self.ensure_worker_proxy().await;
+        let _fg_permit = self.foreground_gate.enter_foreground();
         self.kv.begin_turn_stats().await;
 
         let classified = {

@@ -31,6 +31,10 @@ mod stub {
         Stop,
         Mute,
         Takeover,
+        CancelWorkers,
+        OpenWorkspace,
+        PowerResume,
+        Quit,
     }
 
     #[derive(Clone)]
@@ -44,6 +48,8 @@ mod stub {
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
+        pub fn set_worker_status(&self, _status: Option<WorkerHudStatus>) {}
+        pub fn notify_balloon(&self, _title: &str, _body: &str) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
         pub fn clear_halo(&self) {}
         pub async fn request_confirmation(&self, _req: &ConfirmRequest) -> ConfirmDecision {

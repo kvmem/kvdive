@@ -30,6 +30,10 @@ pub enum VoiceEvent {
 pub struct VoicePipeline {
     muted: Arc<AtomicBool>,
     cancel: CancellationToken,
+    mic_cancel: std::sync::Mutex<CancellationToken>,
+    device_key: Option<String>,
+    pcm_tx: mpsc::Sender<Vec<u8>>,
+    ev_tx: mpsc::UnboundedSender<VoiceEvent>,
     asr: Arc<AsrServer>,
 }
 
@@ -71,12 +75,13 @@ impl VoicePipeline {
         let cancel = CancellationToken::new();
 
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<u8>>(32);
+        let mic_cancel_tok = cancel.child_token();
         let ev_mic = ev_tx.clone();
         let _mic_thread = spawn_mic_capture(
-            device_key,
+            device_key.clone(),
             muted.clone(),
-            pcm_tx,
-            cancel.clone(),
+            pcm_tx.clone(),
+            mic_cancel_tok.clone(),
             Arc::new(move |name| {
                 let _ = ev_mic.send(VoiceEvent::MicReady(name));
             }),
@@ -84,7 +89,9 @@ impl VoicePipeline {
 
         let asr_bg = asr.clone();
         let cancel_bg = cancel.clone();
+        let ev_tx_bg = ev_tx.clone();
         tokio::spawn(async move {
+            let ev_tx = ev_tx_bg;
             let mut active_preview_cancel: Option<CancellationToken> = None;
             let mut cached_preview: Option<(
                 Vec<u8>,
@@ -191,7 +198,38 @@ impl VoicePipeline {
             }
         });
 
-        Ok(Self { muted, cancel, asr })
+        Ok(Self {
+            muted,
+            cancel,
+            mic_cancel: std::sync::Mutex::new(mic_cancel_tok),
+            device_key,
+            pcm_tx,
+            ev_tx,
+            asr,
+        })
+    }
+
+    /// Re-bind the microphone input stream cleanly (e.g., after OS sleep/hibernate wake)
+    /// without reloading Silero VAD or the local ASR engine.
+    pub fn restart_capture(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let next_tok = self.cancel.child_token();
+        if let Ok(mut guard) = self.mic_cancel.lock() {
+            guard.cancel();
+            *guard = next_tok.clone();
+        }
+        let ev_mic = self.ev_tx.clone();
+        let _ = spawn_mic_capture(
+            self.device_key.clone(),
+            self.muted.clone(),
+            self.pcm_tx.clone(),
+            next_tok,
+            Arc::new(move |name| {
+                let _ = ev_mic.send(VoiceEvent::MicReady(name));
+            }),
+        );
     }
 
     pub fn set_muted(&self, m: bool) {
@@ -207,6 +245,9 @@ impl VoicePipeline {
     }
 
     pub async fn close(&self) {
+        if let Ok(guard) = self.mic_cancel.lock() {
+            guard.cancel();
+        }
         self.cancel.cancel();
         self.asr.shutdown().await;
     }

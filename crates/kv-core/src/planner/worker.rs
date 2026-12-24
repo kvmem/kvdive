@@ -122,6 +122,7 @@ pub struct BackgroundWorkerManager {
     running: Mutex<HashMap<String, RunningJob>>,
     recent: Mutex<VecDeque<CompletedJobEntry>>,
     completion_sink: Mutex<Option<WorkerCompletionSink>>,
+    proxy_base_url: Mutex<Option<String>>,
 }
 
 impl Default for BackgroundWorkerManager {
@@ -137,7 +138,16 @@ impl BackgroundWorkerManager {
             running: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             completion_sink: Mutex::new(None),
+            proxy_base_url: Mutex::new(None),
         }
+    }
+
+    pub async fn set_proxy_base_url(&self, url: Option<String>) {
+        *self.proxy_base_url.lock().await = url;
+    }
+
+    pub async fn proxy_base_url(&self) -> Option<String> {
+        self.proxy_base_url.lock().await.clone()
     }
 
     pub async fn set_completion_sink(&self, sink: WorkerCompletionSink) {
@@ -199,6 +209,7 @@ impl BackgroundWorkerManager {
             );
         }
 
+        let proxy_url_bg = self.proxy_base_url.lock().await.clone();
         let handle = tokio::spawn(async move {
             let outcome = run_worker_detailed(
                 &cfg,
@@ -210,6 +221,7 @@ impl BackgroundWorkerManager {
                 None,
                 Some(progress_run.clone()),
                 Some(job_id_bg.as_str()),
+                proxy_url_bg.as_deref(),
             )
             .await;
             let status = if outcome.cancelled {
@@ -470,6 +482,16 @@ fn resolve_workdir(cfg: &WorkerConfig) -> PathBuf {
         .as_deref()
         .map(expand_path)
         .unwrap_or_else(|| home_dir().join("KV-Dive-Workspace"))
+}
+
+/// Resolve (and ensure existence of) the slow-brain workspace directory and open it
+/// in the system file explorer.
+pub fn open_worker_workspace(cfg: Option<&WorkerConfig>) -> bool {
+    let dir = cfg
+        .map(resolve_workdir)
+        .unwrap_or_else(|| home_dir().join("KV-Dive-Workspace"));
+    let _ = std::fs::create_dir_all(&dir);
+    open_in_default_viewer(&dir)
 }
 
 #[cfg(windows)]
@@ -1108,6 +1130,33 @@ pub async fn run_worker_with_options(
         on_progress,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_with_proxy(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    proxy_base_url: Option<&str>,
+) -> WorkerOutcome {
+    run_worker_detailed(
+        cfg,
+        task,
+        workdir_override,
+        open_output,
+        kv,
+        cancel,
+        on_progress,
+        None,
+        None,
+        proxy_base_url,
     )
     .await
 }
@@ -1123,6 +1172,7 @@ async fn run_worker_detailed(
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
     live_progress: Option<Arc<WorkerLiveProgress>>,
     job_label: Option<&str>,
+    proxy_base_url: Option<&str>,
 ) -> WorkerOutcome {
     let t0 = Instant::now();
     let explicit_override = workdir_override
@@ -1178,10 +1228,13 @@ async fn run_worker_detailed(
         if arg.contains("{prompt}") {
             had_prompt_placeholder = true;
         }
-        resolved_args.push(
-            arg.replace("{prompt}", task)
-                .replace("{workdir}", &workdir_str),
-        );
+        let mut expanded = arg
+            .replace("{prompt}", task)
+            .replace("{workdir}", &workdir_str);
+        if let Some(proxy_url) = proxy_base_url {
+            expanded = expanded.replace("{kvmem_proxy_url}", proxy_url);
+        }
+        resolved_args.push(expanded);
     }
     if !had_prompt_placeholder {
         resolved_args.push(task.to_string());
@@ -1211,6 +1264,12 @@ async fn run_worker_detailed(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(proxy_url) = proxy_base_url {
+        cmd.env("KVDIVE_KVMEM_PROXY_URL", proxy_url);
+        if !cfg.env.contains_key("OPENAI_BASE_URL") {
+            cmd.env("OPENAI_BASE_URL", proxy_url);
+        }
+    }
 
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1432,6 +1491,7 @@ mod tests {
             timeout_sec: 15,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker(&cfg, "build report", false, &kv, CancellationToken::new()).await;
@@ -1464,6 +1524,7 @@ mod tests {
             timeout_sec: 30,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let cancel = CancellationToken::new();
@@ -1493,6 +1554,7 @@ mod tests {
             timeout_sec: 30,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let handle = tokio::spawn(async move {
             let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -1561,6 +1623,7 @@ mod tests {
             timeout_sec: 15,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker_with_options(
@@ -1613,6 +1676,7 @@ mod tests {
             timeout_sec: 15,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1674,6 +1738,7 @@ mod tests {
             timeout_sec: 30,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -1722,6 +1787,7 @@ mod tests {
             timeout_sec: 15,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let cancel_cfg = WorkerConfig {
             cmd: cancel_cmd,
@@ -1730,6 +1796,7 @@ mod tests {
             timeout_sec: 30,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -1762,6 +1829,7 @@ mod tests {
             timeout_sec: 15,
             env: HashMap::new(),
             show_terminal: false,
+            proxy_port: None,
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker_with_options(

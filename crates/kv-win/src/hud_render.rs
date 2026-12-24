@@ -427,6 +427,57 @@ impl Canvas {
             }
         }
     }
+
+    /// Render a crisp 32x32 dark-glass badge icon for the Windows system tray,
+    /// with a colored state ring and an optional indigo corner dot when a slow-brain
+    /// background worker is running.
+    pub fn draw_tray_badge(&mut self, accent: Rgba, worker_active: bool) {
+        self.clear();
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let r_outer = w.min(h) * 0.45;
+        self.fill_round_rect(
+            cx - r_outer,
+            cy - r_outer,
+            r_outer * 2.0,
+            r_outer * 2.0,
+            r_outer,
+            Rgba::new(15, 23, 42, 245),
+            Some(accent.with_alpha(235)),
+        );
+        self.draw_ripple_ring(
+            cx,
+            cy,
+            r_outer * 0.78,
+            (w * 0.09).max(2.0),
+            accent.with_alpha(245),
+        );
+        self.draw_glow_dot(cx, cy, r_outer * 0.30, r_outer * 0.58, accent, 0.95);
+        if worker_active {
+            let bx = w * 0.78;
+            let by = h * 0.78;
+            let br = (w * 0.17).max(4.0);
+            self.fill_round_rect(
+                bx - br - 1.0,
+                by - br - 1.0,
+                (br + 1.0) * 2.0,
+                (br + 1.0) * 2.0,
+                br + 1.0,
+                Rgba::new(15, 23, 42, 255),
+                None,
+            );
+            self.draw_glow_dot(
+                bx,
+                by,
+                br * 0.72,
+                br * 0.95,
+                Rgba::new(129, 140, 248, 255),
+                1.0,
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -471,5 +522,16 @@ mod tests {
         let inner_a = c.pixels[9 * 100 + 50] >> 24;
         assert!(outer_a > 120);
         assert!(inner_a < outer_a);
+    }
+
+    #[test]
+    fn tray_badge_renders_colored_ring_and_worker_indicator() {
+        let mut c_idle = Canvas::new(32, 32);
+        c_idle.draw_tray_badge(state_accent("ready"), false);
+        let mut c_busy = Canvas::new(32, 32);
+        c_busy.draw_tray_badge(state_accent("ready"), true);
+        let center_a = (c_idle.pixels[16 * 32 + 16] >> 24) & 0xFF;
+        assert!(center_a > 200, "tray badge center should be opaque");
+        assert_ne!(c_idle.pixels[25 * 32 + 25], c_busy.pixels[25 * 32 + 25]);
     }
 }

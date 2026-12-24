@@ -193,7 +193,31 @@ mod windows_native_tests {
         }
         hud.clear_halo();
         hud.finish_turn("ready", "已完成", "已完成操作，当前页面已更新。", 1150);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Exercise integrated slow-brain worker dock strip (running + yielding) and tray balloon
+        hud.set_worker_status(Some(kv_core::types::WorkerHudStatus {
+            running_count: 1,
+            job_id: "bg-1".into(),
+            task_preview: "整理桌面实验报告".into(),
+            stage: "正在汇总数据…".into(),
+            elapsed_sec: 12,
+            recent_step: "读取结果文件".into(),
+            yielded_for_fg: false,
+        }));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        hud.set_worker_status(Some(kv_core::types::WorkerHudStatus {
+            running_count: 1,
+            job_id: "bg-1".into(),
+            task_preview: "整理桌面实验报告".into(),
+            stage: "等待前台语音完成…".into(),
+            elapsed_sec: 14,
+            recent_step: String::new(),
+            yielded_for_fg: true,
+        }));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        hud.notify_balloon("后台任务已完成", "bg-1：已生成报告。");
+        hud.set_worker_status(None);
+        tokio::time::sleep(Duration::from_millis(60)).await;
         // Regression test: empty detail / empty label must NEVER fail DrawTextW
         hud.update(&HudEvent {
             state: "ready".into(),
