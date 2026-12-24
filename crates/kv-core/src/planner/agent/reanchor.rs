@@ -368,6 +368,51 @@ pub(super) fn reanchor_point(
     })
 }
 
+/// High-resolution (e.g. `480px`-wide) grayscale change detector for pointer drags.
+/// Catches small canvas text/icon/slider/card moves that vanish in a coarse `48x32` luma grid,
+/// while rejecting static noise and isolated `<= 4x4` cursor/caret artifacts.
+pub fn detect_drag_visual_change(w: u32, h: u32, before: &[u8], after: &[u8]) -> (bool, usize) {
+    let expected = (w as usize).saturating_mul(h as usize);
+    if expected == 0 || before.len() != expected || after.len() != expected {
+        return (false, 0);
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut changed = 0usize;
+    let mut min_x = wu;
+    let mut max_x = 0usize;
+    let mut min_y = hu;
+    let mut max_y = 0usize;
+    for y in 0..hu {
+        let row = y * wu;
+        for x in 0..wu {
+            let d = before[row + x].abs_diff(after[row + x]);
+            if d >= 20 {
+                changed += 1;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    if changed < 16 {
+        return (false, changed);
+    }
+    let span_x = max_x - min_x + 1;
+    let span_y = max_y - min_y + 1;
+    let cursor_only = changed <= 24 && span_x <= 5 && span_y <= 5;
+    (!cursor_only && (span_x >= 6 || span_y >= 6), changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +538,39 @@ mod tests {
             reanchor_point(&ref_f, &f2, old_nx, old_ny).is_none(),
             "ambiguous twin matches must be rejected"
         );
+    }
+
+    #[test]
+    fn detect_drag_visual_change_catches_small_label_move_and_ignores_cursor() {
+        let (w, h) = (480u32, 288u32);
+        let base = vec![245u8; (w * h) as usize];
+        // Static frame -> false
+        assert_eq!(detect_drag_visual_change(w, h, &base, &base), (false, 0));
+
+        // Tiny 4x4 cursor artifact -> false
+        let mut cursor = base.clone();
+        for y in 100..104 {
+            for x in 200..204 {
+                cursor[y * (w as usize) + x] = 30;
+            }
+        }
+        assert!(!detect_drag_visual_change(w, h, &base, &cursor).0);
+
+        // Small 14x4 dark text label moved down 10px -> true
+        let mut before = base.clone();
+        let mut after = base;
+        for y in 150..154 {
+            for x in 300..314 {
+                before[y * (w as usize) + x] = 30;
+            }
+        }
+        for y in 160..164 {
+            for x in 300..314 {
+                after[y * (w as usize) + x] = 30;
+            }
+        }
+        let (changed, px) = detect_drag_visual_change(w, h, &before, &after);
+        assert!(changed, "moved text label should be detected (px={})", px);
+        assert!(px >= 100);
     }
 }
