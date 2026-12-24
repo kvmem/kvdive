@@ -272,6 +272,41 @@ pub(super) fn snapshot_control_map(
     project_control_rows(snap).into_iter().collect()
 }
 
+pub(super) fn extract_focused_control(snap: &UiaTreeSnapshot) -> Option<String> {
+    let mut best: Option<&crate::types::UiaElement> = None;
+    let mut best_rank = 0u8;
+    for el in &snap.elements {
+        if !el.focused || el.password {
+            continue;
+        }
+        let rank = match el.kind.as_str() {
+            "Edit" | "ComboBox" | "Slider" | "DataItem" => 3,
+            "Button" | "CheckBox" | "RadioButton" | "TabItem" | "MenuItem" | "ListItem"
+            | "TreeItem" | "Hyperlink" | "Document" => 2,
+            _ => 1,
+        };
+        if rank >= best_rank {
+            best = Some(el);
+            best_rank = rank;
+        }
+    }
+    let el = best?;
+    let name: String = el.name.trim().chars().take(60).collect();
+    let val_raw = el.value.as_deref().unwrap_or("").trim();
+    let val_len = val_raw.chars().count();
+    let val: String = val_raw.chars().take(60).collect();
+    if !val.is_empty() && val != name {
+        Some(format!(
+            "[{}] {} \"{}\" value=\"{}\" (len={})",
+            el.key, el.kind, name, val, val_len
+        ))
+    } else if !name.is_empty() {
+        Some(format!("[{}] {} \"{}\"", el.key, el.kind, name))
+    } else {
+        Some(format!("[{}] {}", el.key, el.kind))
+    }
+}
+
 pub(super) async fn attach_ui_diff(
     backend: &dyn DesktopBackend,
     last_ctrl_map: &mut std::collections::BTreeMap<String, String>,
@@ -307,6 +342,9 @@ pub(super) async fn attach_ui_diff(
         }
         return;
     };
+    if let Some(fc) = extract_focused_control(&snap) {
+        obj.insert("focused_control".into(), json!(fc));
+    }
     let cur_rows = project_control_rows(&snap);
     let mut next_map = std::collections::BTreeMap::new();
     if window_switched {
