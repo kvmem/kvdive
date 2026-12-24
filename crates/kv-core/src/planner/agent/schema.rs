@@ -28,6 +28,7 @@ Efficiency rules:
 - Before typing a fresh search query or numeric value into a focused search/spinbox field, clear existing text first (`Ctrl+A` then type/paste, or `act_control(action="fill")`) so inputs never concatenate; when a setting is missing from a simplified Preferences view, look for an `All` / `Advanced` toggle; and after visual canvas/image edits or dialog saves, inspect the final window (`screenshot`) before claiming completion.
 - For cascading submenus (`>` arrow) or hover-revealed controls, use `click_point(x, y, button="hover")` (or `Right` arrow key) instead of clicking so the menu stays open. When left-clicking or invoking a tree/list/folder item only selects or expands it without showing the needed action (e.g. New Folder, Rename, Properties), call `click_point(x, y, button="right")` on its `@(x,y)` coordinates to open its context menu.
 - In spreadsheet grids, NEVER guess a specific cell address (e.g. `E3`) by raw pixel click alone — jump to the target cell via the Name Box (`Ctrl+Shift+T` or clicking the Name Box control, typing the cell address + Enter) and confirm the active cell address before typing a formula. After Find & Replace, verify zero remaining matches (`No results`) in `inspect_window` or `screenshot` (click the visible `Replace All` button directly if matches like `1 of 9` remain) before saving.
+- Precision magnifying glass: whenever aiming at small toolbar icons, dense menu rows, truncated table headers, or after a click/hover missed (the screenshot marks your last pointer landing spot with a red crosshair), call `zoom_region(x, y)` to inspect a crisp 1:1 native-pixel crop and read the exact window `(x, y)` coordinates directly from the top cyan (X) and left yellow (Y) 0..1000 ruler labels before calling `click_point`. In slide/canvas editors, double-click inside a text box to enter text-editing mode (blinking caret inside text, not outer resize handles) before selecting lines or applying character formatting.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached screenshot directly without re-calling `screenshot`.
 - Stop immediately once the user's request is verified complete."#;
 
@@ -225,7 +226,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "screenshot",
-                "description": "Capture a screenshot of the active/specified window (or full_screen desktop) and attach it for visual inspection.",
+                "description": "Capture a screenshot of the active/specified window (or full_screen desktop) and attach it for visual inspection. If a click_point/hover just ran on this window, a small red crosshair marks where it landed so you can verify or adjust.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -233,6 +234,23 @@ pub fn agent_tools_schema(
                         "full_screen": {"type": "boolean"}
                     },
                     "required": []
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "zoom_region",
+                "description": "Capture a crisp 1:1 native-resolution zoomed crop around (x, y) (0..1000 relative to that window) overlaid with exact window 0..1000 coordinate rulers (top cyan = X, left yellow = Y). Use before click_point on small icons, cascading menu rows, or dense spreadsheet headers/cells; pass coordinates read directly from the ruler to click_point.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "window_id": {"type": "string"},
+                        "x": {"type": "integer", "description": "Approximate center X in 0..1000 relative to the window"},
+                        "y": {"type": "integer", "description": "Approximate center Y in 0..1000 relative to the window"},
+                        "size": {"type": "integer", "description": "Optional crop width/height in native pixels (default 520, range 240..900)"}
+                    },
+                    "required": ["x", "y"]
                 }
             }
         }));

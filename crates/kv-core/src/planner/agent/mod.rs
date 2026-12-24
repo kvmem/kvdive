@@ -3,6 +3,7 @@ mod reanchor;
 mod schema;
 mod tools_io;
 mod ui;
+mod visual_annotate;
 
 pub use exec::{has_gui_lock_file, is_file_write_locked};
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
@@ -23,6 +24,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{attach_ui_diff, has_substantive_controls_in_snap, snapshot_control_map};
+use visual_annotate::annotate_last_pointer_on_screenshot;
 
 static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:已为你|已为您|已经帮你|已帮你|已打开|已选择|已点击|已关闭|已输入|已保存|已切换|已搜索|已滚动|already\s+(?:opened|clicked|selected|closed)|i\s+have\s+(?:opened|clicked|selected|closed))").unwrap()
@@ -360,6 +362,7 @@ impl AgentSession {
                 captured_at: Instant::now(),
             })
         });
+        let mut last_pointer: Option<(String, i32, i32, Instant)> = None;
 
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
@@ -454,7 +457,7 @@ impl AgentSession {
         let mut post_worker_steps = 0usize;
         let mut final_reply = String::new();
 
-        for _iter in 0..24 {
+        for _iter in 0..28 {
             if cancel.is_cancelled() {
                 self.repair_interrupted_history();
                 return AgentRunResult {
@@ -644,6 +647,10 @@ impl AgentSession {
                     let open_docs = &open_doc_paths;
                     let ctrl_map_ref = &last_ctrl_map;
                     let visual_ref = last_visual.as_ref();
+                    let ptr_ref = last_pointer
+                        .as_ref()
+                        .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(15))
+                        .map(|(w, x, y, _)| (w.as_str(), *x, *y));
                     let cancel_c = cancel.clone();
                     async move {
                         let t0 = Instant::now();
@@ -664,6 +671,7 @@ impl AgentSession {
                                     open_docs,
                                     ctrl_map_ref,
                                     visual_ref,
+                                    ptr_ref,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -811,6 +819,10 @@ impl AgentSession {
                                     tc.name,
                                     tc.arguments
                                 );
+                                let ptr_ref = last_pointer
+                                    .as_ref()
+                                    .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(15))
+                                    .map(|(w, x, y, _)| (w.as_str(), *x, *y));
                                 execute_agent_tool(
                                     backend,
                                     kv,
@@ -821,6 +833,7 @@ impl AgentSession {
                                     &open_doc_paths,
                                     &last_ctrl_map,
                                     last_visual.as_ref(),
+                                    ptr_ref,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -917,8 +930,9 @@ impl AgentSession {
                         )
                         .await;
                     }
+                    let mut img_opt = img_opt;
                     if tc.name == "screenshot" && !is_err {
-                        if let Some(ref img) = img_opt {
+                        if let Some(ref raw_img) = img_opt {
                             if let Some(wid) = serde_json::from_str::<Value>(&out_text)
                                 .ok()
                                 .and_then(|v| {
@@ -928,26 +942,64 @@ impl AgentSession {
                                 })
                                 .filter(|s| !s.is_empty())
                             {
+                                // Always cache UNANNOTATED reference pixels for moving-target re-anchoring.
                                 if let Some((w, h, gray)) =
-                                    decode_data_url_to_gray(img, REANCHOR_WORK_WIDTH)
+                                    decode_data_url_to_gray(raw_img, REANCHOR_WORK_WIDTH)
                                 {
                                     last_visual = Some(LastVisualFrame {
-                                        window_id: wid,
+                                        window_id: wid.clone(),
                                         width: w,
                                         height: h,
                                         gray,
                                         captured_at: Instant::now(),
                                     });
                                 }
+                                // Mark the most recent click/hover crosshair on the VLM-facing screenshot
+                                // so the model sees exactly where its previous pointer action landed.
+                                if let Some((_, lx, ly, _)) =
+                                    last_pointer.as_ref().filter(|(pw, _, _, ts)| {
+                                        *pw == wid && ts.elapsed() <= Duration::from_secs(15)
+                                    })
+                                {
+                                    if let Some(marked) =
+                                        annotate_last_pointer_on_screenshot(raw_img, *lx, *ly)
+                                    {
+                                        img_opt = Some(marked);
+                                        if let Ok(mut parsed) =
+                                            serde_json::from_str::<Value>(&out_text)
+                                        {
+                                            parsed["last_pointer_marked"] =
+                                                json!({"x": lx, "y": ly});
+                                            out_text = parsed.to_string();
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else if tc.name == "click_point" && !is_err {
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
-                            if v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                            let switched = v.get("title_changed").and_then(|x| x.as_bool())
+                                == Some(true)
                                 || v.get("active_window_changed").and_then(|x| x.as_bool())
-                                    == Some(true)
-                            {
+                                    == Some(true);
+                            if switched {
                                 last_visual = None;
+                                last_pointer = None;
+                            } else if let (Some(wid), Some(arr)) = (
+                                v.get("window_id").and_then(|x| x.as_str()),
+                                v.get("clicked").and_then(|x| x.as_array()),
+                            ) {
+                                if let (Some(cx), Some(cy)) = (
+                                    arr.first().and_then(|n| n.as_i64()),
+                                    arr.get(1).and_then(|n| n.as_i64()),
+                                ) {
+                                    last_pointer = Some((
+                                        wid.to_string(),
+                                        cx as i32,
+                                        cy as i32,
+                                        Instant::now(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1158,7 +1210,7 @@ impl AgentSession {
     }
 }
 
-const IMAGE_BUDGET_EQUIV_CHARS: usize = 1_600;
+const IMAGE_BUDGET_EQUIV_CHARS: usize = 3_000;
 
 fn estimate_message_budget_chars(m: &Value) -> usize {
     let mut total = 32usize;
@@ -1279,6 +1331,7 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
     };
     match name {
         "list_windows" => (ActivityKind::Observe, "查看打开的桌面窗口".into()),
+        "zoom_region" => (ActivityKind::Observe, "局部 1:1 放大观察坐标…".into()),
         "inspect_window" => {
             if let Some(flt) = args
                 .get("filter")

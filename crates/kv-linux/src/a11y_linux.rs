@@ -416,6 +416,12 @@ for line in sys.stdin:
             elif op == "invoke":
                 done = False
                 role_now = (safe(acc.get_role_name, "") or "").lower()
+                # Qt/GTK radio buttons toggled solely via AT-SPI2 Action::do_action(0) can flip
+                # their checked indicator without firing toolkit clicked() handlers (e.g.
+                # view-switching dialogs); prefer a genuine X11 click at center when available.
+                if role_now == "radio button" and ctr is not None:
+                    print(json.dumps({"ok": True, "done": False, "center": ctr}), flush=True)
+                    continue
                 if req.get("select_only") or role_now == "page tab":
                     parent = safe(acc.get_parent)
                     sel = safe(parent.get_selection_iface) if parent else None
@@ -443,9 +449,28 @@ for line in sys.stdin:
                         except Exception:
                             pass
                 if not done:
+                    target_ed = acc
                     ed = safe(acc.get_editable_text_iface)
+                    if ed is None and role_now == "combo box":
+                        nc = safe(acc.get_child_count, 0) or 0
+                        for ci in range(min(nc, 8)):
+                            ch = safe(lambda ci=ci: acc.get_child_at_index(ci))
+                            if ch is not None and safe(ch.get_editable_text_iface) is not None:
+                                target_ed = ch
+                                ed = safe(ch.get_editable_text_iface)
+                                break
                     if ed is not None:
+                        comp = safe(target_ed.get_component_iface)
+                        if comp is not None:
+                            safe(comp.grab_focus)
                         done = bool(safe(lambda: ed.set_text_contents(raw_txt), False))
+                        if done and comp is not None:
+                            safe(comp.grab_focus)
+                if not done and role_now == "combo box":
+                    b = node_bounds(acc)
+                    if b:
+                        w = max(1, b[2] - b[0])
+                        ctr = [b[0] + min(max(w // 3, 12), min(48, w - 1)), (b[1] + b[3]) // 2]
                 print(json.dumps({"ok": True, "done": done, "center": ctr}), flush=True)
         else:
             print(json.dumps({"ok": False, "error": "unknown-op"}), flush=True)
@@ -640,6 +665,7 @@ impl A11yWorker {
         if !self.click_center(target, center) {
             return Ok(false);
         }
+        std::thread::sleep(std::time::Duration::from_millis(35));
         let _ = send_keys_sync(target, &[("a".into(), vec!["ctrl".into()])]);
         Ok(paste_text_sync(target, text))
     }

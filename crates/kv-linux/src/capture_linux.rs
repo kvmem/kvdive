@@ -255,7 +255,7 @@ pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
         let cache = LAST_FULL_SCREEN.get_or_init(|| Mutex::new(None));
         cache.lock().ok().and_then(|guard| {
             let cs = guard.as_ref()?;
-            if cs.captured_at.elapsed() > Duration::from_millis(2500) {
+            if cs.captured_at.elapsed() > Duration::from_millis(150) {
                 return None;
             }
             let cl = (x - half).min(cs.sw - sz).max(0);
