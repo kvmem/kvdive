@@ -347,6 +347,14 @@ mod linux_impl {
                 h.clear_halo();
             }
         }
+
+        async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+            if let Some(h) = &self.hud {
+                h.request_confirmation(req).await
+            } else {
+                ConfirmDecision::Cancelled
+            }
+        }
     }
 }
 

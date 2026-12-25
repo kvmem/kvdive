@@ -399,6 +399,7 @@ async fn run_check(cfg: &EngineConfig) -> Result<()> {
 async fn run_eval_server(
     engine: Arc<DesktopEngine>,
     confirm_state: Arc<Mutex<EvalConfirmState>>,
+    hud: Option<HudHandle>,
 ) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
@@ -507,8 +508,19 @@ async fn run_eval_server(
                     let _ = engine.interrupt("override").await;
                     h.abort();
                 }
+                clear_os_input_cancel();
                 let spoken = req.get("spoken").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ref h) = hud {
+                    h.begin_turn(spoken);
+                }
                 let outcome = engine.run(spoken).await;
+                if let Some(ref h) = hud {
+                    if outcome.cancelled {
+                        h.finish_turn("ready", "已停止", &outcome.reply, outcome.elapsed_ms);
+                    } else {
+                        h.finish_turn("ready", "已完成", &outcome.reply, outcome.elapsed_ms);
+                    }
+                }
                 writeln!(out, "{}", json!({"ok": true, "outcome": outcome}))?;
                 out.flush()?;
             }
@@ -517,14 +529,29 @@ async fn run_eval_server(
                     let _ = engine.interrupt("steer_async").await;
                     h.abort();
                 }
+                clear_os_input_cancel();
                 let spoken = req
                     .get("spoken")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 turn_counter += 1;
+                if let Some(ref h) = hud {
+                    h.begin_turn(&spoken);
+                }
                 let eng = engine.clone();
-                active_async = Some(tokio::spawn(async move { eng.run(&spoken).await }));
+                let hud_c = hud.clone();
+                active_async = Some(tokio::spawn(async move {
+                    let outcome = eng.run(&spoken).await;
+                    if let Some(h) = hud_c {
+                        if outcome.cancelled {
+                            h.finish_turn("ready", "已停止", &outcome.reply, outcome.elapsed_ms);
+                        } else {
+                            h.finish_turn("ready", "已完成", &outcome.reply, outcome.elapsed_ms);
+                        }
+                    }
+                    outcome
+                }));
                 writeln!(
                     out,
                     "{}",
@@ -676,6 +703,21 @@ async fn run_eval_server(
                     out,
                     "{}",
                     json!({"ok": true, "count": st.requests.len(), "requests": st.requests})
+                )?;
+                out.flush()?;
+            }
+            "confirm_rects" => {
+                let rects = hud.as_ref().and_then(|h| h.confirm_button_rects_screen());
+                writeln!(
+                    out,
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "visible": rects.is_some(),
+                        "confirm": rects.map(|r| r.0),
+                        "cancel": rects.map(|r| r.1),
+                        "stop": rects.map(|r| r.2),
+                    })
                 )?;
                 out.flush()?;
             }
@@ -979,6 +1021,7 @@ async fn run_mic_mode(
                     }
                     let eng = engine.clone();
                     let hud_c = hud.clone();
+                    clear_os_input_cancel();
                     active_task = Some(tokio::spawn(async move {
                         println!("[指令] {}", line);
                         hud_c.begin_turn(&line);
@@ -1388,12 +1431,38 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             .map(|v| v == "1")
             .unwrap_or(false);
         let confirm_state = Arc::new(Mutex::new(EvalConfirmState::default()));
+        let want_hud = std::env::var("DIVE_HUD").as_deref() == Ok("1")
+            || args.iter().any(|a| a == "--hud");
+        let (hud_opt, sig_rx_opt) = if want_hud {
+            let (sig_tx, sig_rx) = mpsc::unbounded_channel();
+            let takeover = std::env::var("DIVE_TAKEOVER").as_deref() == Ok("1");
+            (Some(HudHandle::start(false, takeover, sig_tx)), Some(sig_rx))
+        } else {
+            (None, None)
+        };
         let backend = Arc::new(EvalBackendWrapper {
-            inner: PlatformBackend::new(None),
+            inner: PlatformBackend::new(hud_opt.clone()),
             confirm: confirm_state.clone(),
         });
         let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
-        return run_eval_server(engine, confirm_state).await;
+        let sig_task = sig_rx_opt.map(|mut sig_rx| {
+            let eng_s = engine.clone();
+            tokio::spawn(async move {
+                while let Some(sig) = sig_rx.recv().await {
+                    if matches!(sig, HudSignal::Stop | HudSignal::Takeover) {
+                        let _ = eng_s.interrupt("hud_stop").await;
+                    }
+                }
+            })
+        });
+        let res = run_eval_server(engine, confirm_state, hud_opt.clone()).await;
+        if let Some(t) = sig_task {
+            t.abort();
+        }
+        if let Some(h) = hud_opt {
+            h.close();
+        }
+        return res;
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--test-audio") {

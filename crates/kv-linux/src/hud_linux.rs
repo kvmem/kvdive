@@ -1,4 +1,6 @@
-use kv_core::types::{ActivityEvent, HaloTarget, HudEvent, WorkerHudStatus};
+use kv_core::types::{
+    ActivityEvent, ConfirmDecision, ConfirmRequest, HaloTarget, HudEvent, WorkerHudStatus,
+};
 #[cfg(target_os = "linux")]
 use kv_core::types::{ActivityKind, HaloStyle};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,8 +39,9 @@ mod x11_hud {
     use std::io::{Read, Write};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::atomic::AtomicBool;
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
     use x11rb::connection::Connection;
     use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
     use x11rb::protocol::xproto::*;
@@ -48,6 +51,12 @@ mod x11_hud {
 
     const HUD_W: u16 = 540;
     const HUD_H: u16 = 126;
+
+    // Button rects inside the 540x126 HUD during interactive Confirm overlay mode:
+    // [left, top, right, bottom] in window-local pixels.
+    const BTN_CONFIRM: [i32; 4] = [212, 82, 314, 114];
+    const BTN_CANCEL: [i32; 4] = [324, 82, 420, 114];
+    const BTN_STOP: [i32; 4] = [430, 82, 522, 114];
 
     const HUD_PAINTER_PY: &str = r#"
 import json, struct, sys
@@ -63,7 +72,29 @@ except Exception:
 def hex_rgb(v):
     return ((v >> 16) & 0xFF) / 255.0, ((v >> 8) & 0xFF) / 255.0, (v & 0xFF) / 255.0
 
-def render(w, h, accent, label, detail):
+def draw_pill_btn(cr, x, y, w, h, bg_hex, fg_hex, text):
+    r = 6.0
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.14159)
+    cr.arc(x + r, y + r, r, 3.14159, 4.71239)
+    cr.close_path()
+    br, bg, bb = hex_rgb(bg_hex)
+    cr.set_source_rgb(br, bg, bb)
+    cr.fill()
+    layout = PangoCairo.create_layout(cr)
+    layout.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans Bold 10"))
+    layout.set_width(w * Pango.SCALE)
+    layout.set_alignment(Pango.Alignment.CENTER)
+    layout.set_text(text, -1)
+    _, logical = layout.get_pixel_extents()
+    fr, fg, fb = hex_rgb(fg_hex)
+    cr.set_source_rgb(fr, fg, fb)
+    cr.move_to(x, y + max(2, (h - logical.height) / 2))
+    PangoCairo.show_layout(cr, layout)
+
+def render(w, h, accent, label, detail, confirm_rem=None):
     surf = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
     cr = cairo.Context(surf)
 
@@ -78,8 +109,11 @@ def render(w, h, accent, label, detail):
     cr.rectangle(0, 0, 8, h)
     cr.fill()
 
-    # Subtle 1px border
-    cr.set_source_rgb(0.24, 0.31, 0.42)  # #3D4F6B
+    # Subtle 1px border (amber-terracotta glow when confirming)
+    if confirm_rem is not None:
+        cr.set_source_rgb(0.85, 0.31, 0.16)  # #D94E28
+    else:
+        cr.set_source_rgb(0.24, 0.31, 0.42)  # #3D4F6B
     cr.set_line_width(2.0)
     cr.rectangle(1, 1, w - 2, h - 2)
     cr.stroke()
@@ -91,35 +125,60 @@ def render(w, h, accent, label, detail):
 
     # Bold header label
     layout_t = PangoCairo.create_layout(cr)
-    layout_t.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans Bold 15"))
+    layout_t.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans Bold 14"))
     layout_t.set_width((w - 64) * Pango.SCALE)
     layout_t.set_ellipsize(Pango.EllipsizeMode.END)
     layout_t.set_text(label or "KV-Dive", -1)
     cr.set_source_rgb(0.97, 0.98, 1.0)
-    cr.move_to(46, 14)
+    cr.move_to(46, 15)
     PangoCairo.show_layout(cr, layout_t)
 
-    # Multi-line wrapped detail (up to 2 lines)
-    layout_d = PangoCairo.create_layout(cr)
-    layout_d.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 12"))
-    layout_d.set_width((w - 42) * Pango.SCALE)
-    layout_d.set_height(50 * Pango.SCALE)
-    layout_d.set_wrap(Pango.WrapMode.WORD_CHAR)
-    layout_d.set_ellipsize(Pango.EllipsizeMode.END)
-    layout_d.set_text(detail or "", -1)
-    cr.set_source_rgb(0.86, 0.90, 0.96)
-    cr.move_to(24, 48)
-    PangoCairo.show_layout(cr, layout_d)
+    if confirm_rem is not None:
+        # Detail line (single compact line above button bar)
+        layout_d = PangoCairo.create_layout(cr)
+        layout_d.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 11"))
+        layout_d.set_width((w - 42) * Pango.SCALE)
+        layout_d.set_ellipsize(Pango.EllipsizeMode.END)
+        layout_d.set_text(detail or "", -1)
+        cr.set_source_rgb(0.86, 0.90, 0.96)
+        cr.move_to(24, 48)
+        PangoCairo.show_layout(cr, layout_d)
 
-    # Bottom hint bar
-    layout_h = PangoCairo.create_layout(cr)
-    layout_h.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 9"))
-    layout_h.set_width((w - 36) * Pango.SCALE)
-    layout_h.set_alignment(Pango.Alignment.RIGHT)
-    layout_h.set_text("Alt+Shift+S 急停  ·  Alt+Shift+M 静音", -1)
-    cr.set_source_rgb(0.58, 0.64, 0.72)
-    cr.move_to(18, h - 22)
-    PangoCairo.show_layout(cr, layout_h)
+        # Countdown badge on bottom-left
+        layout_c = PangoCairo.create_layout(cr)
+        layout_c.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans Bold 10"))
+        layout_c.set_width(180 * Pango.SCALE)
+        layout_c.set_text(f"自动取消：{confirm_rem}s", -1)
+        cr.set_source_rgb(0.98, 0.75, 0.14)
+        cr.move_to(24, 90)
+        PangoCairo.show_layout(cr, layout_c)
+
+        # 3 clickable action pills matching BTN_CONFIRM / BTN_CANCEL / BTN_STOP
+        draw_pill_btn(cr, 212, 82, 102, 32, 0x10B981, 0xFFFFFF, "确认 Confirm")
+        draw_pill_btn(cr, 324, 82, 96, 32, 0x334155, 0xF8FAFC, "取消 Cancel")
+        draw_pill_btn(cr, 430, 82, 92, 32, 0xDC2626, 0xFFFFFF, "急停 Stop")
+    else:
+        # Multi-line wrapped detail (up to 2 lines)
+        layout_d = PangoCairo.create_layout(cr)
+        layout_d.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 12"))
+        layout_d.set_width((w - 42) * Pango.SCALE)
+        layout_d.set_height(50 * Pango.SCALE)
+        layout_d.set_wrap(Pango.WrapMode.WORD_CHAR)
+        layout_d.set_ellipsize(Pango.EllipsizeMode.END)
+        layout_d.set_text(detail or "", -1)
+        cr.set_source_rgb(0.86, 0.90, 0.96)
+        cr.move_to(24, 48)
+        PangoCairo.show_layout(cr, layout_d)
+
+        # Bottom hint bar
+        layout_h = PangoCairo.create_layout(cr)
+        layout_h.set_font_description(Pango.FontDescription("Noto Sans CJK SC, Sans 9"))
+        layout_h.set_width((w - 36) * Pango.SCALE)
+        layout_h.set_alignment(Pango.Alignment.RIGHT)
+        layout_h.set_text("Alt+Shift+S 急停  ·  Alt+Shift+M 静音", -1)
+        cr.set_source_rgb(0.58, 0.64, 0.72)
+        cr.move_to(18, h - 22)
+        PangoCairo.show_layout(cr, layout_h)
 
     surf.flush()
     return bytes(surf.get_data())
@@ -144,6 +203,7 @@ for line in sys.stdin:
             int(req.get("accent", 0x10B981)),
             str(req.get("label", "KV-Dive")),
             str(req.get("detail", "")),
+            req.get("confirm_rem", None),
         )
         out.write(struct.pack("<I", len(buf)))
         out.write(buf)
@@ -190,6 +250,7 @@ for line in sys.stdin:
             accent: u32,
             label: &str,
             detail: &str,
+            confirm_rem: Option<u64>,
         ) -> Option<Vec<u8>> {
             let expected = (w as usize) * (h as usize) * 4;
             let payload = serde_json::json!({
@@ -198,6 +259,7 @@ for line in sys.stdin:
                 "accent": accent,
                 "label": label,
                 "detail": detail,
+                "confirm_rem": confirm_rem,
             });
             writeln!(self.stdin, "{}", payload).ok()?;
             self.stdin.flush().ok()?;
@@ -233,17 +295,68 @@ for line in sys.stdin:
         );
     }
 
+    /// Expose ONLY the 3 Confirm/Cancel/Stop button rects as clickable input regions on the
+    /// non-focus-stealing override-redirect HUD window.
+    fn make_confirm_buttons_clickable(conn: &RustConnection, win: Window) {
+        let to_rect = |b: [i32; 4]| Rectangle {
+            x: b[0] as i16,
+            y: b[1] as i16,
+            width: (b[2] - b[0]).max(1) as u16,
+            height: (b[3] - b[1]).max(1) as u16,
+        };
+        let rects = [
+            to_rect(BTN_CONFIRM),
+            to_rect(BTN_CANCEL),
+            to_rect(BTN_STOP),
+        ];
+        let _ = conn.change_window_attributes(
+            win,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS),
+        );
+        let _ = conn.shape_rectangles(
+            shape::SO::SET,
+            shape::SK::INPUT,
+            ClipOrdering::UNSORTED,
+            win,
+            0,
+            0,
+            &rects,
+        );
+        let _ = conn.flush();
+    }
+
+    fn point_in_rect(x: i32, y: i32, r: [i32; 4]) -> bool {
+        x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+    }
+
+    struct ActiveConfirm {
+        action_label: String,
+        detail: String,
+        deadline: Instant,
+        last_rem_secs: u64,
+        reply: Option<oneshot::Sender<ConfirmDecision>>,
+    }
+
     enum HudCmd {
         State(HudEvent),
         Halo(HaloTarget),
         ClearHalo,
+        Confirm {
+            req: ConfirmRequest,
+            reply: oneshot::Sender<ConfirmDecision>,
+        },
         Close,
     }
+
+    type ConfirmButtonRects = ([i32; 4], [i32; 4], [i32; 4]);
 
     #[derive(Clone)]
     pub struct HudHandle {
         tx: Option<mpsc::Sender<HudCmd>>,
         acting: Arc<AtomicBool>,
+        headless: bool,
+        confirm_rects: Arc<Mutex<Option<ConfirmButtonRects>>>,
     }
 
     fn state_color(state: &str) -> u32 {
@@ -374,6 +487,7 @@ for line in sys.stdin:
         accent: u32,
         label: &str,
         detail: &str,
+        confirm_rem: Option<u64>,
         painter: &mut Option<HudPainter>,
         cached_bgra: &mut Option<Vec<u8>>,
         re_render: bool,
@@ -381,7 +495,7 @@ for line in sys.stdin:
         if re_render {
             let rendered = if depth == 24 || depth == 32 {
                 if let Some(p) = painter.as_mut() {
-                    p.render(w, h, accent, label, detail)
+                    p.render(w, h, accent, label, detail, confirm_rem)
                 } else {
                     None
                 }
@@ -407,14 +521,20 @@ for line in sys.stdin:
             let (tx, rx) = mpsc::channel::<HudCmd>();
             let acting = Arc::new(AtomicBool::new(false));
             let acting_bg = acting.clone();
+            let confirm_rects = Arc::new(Mutex::new(None));
+            let confirm_rects_bg = confirm_rects.clone();
 
             let spawned = std::thread::Builder::new()
                 .name("kv-linux-hud".into())
                 .spawn(move || {
                     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
                         while let Ok(cmd) = rx.recv() {
-                            if matches!(cmd, HudCmd::Close) {
-                                break;
+                            match cmd {
+                                HudCmd::Close => break,
+                                HudCmd::Confirm { reply, .. } => {
+                                    let _ = reply.send(ConfirmDecision::Cancelled);
+                                }
+                                _ => {}
                             }
                         }
                         return;
@@ -452,7 +572,7 @@ for line in sys.stdin:
                     let mut painter = if !headless { HudPainter::spawn() } else { None };
                     let pill_w: u16 = if painter.is_some() { HUD_W } else { 220 };
                     let pill_h: u16 = if painter.is_some() { HUD_H } else { 14 };
-                    let mut hud_win: Option<(Window, Gcontext)> = None;
+                    let mut hud_win: Option<(Window, Gcontext, i32, i32)> = None;
                     let mut cur_accent = state_color("ready");
                     let mut cur_label = String::from("KV-Dive");
                     let mut cur_detail = String::from("正在初始化…");
@@ -502,16 +622,18 @@ for line in sys.stdin:
                                     cur_accent,
                                     &cur_label,
                                     &cur_detail,
+                                    None,
                                     &mut painter,
                                     &mut cached_bgra,
                                     true,
                                 );
-                                hud_win = Some((win, gc));
+                                hud_win = Some((win, gc, x as i32, y as i32));
                             }
                         }
                     }
 
                     let mut halo_win: Option<(Window, Instant)> = None;
+                    let mut active_confirm: Option<ActiveConfirm> = None;
                     let mut last_takeover = Instant::now() - Duration::from_secs(5);
                     let mut last_poll = Instant::now();
                     let mut was_acting = false;
@@ -554,6 +676,113 @@ for line in sys.stdin:
                                     if let Some((old, _)) = halo_win.take() {
                                         let _ = conn.destroy_window(old);
                                         let _ = conn.flush();
+                                    }
+                                }
+                                HudCmd::Confirm { req, reply } => {
+                                    // Cancel any superseded pending confirmation cleanly.
+                                    if let Some(mut prev) = active_confirm.take() {
+                                        if let Some(ptx) = prev.reply.take() {
+                                            let _ = ptx.send(ConfirmDecision::Cancelled);
+                                        }
+                                    }
+                                    let Some((win, gc, hx, hy)) = hud_win else {
+                                        let _ = reply.send(ConfirmDecision::Cancelled);
+                                        continue;
+                                    };
+                                    let secs = req.timeout_secs.clamp(2, 60);
+                                    let deadline = Instant::now() + Duration::from_secs(secs);
+                                    let title = format!("Confirm action? · {}", req.action_label);
+                                    let detail = req.detail.clone();
+                                    if let Some(h) = req.target {
+                                        if let Some((old, _)) = halo_win.take() {
+                                            let _ = conn.destroy_window(old);
+                                        }
+                                        if let Ok(hw) = conn.generate_id() {
+                                            let w_px = h.width.unwrap_or(180).clamp(36, 280) as u16;
+                                            let h_px = h.height.unwrap_or(36).clamp(28, 120) as u16;
+                                            let t = 3u16;
+                                            let rx_p = (h.x - (w_px as i32 / 2)).max(0) as i16;
+                                            let ry_p = (h.y - (h_px as i32 / 2)).max(0) as i16;
+                                            let aux = CreateWindowAux::new()
+                                                .override_redirect(1)
+                                                .background_pixel(0xD94E28);
+                                            if conn
+                                                .create_window(
+                                                    x11rb::COPY_FROM_PARENT as u8,
+                                                    hw,
+                                                    root,
+                                                    rx_p,
+                                                    ry_p,
+                                                    w_px,
+                                                    h_px,
+                                                    0,
+                                                    WindowClass::INPUT_OUTPUT,
+                                                    0,
+                                                    &aux,
+                                                )
+                                                .is_ok()
+                                            {
+                                                let _ = conn.change_property8(
+                                                    PropMode::REPLACE,
+                                                    hw,
+                                                    AtomEnum::WM_NAME,
+                                                    AtomEnum::STRING,
+                                                    b"KV-Dive Halo",
+                                                );
+                                                let ring = [
+                                                    Rectangle { x: 0, y: 0, width: w_px, height: t },
+                                                    Rectangle { x: 0, y: (h_px - t) as i16, width: w_px, height: t },
+                                                    Rectangle { x: 0, y: t as i16, width: t, height: h_px - 2 * t },
+                                                    Rectangle { x: (w_px - t) as i16, y: t as i16, width: t, height: h_px - 2 * t },
+                                                ];
+                                                let _ = conn.shape_rectangles(
+                                                    shape::SO::SET,
+                                                    shape::SK::BOUNDING,
+                                                    ClipOrdering::UNSORTED,
+                                                    hw,
+                                                    0,
+                                                    0,
+                                                    &ring,
+                                                );
+                                                make_click_through(&conn, hw);
+                                                let _ = conn.configure_window(
+                                                    hw,
+                                                    &ConfigureWindowAux::new()
+                                                        .stack_mode(StackMode::ABOVE),
+                                                );
+                                                let _ = conn.map_window(hw);
+                                                let _ = conn.flush();
+                                                halo_win = Some((hw, deadline + Duration::from_secs(1)));
+                                            }
+                                        }
+                                    }
+                                    make_confirm_buttons_clickable(&conn, win);
+                                    paint_hud(
+                                        &conn,
+                                        win,
+                                        gc,
+                                        depth,
+                                        pill_w,
+                                        pill_h,
+                                        0xD94E28,
+                                        &title,
+                                        &detail,
+                                        Some(secs),
+                                        &mut painter,
+                                        &mut cached_bgra,
+                                        true,
+                                    );
+                                    let _ = conn.sync();
+                                    active_confirm = Some(ActiveConfirm {
+                                        action_label: title,
+                                        detail,
+                                        deadline,
+                                        last_rem_secs: secs,
+                                        reply: Some(reply),
+                                    });
+                                    let shift = |b: [i32; 4]| [b[0] + hx, b[1] + hy, b[2] + hx, b[3] + hy];
+                                    if let Ok(mut g) = confirm_rects_bg.lock() {
+                                        *g = Some((shift(BTN_CONFIRM), shift(BTN_CANCEL), shift(BTN_STOP)));
                                     }
                                 }
                                 HudCmd::Halo(h) => {
@@ -658,23 +887,57 @@ for line in sys.stdin:
                             cur_accent = state_color(&ev.state);
                             cur_label = ev.label;
                             cur_detail = ev.detail;
-                            if let Some((w, gc)) = hud_win {
-                                paint_hud(
-                                    &conn,
-                                    w,
-                                    gc,
-                                    depth,
-                                    pill_w,
-                                    pill_h,
-                                    cur_accent,
-                                    &cur_label,
-                                    &cur_detail,
-                                    &mut painter,
-                                    &mut cached_bgra,
-                                    true,
-                                );
+                            if active_confirm.is_none() {
+                                if let Some((w, gc, _, _)) = hud_win {
+                                    paint_hud(
+                                        &conn,
+                                        w,
+                                        gc,
+                                        depth,
+                                        pill_w,
+                                        pill_h,
+                                        cur_accent,
+                                        &cur_label,
+                                        &cur_detail,
+                                        None,
+                                        &mut painter,
+                                        &mut cached_bgra,
+                                        true,
+                                    );
+                                }
                             }
                             tracing::debug!("hud [{}] {}: {}", ev.state, cur_label, cur_detail);
+                        }
+
+                        // Tick countdown / timeout on active Confirm gate
+                        let mut resolve_confirm_dec: Option<ConfirmDecision> = None;
+                        if let Some(ref mut ac) = active_confirm {
+                            let now = Instant::now();
+                            if now >= ac.deadline {
+                                resolve_confirm_dec = Some(ConfirmDecision::TimedOut);
+                            } else {
+                                let rem = ac.deadline.saturating_duration_since(now).as_secs().saturating_add(1);
+                                if rem != ac.last_rem_secs {
+                                    ac.last_rem_secs = rem;
+                                    if let Some((w, gc, _, _)) = hud_win {
+                                        paint_hud(
+                                            &conn,
+                                            w,
+                                            gc,
+                                            depth,
+                                            pill_w,
+                                            pill_h,
+                                            0xD94E28,
+                                            &ac.action_label,
+                                            &ac.detail,
+                                            Some(rem),
+                                            &mut painter,
+                                            &mut cached_bgra,
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
                         }
 
                         if let Some((hw, exp)) = halo_win {
@@ -691,26 +954,76 @@ for line in sys.stdin:
                                     if Some(kp.detail) == kc_s {
                                         let _ = crate::safety_linux::cancel_and_release_inputs_now();
                                         let _ = sig_tx.send(HudSignal::Stop);
+                                        if active_confirm.is_some() {
+                                            resolve_confirm_dec = Some(ConfirmDecision::Stopped);
+                                        }
                                     } else if Some(kp.detail) == kc_m {
                                         let _ = sig_tx.send(HudSignal::Mute);
                                     }
                                 }
+                                Event::ButtonPress(bp) => {
+                                    if active_confirm.is_some() && bp.detail == 1 {
+                                        if let Some((w, _, _, _)) = hud_win {
+                                            if bp.event == w {
+                                                // Physical-origin guard: reject clicks injected during
+                                                // KV-Dive's own synthetic input suppression window so
+                                                // external MCP callers cannot self-approve Confirm.
+                                                let ts = now_ms();
+                                                let sup_until = SUPPRESS_TAKEOVER_UNTIL_MS
+                                                    .load(Ordering::SeqCst)
+                                                    .max(crate::safety_linux::takeover_suppressed_until_ms());
+                                                if ts >= sup_until {
+                                                    let lx = bp.event_x as i32;
+                                                    let ly = bp.event_y as i32;
+                                                    if point_in_rect(lx, ly, BTN_CONFIRM) {
+                                                        resolve_confirm_dec = Some(ConfirmDecision::Confirmed);
+                                                    } else if point_in_rect(lx, ly, BTN_CANCEL) {
+                                                        resolve_confirm_dec = Some(ConfirmDecision::Cancelled);
+                                                    } else if point_in_rect(lx, ly, BTN_STOP) {
+                                                        let _ = crate::safety_linux::cancel_and_release_inputs_now();
+                                                        let _ = sig_tx.send(HudSignal::Stop);
+                                                        resolve_confirm_dec = Some(ConfirmDecision::Stopped);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 Event::Expose(_) => {
-                                    if let Some((w, gc)) = hud_win {
-                                        paint_hud(
-                                            &conn,
-                                            w,
-                                            gc,
-                                            depth,
-                                            pill_w,
-                                            pill_h,
-                                            cur_accent,
-                                            &cur_label,
-                                            &cur_detail,
-                                            &mut painter,
-                                            &mut cached_bgra,
-                                            false,
-                                        );
+                                    if let Some((w, gc, _, _)) = hud_win {
+                                        if let Some(ref ac) = active_confirm {
+                                            paint_hud(
+                                                &conn,
+                                                w,
+                                                gc,
+                                                depth,
+                                                pill_w,
+                                                pill_h,
+                                                0xD94E28,
+                                                &ac.action_label,
+                                                &ac.detail,
+                                                Some(ac.last_rem_secs),
+                                                &mut painter,
+                                                &mut cached_bgra,
+                                                false,
+                                            );
+                                        } else {
+                                            paint_hud(
+                                                &conn,
+                                                w,
+                                                gc,
+                                                depth,
+                                                pill_w,
+                                                pill_h,
+                                                cur_accent,
+                                                &cur_label,
+                                                &cur_detail,
+                                                None,
+                                                &mut painter,
+                                                &mut cached_bgra,
+                                                false,
+                                            );
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -719,12 +1032,13 @@ for line in sys.stdin:
 
                         // Physical mouse micro-movement, click takeover, and double-Escape instant stop
                         let is_acting_now = acting_bg.load(Ordering::SeqCst);
-                        if is_acting_now && !was_acting {
+                        let confirm_open = active_confirm.is_some();
+                        if (is_acting_now || confirm_open) && !was_acting {
                             takeover_det.reset();
                             esc_det.reset();
                         }
-                        was_acting = is_acting_now;
-                        if is_acting_now && last_poll.elapsed() >= Duration::from_millis(20) {
+                        was_acting = is_acting_now || confirm_open;
+                        if (is_acting_now || confirm_open) && last_poll.elapsed() >= Duration::from_millis(20) {
                             last_poll = Instant::now();
                             let ts_ms = now_ms();
                             // Non-intrusive double-Escape stop (Esc+Esc within 550ms)
@@ -741,11 +1055,14 @@ for line in sys.stdin:
                                             last_takeover = Instant::now();
                                             let _ = crate::safety_linux::cancel_and_release_inputs_now();
                                             let _ = sig_tx.send(HudSignal::Stop);
+                                            if active_confirm.is_some() {
+                                                resolve_confirm_dec = Some(ConfirmDecision::Stopped);
+                                            }
                                         }
                                     }
                                 }
                             }
-                            if takeover && last_takeover.elapsed() >= Duration::from_millis(600) {
+                            if is_acting_now && !confirm_open && takeover && last_takeover.elapsed() >= Duration::from_millis(600) {
                                 let sup_until = SUPPRESS_TAKEOVER_UNTIL_MS
                                     .load(Ordering::SeqCst)
                                     .max(crate::safety_linux::takeover_suppressed_until_ms());
@@ -772,14 +1089,71 @@ for line in sys.stdin:
                             }
                         }
 
-                        std::thread::sleep(Duration::from_millis(20));
+                        if let Some(dec) = resolve_confirm_dec {
+                            if let Some(mut ac) = active_confirm.take() {
+                                if let Ok(mut g) = confirm_rects_bg.lock() {
+                                    *g = None;
+                                }
+                                if let Some((old, _)) = halo_win.take() {
+                                    let _ = conn.destroy_window(old);
+                                }
+                                if let Some((w, _, _, _)) = hud_win {
+                                    let _ = conn.change_window_attributes(
+                                        w,
+                                        &ChangeWindowAttributesAux::new()
+                                            .event_mask(EventMask::EXPOSURE),
+                                    );
+                                    make_click_through(&conn, w);
+                                }
+                                let _ = conn.flush();
+                                // Deliver the decision BEFORE repainting the HUD so Cancel/Stop/Confirm
+                                // ack latency stays under a few milliseconds.
+                                if let Some(rtx) = ac.reply.take() {
+                                    let _ = rtx.send(dec);
+                                }
+                                if let Some((w, gc, _, _)) = hud_win {
+                                    paint_hud(
+                                        &conn,
+                                        w,
+                                        gc,
+                                        depth,
+                                        pill_w,
+                                        pill_h,
+                                        cur_accent,
+                                        &cur_label,
+                                        &cur_detail,
+                                        None,
+                                        &mut painter,
+                                        &mut cached_bgra,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+
+                        let poll_ms = if active_confirm.is_some() {
+                            2
+                        } else if is_acting_now {
+                            4
+                        } else {
+                            20
+                        };
+                        std::thread::sleep(Duration::from_millis(poll_ms));
                     }
 
+                    if let Some(mut ac) = active_confirm.take() {
+                        if let Some(rtx) = ac.reply.take() {
+                            let _ = rtx.send(ConfirmDecision::Cancelled);
+                        }
+                    }
+                    if let Ok(mut g) = confirm_rects_bg.lock() {
+                        *g = None;
+                    }
                     drop(painter);
                     if let Some((hw, _)) = halo_win.take() {
                         let _ = conn.destroy_window(hw);
                     }
-                    if let Some((w, gc)) = hud_win.take() {
+                    if let Some((w, gc, _, _)) = hud_win.take() {
                         let _ = conn.free_gc(gc);
                         let _ = conn.destroy_window(w);
                     }
@@ -794,6 +1168,8 @@ for line in sys.stdin:
             Self {
                 tx: if spawned.is_ok() { Some(tx) } else { None },
                 acting,
+                headless,
+                confirm_rects,
             }
         }
 
@@ -878,6 +1254,38 @@ for line in sys.stdin:
             }
         }
 
+        /// Display a non-focus-stealing local `Confirm action?` overlay on the X11 HUD
+        /// (only the Confirm / Cancel / Stop pills accept physical clicks) and await decision.
+        pub async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+            if self.headless {
+                return ConfirmDecision::Cancelled;
+            }
+            let Some(tx) = &self.tx else {
+                return ConfirmDecision::Cancelled;
+            };
+            let timeout_secs = req.timeout_secs.clamp(2, 60);
+            let (rtx, rrx) = oneshot::channel();
+            if tx
+                .send(HudCmd::Confirm {
+                    req: req.clone(),
+                    reply: rtx,
+                })
+                .is_err()
+            {
+                return ConfirmDecision::Cancelled;
+            }
+            match tokio::time::timeout(Duration::from_secs(timeout_secs + 1), rrx).await {
+                Ok(Ok(dec)) => dec,
+                _ => ConfirmDecision::TimedOut,
+            }
+        }
+
+        /// Return current screen-space `[left, top, right, bottom]` rects for
+        /// `(Confirm, Cancel, Stop)` while the Confirm overlay is visible.
+        pub fn confirm_button_rects_screen(&self) -> Option<ConfirmButtonRects> {
+            self.confirm_rects.lock().ok().and_then(|g| *g)
+        }
+
         pub fn close(&self) {
             if let Some(tx) = &self.tx {
                 let _ = tx.send(HudCmd::Close);
@@ -905,6 +1313,12 @@ mod stub_hud {
         pub fn notify_balloon(&self, _title: &str, _body: &str) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
         pub fn clear_halo(&self) {}
+        pub async fn request_confirmation(&self, _req: &ConfirmRequest) -> ConfirmDecision {
+            ConfirmDecision::Cancelled
+        }
+        pub fn confirm_button_rects_screen(&self) -> Option<([i32; 4], [i32; 4], [i32; 4])> {
+            None
+        }
         pub fn close(&self) {}
     }
 }

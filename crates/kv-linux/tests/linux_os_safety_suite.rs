@@ -199,3 +199,165 @@ fn mid_drag_cancellation_aborts_promptly_with_zero_stuck_buttons() {
     );
     clear_input_cancel();
 }
+
+#[tokio::test]
+async fn x11_confirm_gate_blocks_synthetic_clicks_and_measures_cancel_stop_confirm_latency() {
+    if !kv_linux::x11_available() {
+        return;
+    }
+    use kv_core::types::{ConfirmDecision, ConfirmRequest, HaloStyle, HaloTarget};
+    use kv_linux::{HudHandle, HudSignal};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::*;
+    use x11rb::protocol::xtest::ConnectionExt as XTestExt;
+    use x11rb::rust_connection::RustConnection;
+
+    // 1. Headless HUD must fail-closed (never auto-approve destructive actions).
+    let (htx, _hrx) = tokio::sync::mpsc::unbounded_channel::<HudSignal>();
+    let headless_hud = HudHandle::start(true, false, htx);
+    let hl_dec = headless_hud
+        .request_confirmation(&ConfirmRequest {
+            action_label: "Reset the canvas".into(),
+            detail: "Delete all drawings on this canvas".into(),
+            timeout_secs: 3,
+            target: None,
+        })
+        .await;
+    assert_eq!(hl_dec, ConfirmDecision::Cancelled);
+    headless_hud.close();
+
+    // 2. Interactive X11 HUD Confirm gate: synthetic-click immunity + Cancel / Stop / Confirm latencies
+    let (sig_tx, mut sig_rx) = tokio::sync::mpsc::unbounded_channel::<HudSignal>();
+    let hud = HudHandle::start(false, true, sig_tx);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let click_raw_x11 = |x: i16, y: i16| {
+        let (conn, screen_num) = RustConnection::connect(None).unwrap();
+        let root = conn.setup().roots[screen_num].root;
+        conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, x11rb::CURRENT_TIME, root, x, y, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        conn.xtest_fake_input(
+            BUTTON_PRESS_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.xtest_fake_input(
+            BUTTON_RELEASE_EVENT,
+            1,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            0,
+            0,
+            0,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn.sync().unwrap();
+    };
+
+    let wait_rects = |hud: HudHandle| async move {
+        for _ in 0..80 {
+            if let Some(r) = hud.confirm_button_rects_screen() {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("confirm button rects never became visible");
+    };
+
+    let req = ConfirmRequest {
+        action_label: "点击「Reset the canvas」".into(),
+        detail: "Delete all drawings on this canvas".into(),
+        timeout_secs: 9,
+        target: Some(HaloTarget {
+            x: 420,
+            y: 420,
+            width: Some(190),
+            height: Some(36),
+            label: "Reset the canvas".into(),
+            style: HaloStyle::Risky,
+        }),
+    };
+
+    // (a) Synthetic click during suppression window must be IGNORED, then physical Cancel resolves fast
+    let hud_c = hud.clone();
+    let req_c = req.clone();
+    let h_cancel = tokio::spawn(async move { hud_c.request_confirmation(&req_c).await });
+    let (r_confirm, r_cancel, _r_stop) = wait_rects(hud.clone()).await;
+    // Attempt synthetic self-approval on Confirm button while suppression is active
+    kv_linux::hud_linux::suppress_takeover_for(250);
+    click_raw_x11(
+        ((r_confirm[0] + r_confirm[2]) / 2) as i16,
+        ((r_confirm[1] + r_confirm[3]) / 2) as i16,
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !h_cancel.is_finished(),
+        "synthetic click during suppression window MUST NOT approve Confirm gate!"
+    );
+    // Wait out suppression, then physically click Cancel and measure ack latency
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let t_cancel = Instant::now();
+    click_raw_x11(
+        ((r_cancel[0] + r_cancel[2]) / 2) as i16,
+        ((r_cancel[1] + r_cancel[3]) / 2) as i16,
+    );
+    let dec_cancel = h_cancel.await.unwrap();
+    let cancel_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(dec_cancel, ConfirmDecision::Cancelled);
+
+    // (b) Stop button click -> Stopped + HudSignal::Stop + measure Stop ack latency
+    let hud_s = hud.clone();
+    let req_s = req.clone();
+    let h_stop = tokio::spawn(async move { hud_s.request_confirmation(&req_s).await });
+    let (_rc, _rx, r_stop) = wait_rects(hud.clone()).await;
+    let t_stop = Instant::now();
+    click_raw_x11(
+        ((r_stop[0] + r_stop[2]) / 2) as i16,
+        ((r_stop[1] + r_stop[3]) / 2) as i16,
+    );
+    let dec_stop = h_stop.await.unwrap();
+    let stop_ms = t_stop.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(dec_stop, ConfirmDecision::Stopped);
+    let sig = tokio::time::timeout(Duration::from_millis(200), sig_rx.recv())
+        .await
+        .expect("Stop signal should arrive immediately");
+    assert_eq!(sig, Some(HudSignal::Stop));
+    clear_input_cancel();
+
+    // (c) Physical Confirm click -> Confirmed
+    let hud_ok = hud.clone();
+    let req_ok = req.clone();
+    let h_ok = tokio::spawn(async move { hud_ok.request_confirmation(&req_ok).await });
+    let (r_conf2, _, _) = wait_rects(hud.clone()).await;
+    let t_ok = Instant::now();
+    click_raw_x11(
+        ((r_conf2[0] + r_conf2[2]) / 2) as i16,
+        ((r_conf2[1] + r_conf2[3]) / 2) as i16,
+    );
+    let dec_ok = h_ok.await.unwrap();
+    let confirm_ms = t_ok.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(dec_ok, ConfirmDecision::Confirmed);
+
+    eprintln!(
+        "[OS-BENCH] Linux X11 Confirm Gate: synthetic_blocked=true, cancel_ack={:.2}ms, stop_ack={:.2}ms, confirm_ack={:.2}ms",
+        cancel_ms, stop_ms, confirm_ms
+    );
+    assert!(
+        cancel_ms < 100.0 && stop_ms < 100.0,
+        "Confirm gate Cancel/Stop ack too slow: cancel={:.2}ms stop={:.2}ms",
+        cancel_ms,
+        stop_ms
+    );
+    hud.close();
+}
