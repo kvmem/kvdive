@@ -4454,3 +4454,146 @@ async fn e2e_agent_region_screenshot_relative_click_skip_refine_and_inspect_dom(
         tool_contents
     );
 }
+
+#[tokio::test]
+async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_drain() {
+    let dir = std::env::temp_dir().join(format!(
+        "kvdive_mem_e2e_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let deck = dir.join("demo_slides.pptx");
+    std::fs::write(&deck, "dummy-pptx").unwrap();
+    let deck_path = deck.to_string_lossy().to_string();
+
+    // Scripted turns:
+    // Turn 1: greet -> delegate->agent (observes active window with doc_path)
+    // Turn 2: fast keys (pageDown) in Tier 1
+    // Turns 3..=6: 4 agent turns (each with tool call + reply) so raw agent.history > 16 and drains Turn 1!
+    // Turn 7: document closes (simulate window changing to Start Center with doc_path = None), fast keys
+    // Turn 8: "reopen previous document" -> fast sees closed file path in dynamic user memory -> delegates -> agent sees [Session memory] with exact path and calls open_file!
+    let mut replies = vec![
+        // Turn 1 (fast -> agent)
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::Content("看到你打开了 demo_slides.pptx。".into()),
+        // Turn 2 (fast keys)
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["pageDown"]}"#.into()),
+    ];
+    for i in 0..4 {
+        replies.push(MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()));
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("lw_{}", i),
+            "list_windows".into(),
+            json!({}),
+        )]));
+        replies.push(MockReply::Content(format!("第 {} 轮检查完成。", i + 3)));
+    }
+    // Turn 7: close document via keys (fast)
+    replies.push(MockReply::Content(
+        r#"{"multi":false,"op":"keys","ref":"w0","keys":["closeTab"]}"#.into(),
+    ));
+    // Turn 8: reopen previous document -> fast delegates -> agent calls open_file(exact path)
+    replies.push(MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()));
+    replies.push(MockReply::ToolCalls(vec![(
+        "of_1".into(),
+        "open_file".into(),
+        json!({"path": deck_path}),
+    )]));
+    replies.push(MockReply::Content("已重新打开 demo_slides.pptx。".into()));
+
+    let (url, rec) = spawn_mock_kvmem(replies).await;
+    let mut doc_win = WindowInfo {
+        id: "200".into(),
+        pid: 4242,
+        name: "soffice.bin".into(),
+        title: "demo_slides.pptx - Impress".into(),
+        active: true,
+        bounds: Some("0,0,1280,800".into()),
+        doc_path: Some(deck_path.clone()),
+        ..Default::default()
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![doc_win.clone()],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.compact_enabled = false;
+    cfg.shell_actions = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    // Turn 1
+    let o1 = engine.run("你好").await;
+    assert_eq!(o1.route, "delegate->agent");
+
+    // Turn 2 (Tier 1 fast)
+    let o2 = engine.run("下一页").await;
+    assert_eq!(o2.route, "keys");
+
+    // Turns 3..=6 (push raw agent.history past 16-message sanitize_history drain threshold)
+    for i in 0..4 {
+        let oi = engine.run(&format!("检查当前窗口状态 {}", i)).await;
+        assert_eq!(oi.route, "delegate->agent");
+    }
+
+    // Turn 7: simulate document closing to Start Center (doc_path becomes None)
+    let o7 = engine.run("关闭文档").await;
+    assert_eq!(o7.route, "keys");
+    {
+        doc_win.title = "Office Start Center".into();
+        doc_win.doc_path = None;
+        backend.st.lock().unwrap().windows = vec![doc_win.clone()];
+    }
+
+    // Turn 8: user asks to reopen the previously opened file
+    let o8 = engine.run("重新打开刚刚那个文档").await;
+    assert_eq!(o8.route, "delegate->agent");
+    assert_eq!(o8.steps, vec!["open_file"]);
+
+    let reqs = rec.lock().unwrap();
+    // Inspect Turn 8's FastRouter request (reqs[len - 3]) and Agent Step-1 request (reqs[len - 2])
+    let fast_t8 = &reqs[reqs.len() - 3];
+    let fast_t8_user = fast_t8.body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fast_t8_user.contains("\"memory\"")
+            && fast_t8_user.contains("\"status\":\"closed\"")
+            && fast_t8_user.contains(&deck_path),
+        "FastRouter must receive closed file path in dynamic user memory: {}",
+        fast_t8_user
+    );
+
+    let agent_t8 = &reqs[reqs.len() - 2];
+    let agent_t8_user = agent_t8.body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .to_string();
+    assert!(
+        agent_t8_user.contains("[Session memory]")
+            && agent_t8_user.contains("[closed file] demo_slides.pptx")
+            && agent_t8_user.contains(&deck_path),
+        "AgentSession must retain exact closed file path via [Session memory] even after raw history drain: {}",
+        agent_t8_user
+    );
+    // Verify static system prompt on FastRouter stayed identical between Turn 1 and Turn 8 (KV cache safety!)
+    assert_eq!(
+        reqs[0].body["messages"][0]["content"],
+        fast_t8.body["messages"][0]["content"],
+        "FastRouter static system prompt must never mutate with session memory"
+    );
+
+    let _ = std::fs::remove_file(&deck);
+    let _ = std::fs::remove_dir(&dir);
+}

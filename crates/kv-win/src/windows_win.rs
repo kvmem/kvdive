@@ -200,7 +200,7 @@ fn window_app_id(hwnd: HWND) -> Option<String> {
 /// Generic, app-agnostic extraction of an open local file argument from a process's Win32
 /// command line (PEB -> RTL_USER_PROCESS_PARAMETERS -> CommandLine, ~0.05ms, zero subprocesses).
 #[cfg(target_pointer_width = "64")]
-fn process_open_file_path(pid: u32) -> Option<String> {
+fn process_open_file_path(pid: u32, title: &str) -> Option<String> {
     #[link(name = "ntdll")]
     extern "system" {
         fn NtQueryInformationProcess(
@@ -289,7 +289,7 @@ fn process_open_file_path(pid: u32) -> Option<String> {
                 return None;
             }
             let cmdline = String::from_utf16_lossy(&buf);
-            extract_existing_file_arg(&cmdline)
+            extract_existing_file_arg_for_title(&cmdline, title)
         })();
         let _ = windows::Win32::Foundation::CloseHandle(h);
         res
@@ -297,11 +297,26 @@ fn process_open_file_path(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(target_pointer_width = "64"))]
-fn process_open_file_path(_pid: u32) -> Option<String> {
+fn process_open_file_path(_pid: u32, _title: &str) -> Option<String> {
     None
 }
 
-fn extract_existing_file_arg(cmdline: &str) -> Option<String> {
+fn title_matches_win_file(title: &str, path: &Path) -> bool {
+    let t_low = title.to_lowercase();
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if fname.chars().count() >= 2 && t_low.contains(&fname.to_lowercase()) {
+            return true;
+        }
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if stem.chars().count() >= 2 && t_low.contains(&stem.to_lowercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_existing_file_arg_for_title(cmdline: &str, title: &str) -> Option<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -319,7 +334,8 @@ fn extract_existing_file_arg(cmdline: &str) -> Option<String> {
     if !cur.is_empty() {
         args.push(cur);
     }
-    for raw in args.into_iter().skip(1).rev() {
+    let mut candidates = Vec::new();
+    for raw in args.into_iter().skip(1) {
         let trimmed = raw.trim().trim_matches('"');
         if trimmed.len() >= 4
             && trimmed.as_bytes()[1] == b':'
@@ -327,11 +343,17 @@ fn extract_existing_file_arg(cmdline: &str) -> Option<String> {
         {
             let p = Path::new(trimmed);
             if p.is_file() {
-                return Some(trimmed.to_string());
+                candidates.push(trimmed.to_string());
             }
         }
     }
-    None
+    if !title.is_empty() {
+        return candidates
+            .into_iter()
+            .rev()
+            .find(|s| title_matches_win_file(title, Path::new(s)));
+    }
+    candidates.pop()
 }
 
 /// Query active Explorer folder path via ShellWindows COM without PowerShell.
@@ -586,7 +608,7 @@ pub fn list_windows_sync(
             None
         };
         let doc_path = if !foreground_only && !min && !name.eq_ignore_ascii_case("explorer") {
-            process_open_file_path(pid)
+            process_open_file_path(pid, &title)
         } else {
             None
         };

@@ -9,13 +9,13 @@ use crate::planner::worker_proxy::{ForegroundGate, WorkerPriorityProxy, WorkerPr
 use crate::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };
+use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
     ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, WindowAction,
     WindowInfo,
 };
 use kv_client::{KvMemClient, ServerCapabilities};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,6 +59,8 @@ pub struct TurnProfile {
 pub struct TurnTelemetry {
     started_at: Instant,
     actions: std::sync::Mutex<Vec<u64>>,
+    action_notes: std::sync::Mutex<Vec<String>>,
+    touched_objects: std::sync::Mutex<Vec<(EntityKind, String, EntityStatus)>>,
     llm_calls: std::sync::Mutex<Vec<LlmCallProfile>>,
     tool_calls: std::sync::Mutex<Vec<ToolCallProfile>>,
     soft_hold: Arc<AtomicBool>,
@@ -79,6 +81,8 @@ impl TurnTelemetry {
         Self {
             started_at: Instant::now(),
             actions: std::sync::Mutex::new(Vec::new()),
+            action_notes: std::sync::Mutex::new(Vec::new()),
+            touched_objects: std::sync::Mutex::new(Vec::new()),
             llm_calls: std::sync::Mutex::new(Vec::new()),
             tool_calls: std::sync::Mutex::new(Vec::new()),
             soft_hold,
@@ -107,7 +111,39 @@ impl TurnTelemetry {
     }
 
     pub fn action(&self, summary: impl Into<String>) {
-        self.emit(ActivityKind::Action, summary, "");
+        let text = summary.into();
+        if let Ok(mut g) = self.action_notes.lock() {
+            if g.len() < 8 && !text.trim().is_empty() {
+                g.push(text.clone());
+            }
+        }
+        self.emit(ActivityKind::Action, text, "");
+    }
+
+    pub fn record_object(&self, kind: EntityKind, locator: impl Into<String>, status: EntityStatus) {
+        let loc = locator.into();
+        if loc.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.touched_objects.lock() {
+            if g.len() < 16 {
+                g.push((kind, loc, status));
+            }
+        }
+    }
+
+    pub fn take_action_notes(&self) -> Vec<String> {
+        self.action_notes
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    pub fn take_touched_objects(&self) -> Vec<(EntityKind, String, EntityStatus)> {
+        self.touched_objects
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 
     pub fn info(&self, summary: impl Into<String>) {
@@ -265,30 +301,12 @@ pub struct TurnOutcome {
     pub profile: TurnProfile,
 }
 
-const MAX_RECENT_TURNS: usize = 8;
-
-#[derive(Debug, Clone)]
-struct TurnLedgerEntry {
-    spoken: String,
-    route: String,
-    reply: String,
-}
-
-fn clip_ledger_text(s: &str, max_chars: usize) -> String {
-    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = clean.chars().take(max_chars).collect();
-    if clean.chars().count() > max_chars {
-        out.push('…');
-    }
-    out
-}
-
 pub struct DesktopEngine {
     backend: Arc<dyn DesktopBackend>,
     kv: KvMemClient,
     cfg: EngineConfig,
     tracker: Mutex<TurnTracker>,
-    recent_turns: Mutex<VecDeque<TurnLedgerEntry>>,
+    memory: Mutex<SessionMemory>,
     agent: Mutex<AgentSession>,
     workers: Arc<BackgroundWorkerManager>,
     foreground_gate: Arc<ForegroundGate>,
@@ -312,7 +330,7 @@ impl DesktopEngine {
             kv,
             cfg,
             tracker: Mutex::new(TurnTracker::new(30_000)),
-            recent_turns: Mutex::new(VecDeque::with_capacity(MAX_RECENT_TURNS)),
+            memory: Mutex::new(SessionMemory::new()),
             agent: Mutex::new(AgentSession::new()),
             workers: Arc::new(BackgroundWorkerManager::new()),
             foreground_gate: Arc::new(ForegroundGate::new()),
@@ -555,32 +573,12 @@ impl DesktopEngine {
         self.prewarmed_screen.lock().await.is_some()
     }
 
-    async fn record_recent_turn(&self, spoken: &str, route: &str, reply: &str) {
-        let mut ledger = self.recent_turns.lock().await;
-        if ledger.len() >= MAX_RECENT_TURNS {
-            ledger.pop_front();
-        }
-        ledger.push_back(TurnLedgerEntry {
-            spoken: clip_ledger_text(spoken, 72),
-            route: route.to_string(),
-            reply: clip_ledger_text(reply, 96),
-        });
+    async fn snapshot_fast_memory(&self) -> Option<serde_json::Value> {
+        self.memory.lock().await.render_for_fast()
     }
 
-    async fn format_recent_turns(&self) -> Option<String> {
-        let ledger = self.recent_turns.lock().await;
-        if ledger.is_empty() {
-            return None;
-        }
-        let skip = ledger.len().saturating_sub(6);
-        let mut lines = vec!["[Recent session turns]".to_string()];
-        for entry in ledger.iter().skip(skip) {
-            lines.push(format!(
-                "- User: \"{}\" -> [{}] {}",
-                entry.spoken, entry.route, entry.reply
-            ));
-        }
-        Some(lines.join("\n"))
+    async fn snapshot_planner_memory(&self) -> Option<String> {
+        self.memory.lock().await.render_for_planner()
     }
 
     /// Millisecond barge-in / foreground interrupt: cancels KV-Dive's own active turn
@@ -609,12 +607,12 @@ impl DesktopEngine {
     }
 
     /// Explicit user stop ("停"/"停止"): interrupts KV-Dive's foreground turn AND clears
-    /// agent conversation history & turn ledger so the stopped task does not leak into
+    /// agent conversation history & session memory so the stopped task does not leak into
     /// future requests. Use `interrupt(...)` for mid-task steer to preserve context.
     pub async fn stop_and_reset(&self, reason: &str) -> u64 {
         let ms = self.interrupt(reason).await;
         self.agent.lock().await.reset();
-        self.recent_turns.lock().await.clear();
+        self.memory.lock().await.clear();
         ms
     }
 
@@ -631,7 +629,7 @@ impl DesktopEngine {
     pub async fn reset_session(&self) {
         self.set_soft_hold(false);
         self.agent.lock().await.reset();
-        self.recent_turns.lock().await.clear();
+        self.memory.lock().await.clear();
         self.tracker.lock().await.clear();
         *self.prewarmed_screen.lock().await = None;
         self.kv.clear_screen_anchor().await;
@@ -733,11 +731,16 @@ impl DesktopEngine {
             let _ = self.kv.interrupt_server("fast", "steer_override").await;
         }
 
+        let turn_id = self.memory.lock().await.next_turn_id();
+
         // Auto-focus explicitly mentioned target window or step aside from self window,
-        // Auto-focus explicitly mentioned target window or step aside from self window,
-        // and reuse the snapshot in `route_fast_with_rows` when focus did not change.
+        // observe the desktop snapshot into SessionMemory, and reuse the snapshot in
+        // `route_fast_with_rows` when focus did not change.
         let mut cached_rows = None;
+        let mut before_focus: Option<String> = None;
         if let Ok(rows) = self.backend.list_windows(false, false).await {
+            before_focus = describe_focus(&rows);
+            self.memory.lock().await.observe_windows(&rows, turn_id);
             if let Some(resolved) = resolve_target_window(&rows, raw, &self.cfg.defaults) {
                 if telemetry.gate_action(&cancel).await {
                     let t = resolved.window.title.chars().take(24).collect::<String>();
@@ -760,12 +763,14 @@ impl DesktopEngine {
         } else {
             raw
         };
+        let fast_memory = self.snapshot_fast_memory().await;
         let fast_res = route_fast_with_rows(
             self.backend.as_ref(),
             &self.kv,
             &self.cfg,
             fast_text,
             cached_rows,
+            fast_memory.as_ref(),
             &telemetry,
             cancel.clone(),
         )
@@ -818,6 +823,7 @@ impl DesktopEngine {
                     } else {
                         raw
                     };
+                let compact_memory = self.snapshot_planner_memory().await;
                 match run_compact_loop(
                     self.backend.as_ref(),
                     &self.kv,
@@ -825,6 +831,7 @@ impl DesktopEngine {
                     &window,
                     compact_task,
                     prewarmed,
+                    compact_memory.as_deref(),
                     &telemetry,
                     cancel.clone(),
                 )
@@ -878,7 +885,7 @@ impl DesktopEngine {
                             .filter(|w| !w.active && !w.min)
                             .take(5)
                             .collect();
-                        let recent_turns = self.format_recent_turns().await;
+                        let recent_turns = self.snapshot_planner_memory().await;
                         let mut agent = self.agent.lock().await;
                         let ares = agent
                             .run_turn(
@@ -943,7 +950,7 @@ impl DesktopEngine {
                     .as_ref()
                     .map(|p| p.agent_prefilled || p.prefilled_compact || p.vision_preencoded)
                     .unwrap_or(false);
-                let recent_turns = self.format_recent_turns().await;
+                let recent_turns = self.snapshot_planner_memory().await;
                 let mut agent = self.agent.lock().await;
                 let ares = agent
                     .run_turn(
@@ -1021,8 +1028,33 @@ impl DesktopEngine {
                 outcome.route.as_str(),
                 "empty" | "backchannel" | "ignore" | "cancelled"
             ) {
-                self.record_recent_turn(raw, &outcome.route, &outcome.reply)
-                    .await;
+                let after_rows = self
+                    .backend
+                    .list_windows(false, false)
+                    .await
+                    .unwrap_or_default();
+                let after_focus = describe_focus(&after_rows);
+                let action_notes = telemetry.take_action_notes();
+                let touched_objects = telemetry.take_touched_objects();
+                let mut mem = self.memory.lock().await;
+                if !after_rows.is_empty() || before_focus.is_some() {
+                    mem.observe_windows(&after_rows, turn_id);
+                }
+                for (kind, locator, status) in touched_objects {
+                    match kind {
+                        EntityKind::Url => mem.observe_url(&locator, None, turn_id),
+                        _ => mem.observe_path(&locator, kind, None, status, turn_id),
+                    }
+                }
+                mem.record_episode(
+                    turn_id,
+                    raw,
+                    &outcome.route,
+                    before_focus,
+                    after_focus,
+                    action_notes,
+                    &outcome.reply,
+                );
             }
         }
         outcome

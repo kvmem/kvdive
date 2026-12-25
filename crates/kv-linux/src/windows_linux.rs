@@ -448,13 +448,11 @@ fn extract_existing_posix_file_arg_for_title(
         }
     }
     if !title.is_empty() {
-        if let Some(matched) = candidates
+        return candidates
             .iter()
             .rev()
             .find(|p| title_matches_file(title, p))
-        {
-            return Some(matched.to_string_lossy().into_owned());
-        }
+            .map(|p| p.to_string_lossy().into_owned());
     }
     candidates.last().map(|p| p.to_string_lossy().into_owned())
 }
@@ -1200,5 +1198,51 @@ mod tests {
         assert!(is_shell_or_ghost_flags(true, true, true, ""));
         // Normal titled windows remain visible
         assert!(!is_shell_or_ghost_flags(false, false, false, "Editor"));
+    }
+
+    #[test]
+    fn extract_posix_doc_path_ignores_stale_cmdline_when_title_differs() {
+        let dir = std::env::temp_dir().join(format!("kvdive_stale_cmd_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let deck = dir.join("20261225-KV-Dive.pptx");
+        fs::write(&deck, "slides").unwrap();
+
+        let args = vec![
+            "/usr/lib/libreoffice/program/soffice.bin".into(),
+            "--impress".into(),
+            deck.to_string_lossy().into_owned(),
+        ];
+        // Matching document or presentation stem resolves exact path
+        assert_eq!(
+            extract_existing_posix_file_arg_for_title(
+                &args,
+                None,
+                "20261225-KV-Dive.pptx - LibreOffice Impress"
+            )
+            .as_deref(),
+            Some(deck.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            extract_existing_posix_file_arg_for_title(&args, None, "正在演示: 20261225-KV-Dive")
+                .as_deref(),
+            Some(deck.to_string_lossy().as_ref())
+        );
+        // After closing the document or opening a different file in the same process,
+        // stale cmdline must NOT be misattributed to the start screen or unrelated doc.
+        assert_eq!(
+            extract_existing_posix_file_arg_for_title(&args, None, "LibreOffice 7.3"),
+            None
+        );
+        assert_eq!(
+            extract_existing_posix_file_arg_for_title(
+                &args,
+                None,
+                "id_rsa.pub - LibreOffice Writer"
+            ),
+            None
+        );
+
+        let _ = fs::remove_file(&deck);
+        let _ = fs::remove_dir(&dir);
     }
 }
