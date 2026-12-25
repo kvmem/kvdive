@@ -401,6 +401,7 @@ pub async fn run_compact_loop(
     window: &WindowInfo,
     spoken: &str,
     prewarmed: Option<PrewarmedScreen>,
+    session_memory: Option<&str>,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> CompactOutcome {
@@ -519,17 +520,18 @@ pub async fn run_compact_loop(
     }
 
     let mut view = merge_view(None, &initial_patch);
-    let mut turn_msgs: Vec<Value> = if live_anchor_msg.is_some() {
-        vec![json!({
-            "role": "user",
-            "content": json!({"task": spoken}).to_string()
-        })]
+    let mut first_turn_obj = if live_anchor_msg.is_some() {
+        json!({"task": spoken})
     } else {
-        vec![json!({
-            "role": "user",
-            "content": json!({"task": spoken, "screen": initial_patch}).to_string()
-        })]
+        json!({"task": spoken, "screen": initial_patch})
     };
+    if let Some(mem) = session_memory.filter(|s| !s.trim().is_empty()) {
+        first_turn_obj["memory"] = Value::String(mem.to_string());
+    }
+    let mut turn_msgs: Vec<Value> = vec![json!({
+        "role": "user",
+        "content": first_turn_obj.to_string()
+    })];
     let mut history: Vec<CompactHistoryEntry> = Vec::new();
     let mut executed_ledger: Vec<String> = Vec::new();
     let mut action_counts: BTreeMap<String, usize> = BTreeMap::new();

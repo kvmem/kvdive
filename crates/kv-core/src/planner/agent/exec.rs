@@ -1180,7 +1180,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            let after_win = if let Some(aw) = verified_after {
+            let mut after_win = if let Some(aw) = verified_after {
                 Some(aw)
             } else {
                 let settle_ms = if act == "fill" { 80 } else { 120 };
@@ -1194,10 +1194,35 @@ pub(super) async fn execute_agent_tool(
                     .ok()
                     .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
             };
+            // If clicking a control visibly changed the window content without yet updating
+            // the title (e.g., opening a document from an app start screen), poll once more
+            // briefly so `active_title` and `active_doc_path` reflect the real opened target.
+            if matches!(act, "invoke" | "click") {
+                if let Some(ref aw) = after_win {
+                    let chk0 = assess_change(&before_win, aw);
+                    if aw.title == before_win.title && chk0.verdict == Verdict::Confirmed {
+                        tokio::time::sleep(Duration::from_millis(220)).await;
+                        if let Some(aw2) = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                        {
+                            if aw2.title != before_win.title
+                                || aw2.id != before_win.id
+                                || aw2.doc_path != before_win.doc_path
+                            {
+                                after_win = Some(aw2);
+                            }
+                        }
+                    }
+                }
+            }
             let after_title = after_win
                 .as_ref()
                 .map(|x| x.title.clone())
                 .unwrap_or_default();
+            let after_doc_path = after_win.as_ref().and_then(|x| x.doc_path.clone());
             let after_wid = after_win
                 .as_ref()
                 .map(|x| x.id.clone())
@@ -1225,6 +1250,7 @@ pub(super) async fn execute_agent_tool(
                     "ok": ok,
                     "before_title": before_win.title,
                     "active_title": after_title,
+                    "active_doc_path": after_doc_path,
                     "active_window_id": after_wid,
                     "active_window_changed": active_window_changed,
                     "screen_changed": screen_changed,
@@ -2448,6 +2474,19 @@ pub(super) async fn execute_agent_tool(
                 );
             }
             let (out, is_err) = tool_read_file(args, default_cwd);
+            if !is_err {
+                if let Some(p) = serde_json::from_str::<Value>(&out)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .or_else(|| args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                {
+                    telemetry.record_object(
+                        crate::runtime::memory::EntityKind::File,
+                        p,
+                        crate::runtime::memory::EntityStatus::Open,
+                    );
+                }
+            }
             (out, None, is_err)
         }
         "edit_file" => {
@@ -2466,6 +2505,19 @@ pub(super) async fn execute_agent_tool(
                 );
             }
             let (out, is_err) = tool_edit_file(args, default_cwd);
+            if !is_err {
+                if let Some(p) = serde_json::from_str::<Value>(&out)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .or_else(|| args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                {
+                    telemetry.record_object(
+                        crate::runtime::memory::EntityKind::File,
+                        p,
+                        crate::runtime::memory::EntityStatus::Produced,
+                    );
+                }
+            }
             (out, None, is_err)
         }
         "preview_doc" => {
@@ -2494,6 +2546,19 @@ pub(super) async fn execute_agent_tool(
                 );
             }
             let (out, is_err) = tool_write_file(args, default_cwd);
+            if !is_err {
+                if let Some(p) = serde_json::from_str::<Value>(&out)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .or_else(|| args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                {
+                    telemetry.record_object(
+                        crate::runtime::memory::EntityKind::File,
+                        p,
+                        crate::runtime::memory::EntityStatus::Produced,
+                    );
+                }
+            }
             (out, None, is_err)
         }
         "open_file" => {
@@ -2505,6 +2570,19 @@ pub(super) async fn execute_agent_tool(
                 );
             }
             let (out, is_err) = tool_open_file(args, default_cwd, backend).await;
+            if !is_err {
+                if let Some(p) = serde_json::from_str::<Value>(&out)
+                    .ok()
+                    .and_then(|v| v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .or_else(|| args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                {
+                    telemetry.record_object(
+                        crate::runtime::memory::EntityKind::File,
+                        p,
+                        crate::runtime::memory::EntityStatus::Active,
+                    );
+                }
+            }
             (out, None, is_err)
         }
         "fetch_url" => {
@@ -2523,6 +2601,15 @@ pub(super) async fn execute_agent_tool(
                 );
             }
             let (out, is_err) = tool_fetch_url(args, cancel).await;
+            if !is_err {
+                if let Some(u) = args.get("url").and_then(|x| x.as_str()) {
+                    telemetry.record_object(
+                        crate::runtime::memory::EntityKind::Url,
+                        u,
+                        crate::runtime::memory::EntityStatus::Open,
+                    );
+                }
+            }
             (out, None, is_err)
         }
         "run_command" => {
