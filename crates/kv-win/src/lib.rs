@@ -55,6 +55,9 @@ mod stub {
         pub async fn request_confirmation(&self, _req: &ConfirmRequest) -> ConfirmDecision {
             ConfirmDecision::Confirmed
         }
+        pub fn confirm_button_rects_screen(&self) -> Option<([i32; 4], [i32; 4], [i32; 4])> {
+            None
+        }
         pub fn close(&self) {}
     }
 
