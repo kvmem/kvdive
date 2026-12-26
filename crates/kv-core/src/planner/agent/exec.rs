@@ -3030,6 +3030,16 @@ pub(super) async fn execute_agent_tool(
                     );
                 }
             }
+            let replace_job_id = args
+                .get("replace_job_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let replaced_jobs = if let Some(old_id) = replace_job_id {
+                workers.cancel_job(Some(old_id), kv).await
+            } else {
+                Vec::new()
+            };
             if async_worker_enabled {
                 let job = workers
                     .spawn_job(
@@ -3040,19 +3050,28 @@ pub(super) async fn execute_agent_tool(
                         kv.clone(),
                     )
                     .await;
+                let state_msg = if job.status == "queued" {
+                    format!(
+                        "Background slow-brain worker {} queued in {} (waiting for current active job to finish so single-GPU latency stays fast). Reply concisely now; you will notify the user automatically upon completion.",
+                        job.job_id, job.workdir
+                    )
+                } else {
+                    format!(
+                        "Background slow-brain worker {} started in {}. Reply concisely now so the user can keep using the computer; you will notify them automatically upon completion.",
+                        job.job_id, job.workdir
+                    )
+                };
                 let out = json!({
                     "ok": true,
                     "accepted": true,
                     "async": true,
                     "job_id": job.job_id,
                     "status": job.status,
+                    "replaced_jobs": replaced_jobs,
                     "workdir": job.workdir,
                     "open_output": open_output,
                     "next_action": "reply_now",
-                    "message": format!(
-                        "Background slow-brain worker {} started in {}. Reply concisely now so the user can keep using the computer; you will notify them automatically upon completion.",
-                        job.job_id, job.workdir
-                    )
+                    "message": state_msg
                 });
                 return (out.to_string(), None, false);
             }

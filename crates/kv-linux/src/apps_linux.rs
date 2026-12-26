@@ -1,5 +1,5 @@
 use kv_core::types::AppEntry;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -286,6 +286,54 @@ pub fn list_apps_sync() -> Vec<AppEntry> {
     records_to_entries(&recs, &running)
 }
 
+/// Resolve the target window opened or updated by `launch_app_sync` (OS-agnostic for unit tests).
+///
+/// Priority:
+/// 1. Any newly created window ID not present before spawn.
+/// 2. Once `allow_reuse` is reached: an existing window whose title changed after spawn
+///    (preferring one whose title/name matches `match_tokens`, e.g. web-wrapper `--new-tab`
+///    launchers like `dsh-web-open` opening "DeepSeek Harness" inside an existing Firefox window).
+/// 3. An existing window matching `match_tokens` (including `.desktop` Name/GenericName aliases).
+pub fn find_launched_window(
+    before_ids: &HashSet<String>,
+    before_titles: &HashMap<String, String>,
+    wins: &[kv_core::types::WindowInfo],
+    match_tokens: &[String],
+    allow_reuse: bool,
+) -> Option<kv_core::types::WindowInfo> {
+    if let Some(w) = wins.iter().find(|w| !before_ids.contains(&w.id)) {
+        return Some(w.clone());
+    }
+    if !allow_reuse {
+        return None;
+    }
+    let matches_tokens = |w: &kv_core::types::WindowInfo| -> bool {
+        let wn = w.name.to_lowercase();
+        let we = Path::new(&w.exe)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let wt = w.title.to_lowercase();
+        match_tokens.iter().any(|tok| {
+            !tok.is_empty() && (wn.contains(tok) || we.contains(tok) || wt.contains(tok))
+        })
+    };
+    let title_changed = |w: &kv_core::types::WindowInfo| -> bool {
+        before_titles
+            .get(&w.id)
+            .map(|old| old != &w.title)
+            .unwrap_or(false)
+    };
+    if let Some(w) = wins.iter().find(|w| title_changed(w) && matches_tokens(w)) {
+        return Some(w.clone());
+    }
+    if let Some(w) = wins.iter().find(|w| title_changed(w)) {
+        return Some(w.clone());
+    }
+    wins.iter().find(|w| matches_tokens(w)).cloned()
+}
+
 #[cfg(target_os = "linux")]
 pub fn launch_app_sync(
     query: &str,
@@ -294,10 +342,11 @@ pub fn launch_app_sync(
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let before_ids: HashSet<String> = crate::windows_linux::list_windows_sync(false, false)
-        .unwrap_or_default()
+    let before_wins = crate::windows_linux::list_windows_sync(false, false).unwrap_or_default();
+    let before_ids: HashSet<String> = before_wins.iter().map(|w| w.id.clone()).collect();
+    let before_titles: HashMap<String, String> = before_wins
         .into_iter()
-        .map(|w| w.id)
+        .map(|w| (w.id, w.title))
         .collect();
 
     let records = cached_desktop_records();
@@ -346,45 +395,102 @@ pub fn launch_app_sync(
         .and_then(|s| s.to_str())
         .unwrap_or(prog)
         .to_lowercase();
-    let query_low = query.trim().to_lowercase();
-    let alt_low = alt.map(|s| s.trim().to_lowercase()).unwrap_or_default();
-    let match_existing = |w: &kv_core::types::WindowInfo| -> bool {
-        let wn = w.name.to_lowercase();
-        let we = Path::new(&w.exe)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let wt = w.title.to_lowercase();
-        (!prog_stem.is_empty() && (wn.contains(&prog_stem) || we.contains(&prog_stem)))
-            || (!query_low.is_empty() && (wn.contains(&query_low) || wt.contains(&query_low)))
-            || (!alt_low.is_empty() && (wn.contains(&alt_low) || wt.contains(&alt_low)))
+    let mut match_tokens: Vec<String> = Vec::new();
+    let mut push_tok = |raw: &str| {
+        let low = raw.trim().to_lowercase();
+        if low.len() >= 2 && !match_tokens.contains(&low) {
+            match_tokens.push(low);
+        }
     };
+    push_tok(&prog_stem);
+    push_tok(query);
+    if let Some(a) = alt {
+        push_tok(a);
+    }
+    if let Some((_, rec)) = best {
+        push_tok(&rec.id);
+        push_tok(&rec.name);
+        for alias in &rec.aliases {
+            push_tok(alias);
+        }
+    }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let reuse_after = Instant::now() + Duration::from_millis(1600);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let reuse_after = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(60));
         if let Ok(wins) = crate::windows_linux::list_windows_sync(false, false) {
-            if let Some(w) = wins.iter().find(|w| !before_ids.contains(&w.id)) {
+            let allow_reuse = Instant::now() >= reuse_after;
+            if let Some(w) =
+                find_launched_window(&before_ids, &before_titles, &wins, &match_tokens, allow_reuse)
+            {
                 let _ = crate::windows_linux::window_action_sync(
-                    w,
+                    &w,
                     kv_core::types::WindowAction::Focus,
                 );
-                return Ok(Some(w.clone()));
-            }
-            // Single-instance GTK/desktop apps (e.g. gedit, Files, Firefox) may reuse an
-            // existing window instead of spawning a new X11 window ID.
-            if Instant::now() >= reuse_after {
-                if let Some(w) = wins.into_iter().find(match_existing) {
-                    let _ = crate::windows_linux::window_action_sync(
-                        &w,
-                        kv_core::types::WindowAction::Focus,
-                    );
-                    return Ok(Some(w));
-                }
+                return Ok(Some(w));
             }
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod launch_match_tests {
+    use super::*;
+    use kv_core::types::WindowInfo;
+
+    fn win(id: &str, name: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            id: id.into(),
+            name: name.into(),
+            exe: name.into(),
+            title: title.into(),
+            bounds: Some("0,0,1280,800".into()),
+            pid: 1,
+            active: true,
+            ..WindowInfo::default()
+        }
+    }
+
+    #[test]
+    fn find_launched_window_catches_web_wrapper_tab_title_change() {
+        let before_ids: HashSet<String> = ["60817412".into()].into_iter().collect();
+        let before_titles: HashMap<String, String> =
+            [("60817412".into(), "新标签页 — Mozilla Firefox".into())]
+                .into_iter()
+                .collect();
+        let after = vec![win(
+            "60817412",
+            "firefox_firefox",
+            "DeepSeek Harness — Mozilla Firefox",
+        )];
+        let tokens = vec!["dsh".into(), "deepseek harness".into()];
+        assert!(
+            find_launched_window(&before_ids, &before_titles, &after, &tokens, false).is_none()
+        );
+        let hit = find_launched_window(&before_ids, &before_titles, &after, &tokens, true)
+            .expect("must detect tab title change in existing browser window");
+        assert_eq!(hit.id, "60817412");
+    }
+
+    #[test]
+    fn find_launched_window_matches_desktop_generic_name_alias_even_without_title_change() {
+        let before_ids: HashSet<String> = ["60817412".into()].into_iter().collect();
+        let before_titles: HashMap<String, String> = [(
+            "60817412".into(),
+            "DeepSeek Harness — Mozilla Firefox".into(),
+        )]
+        .into_iter()
+        .collect();
+        let after = vec![win(
+            "60817412",
+            "firefox_firefox",
+            "DeepSeek Harness — Mozilla Firefox",
+        )];
+        let tokens = vec!["dsh".into(), "deepseek harness".into()];
+        let hit = find_launched_window(&before_ids, &before_titles, &after, &tokens, true)
+            .expect("must match existing window via .desktop GenericName alias");
+        assert_eq!(hit.id, "60817412");
+    }
 }
