@@ -192,7 +192,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Once `delegate_worker` returns `accepted: true` (background started) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Use `worker_jobs(action=\"status\"|\"cancel\")` when the user asks about or wants to cancel a running background job. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
+                "- Once `delegate_worker` returns `accepted: true` (background started/queued) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Whenever the user corrects, clarifies, or supersedes a running/queued background job (e.g. fixing a misheard name or topic), ALWAYS pass `replace_job_id=\"bg-X\"` in `delegate_worker` so the obsolete job is cancelled immediately instead of wasting GPU. Use `worker_jobs(action=\"status\"|\"cancel\")` at most ONCE per turn when asked — NEVER poll `worker_jobs(status)` in a loop. On stalled/unloading webpages, NEVER spam `F5`/`Ctrl+Shift+R` more than once or twice; stop and report/diagnose proxy or network connectivity instead. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
                     .into(),
             );
         } else if cfg.shell_actions {
@@ -640,6 +640,8 @@ impl AgentSession {
         let mut worker_timed_out = false;
         let mut worker_attempts = 0usize;
         let mut post_worker_steps = 0usize;
+        let mut worker_status_polls = 0usize;
+        let mut reload_key_attempts = 0usize;
         let mut adaptive_think_reason: Option<&'static str> = None;
         let mut think_steps_used = 0usize;
         let mut last_think_call: Option<usize> = None;
@@ -1220,7 +1222,46 @@ impl AgentSession {
                                 } else {
                                     None
                                 };
-                                if let Some((mx, my)) = blocked_stale_dup_drag {
+                                let blocked_worker_poll = tc.name == "worker_jobs"
+                                    && matches!(
+                                        args.get("action")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("status")
+                                            .trim(),
+                                        "status" | "list"
+                                    )
+                                    && worker_status_polls >= 1;
+                                let is_reload_keys = tc.name == "send_keys"
+                                    && is_browser_reload_send_keys(&args);
+                                let blocked_reload_spam =
+                                    is_reload_keys && reload_key_attempts >= 2;
+                                if blocked_worker_poll {
+                                    worker_status_polls += 1;
+                                    stopped_by_repeat = true;
+                                    (
+                                        json!({
+                                            "ok": false,
+                                            "poll_blocked": true,
+                                            "hint": "BLOCKED: You already checked background worker status in this turn and the job is still running/queued. Do NOT poll worker_jobs(status) in a loop — reply concisely to the user now with the latest reported stage."
+                                        })
+                                        .to_string(),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_reload_spam {
+                                    reload_key_attempts += 1;
+                                    stopped_by_repeat = true;
+                                    (
+                                        json!({
+                                            "ok": false,
+                                            "reload_spam_blocked": true,
+                                            "hint": "BLOCKED: You already refreshed this page twice without progress. Stop pressing F5/Ctrl+Shift+R — this is a network/proxy/loading stall, not stale cache. Report what you observed clearly or help diagnose proxy/network."
+                                        })
+                                        .to_string(),
+                                        None,
+                                        true,
+                                    )
+                                } else if let Some((mx, my)) = blocked_stale_dup_drag {
                                     (
                                         json!({
                                             "ok": false,
@@ -1314,6 +1355,44 @@ impl AgentSession {
                     };
                     let tool_ms = tool_t0.elapsed().as_millis() as u64;
                     telemetry.record_tool_call(&tc.name, tool_ms, !is_err, 1);
+                    if tc.name == "worker_jobs" && !is_err {
+                        let act = serde_json::from_str::<Value>(&tc.arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("action")
+                                    .and_then(|a| a.as_str())
+                                    .map(|s| s.trim().to_string())
+                            })
+                            .unwrap_or_else(|| "status".into());
+                        if matches!(act.as_str(), "status" | "list") {
+                            worker_status_polls += 1;
+                        } else {
+                            worker_status_polls = 0;
+                        }
+                    } else if tc.name == "delegate_worker" && !is_err {
+                        worker_status_polls = 0;
+                    }
+                    if tc.name == "send_keys" && !is_err {
+                        if let Ok(a) = serde_json::from_str::<Value>(&tc.arguments) {
+                            if is_browser_reload_send_keys(&a) {
+                                let title_changed = serde_json::from_str::<Value>(&out_text)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("title_changed").and_then(|x| x.as_bool())
+                                    })
+                                    .unwrap_or(false);
+                                if title_changed {
+                                    reload_key_attempts = 0;
+                                } else {
+                                    reload_key_attempts += 1;
+                                }
+                            } else {
+                                reload_key_attempts = 0;
+                            }
+                        }
+                    } else if is_action_tool && tc.name != "screenshot" {
+                        reload_key_attempts = 0;
+                    }
                     if tc.name == "delegate_worker" {
                         // Only count actual worker executions (not fast path-typo validation errors).
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
@@ -2797,6 +2876,57 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
     }
 }
 
+/// Detect browser refresh shortcuts (`F5`, `Ctrl+R`, `Ctrl+Shift+R`, `Cmd+R`) inside `send_keys` args
+/// so the agent cannot spam reloads indefinitely on a network/proxy-stalled page.
+fn is_browser_reload_send_keys(args: &Value) -> bool {
+    let Some(chords) = args.get("chords").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if chords.is_empty() {
+        return false;
+    }
+    chords.iter().any(|c| {
+        if let Some(s) = c.as_str() {
+            let low = s.trim().to_ascii_lowercase();
+            return low == "f5"
+                || low == "ctrl+r"
+                || low == "ctrl+shift+r"
+                || low == "cmd+r"
+                || low == "cmd+shift+r"
+                || low == "ctrl+f5";
+        }
+        let key = c
+            .get("key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if key == "f5" {
+            return true;
+        }
+        if key == "r" {
+            let has_ctrl_or_cmd = c
+                .get("mods")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|m| {
+                        matches!(
+                            m.as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "ctrl" | "control" | "cmd" | "meta" | "super"
+                        )
+                    })
+                })
+                .unwrap_or(false);
+            return has_ctrl_or_cmd;
+        }
+        false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::exec::is_transient_nav_title;
@@ -3219,5 +3349,24 @@ mod tests {
         assert!(looks_like_degenerate_repetition(&spam));
         let normal = "1. Opened Minesweeper\n2. Flagged mine at row 2\n3. Revealed safe tile";
         assert!(!looks_like_degenerate_repetition(normal));
+    }
+
+    #[test]
+    fn browser_reload_send_keys_detector_catches_f5_and_ctrl_r_variants() {
+        assert!(is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "r", "mods": ["ctrl", "shift"]}]})
+        ));
+        assert!(is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "f5"}]})
+        ));
+        assert!(is_browser_reload_send_keys(
+            &json!({"chords": ["ctrl+r"]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "t", "mods": ["ctrl"]}]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "r"}]})
+        ));
     }
 }
