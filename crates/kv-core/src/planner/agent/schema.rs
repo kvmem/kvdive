@@ -160,7 +160,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "send_keys",
-                "description": "Send keyboard chords or a literal keystroke sequence to the active or specified window. Pass `text` (e.g. \"12+34=\\n\" where \\n presses Enter and \\t presses Tab) and/or `chords` (e.g. [{\"key\":\"a\",\"mods\":[\"ctrl\"]}] or [{\"key\":\"enter\"}]). When both are given, leading clear/cursor chords (Ctrl+A, Delete, BackSpace, Ctrl+End, etc.) run before `text`, and all subsequent chords (Enter, Tab, Ctrl+S, etc.) run after `text`.",
+                "description": "Send keyboard chords or a literal keystroke sequence to the active or specified window. For arrow/navigation/special keys, ALWAYS use `chords` (e.g. [{\"key\":\"left\"}], [{\"key\":\"down\"}], [{\"key\":\"enter\"}], [{\"key\":\"a\",\"mods\":[\"ctrl\"]}]) instead of typing key names in `text`. Use `text` for literal typing (e.g. \"12+34=\\n\" where \\n presses Enter and \\t presses Tab). On pure-visual windows, non-modifier keystrokes automatically attach an updated screenshot (`auto_screenshot: true`), so proceed directly to your next move without calling screenshot() again. When both `chords` and `text` are given, leading clear/cursor chords run before `text`, and subsequent chords run after `text`.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -192,7 +192,8 @@ fn snapshot_dir(dir: &str) -> std::collections::BTreeMap<String, (bool, u64, u12
     out
 }
 
-/// Parse LLM-emitted `{down}` / `{up}` / `{left}` / `{right}` / `{enter}` / `{tab}` / `{esc}`
+/// Parse LLM-emitted `{down}` / `{up}` / `{left}` / `{right}` / `{enter}` / `{tab}` / `{esc}`,
+/// unambiguous bare DOM key names (`ArrowLeft`, `ArrowDown`, `PageUp`, `PageDown`, `Escape`),
 /// or pure arrow-glyph strings (`←←←`, `↓`) passed into `send_keys(text=...)` into real key
 /// chords (never interfering with literal JSON/code/prose text).
 pub(crate) fn parse_braced_special_keys(text: &str) -> Option<Vec<(String, Vec<String>)>> {
@@ -223,7 +224,28 @@ pub(crate) fn parse_braced_special_keys(text: &str) -> Option<Vec<(String, Vec<S
             Some(arrows)
         };
     }
-    if !s.starts_with('{') || !s.ends_with('}') {
+    if !s.starts_with('{') {
+        let mut bare = Vec::new();
+        for tok in s.split_whitespace() {
+            let mapped = match tok.to_ascii_lowercase().as_str() {
+                "arrowdown" => "down",
+                "arrowup" => "up",
+                "arrowleft" => "left",
+                "arrowright" => "right",
+                "pageup" | "pgup" => "pageup",
+                "pagedown" | "pgdn" => "pagedown",
+                "backspace" => "backspace",
+                "escape" | "esc" => "escape",
+                _ => return None,
+            };
+            bare.push((mapped.to_string(), vec![]));
+            if bare.len() >= 30 {
+                break;
+            }
+        }
+        return if bare.is_empty() { None } else { Some(bare) };
+    }
+    if !s.ends_with('}') {
         return None;
     }
     let mut out = Vec::new();
@@ -259,6 +281,81 @@ pub(crate) fn parse_braced_special_keys(text: &str) -> Option<Vec<(String, Vec<S
     } else {
         Some(out)
     }
+}
+
+/// On pure-visual surfaces with zero editable text controls, models frequently pass
+/// single capitalized direction key names (`"Left"`, `"Down"`, `"Up"`, `"Right"`) in
+/// `send_keys(text=...)` instead of `chords`. Map those exact non-prose key labels
+/// to real arrow keys without affecting normal prose typing in editable apps.
+pub(crate) fn parse_bare_nav_key_for_visual(text: &str) -> Option<Vec<(String, Vec<String>)>> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for tok in s.split_whitespace() {
+        let mapped = match tok {
+            "Up" | "UP" => "up",
+            "Down" | "DOWN" => "down",
+            "Left" | "LEFT" => "left",
+            "Right" | "RIGHT" => "right",
+            "Enter" | "ENTER" => "enter",
+            "Tab" | "TAB" => "tab",
+            "Space" | "SPACE" => "space",
+            _ => return None,
+        };
+        out.push((mapped.to_string(), vec![]));
+        if out.len() >= 30 {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Parse one element of `send_keys(chords=[...])`, accepting both structured
+/// `{"key":"left","mods":["ctrl"],"repeat":2}` objects and shorthand strings (`"Tab"`, `"ctrl+s"`).
+pub(crate) fn parse_send_keys_chord_value(c: &Value) -> Vec<(String, Vec<String>)> {
+    if let Some(raw) = c.as_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let parts: Vec<&str> = trimmed
+            .split('+')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        let key = parts.last().unwrap().to_string();
+        let mods = parts[..parts.len() - 1]
+            .iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect();
+        return vec![(key, mods)];
+    }
+    let mut out = Vec::new();
+    if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
+        let mods: Vec<String> = c
+            .get("mods")
+            .and_then(|m| m.as_array())
+            .map(|ms| {
+                ms.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let repeat = c
+            .get("repeat")
+            .and_then(|r| r.as_i64())
+            .unwrap_or(1)
+            .clamp(1, 30) as usize;
+        for _ in 0..repeat {
+            out.push((k.to_string(), mods.clone()));
+        }
+    }
+    out
 }
 
 /// Convert double-escaped literal `\n`, `\r\n`, and `\t` sequences emitted by LLMs inside
@@ -564,6 +661,7 @@ pub(super) async fn execute_agent_tool(
     require_fresh_screenshot: bool,
     just_zoomed: bool,
     escalate_refine: bool,
+    visual_only_window: bool,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -1324,38 +1422,33 @@ pub(super) async fn execute_agent_tool(
                 if let Some(special) = parse_braced_special_keys(text) {
                     raw_chords.extend(special);
                     text_arg = None;
+                } else if visual_only_window {
+                    if let Some(nav) = parse_bare_nav_key_for_visual(text) {
+                        raw_chords.extend(nav);
+                        text_arg = None;
+                    }
                 }
             }
             if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
                 for c in arr {
-                    if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
-                        let mods: Vec<String> = c
-                            .get("mods")
-                            .and_then(|m| m.as_array())
-                            .map(|ms| {
-                                ms.iter()
-                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let repeat = c
-                            .get("repeat")
-                            .and_then(|r| r.as_i64())
-                            .unwrap_or(1)
-                            .clamp(1, 30) as usize;
-                        for _ in 0..repeat {
-                            raw_chords.push((k.to_string(), mods.clone()));
-                        }
-                    }
+                    raw_chords.extend(parse_send_keys_chord_value(c));
                 }
             }
             let chords = assemble_send_keys_chords(text_arg, raw_chords);
             if chords.is_empty() {
                 return ("error: missing text or chords".into(), None, true);
             }
+            let has_modifier = chords.iter().any(|(_, m)| !m.is_empty());
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
+            let may_change_window = has_modifier
+                || chords.iter().any(|(k, _)| {
+                    matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "enter" | "return" | "escape" | "esc" | "f4" | "tab"
+                    )
+                });
             let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
             let mut after_title = w.title.clone();
             let mut after_wid = w.id.clone();
@@ -1374,6 +1467,19 @@ pub(super) async fn execute_agent_tool(
                     if after_wid != w.id || after_title != w.title {
                         break;
                     }
+                }
+            } else if !may_change_window {
+                // Non-modifier directional/character keystrokes do not switch windows or titles;
+                // settle briefly (55ms ≈ 3 frames at 60Hz) instead of burning 240ms polling titles.
+                tokio::time::sleep(Duration::from_millis(55)).await;
+                if let Some(aw) = backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active))
+                {
+                    after_title = aw.title;
+                    after_wid = aw.id;
                 }
             } else {
                 for wait_ms in [55u64, 80, 105] {
@@ -1395,12 +1501,16 @@ pub(super) async fn execute_agent_tool(
                 }
             }
             let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
+            let title_changed = after_title != w.title;
             (
                 json!({
                     "ok": ok,
                     "sent": chords.len(),
+                    "window_id": w.id,
+                    "has_modifier": has_modifier,
                     "before_title": w.title,
                     "active_title": after_title,
+                    "title_changed": title_changed,
                     "active_window_id": after_wid,
                     "active_window_changed": active_window_changed,
                 })
@@ -3181,6 +3291,29 @@ mod tests {
         );
         assert_eq!(parse_braced_special_keys(r#"{"down":1}"#), None);
         assert_eq!(parse_braced_special_keys("hello {down}"), None);
+        assert_eq!(
+            parse_braced_special_keys("ArrowLeft"),
+            Some(vec![("left".into(), vec![])])
+        );
+        assert_eq!(
+            parse_braced_special_keys("ArrowUp ArrowDown"),
+            Some(vec![("up".into(), vec![]), ("down".into(), vec![])])
+        );
+        assert_eq!(parse_braced_special_keys("Down"), None);
+        assert_eq!(
+            parse_bare_nav_key_for_visual("Down"),
+            Some(vec![("down".into(), vec![])])
+        );
+        assert_eq!(parse_bare_nav_key_for_visual("down"), None);
+        assert_eq!(parse_bare_nav_key_for_visual("Left side"), None);
+        assert_eq!(
+            parse_send_keys_chord_value(&json!("Tab")),
+            vec![("Tab".into(), vec![])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!("ctrl+s")),
+            vec![("s".into(), vec!["ctrl".into()])]
+        );
     }
 
     #[test]

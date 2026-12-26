@@ -39,6 +39,32 @@ static SAFETY_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:安全限制|永久删除|高风险|密码|凭据|付款|转账|支付|无权|自身窗口|非法|拒绝|unsafe|destructive|security|password|credential|purchase|transfer|refuse)").unwrap()
 });
 
+fn looks_like_degenerate_repetition(reply: &str) -> bool {
+    let lines: Vec<&str> = reply
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.len() >= 18)
+        .collect();
+    if lines.len() < 4 {
+        return false;
+    }
+    let mut prefix_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for line in &lines {
+        let mut cut = line.len().min(28);
+        while cut > 0 && !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let pref = &line[..cut];
+        let c = prefix_counts.entry(pref).or_insert(0);
+        *c += 1;
+        if *c >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
 fn needs_grounding_tool_call(reply: &str, had_prior_tool_obs: bool) -> bool {
     if reply.trim().is_empty() || SAFETY_REFUSAL_RE.is_match(reply) {
         return false;
@@ -503,6 +529,13 @@ impl AgentSession {
         let mut last_visual_action_sig = String::new();
         let mut visual_noop_streak = 0usize;
         let mut visual_noop_nudged = false;
+        let mut last_noop_click_pt: Option<(i32, i32)> = None;
+        let mut nearby_noop_streak = 0usize;
+        let mut nearby_noop_nudged = false;
+        let mut focus_cycle_sig = String::new();
+        let mut focus_cycle_seen: Vec<String> = Vec::new();
+        let mut focus_cycle_wraps = 0usize;
+        let mut focus_cycle_nudged = false;
         let mut missing_crop_streak = 0usize;
         let mut missing_crop_nudged = false;
         let mut last_missing_crop_pt: Option<(i32, i32)> = None;
@@ -519,6 +552,8 @@ impl AgentSession {
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
         let mut retried_ctx_compact = false;
+        let mut vision_compact_retries = 0usize;
+        let mut retry_temperature: Option<f64> = None;
         let mut consecutive_errors = 0usize;
         let mut retried_no_tool = false;
         let mut worker_deliverables_done = false;
@@ -587,9 +622,10 @@ impl AgentSession {
                     ADAPTIVE_THINK_MAX_STEPS
                 );
             }
+            let temp_now = retry_temperature.take().unwrap_or(0.0);
             let mut payload = json!({
                 "model": cfg.model,
-                "temperature": 0,
+                "temperature": temp_now,
                 "max_tokens": max_toks,
                 "tools": tools,
                 "chat_template_kwargs": {"enable_thinking": use_short_think},
@@ -686,6 +722,15 @@ impl AgentSession {
                         compact_older_turn_payloads(&mut self.history, 4);
                         continue;
                     }
+                    if vision_compact_retries < 2 && count_live_screenshots(&self.history) > 1 {
+                        tracing::warn!(
+                            "agent hit inference engine error on multi-image history ({}); pruning older live screenshots to 1 and retrying",
+                            e
+                        );
+                        vision_compact_retries += 1;
+                        prune_stale_screenshots(&mut self.history, 1);
+                        continue;
+                    }
                     self.reset();
                     return AgentRunResult {
                         reply: format!("本地模型调用中断：{}", e),
@@ -709,6 +754,20 @@ impl AgentSession {
 
             if res.tool_calls.is_empty() {
                 let candidate = res.content.trim().to_string();
+                if steps.is_empty()
+                    && !retried_no_tool
+                    && (res.finish_reason.as_deref() == Some("length")
+                        || looks_like_degenerate_repetition(&candidate))
+                {
+                    tracing::warn!(
+                        "agent rejected degenerate/length-capped zero-tool reply (finish_reason={:?}, len={}); retrying cleanly",
+                        res.finish_reason,
+                        candidate.len()
+                    );
+                    retried_no_tool = true;
+                    retry_temperature = Some(0.2);
+                    continue;
+                }
                 if steps.is_empty()
                     && !retried_no_tool
                     && needs_grounding_tool_call(&candidate, had_prior_tool_obs)
@@ -795,6 +854,7 @@ impl AgentSession {
                                     need_fresh_shot,
                                     false,
                                     false,
+                                    visual_only_window,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -1146,6 +1206,7 @@ impl AgentSession {
                                             && !took_screenshot_this_turn,
                                         just_zoomed_now,
                                         escalate_refine_now,
+                                        visual_only_window || last_visual.is_some(),
                                         workers,
                                         async_worker_enabled,
                                         telemetry,
@@ -1308,9 +1369,15 @@ impl AgentSession {
                     }
                     let drag_switched_win = tc.name == "drag_point"
                         && out_text.contains("\"active_window_changed\":true");
-                    let pure_visual_action_same_win = visual_only_window
-                        && matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
+                    let is_pure_visual_send_keys = tc.name == "send_keys"
+                        && visual_only_window
+                        && !out_text.contains("\"has_modifier\":true")
+                        && !out_text.contains("\"title_changed\":true")
                         && !out_text.contains("\"active_window_changed\":true");
+                    let pure_visual_action_same_win = (visual_only_window
+                        && matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
+                        && !out_text.contains("\"active_window_changed\":true"))
+                        || is_pure_visual_send_keys;
                     if !is_err
                         && is_last_in_batch
                         && !skip_ui_diff
@@ -1431,8 +1498,10 @@ impl AgentSession {
                                 just_zoomed_win = Some((wid.to_string(), Instant::now()));
                             }
                         }
-                    } else if matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
-                        && !is_err
+                    } else if matches!(
+                        tc.name.as_str(),
+                        "click_point" | "drag_point" | "scroll" | "send_keys"
+                    ) && !is_err
                     {
                         if let Ok(mut v) = serde_json::from_str::<Value>(&out_text) {
                             let clicked_wid =
@@ -1468,8 +1537,8 @@ impl AgentSession {
                                 }
                             }
                             // Auto-attach a fresh post-action screenshot on visual actions once
-                            // in visual mode (even if window-frame info-bars emitted `ui_added`,
-                            // since top banners can shift canvas coordinates!), saving an extra
+                            // in visual mode (including non-modifier `send_keys` on visual/canvas
+                            // surfaces where UIA exposes no state change), saving an extra
                             // `screenshot()` LLM roundtrip on every visual step.
                             let cancelled_gate = v
                                 .get("cancelled_by_user")
@@ -1479,6 +1548,32 @@ impl AgentSession {
                                 .get("button")
                                 .and_then(|x| x.as_str())
                                 .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
+                            let send_keys_allows_auto = if tc.name == "send_keys" {
+                                let has_mod = v
+                                    .get("has_modifier")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false);
+                                // Ignore non-editable outer window-frame banners
+                                // (e.g. info-bar popups); only skip auto-screenshot when an
+                                // accessible control took focus or edited its value.
+                                let has_editable_ui_diff = v
+                                    .get("focused_control")
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|s| !s.is_empty())
+                                    || v.get("ui_changed")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| {
+                                            a.iter().any(|item| {
+                                                item.as_str()
+                                                    .is_some_and(|s| s.contains("value="))
+                                            })
+                                        });
+                                !has_mod
+                                    && (visual_only_window
+                                        || (last_visual.is_some() && !has_editable_ui_diff))
+                            } else {
+                                true
+                            };
                             if is_last_in_batch
                                 && include_vision
                                 && img_opt.is_none()
@@ -1486,6 +1581,8 @@ impl AgentSession {
                                 && took_screenshot_this_turn
                                 && !cancelled_gate
                                 && !is_hover
+                                && !switched_away
+                                && send_keys_allows_auto
                                 && (visual_only_window || last_visual.is_some())
                             {
                                 let target_wid = if !active_wid.is_empty() {
@@ -1528,6 +1625,18 @@ impl AgentSession {
                                                     REANCHOR_WORK_WIDTH,
                                                 );
                                             if let Some((w, h, gray)) = gray_opt {
+                                                if tc.name == "send_keys" {
+                                                    let vis_changed = last_visual
+                                                        .as_ref()
+                                                        .filter(|prev| prev.window_id == aw.id)
+                                                        .map(|prev| {
+                                                            reanchor::frame_visual_diff_mad(
+                                                                prev, &gray, w, h,
+                                                            ) >= 0.35
+                                                        })
+                                                        .unwrap_or(true);
+                                                    v["visual_changed"] = json!(vis_changed);
+                                                }
                                                 last_visual = Some(LastVisualFrame {
                                                     window_id: aw.id.clone(),
                                                     width: w,
@@ -1577,26 +1686,45 @@ impl AgentSession {
                         tc.name.as_str(),
                         "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
                     );
+                    let non_focus_change = parsed_receipt.as_ref().is_some_and(|v| {
+                        v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                            || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                == Some(true)
+                            || v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true)
+                            || v.get("screen_changed").and_then(|x| x.as_bool()) == Some(true)
+                            || v.get("ui_added")
+                                .and_then(|x| x.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                            || v.get("ui_changed")
+                                .and_then(|x| x.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                    });
                     let had_change = if is_mutating_gui {
-                        focused_changed
-                            || parsed_receipt.as_ref().is_some_and(|v| {
-                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
-                                    || v.get("active_window_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("visual_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("screen_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("ui_added")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
-                                    || v.get("ui_changed")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
-                            })
+                        focused_changed || non_focus_change
                     } else {
                         false
                     };
+                    // Detect repeated Tab/focus-cycling loops where the exact same `send_keys`
+                    // wraps `focused_control` back onto an already-visited control with zero
+                    // content/visual progress.
+                    if tc.name == "send_keys" && !is_err && focused_changed && !non_focus_change {
+                        if sig != focus_cycle_sig {
+                            focus_cycle_sig = sig.clone();
+                            focus_cycle_seen.clear();
+                            focus_cycle_wraps = 0;
+                            focus_cycle_nudged = false;
+                        }
+                        if focus_cycle_seen.iter().any(|s| s == focused_now) {
+                            focus_cycle_wraps += 1;
+                            focus_cycle_seen.clear();
+                        }
+                        focus_cycle_seen.push(focused_now.to_string());
+                    } else if is_action_tool {
+                        focus_cycle_sig.clear();
+                        focus_cycle_seen.clear();
+                        focus_cycle_wraps = 0;
+                        focus_cycle_nudged = false;
+                    }
                     if is_mutating_gui {
                         if had_change {
                             no_change_streak = 0;
@@ -1616,12 +1744,39 @@ impl AgentSession {
                             visual_noop_streak = 1;
                             visual_noop_nudged = false;
                         }
+                        if tc.name == "click_point" {
+                            if let Some((cx, cy)) = parsed_receipt
+                                .as_ref()
+                                .and_then(|v| v.get("clicked"))
+                                .and_then(|c| c.as_array())
+                                .and_then(|a| {
+                                    Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32))
+                                })
+                            {
+                                if last_noop_click_pt
+                                    .is_some_and(|(lx, ly)| (cx - lx).abs() <= 45 && (cy - ly).abs() <= 45)
+                                {
+                                    nearby_noop_streak += 1;
+                                } else {
+                                    last_noop_click_pt = Some((cx, cy));
+                                    nearby_noop_streak = 1;
+                                    nearby_noop_nudged = false;
+                                }
+                            }
+                        }
                     } else if is_action_tool {
                         last_visual_action_sig.clear();
                         visual_noop_streak = 0;
                         visual_noop_nudged = false;
+                        last_noop_click_pt = None;
+                        nearby_noop_streak = 0;
+                        nearby_noop_nudged = false;
                     }
-                    let same_or_noop = out_text == last_out || (is_mutating_gui && !had_change);
+                    let same_or_noop = if is_mutating_gui {
+                        !had_change
+                    } else {
+                        out_text == last_out
+                    };
                     if sig == last_sig && same_or_noop {
                         repeat_count += 1;
                     } else {
@@ -1629,7 +1784,11 @@ impl AgentSession {
                         repeat_count = 0;
                         repeat_nudged = false;
                     }
-                    if tc.name == last_tool_name && out_text == last_out && !out_text.is_empty() {
+                    if tc.name == last_tool_name
+                        && out_text == last_out
+                        && !out_text.is_empty()
+                        && !(is_mutating_gui && had_change)
+                    {
                         same_out_streak += 1;
                     } else {
                         last_tool_name = tc.name.clone();
@@ -1637,7 +1796,11 @@ impl AgentSession {
                         same_out_streak = 0;
                         same_out_nudged = false;
                     }
-                    if repeat_count >= 2 || visual_noop_streak >= 4 {
+                    if repeat_count >= 2
+                        || visual_noop_streak >= 4
+                        || nearby_noop_streak >= 4
+                        || focus_cycle_wraps >= 2
+                    {
                         stopped_by_repeat = true;
                     }
                     if is_err {
@@ -1706,11 +1869,13 @@ impl AgentSession {
                     // KV-cache-preserving append-only vision window: mutating an earlier image
                     // invalidates KVMem prefix reuse (`own/continuation`) and forces thousands of
                     // tokens to re-prefill. Keep live screenshots append-only up to `max_window`
-                    // (default 14) and batch-compact only when the high-water mark is exceeded.
+                    // (default 7 — safely below 8192-token KV budget mandatory-block limits while
+                    // avoiding any mid-turn compaction on typical 5-6 frame tasks) and batch-compact
+                    // down to the 2 most recent frames only when the high-water mark is reached.
                     let max_window = std::env::var("DIVE_VISION_WINDOW_MAX")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(14);
+                        .unwrap_or(7);
                     let current_live = count_live_screenshots(&self.history);
                     if max_window == 0 {
                         let keep_prior = if action_since_last_shot { 0 } else { 1 };
@@ -1735,6 +1900,23 @@ impl AgentSession {
                 self.history.push(json!({
                     "role": "user",
                     "content": "SYSTEM CHECK: Your last 2 identical visual clicks/drags produced `visual_changed=false` (likely landing on empty space). Do NOT repeat the same coordinates again — re-read X from the top 100..900 ruler and Y from the left 100..900 ruler, pass `target` for 1:1 refinement, or adjust your approach."
+                }));
+            } else if nearby_noop_streak == 2 && !nearby_noop_nudged && repeat_count == 0 {
+                nearby_noop_nudged = true;
+                let (nx, ny) = last_noop_click_pt.unwrap_or((0, 0));
+                self.history.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false` (that cell/region is likely already open, blocked, or non-clickable). Do NOT nudge coordinates nearby again — choose a completely different target cell/element or switch strategy.",
+                        nx, ny
+                    )
+                }));
+            }
+            if focus_cycle_wraps == 1 && !focus_cycle_nudged {
+                focus_cycle_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: Repeating that key cycled focus all the way around the window frame back to an already-visited control without changing the main viewport. Stop repeating that key — click directly inside the main content area or send arrow/action chords (`chords=[{\"key\":\"left\"}]`) instead."
                 }));
             }
             if missing_crop_streak >= 2 && !missing_crop_nudged {
@@ -1828,7 +2010,7 @@ impl AgentSession {
                 "role": "user",
                 "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success."
             }));
-            let messages = kv.anchored_messages("agent", &sys, sum_hist).await;
+            let messages = kv.anchored_messages("agent", &sys, sum_hist.clone()).await;
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
@@ -1841,10 +2023,25 @@ impl AgentSession {
             if let Some(k) = kv.lane_key("agent").await {
                 payload["prompt_cache_key"] = Value::String(k);
             }
-            if let Ok(res) = kv
+            let sum_res = match kv
                 .complete_stream(&payload, Duration::from_secs(30), cancel.clone())
                 .await
             {
+                Ok(r) => Ok(r),
+                Err(e) if count_live_screenshots(&sum_hist) > 1 => {
+                    tracing::warn!(
+                        "agent-summary hit engine error on multi-image history ({}); pruning screenshots and retrying once",
+                        e
+                    );
+                    prune_stale_screenshots(&mut sum_hist, 1);
+                    let retry_msgs = kv.anchored_messages("agent", &sys, sum_hist).await;
+                    payload["messages"] = Value::Array(retry_msgs);
+                    kv.complete_stream(&payload, Duration::from_secs(30), cancel.clone())
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Ok(res) = sum_res {
                 calls += 1;
                 telemetry.record_llm_call("agent-summary", calls, &res);
                 let txt = res.content.trim().to_string();
@@ -2878,5 +3075,19 @@ mod tests {
         assert_eq!(civil_from_unix_days(0), "1970-01-01");
         assert_eq!(civil_from_unix_days(11_016), "2000-02-29");
         assert_eq!(civil_from_unix_days(19_782), "2024-02-29");
+    }
+
+    #[test]
+    fn degenerate_repetition_detector_catches_url_spam_and_allows_normal_lists() {
+        let spam = [
+            "https://example.invalid/articles/11020458861?utm_source=mail",
+            "https://example.invalid/articles/11020459618?utm_source=mail",
+            "https://example.invalid/articles/11020459223?utm_source=mail",
+            "https://example.invalid/articles/11020459999?utm_source=mail",
+        ]
+        .join("\n");
+        assert!(looks_like_degenerate_repetition(&spam));
+        let normal = "1. Opened Minesweeper\n2. Flagged mine at row 2\n3. Revealed safe tile";
+        assert!(!looks_like_degenerate_repetition(normal));
     }
 }

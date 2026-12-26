@@ -133,6 +133,7 @@ pub struct ChatResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
+    pub finish_reason: Option<String>,
     pub elapsed_ms: u64,
     pub ttft_ms: u64,
 }
@@ -1054,15 +1055,25 @@ impl KvMemClient {
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
             b = resp.json() => b.context("KVMem invalid JSON")?,
         };
+        if let Some(err_msg) = extract_sse_error_message(&body) {
+            return Err(anyhow!("KVMem engine error: {}", err_msg));
+        }
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let msg = &body["choices"][0]["message"];
         let content = msg["content"].as_str().unwrap_or("").to_string();
         let tool_calls = parse_tool_calls(&msg["tool_calls"]);
+        let finish_reason = body["choices"][0]["finish_reason"]
+            .as_str()
+            .map(|s| s.to_string());
         let usage = parse_usage(&body["usage"]);
+        if finish_reason.as_deref() == Some("error") && content.is_empty() && tool_calls.is_empty() {
+            return Err(anyhow!("KVMem engine error (finish_reason=error)"));
+        }
         Ok(ChatResult {
             content,
             tool_calls,
             usage,
+            finish_reason,
             elapsed_ms,
             ttft_ms: elapsed_ms,
         })
@@ -1118,6 +1129,8 @@ impl KvMemClient {
         let mut buf = String::new();
         let mut content = String::new();
         let mut usage = Usage::default();
+        let mut finish_reason: Option<String> = None;
+        let mut stream_error: Option<String> = None;
         let mut ttft_ms = 0u64;
         let mut saw_done = false;
         let mut tc_map: HashMap<usize, (String, String, String)> = HashMap::new();
@@ -1151,8 +1164,18 @@ impl KvMemClient {
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+                if let Some(err_msg) = extract_sse_error_message(&v) {
+                    stream_error = Some(err_msg);
+                    continue;
+                }
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     usage = parse_usage(u);
+                }
+                if let Some(fr) = v["choices"][0]["finish_reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    finish_reason = Some(fr.to_string());
                 }
                 let delta = &v["choices"][0]["delta"];
                 if let Some(rc) = delta["reasoning_content"].as_str() {
@@ -1208,8 +1231,23 @@ impl KvMemClient {
                 break;
             }
         }
+        if let Some(err_msg) = stream_error {
+            if content.is_empty() && tc_map.is_empty() {
+                return Err(anyhow!("KVMem engine error: {}", err_msg));
+            }
+        }
+        if finish_reason.as_deref() == Some("error") && content.is_empty() && tc_map.is_empty() {
+            return Err(anyhow!("KVMem engine error (finish_reason=error)"));
+        }
         if !saw_done && content.is_empty() && tc_map.is_empty() {
             return Err(anyhow!("Truncated SSE stream"));
+        }
+        if saw_done
+            && content.is_empty()
+            && tc_map.is_empty()
+            && usage.completion_tokens == 0
+        {
+            return Err(anyhow!("KVMem empty completion (0 output tokens)"));
         }
         let mut indices: Vec<usize> = tc_map.keys().copied().collect();
         indices.sort_unstable();
@@ -1239,6 +1277,7 @@ impl KvMemClient {
             content,
             tool_calls,
             usage,
+            finish_reason,
             elapsed_ms,
             ttft_ms: final_ttft,
         })
@@ -1320,6 +1359,23 @@ pub fn strip_json_fence(raw: &str) -> &str {
     t
 }
 
+fn extract_sse_error_message(v: &Value) -> Option<String> {
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    if let Some(s) = err.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(m) = err.get("message").and_then(|x| x.as_str()) {
+        let t = m.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    Some(err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,5 +1440,21 @@ mod tests {
         assert!(caps.pin_registry);
         assert!(caps.vision_preencode);
         assert_eq!(caps.vision_available, Some(true));
+    }
+
+    #[test]
+    fn extracts_sse_engine_error_payloads() {
+        assert_eq!(
+            extract_sse_error_message(&json!({"error": {"message": "mandatory blocks mismatch"}})),
+            Some("mandatory blocks mismatch".into())
+        );
+        assert_eq!(
+            extract_sse_error_message(&json!({"error": "engine failed"})),
+            Some("engine failed".into())
+        );
+        assert_eq!(
+            extract_sse_error_message(&json!({"choices": [{"delta": {"content": "ok"}}]})),
+            None
+        );
     }
 }
