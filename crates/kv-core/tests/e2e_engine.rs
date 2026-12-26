@@ -4588,25 +4588,32 @@ async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_
         .unwrap()["content"]
         .as_str()
         .unwrap();
+    let deck_path_escaped = serde_json::to_string(&deck_path)
+        .unwrap()
+        .trim_matches('"')
+        .to_string();
     assert!(
         fast_t8_user.contains("\"memory\"")
             && fast_t8_user.contains("\"status\":\"closed\"")
-            && fast_t8_user.contains(&deck_path),
+            && (fast_t8_user.contains(&deck_path) || fast_t8_user.contains(&deck_path_escaped)),
         "FastRouter must receive closed file path in dynamic user memory: {}",
         fast_t8_user
     );
 
     let agent_t8 = &reqs[reqs.len() - 2];
-    let agent_t8_user = agent_t8.body["messages"]
+    let agent_t8_msg = &agent_t8.body["messages"]
         .as_array()
         .unwrap()
         .last()
-        .unwrap()["content"]
-        .to_string();
+        .unwrap()["content"];
+    let agent_t8_user = agent_t8_msg
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| agent_t8_msg.to_string());
     assert!(
         agent_t8_user.contains("[Session memory]")
             && agent_t8_user.contains("[closed file] demo_slides.pptx")
-            && agent_t8_user.contains(&deck_path),
+            && (agent_t8_user.contains(&deck_path) || agent_t8_user.contains(&deck_path_escaped)),
         "AgentSession must retain exact closed file path via [Session memory] even after raw history drain: {}",
         agent_t8_user
     );

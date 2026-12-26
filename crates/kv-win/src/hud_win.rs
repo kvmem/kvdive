@@ -1,12 +1,15 @@
 #![cfg(windows)]
 
 use crate::hud_render::{state_accent, Canvas, Rgba};
+use crate::hud_webview::{self, WebViewHudHost};
+pub use kv_core::hud_hub::{HudHub, HudSignal};
 use kv_core::types::{
     ActivityEvent, ActivityKind, ConfirmDecision, ConfirmRequest, HaloStyle, HaloTarget, HudEvent,
     WorkerHudStatus,
 };
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -19,10 +22,16 @@ use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    HBITMAP, HDC, HFONT, LOGPIXELSX, TRANSPARENT,
+    DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, LOGPIXELSX, TRANSPARENT,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -59,6 +68,8 @@ const WM_DOUBLE_ESC: u32 = WM_APP + 6;
 const WM_CONFIRM_START: u32 = WM_APP + 7;
 const WM_TRAY_ICON: u32 = WM_APP + 8;
 const WM_HUD_BALLOON: u32 = WM_APP + 9;
+const WM_HUD_WHEEL: u32 = WM_APP + 10;
+pub(crate) const WM_HUD_SHOW_MENU: u32 = WM_APP + 11;
 
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
@@ -71,6 +82,7 @@ const MENU_CANCEL_WORKER: u32 = 1003;
 const MENU_TOGGLE_HUD: u32 = 1004;
 const MENU_OPEN_WORKSPACE: u32 = 1005;
 const MENU_QUIT: u32 = 1006;
+const MENU_TOGGLE_DRAWER: u32 = 1007;
 
 const TIMER_ANIM: usize = 101;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
@@ -78,29 +90,32 @@ const HALO_DURATION_MS: f32 = 760.0;
 const PREVIEW_DURATION_MS: f32 = 650.0;
 const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
+const MAX_STEP_ROWS: usize = 32;
+const MAX_HISTORY_ENTRIES: usize = 6;
+const MAX_DRAWER_BODY_CONTENT_DP: f32 = 2400.0;
 
 const VK_ESCAPE_CODE: u32 = 0x1B;
 
 const HK_STOP: i32 = 1;
 const HK_MUTE: i32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HudSignal {
-    Stop,
-    Mute,
-    Takeover,
-    CancelWorkers,
-    OpenWorkspace,
-    PowerResume,
-    Quit,
-}
-
 #[derive(Clone)]
 struct StepRow {
     kind: ActivityKind,
     elapsed_ms: u64,
     summary: String,
+    detail: String,
     done: bool,
+}
+
+#[derive(Clone)]
+struct HistoryEntry {
+    state: String,
+    label: String,
+    prompt: String,
+    reply: String,
+    elapsed_ms: Option<u64>,
+    steps: Vec<StepRow>,
 }
 
 #[derive(Clone)]
@@ -114,9 +129,15 @@ struct HudVisualState {
     final_elapsed_ms: Option<u64>,
     finished_at: Option<Instant>,
     steps: VecDeque<StepRow>,
+    history: VecDeque<HistoryEntry>,
     worker: Option<WorkerHudStatus>,
     user_hidden: bool,
     headless: bool,
+    drawer_pinned: bool,
+    selected_history: Option<usize>,
+    scroll_y: i32,
+    max_scroll_y: i32,
+    copy_flash_until: Option<Instant>,
     border_alpha: f32,
 }
 
@@ -132,9 +153,15 @@ impl Default for HudVisualState {
             final_elapsed_ms: None,
             finished_at: None,
             steps: VecDeque::new(),
+            history: VecDeque::new(),
             worker: None,
             user_hidden: false,
             headless: false,
+            drawer_pinned: false,
+            selected_history: None,
+            scroll_y: 0,
+            max_scroll_y: 0,
+            copy_flash_until: None,
             border_alpha: 0.0,
         }
     }
@@ -142,6 +169,18 @@ impl Default for HudVisualState {
 
 #[derive(Clone, Copy, Default)]
 struct HudActionRects {
+    card: [i32; 4],
+    card_valid: bool,
+    toggle_drawer: [i32; 4],
+    toggle_drawer_valid: bool,
+    copy_btn: [i32; 4],
+    copy_btn_valid: bool,
+    workspace_btn: [i32; 4],
+    workspace_btn_valid: bool,
+    hist_prev: [i32; 4],
+    hist_prev_valid: bool,
+    hist_next: [i32; 4],
+    hist_next_valid: bool,
     worker_cancel: [i32; 4],
     worker_cancel_valid: bool,
 }
@@ -193,13 +232,22 @@ static GLOBAL_HALO_STATE: OnceLock<Mutex<Option<HaloAnimState>>> = OnceLock::new
 static GLOBAL_CONFIRM_STATE: OnceLock<Mutex<Option<PendingConfirm>>> = OnceLock::new();
 static GLOBAL_CONFIRM_RECTS: OnceLock<Mutex<ConfirmButtonRects>> = OnceLock::new();
 static GLOBAL_ACTION_RECTS: OnceLock<Mutex<HudActionRects>> = OnceLock::new();
+static GLOBAL_HUD_SCREEN_RECT: OnceLock<Mutex<[i32; 4]>> = OnceLock::new();
+static GLOBAL_HUD_HUB: OnceLock<Mutex<Option<HudHub>>> = OnceLock::new();
 static GLOBAL_BALLOON: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+thread_local! {
+    static WV_HOST: RefCell<Option<WebViewHudHost>> = const { RefCell::new(None) };
+}
 static GLOBAL_SIGNAL_TX: OnceLock<Mutex<Option<UnboundedSender<HudSignal>>>> = OnceLock::new();
 static GLOBAL_WINDOWS: OnceLock<Mutex<Option<HudRuntimeWindows>>> = OnceLock::new();
 static HOOK_BOOT_TIME: OnceLock<Instant> = OnceLock::new();
 static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
 static TAKEOVER_ENABLED: AtomicBool = AtomicBool::new(false);
 static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DRAWER_PINNED: AtomicBool = AtomicBool::new(false);
+static HUD_UPDATE_QUEUED: AtomicBool = AtomicBool::new(false);
+static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 
 unsafe impl Send for HudRuntimeWindows {}
 
@@ -208,6 +256,81 @@ fn lock_action_rects() -> std::sync::MutexGuard<'static, HudActionRects> {
         .get_or_init(|| Mutex::new(HudActionRects::default()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_hud_screen_rect() -> std::sync::MutexGuard<'static, [i32; 4]> {
+    GLOBAL_HUD_SCREEN_RECT
+        .get_or_init(|| Mutex::new([0, 0, 0, 0]))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn update_hud_screen_rect(rect: [i32; 4]) {
+    *lock_hud_screen_rect() = rect;
+}
+
+pub(crate) fn set_webview_confirm_rects(
+    confirm: [i32; 4],
+    cancel: [i32; 4],
+    stop: [i32; 4],
+    win_origin: [i32; 2],
+) {
+    *lock_confirm_rects() = ConfirmButtonRects {
+        confirm,
+        cancel,
+        stop,
+        win_origin,
+        valid: true,
+    };
+}
+
+fn lock_hub() -> std::sync::MutexGuard<'static, Option<HudHub>> {
+    GLOBAL_HUD_HUB
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_point_in_hud_screen(sx: i32, sy: i32) -> bool {
+    let r = *lock_hud_screen_rect();
+    r[2] > r[0] && r[3] > r[1] && point_in_rect(sx, sy, r)
+}
+
+pub(crate) unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    let mut opened = false;
+    for _ in 0..3 {
+        if OpenClipboard(hwnd).is_ok() {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !opened {
+        return false;
+    }
+    let ok = (|| -> bool {
+        if EmptyClipboard().is_err() {
+            return false;
+        }
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            return false;
+        };
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
+        let _ = GlobalUnlock(hmem);
+        SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(hmem.0)).is_ok()
+    })();
+    let _ = CloseClipboard();
+    ok
 }
 
 fn lock_balloon() -> std::sync::MutexGuard<'static, Option<(String, String)>> {
@@ -451,6 +574,19 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
+    let drawer_label = if st.drawer_pinned {
+        "收起详情面板"
+    } else {
+        "展开详情面板"
+    };
+    let h_drawer = HSTRING::from(drawer_label);
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_TOGGLE_DRAWER as usize,
+        PCWSTR(h_drawer.as_ptr()),
+    );
+
     let hud_label = if st.user_hidden {
         "显示悬浮胶囊"
     } else {
@@ -504,6 +640,22 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             tick_visuals(hwnd);
         }
         MENU_CANCEL_WORKER => emit_hud_signal(HudSignal::CancelWorkers),
+        MENU_TOGGLE_DRAWER => {
+            let next_open = {
+                let mut g = lock_state();
+                g.user_hidden = false;
+                g.drawer_pinned = !g.drawer_pinned;
+                g.scroll_y = 0;
+                if !g.drawer_pinned {
+                    g.selected_history = None;
+                }
+                g.drawer_pinned
+            };
+            if let Some(hub) = lock_hub().as_ref() {
+                hub.set_drawer_open(next_open);
+            }
+            tick_visuals(hwnd);
+        }
         MENU_TOGGLE_HUD => {
             {
                 let mut g = lock_state();
@@ -549,11 +701,14 @@ fn resolve_active_confirm(decision: ConfirmDecision) -> bool {
     let taken = lock_confirm().take();
     CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
     lock_confirm_rects().valid = false;
+    if let Some(hub) = lock_hub().as_ref() {
+        hub.clear_confirm();
+    }
     if let Some(mut pc) = taken {
         if let Some(tx) = pc.reply.take() {
             let _ = tx.send(decision);
         }
-        {
+        let (st_str, lbl_str, det_str) = {
             let mut st = lock_state();
             match decision {
                 ConfirmDecision::Confirmed => {
@@ -578,6 +733,16 @@ fn resolve_active_confirm(decision: ConfirmDecision) -> bool {
                     st.finished_at = Some(Instant::now());
                 }
             }
+            (st.state.clone(), st.label.clone(), st.detail.clone())
+        };
+        if let Some(hub) = lock_hub().as_ref() {
+            hub.update(&HudEvent {
+                state: st_str,
+                label: lbl_str,
+                detail: det_str,
+                sound: false,
+                tts: String::new(),
+            });
         }
         *lock_halo() = None;
         true
@@ -664,6 +829,37 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let injected = (info.flags & 0x01) != 0;
         if !injected {
+            // Interactions inside the top-right HUD capsule itself (clicking to expand/copy,
+            // rolling the wheel to read details) must NEVER interrupt an active task.
+            if is_point_in_hud_screen(info.pt.x, info.pt.y) {
+                if hud_webview::is_webview_active() {
+                    return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                }
+                if m == WM_MOUSEWHEEL && DRAWER_PINNED.load(Ordering::Relaxed) {
+                    if let Some(h) = GLOBAL_HUD_HWND
+                        .get()
+                        .and_then(|lock| lock.lock().ok())
+                        .map(|g| *g)
+                    {
+                        if h != 0 {
+                            let delta = ((info.mouseData >> 16) & 0xFFFF) as i16 as i32;
+                            if delta != 0 {
+                                let prev = PENDING_WHEEL_DELTA.fetch_add(delta, Ordering::AcqRel);
+                                if prev == 0 {
+                                    let _ = PostMessageW(
+                                        HWND(h as *mut core::ffi::c_void),
+                                        WM_HUD_WHEEL,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                                return LRESULT(1);
+                            }
+                        }
+                    }
+                }
+                return CallNextHookEx(HHOOK::default(), code, wp, lp);
+            }
             if CONFIRM_ACTIVE.load(Ordering::Relaxed) {
                 return CallNextHookEx(HHOOK::default(), code, wp, lp);
             }
@@ -688,7 +884,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     CallNextHookEx(HHOOK::default(), code, wp, lp)
 }
 
-unsafe fn hud_dpi_scale(hwnd: HWND) -> f32 {
+pub(crate) unsafe fn hud_dpi_scale(hwnd: HWND) -> f32 {
     let dpi = if hwnd.0 as isize != 0 {
         GetDpiForWindow(hwnd)
     } else {
@@ -714,7 +910,7 @@ fn sp(logical: f32, scale: f32) -> i32 {
     (logical * scale).round() as i32
 }
 
-unsafe fn primary_work_area() -> RECT {
+pub(crate) unsafe fn primary_work_area() -> RECT {
     let mut work = RECT::default();
     if SystemParametersInfoW(
         SPI_GETWORKAREA,
@@ -901,15 +1097,1273 @@ fn is_animated_state(state: &str) -> bool {
     )
 }
 
-unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
+unsafe fn measure_wrapped_height(dc: HDC, font: HFONT, text: &str, width: i32) -> i32 {
+    if text.is_empty() || width <= 8 {
+        return 0;
+    }
+    let old_font = SelectObject(dc, font);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: 0,
+    };
+    let h = DrawTextW(
+        dc,
+        &mut wide,
+        &mut r,
+        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+            (DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_CALCRECT).0,
+        ),
+    );
+    SelectObject(dc, old_font);
+    h.max(r.bottom - r.top).max(0)
+}
+
+struct DrawerView<'a> {
+    state: &'a str,
+    label: &'a str,
+    prompt: &'a str,
+    reply: &'a str,
+    elapsed_ms: Option<u64>,
+    steps: Vec<&'a StepRow>,
+    is_live_active: bool,
+    hist_idx: Option<usize>,
+    hist_total: usize,
+}
+
+fn resolve_drawer_view<'a>(st: &'a HudVisualState) -> DrawerView<'a> {
+    let hist_total = st.history.len();
+    if let Some(idx) = st.selected_history {
+        if let Some(entry) = st.history.get(idx) {
+            return DrawerView {
+                state: &entry.state,
+                label: &entry.label,
+                prompt: &entry.prompt,
+                reply: &entry.reply,
+                elapsed_ms: entry.elapsed_ms,
+                steps: entry.steps.iter().collect(),
+                is_live_active: false,
+                hist_idx: Some(idx),
+                hist_total,
+            };
+        }
+    }
+    let live_has_content =
+        !st.prompt.is_empty() || !st.reply.is_empty() || !st.steps.is_empty();
+    let live_active =
+        is_active_work_state(&st.state) || matches!(st.state.as_str(), "listening" | "preview" | "transcribing");
+    if live_active || live_has_content {
+        let elapsed_ms = if live_active {
+            st.turn_started.map(|t| t.elapsed().as_millis() as u64)
+        } else {
+            st.final_elapsed_ms
+        };
+        return DrawerView {
+            state: &st.state,
+            label: &st.label,
+            prompt: &st.prompt,
+            reply: &st.reply,
+            elapsed_ms,
+            steps: st.steps.iter().collect(),
+            is_live_active: live_active,
+            hist_idx: if !live_active && hist_total > 0 {
+                Some(0)
+            } else {
+                None
+            },
+            hist_total,
+        };
+    }
+    if let Some(latest) = st.history.front() {
+        return DrawerView {
+            state: &latest.state,
+            label: &latest.label,
+            prompt: &latest.prompt,
+            reply: &latest.reply,
+            elapsed_ms: latest.elapsed_ms,
+            steps: latest.steps.iter().collect(),
+            is_live_active: false,
+            hist_idx: Some(0),
+            hist_total,
+        };
+    }
+    DrawerView {
+        state: &st.state,
+        label: &st.label,
+        prompt: "",
+        reply: "",
+        elapsed_ms: st.final_elapsed_ms,
+        steps: Vec::new(),
+        is_live_active: false,
+        hist_idx: None,
+        hist_total,
+    }
+}
+
+fn build_copyable_text(st: &HudVisualState) -> String {
+    let view = resolve_drawer_view(st);
+    if !view.reply.trim().is_empty() {
+        return view.reply.trim().to_string();
+    }
+    let mut parts = Vec::new();
+    if !view.prompt.trim().is_empty() {
+        parts.push(format!("指令：{}", view.prompt.trim()));
+    }
+    if !view.steps.is_empty() {
+        let lines: Vec<String> = view
+            .steps
+            .iter()
+            .map(|s| {
+                if s.detail.trim().is_empty() {
+                    format!("[{:.1}s] {}", s.elapsed_ms as f64 / 1000.0, s.summary)
+                } else {
+                    format!(
+                        "[{:.1}s] {} — {}",
+                        s.elapsed_ms as f64 / 1000.0,
+                        s.summary,
+                        s.detail.trim()
+                    )
+                }
+            })
+            .collect();
+        parts.push(lines.join("\n"));
+    }
+    if let Some(ref w) = st.worker {
+        let mut wlines = vec![format!(
+            "慢脑 {} ({}s)：{}",
+            w.job_id, w.elapsed_sec, w.stage
+        )];
+        for rs in &w.recent_steps {
+            wlines.push(format!("  - {}", rs));
+        }
+        parts.push(wlines.join("\n"));
+    }
+    parts.join("\n\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_worker_dock_strip(
+    canvas: &mut Canvas,
+    scratch_dc: HDC,
+    scratch_slice: &mut [u32],
+    f_step_bold: HFONT,
+    f_hint: HFONT,
+    w: &WorkerHudStatus,
+    inner_l: i32,
+    inner_r: i32,
+    strip_y: i32,
+    strip_h: i32,
+    scale: f32,
+    phase_sec: f32,
+    ar: &mut HudActionRects,
+) {
+    let single_left = (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+    let strip_x = inner_l;
+    let strip_w = inner_r - inner_l;
+
+    // Hairline divider above dock strip
+    canvas.fill_round_rect(
+        strip_x as f32,
+        (strip_y - sp(6.0, scale)) as f32,
+        strip_w as f32,
+        sp(1.0, scale).max(1) as f32,
+        0.5,
+        Rgba::new(255, 255, 255, 22),
+        None,
+    );
+
+    let w_accent = if w.yielded_for_fg {
+        Rgba::new(251, 191, 36, 255)
+    } else {
+        Rgba::new(129, 140, 248, 255)
+    };
+    let w_pulse = 0.5 + 0.5 * (phase_sec * 3.0).sin();
+    canvas.fill_round_rect(
+        strip_x as f32,
+        strip_y as f32,
+        strip_w as f32,
+        strip_h as f32,
+        sp(10.0, scale) as f32,
+        w_accent.with_alpha(20),
+        Some(w_accent.with_alpha(66)),
+    );
+    canvas.draw_glow_dot(
+        strip_x as f32 + sp(14.0, scale) as f32,
+        strip_y as f32 + sp(14.0, scale) as f32,
+        sp(3.6, scale) as f32,
+        sp(8.0 + 2.5 * w_pulse, scale) as f32,
+        w_accent,
+        0.70 + 0.30 * w_pulse,
+    );
+
+    // Clickable Cancel pill on the right
+    let btn_w = sp(48.0, scale);
+    let btn_h = sp(24.0, scale);
+    let btn_l = strip_x + strip_w - btn_w - sp(8.0, scale);
+    let btn_t = strip_y + (strip_h - btn_h) / 2;
+    let btn_r = btn_l + btn_w;
+    let btn_b = btn_t + btn_h;
+    canvas.fill_round_rect(
+        btn_l as f32,
+        btn_t as f32,
+        btn_w as f32,
+        btn_h as f32,
+        sp(7.0, scale) as f32,
+        Rgba::new(251, 113, 133, 38),
+        Some(Rgba::new(251, 113, 133, 130)),
+    );
+    draw_canvas_text(
+        canvas,
+        scratch_dc,
+        scratch_slice,
+        f_hint,
+        RECT {
+            left: btn_l,
+            top: btn_t,
+            right: btn_r,
+            bottom: btn_b,
+        },
+        "取消",
+        Rgba::new(254, 205, 211, 255),
+        (DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_CENTER).0,
+    );
+    ar.worker_cancel = [btn_l, btn_t, btn_r, btn_b];
+    ar.worker_cancel_valid = true;
+
+    let extra_cnt = if w.running_count > 1 {
+        format!(" (+{})", w.running_count - 1)
+    } else {
+        String::new()
+    };
+    let yield_badge = if w.yielded_for_fg {
+        " · 让路前台"
+    } else {
+        ""
+    };
+    let header_txt = format!(
+        "慢脑 {}{} · {}s{}",
+        w.job_id, extra_cnt, w.elapsed_sec, yield_badge
+    );
+    draw_canvas_text(
+        canvas,
+        scratch_dc,
+        scratch_slice,
+        f_step_bold,
+        RECT {
+            left: strip_x + sp(26.0, scale),
+            top: strip_y + sp(4.0, scale),
+            right: btn_l - sp(6.0, scale),
+            bottom: strip_y + sp(23.0, scale),
+        },
+        &header_txt,
+        Rgba::new(238, 242, 255, 250),
+        single_left,
+    );
+
+    let detail_txt = if !w.stage.trim().is_empty() {
+        w.stage.as_str()
+    } else if !w.recent_step.trim().is_empty() {
+        w.recent_step.as_str()
+    } else {
+        w.task_preview.as_str()
+    };
+    draw_canvas_text(
+        canvas,
+        scratch_dc,
+        scratch_slice,
+        f_hint,
+        RECT {
+            left: strip_x + sp(26.0, scale),
+            top: strip_y + sp(24.0, scale),
+            right: btn_l - sp(6.0, scale),
+            bottom: strip_y + strip_h - sp(4.0, scale),
+        },
+        detail_txt,
+        Rgba::new(199, 210, 254, 225),
+        single_left,
+    );
+}
+
+/// Render the pinned, mouse-wheel scrollable dark-glass detail drawer in the top-right corner.
+/// Returns `(clamped_scroll_y, max_scroll_y)` so the state stays synchronized.
+unsafe fn render_pinned_drawer_hud(
+    hwnd: HWND,
+    st: &HudVisualState,
+    phase_sec: f32,
+) -> (i32, i32) {
+    let scale = hud_dpi_scale(hwnd);
+    let work = primary_work_area();
+    let view = resolve_drawer_view(st);
+    let accent = state_accent(view.state);
+    let has_worker = st.worker.is_some();
+
+    let card_w_dp: f32 = 468.0;
+    let pad_dp: f32 = 14.0;
+    let header_h_dp: f32 = 44.0;
+    let toolbar_h_dp: f32 = 34.0;
+    let worker_strip_dp: f32 = if has_worker { 60.0 } else { 0.0 };
+    let footer_pad_dp: f32 = 12.0;
+
+    let work_h_dp = ((work.bottom - work.top) as f32 / scale).max(400.0);
+    let max_card_h_dp = (work_h_dp * 0.74).clamp(280.0, 580.0);
+    let chrome_h_dp = header_h_dp + toolbar_h_dp + worker_strip_dp + footer_pad_dp + 6.0;
+    let max_view_h_dp = (max_card_h_dp - chrome_h_dp).max(120.0);
+
+    let screen_dc = GetDC(HWND::default());
+    if screen_dc.is_invalid() {
+        return (st.scroll_y, st.max_scroll_y);
+    }
+    let measure_dc = CreateCompatibleDC(screen_dc);
+    let calc_dc = if measure_dc.is_invalid() {
+        screen_dc
+    } else {
+        measure_dc
+    };
+
+    let yahei = w!("Microsoft YaHei UI");
+    let mono = w!("Consolas");
+    let f_title = make_font(sp(17.5, scale), 700, &yahei);
+    let f_sub = make_font(sp(13.5, scale), 400, &yahei);
+    let f_step = make_font(sp(13.8, scale), 400, &yahei);
+    let f_step_bold = make_font(sp(13.8, scale), 600, &yahei);
+    let f_mono = make_font(sp(12.2, scale), 600, &mono);
+    let f_hint = make_font(sp(12.2, scale), 500, &yahei);
+    let f_sec = make_font(sp(12.0, scale), 700, &yahei);
+
+    let card_w = sp(card_w_dp, scale);
+    let body_l_in_card = sp(16.0, scale);
+    let scrollbar_gutter = sp(12.0, scale);
+    let body_w = (card_w - body_l_in_card * 2 - scrollbar_gutter).max(sp(200.0, scale));
+    let max_content_h = sp(MAX_DRAWER_BODY_CONTENT_DP, scale);
+
+    // Measure every section in the scrollable body using exact Win32 DT_CALCRECT
+    let pad_box_x = sp(12.0, scale);
+    let pad_box_y = sp(9.0, scale);
+    let gap_sec = sp(10.0, scale);
+    let sec_lbl_h = sp(18.0, scale);
+
+    let prompt_text = if !view.prompt.trim().is_empty() {
+        format!("“{}”", view.prompt.trim())
+    } else {
+        String::new()
+    };
+    let prompt_text_h = if !prompt_text.is_empty() {
+        measure_wrapped_height(calc_dc, f_sub, &prompt_text, body_w - pad_box_x * 2)
+    } else {
+        0
+    };
+    let prompt_box_h = if prompt_text_h > 0 {
+        prompt_text_h + pad_box_y * 2
+    } else {
+        0
+    };
+
+    let reply_text = view.reply.trim();
+    let reply_text_h = if !reply_text.is_empty() {
+        measure_wrapped_height(calc_dc, f_step, reply_text, body_w - pad_box_x * 2 - sp(4.0, scale))
+    } else {
+        0
+    };
+    let reply_box_h = if reply_text_h > 0 {
+        reply_text_h + pad_box_y * 2
+    } else {
+        0
+    };
+
+    let step_txt_w = (body_w - sp(74.0, scale)).max(sp(120.0, scale));
+    let mut step_layouts: Vec<(i32, i32, i32)> = Vec::with_capacity(view.steps.len());
+    let mut steps_total_h = 0i32;
+    for row in &view.steps {
+        let sum_h = measure_wrapped_height(calc_dc, f_step_bold, &row.summary, step_txt_w)
+            .max(sp(19.0, scale));
+        let det_h = if !row.detail.trim().is_empty() {
+            measure_wrapped_height(calc_dc, f_hint, row.detail.trim(), step_txt_w)
+                + sp(2.0, scale)
+        } else {
+            0
+        };
+        let row_h = (sum_h + det_h + sp(10.0, scale)).max(sp(28.0, scale));
+        step_layouts.push((sum_h, det_h, row_h));
+        steps_total_h += row_h + sp(4.0, scale);
+    }
+
+    let worker_lines: Vec<String> = if let Some(ref w) = st.worker {
+        let mut ls = Vec::new();
+        if !w.task_preview.trim().is_empty() {
+            ls.push(format!("任务：{}", w.task_preview.trim()));
+        }
+        if !w.stage.trim().is_empty() {
+            ls.push(format!("当前阶段：{}", w.stage.trim()));
+        }
+        for s in w.recent_steps.iter().rev().take(8).rev() {
+            if !s.trim().is_empty() {
+                ls.push(format!("• {}", s.trim()));
+            }
+        }
+        if ls.len() <= 2 && !w.recent_step.trim().is_empty() {
+            ls.push(format!("• {}", w.recent_step.trim()));
+        }
+        ls
+    } else {
+        Vec::new()
+    };
+    let worker_detail_text = worker_lines.join("\n");
+    let worker_detail_h = if !worker_detail_text.is_empty() {
+        measure_wrapped_height(calc_dc, f_hint, &worker_detail_text, body_w - pad_box_x * 2)
+            + pad_box_y * 2
+    } else {
+        0
+    };
+
+    let is_empty_guide = prompt_box_h == 0
+        && reply_box_h == 0
+        && view.steps.is_empty()
+        && worker_detail_h == 0;
+    let guide_text = "随时点击右上角胶囊可展开或收起完整详情，支持鼠标滚轮翻看且不抢当前窗口焦点。\n\n• 直接说话下达桌面操作、视觉交互或调研指令\n• Alt+Shift+M 静音 / 恢复语音监听\n• Alt+Shift+S 或连按两次 Esc 立即急停\n• 右键胶囊或系统托盘可打开慢脑工作区与快捷菜单";
+    let guide_box_h = if is_empty_guide {
+        measure_wrapped_height(calc_dc, f_sub, guide_text, body_w - pad_box_x * 2) + pad_box_y * 2
+    } else {
+        0
+    };
+    if !measure_dc.is_invalid() {
+        let _ = DeleteDC(measure_dc);
+    }
+
+    let mut content_h = sp(4.0, scale);
+    if prompt_box_h > 0 {
+        content_h += prompt_box_h + gap_sec;
+    }
+    if reply_box_h > 0 {
+        content_h += sec_lbl_h + sp(4.0, scale) + reply_box_h + gap_sec;
+    }
+    if !view.steps.is_empty() {
+        content_h += sec_lbl_h + sp(4.0, scale) + steps_total_h + gap_sec;
+    }
+    if worker_detail_h > 0 {
+        content_h += sec_lbl_h + sp(4.0, scale) + worker_detail_h + gap_sec;
+    }
+    if guide_box_h > 0 {
+        content_h += guide_box_h + gap_sec;
+    }
+    content_h = content_h.clamp(sp(90.0, scale), max_content_h);
+
+    let max_view_h = sp(max_view_h_dp, scale);
+    let view_h = content_h.clamp(sp(110.0, scale), max_view_h);
+    let max_scroll = (content_h - view_h).max(0);
+    let clamped_scroll = st.scroll_y.clamp(0, max_scroll);
+
+    let card_h = sp(chrome_h_dp, scale) + view_h;
+    let total_w = card_w + sp(pad_dp * 2.0, scale);
+    let total_h = card_h + sp(pad_dp * 2.0 + 4.0, scale);
+    let card_x = sp(pad_dp, scale) as f32;
+    let card_y = sp(pad_dp, scale) as f32;
+
+    let mut canvas = Canvas::new(total_w, total_h);
+    let pulse = if view.is_live_active {
+        0.5 + 0.5 * (phase_sec * 3.8).sin()
+    } else {
+        0.25
+    };
+    let dot_cx = card_x + sp(24.0, scale) as f32;
+    let dot_cy = card_y + sp(23.0, scale) as f32;
+
+    canvas.draw_glass_card(
+        card_x,
+        card_y,
+        card_w as f32,
+        card_h as f32,
+        sp(16.0, scale) as f32,
+        sp(12.0, scale) as f32,
+        accent,
+        dot_cx,
+        dot_cy,
+        sp(160.0, scale) as f32,
+        0.14 + 0.08 * pulse,
+    );
+    canvas.draw_glow_dot(
+        dot_cx,
+        dot_cy,
+        sp(5.2, scale) as f32,
+        sp(13.0 + 4.0 * pulse, scale) as f32,
+        accent,
+        0.55 + 0.45 * pulse,
+    );
+
+    let Some((scratch_dc, scratch_bmp, scratch_ptr)) =
+        create_scratch_dib(screen_dc, total_w, total_h)
+    else {
+        let _ = DeleteObject(f_title);
+        let _ = DeleteObject(f_sub);
+        let _ = DeleteObject(f_step);
+        let _ = DeleteObject(f_step_bold);
+        let _ = DeleteObject(f_mono);
+        let _ = DeleteObject(f_hint);
+        let _ = DeleteObject(f_sec);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return (clamped_scroll, max_scroll);
+    };
+    let scratch_slice =
+        std::slice::from_raw_parts_mut(scratch_ptr, (total_w as usize) * (total_h as usize));
+
+    let single_left = (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+    let single_center = (DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0;
+    let wrap_left = (DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX).0;
+
+    let inner_l = card_x as i32 + sp(16.0, scale);
+    let inner_r = card_x as i32 + card_w - sp(16.0, scale);
+    let text_l = card_x as i32 + sp(42.0, scale);
+
+    let mut ar = HudActionRects {
+        card: [
+            card_x as i32,
+            card_y as i32,
+            card_x as i32 + card_w,
+            card_y as i32 + card_h,
+        ],
+        card_valid: true,
+        ..Default::default()
+    };
+
+    // 1. Fixed Header Bar: Title + Elapsed Pill + Collapse ("收起 ▴") button
+    let header_top = card_y as i32 + sp(11.0, scale);
+    let header_bot = card_y as i32 + sp(37.0, scale);
+    let collapse_w = sp(64.0, scale);
+    let collapse_h = sp(24.0, scale);
+    let collapse_l = inner_r - collapse_w;
+    let collapse_t = card_y as i32 + sp(12.0, scale);
+    canvas.fill_round_rect(
+        collapse_l as f32,
+        collapse_t as f32,
+        collapse_w as f32,
+        collapse_h as f32,
+        sp(8.0, scale) as f32,
+        Rgba::new(255, 255, 255, 18),
+        Some(Rgba::new(255, 255, 255, 48)),
+    );
+    draw_canvas_text(
+        &mut canvas,
+        scratch_dc,
+        scratch_slice,
+        f_hint,
+        RECT {
+            left: collapse_l,
+            top: collapse_t,
+            right: collapse_l + collapse_w,
+            bottom: collapse_t + collapse_h,
+        },
+        "收起 ▴",
+        Rgba::new(226, 232, 240, 245),
+        single_center,
+    );
+    ar.toggle_drawer = [
+        collapse_l,
+        collapse_t,
+        collapse_l + collapse_w,
+        collapse_t + collapse_h,
+    ];
+    ar.toggle_drawer_valid = true;
+
+    let title_r = RECT {
+        left: text_l,
+        top: header_top,
+        right: (collapse_l - sp(68.0, scale)).max(text_l + sp(90.0, scale)),
+        bottom: header_bot,
+    };
+    let header_title = if view.label.trim().is_empty() {
+        "KV-Dive 详情"
+    } else {
+        view.label
+    };
+    draw_canvas_text(
+        &mut canvas,
+        scratch_dc,
+        scratch_slice,
+        f_title,
+        title_r,
+        header_title,
+        Rgba::new(248, 250, 252, 255),
+        single_left,
+    );
+
+    if let Some(ms) = view.elapsed_ms {
+        let pill_w = sp(56.0, scale);
+        let pill_h = sp(21.0, scale);
+        let pill_x = collapse_l - sp(10.0, scale) - pill_w;
+        let pill_y = card_y as i32 + sp(14.0, scale);
+        canvas.fill_round_rect(
+            pill_x as f32,
+            pill_y as f32,
+            pill_w as f32,
+            pill_h as f32,
+            sp(10.0, scale) as f32,
+            accent.with_alpha(34),
+            Some(accent.with_alpha(95)),
+        );
+        let timer_str = format!("{:.1}s", ms as f64 / 1000.0);
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_mono,
+            RECT {
+                left: pill_x + sp(4.0, scale),
+                top: pill_y,
+                right: pill_x + pill_w - sp(4.0, scale),
+                bottom: pill_y + pill_h,
+            },
+            &timer_str,
+            accent.with_alpha(245),
+            single_center,
+        );
+    }
+
+    // 2. Fixed Toolbar Strip: History Pager (left) + Copy & Workspace buttons (right)
+    let bar_y = card_y as i32 + sp(header_h_dp, scale);
+    let bar_h = sp(26.0, scale);
+    let ws_w = sp(64.0, scale);
+    let ws_l = inner_r - ws_w;
+    canvas.fill_round_rect(
+        ws_l as f32,
+        bar_y as f32,
+        ws_w as f32,
+        bar_h as f32,
+        sp(7.0, scale) as f32,
+        Rgba::new(255, 255, 255, 13),
+        Some(Rgba::new(255, 255, 255, 34)),
+    );
+    draw_canvas_text(
+        &mut canvas,
+        scratch_dc,
+        scratch_slice,
+        f_hint,
+        RECT {
+            left: ws_l,
+            top: bar_y,
+            right: ws_l + ws_w,
+            bottom: bar_y + bar_h,
+        },
+        "工作区",
+        Rgba::new(203, 213, 225, 235),
+        single_center,
+    );
+    ar.workspace_btn = [ws_l, bar_y, ws_l + ws_w, bar_y + bar_h];
+    ar.workspace_btn_valid = true;
+
+    let copy_flashed = st
+        .copy_flash_until
+        .map(|t| Instant::now() < t)
+        .unwrap_or(false);
+    let has_copyable = !build_copyable_text(st).is_empty();
+    let copy_w = sp(if copy_flashed { 72.0 } else { 58.0 }, scale);
+    let copy_l = ws_l - sp(8.0, scale) - copy_w;
+    if has_copyable || copy_flashed {
+        let (bg, border, fg, lbl) = if copy_flashed {
+            (
+                Rgba::new(52, 211, 153, 42),
+                Rgba::new(52, 211, 153, 145),
+                Rgba::new(167, 243, 208, 255),
+                "已复制 ✓",
+            )
+        } else {
+            (
+                accent.with_alpha(24),
+                accent.with_alpha(78),
+                Rgba::new(226, 240, 255, 245),
+                "复制",
+            )
+        };
+        canvas.fill_round_rect(
+            copy_l as f32,
+            bar_y as f32,
+            copy_w as f32,
+            bar_h as f32,
+            sp(7.0, scale) as f32,
+            bg,
+            Some(border),
+        );
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            RECT {
+                left: copy_l,
+                top: bar_y,
+                right: copy_l + copy_w,
+                bottom: bar_y + bar_h,
+            },
+            lbl,
+            fg,
+            single_center,
+        );
+        ar.copy_btn = [copy_l, bar_y, copy_l + copy_w, bar_y + bar_h];
+        ar.copy_btn_valid = true;
+    }
+
+    // History pager on left of toolbar when >1 records or browsing history while live
+    let live_turn_active = is_active_work_state(&st.state)
+        || matches!(st.state.as_str(), "listening" | "preview" | "transcribing");
+    let can_prev = match view.hist_idx {
+        Some(idx) => idx + 1 < view.hist_total,
+        None => view.hist_total > 0 && live_turn_active,
+    };
+    let can_next = match view.hist_idx {
+        Some(idx) => idx > 0 || (st.selected_history.is_some() && live_turn_active),
+        None => false,
+    };
+    if view.hist_total > 1 || st.selected_history.is_some() {
+        let nav_w = sp(26.0, scale);
+        let prev_l = inner_l;
+        canvas.fill_round_rect(
+            prev_l as f32,
+            bar_y as f32,
+            nav_w as f32,
+            bar_h as f32,
+            sp(7.0, scale) as f32,
+            Rgba::new(255, 255, 255, if can_prev { 18 } else { 7 }),
+            Some(Rgba::new(255, 255, 255, if can_prev { 44 } else { 18 })),
+        );
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_step_bold,
+            RECT {
+                left: prev_l,
+                top: bar_y,
+                right: prev_l + nav_w,
+                bottom: bar_y + bar_h,
+            },
+            "‹",
+            Rgba::new(226, 232, 240, if can_prev { 245 } else { 85 }),
+            single_center,
+        );
+        if can_prev {
+            ar.hist_prev = [prev_l, bar_y, prev_l + nav_w, bar_y + bar_h];
+            ar.hist_prev_valid = true;
+        }
+
+        let badge_l = prev_l + nav_w + sp(4.0, scale);
+        let badge_w = sp(72.0, scale);
+        let badge_txt = match view.hist_idx {
+            Some(idx) => format!("第 {}/{} 轮", view.hist_total.saturating_sub(idx), view.hist_total),
+            None => "当前进行中".to_string(),
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            RECT {
+                left: badge_l,
+                top: bar_y,
+                right: badge_l + badge_w,
+                bottom: bar_y + bar_h,
+            },
+            &badge_txt,
+            Rgba::new(148, 163, 184, 230),
+            single_center,
+        );
+
+        let next_l = badge_l + badge_w + sp(4.0, scale);
+        canvas.fill_round_rect(
+            next_l as f32,
+            bar_y as f32,
+            nav_w as f32,
+            bar_h as f32,
+            sp(7.0, scale) as f32,
+            Rgba::new(255, 255, 255, if can_next { 18 } else { 7 }),
+            Some(Rgba::new(255, 255, 255, if can_next { 44 } else { 18 })),
+        );
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_step_bold,
+            RECT {
+                left: next_l,
+                top: bar_y,
+                right: next_l + nav_w,
+                bottom: bar_y + bar_h,
+            },
+            "›",
+            Rgba::new(226, 232, 240, if can_next { 245 } else { 85 }),
+            single_center,
+        );
+        if can_next {
+            ar.hist_next = [next_l, bar_y, next_l + nav_w, bar_y + bar_h];
+            ar.hist_next_valid = true;
+        }
+    } else {
+        let info_str = if max_scroll > 0 {
+            format!("共 {} 步 · 滚轮翻看", view.steps.len())
+        } else if !view.steps.is_empty() {
+            format!("共 {} 步", view.steps.len())
+        } else {
+            "点击收起 · 右键更多".to_string()
+        };
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            RECT {
+                left: inner_l,
+                top: bar_y,
+                right: copy_l - sp(8.0, scale),
+                bottom: bar_y + bar_h,
+            },
+            &info_str,
+            Rgba::new(148, 163, 184, 215),
+            single_left,
+        );
+    }
+
+    // Hairline divider between toolbar and scrollable body viewport
+    let div_y = bar_y + bar_h + sp(6.0, scale);
+    canvas.fill_round_rect(
+        inner_l as f32,
+        div_y as f32,
+        (inner_r - inner_l) as f32,
+        sp(1.0, scale).max(1) as f32,
+        0.5,
+        Rgba::new(255, 255, 255, 22),
+        None,
+    );
+
+    // 3. Render scrollable content onto an offscreen Canvas and blit the visible slice
+    let body_top = div_y + sp(6.0, scale);
+    if let Some((body_sdc, body_sbmp, body_sptr)) =
+        create_scratch_dib(screen_dc, body_w, content_h)
+    {
+        let body_sslice = std::slice::from_raw_parts_mut(
+            body_sptr,
+            (body_w as usize) * (content_h as usize),
+        );
+        let mut body_canvas = Canvas::new(body_w, content_h);
+        let mut cy = sp(2.0, scale);
+
+        // Prompt block
+        if prompt_box_h > 0 {
+            body_canvas.fill_round_rect(
+                0.0,
+                cy as f32,
+                body_w as f32,
+                prompt_box_h as f32,
+                sp(9.0, scale) as f32,
+                Rgba::new(255, 255, 255, 13),
+                Some(Rgba::new(255, 255, 255, 24)),
+            );
+            draw_canvas_text(
+                &mut body_canvas,
+                body_sdc,
+                body_sslice,
+                f_sub,
+                RECT {
+                    left: pad_box_x,
+                    top: cy + pad_box_y,
+                    right: body_w - pad_box_x,
+                    bottom: cy + prompt_box_h - pad_box_y + sp(2.0, scale),
+                },
+                &prompt_text,
+                Rgba::new(203, 218, 236, 245),
+                wrap_left,
+            );
+            cy += prompt_box_h + gap_sec;
+        }
+
+        // Helper closure-style blocks: when finished show Reply first, then Steps; when active show Steps first
+        let draw_reply_section = |bc: &mut Canvas,
+                                  bsdc: HDC,
+                                  bssl: &mut [u32],
+                                  cursor: &mut i32| {
+            if reply_box_h <= 0 {
+                return;
+            }
+            draw_canvas_text(
+                bc,
+                bsdc,
+                bssl,
+                f_sec,
+                RECT {
+                    left: sp(2.0, scale),
+                    top: *cursor,
+                    right: body_w,
+                    bottom: *cursor + sec_lbl_h,
+                },
+                "完整回复",
+                accent.with_alpha(235),
+                single_left,
+            );
+            *cursor += sec_lbl_h + sp(4.0, scale);
+            bc.fill_round_rect(
+                0.0,
+                *cursor as f32,
+                body_w as f32,
+                reply_box_h as f32,
+                sp(10.0, scale) as f32,
+                accent.with_alpha(22),
+                Some(accent.with_alpha(66)),
+            );
+            bc.fill_round_rect(
+                sp(2.0, scale) as f32,
+                (*cursor + sp(8.0, scale)) as f32,
+                sp(3.0, scale).max(2) as f32,
+                (reply_box_h - sp(16.0, scale)).max(sp(12.0, scale)) as f32,
+                sp(2.0, scale) as f32,
+                accent.with_alpha(225),
+                None,
+            );
+            draw_canvas_text(
+                bc,
+                bsdc,
+                bssl,
+                f_step,
+                RECT {
+                    left: pad_box_x + sp(4.0, scale),
+                    top: *cursor + pad_box_y,
+                    right: body_w - pad_box_x,
+                    bottom: *cursor + reply_box_h - pad_box_y + sp(2.0, scale),
+                },
+                reply_text,
+                Rgba::new(241, 247, 254, 252),
+                wrap_left,
+            );
+            *cursor += reply_box_h + gap_sec;
+        };
+
+        let draw_steps_section = |bc: &mut Canvas,
+                                  bsdc: HDC,
+                                  bssl: &mut [u32],
+                                  cursor: &mut i32| {
+            if view.steps.is_empty() {
+                return;
+            }
+            let sec_title = format!("执行步骤（{}）", view.steps.len());
+            draw_canvas_text(
+                bc,
+                bsdc,
+                bssl,
+                f_sec,
+                RECT {
+                    left: sp(2.0, scale),
+                    top: *cursor,
+                    right: body_w,
+                    bottom: *cursor + sec_lbl_h,
+                },
+                &sec_title,
+                Rgba::new(148, 163, 184, 235),
+                single_left,
+            );
+            *cursor += sec_lbl_h + sp(4.0, scale);
+            let total_steps = view.steps.len();
+            for (idx, (step, &(sum_h, det_h, row_h))) in
+                view.steps.iter().zip(step_layouts.iter()).enumerate()
+            {
+                let is_current = view.is_live_active && !step.done && idx + 1 == total_steps;
+                bc.fill_round_rect(
+                    0.0,
+                    *cursor as f32,
+                    body_w as f32,
+                    row_h as f32,
+                    sp(7.0, scale) as f32,
+                    if is_current {
+                        accent.with_alpha(26)
+                    } else {
+                        Rgba::new(255, 255, 255, 7)
+                    },
+                    if is_current {
+                        Some(accent.with_alpha(58))
+                    } else {
+                        None
+                    },
+                );
+                if is_current {
+                    bc.fill_round_rect(
+                        sp(1.0, scale) as f32,
+                        (*cursor + sp(5.0, scale)) as f32,
+                        sp(3.0, scale).max(2) as f32,
+                        (row_h - sp(10.0, scale)).max(sp(8.0, scale)) as f32,
+                        sp(2.0, scale) as f32,
+                        accent.with_alpha(230),
+                        None,
+                    );
+                }
+
+                let top_pad = sp(5.0, scale);
+                let icon_cy = (*cursor + top_pad + sp(9.0, scale)) as f32;
+                if is_current {
+                    let s_col = match step.kind {
+                        ActivityKind::Thinking => Rgba::new(167, 139, 250, 255),
+                        ActivityKind::Observe => Rgba::new(56, 189, 248, 255),
+                        _ => accent,
+                    };
+                    bc.draw_glow_dot(
+                        sp(13.0, scale) as f32,
+                        icon_cy,
+                        sp(3.2, scale) as f32,
+                        sp(7.0 + 2.0 * pulse, scale) as f32,
+                        s_col,
+                        0.75,
+                    );
+                } else {
+                    draw_canvas_text(
+                        bc,
+                        bsdc,
+                        bssl,
+                        f_step_bold,
+                        RECT {
+                            left: sp(6.0, scale),
+                            top: *cursor + top_pad,
+                            right: sp(22.0, scale),
+                            bottom: *cursor + top_pad + sp(19.0, scale),
+                        },
+                        "✓",
+                        Rgba::new(52, 211, 153, 225),
+                        single_left,
+                    );
+                }
+
+                let ts_str = format!("{:.1}s", step.elapsed_ms as f64 / 1000.0);
+                draw_canvas_text(
+                    bc,
+                    bsdc,
+                    bssl,
+                    f_mono,
+                    RECT {
+                        left: sp(24.0, scale),
+                        top: *cursor + top_pad,
+                        right: sp(64.0, scale),
+                        bottom: *cursor + top_pad + sp(19.0, scale),
+                    },
+                    &ts_str,
+                    if is_current {
+                        accent.with_alpha(230)
+                    } else {
+                        Rgba::new(100, 116, 139, 220)
+                    },
+                    single_left,
+                );
+
+                draw_canvas_text(
+                    bc,
+                    bsdc,
+                    bssl,
+                    if is_current { f_step_bold } else { f_step },
+                    RECT {
+                        left: sp(68.0, scale),
+                        top: *cursor + top_pad,
+                        right: body_w - sp(6.0, scale),
+                        bottom: *cursor + top_pad + sum_h + sp(2.0, scale),
+                    },
+                    &step.summary,
+                    if is_current {
+                        Rgba::new(248, 250, 252, 255)
+                    } else {
+                        Rgba::new(208, 220, 234, 232)
+                    },
+                    wrap_left,
+                );
+                if det_h > 0 {
+                    draw_canvas_text(
+                        bc,
+                        bsdc,
+                        bssl,
+                        f_hint,
+                        RECT {
+                            left: sp(68.0, scale),
+                            top: *cursor + top_pad + sum_h + sp(2.0, scale),
+                            right: body_w - sp(6.0, scale),
+                            bottom: *cursor + row_h - sp(3.0, scale),
+                        },
+                        step.detail.trim(),
+                        Rgba::new(148, 163, 184, 225),
+                        wrap_left,
+                    );
+                }
+                *cursor += row_h + sp(4.0, scale);
+            }
+            *cursor += gap_sec;
+        };
+
+        if view.is_live_active {
+            draw_steps_section(&mut body_canvas, body_sdc, body_sslice, &mut cy);
+            draw_reply_section(&mut body_canvas, body_sdc, body_sslice, &mut cy);
+        } else {
+            draw_reply_section(&mut body_canvas, body_sdc, body_sslice, &mut cy);
+            draw_steps_section(&mut body_canvas, body_sdc, body_sslice, &mut cy);
+        }
+
+        // Slow-brain live progress detail block
+        if worker_detail_h > 0 {
+            draw_canvas_text(
+                &mut body_canvas,
+                body_sdc,
+                body_sslice,
+                f_sec,
+                RECT {
+                    left: sp(2.0, scale),
+                    top: cy,
+                    right: body_w,
+                    bottom: cy + sec_lbl_h,
+                },
+                "后台慢脑实时详情",
+                Rgba::new(165, 180, 252, 240),
+                single_left,
+            );
+            cy += sec_lbl_h + sp(4.0, scale);
+            body_canvas.fill_round_rect(
+                0.0,
+                cy as f32,
+                body_w as f32,
+                worker_detail_h as f32,
+                sp(9.0, scale) as f32,
+                Rgba::new(129, 140, 248, 18),
+                Some(Rgba::new(129, 140, 248, 56)),
+            );
+            draw_canvas_text(
+                &mut body_canvas,
+                body_sdc,
+                body_sslice,
+                f_hint,
+                RECT {
+                    left: pad_box_x,
+                    top: cy + pad_box_y,
+                    right: body_w - pad_box_x,
+                    bottom: cy + worker_detail_h - pad_box_y + sp(2.0, scale),
+                },
+                &worker_detail_text,
+                Rgba::new(224, 231, 255, 240),
+                wrap_left,
+            );
+            cy += worker_detail_h + gap_sec;
+        }
+
+        // Welcome / shortcuts guide when idle with no history yet
+        if guide_box_h > 0 {
+            body_canvas.fill_round_rect(
+                0.0,
+                cy as f32,
+                body_w as f32,
+                guide_box_h as f32,
+                sp(9.0, scale) as f32,
+                Rgba::new(255, 255, 255, 10),
+                Some(Rgba::new(255, 255, 255, 24)),
+            );
+            draw_canvas_text(
+                &mut body_canvas,
+                body_sdc,
+                body_sslice,
+                f_sub,
+                RECT {
+                    left: pad_box_x,
+                    top: cy + pad_box_y,
+                    right: body_w - pad_box_x,
+                    bottom: cy + guide_box_h - pad_box_y + sp(2.0, scale),
+                },
+                guide_text,
+                Rgba::new(203, 213, 225, 235),
+                wrap_left,
+            );
+        }
+
+        canvas.blit_premultiplied_subrect(&body_canvas, clamped_scroll, inner_l, body_top, view_h);
+        let _ = DeleteObject(body_sbmp);
+        let _ = DeleteDC(body_sdc);
+    }
+
+    // Sleek slim scrollbar when content exceeds viewport
+    if max_scroll > 0 {
+        let sb_w = sp(4.0, scale).max(3);
+        let sb_x = inner_r - sb_w;
+        canvas.fill_round_rect(
+            sb_x as f32,
+            body_top as f32,
+            sb_w as f32,
+            view_h as f32,
+            (sb_w as f32) * 0.5,
+            Rgba::new(255, 255, 255, 18),
+            None,
+        );
+        let thumb_h = ((view_h as f32 * view_h as f32) / content_h.max(1) as f32)
+            .clamp(sp(28.0, scale) as f32, view_h as f32);
+        let ratio = (clamped_scroll as f32) / (max_scroll as f32);
+        let thumb_y = body_top as f32 + ratio * (view_h as f32 - thumb_h);
+        canvas.fill_round_rect(
+            sb_x as f32,
+            thumb_y,
+            sb_w as f32,
+            thumb_h,
+            (sb_w as f32) * 0.5,
+            accent.with_alpha(175),
+            None,
+        );
+    }
+
+    // Fixed Slow-Brain Footer Dock (keeps Cancel reachable even when scrolled)
+    if let Some(ref w) = st.worker {
+        let strip_h = sp(48.0, scale);
+        let strip_y = card_y as i32 + card_h - sp(10.0, scale) - strip_h;
+        draw_worker_dock_strip(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_step_bold,
+            f_hint,
+            w,
+            inner_l,
+            inner_r,
+            strip_y,
+            strip_h,
+            scale,
+            phase_sec,
+            &mut ar,
+        );
+    }
+
+    let _ = DeleteObject(f_title);
+    let _ = DeleteObject(f_sub);
+    let _ = DeleteObject(f_step);
+    let _ = DeleteObject(f_step_bold);
+    let _ = DeleteObject(f_mono);
+    let _ = DeleteObject(f_hint);
+    let _ = DeleteObject(f_sec);
+    let _ = DeleteObject(scratch_bmp);
+    let _ = DeleteDC(scratch_dc);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+
+    let margin = sp(18.0, scale);
+    let pad = sp(pad_dp, scale);
+    let dst_x = (work.right - card_w - margin - pad).max(work.left);
+    let dst_y = (work.top + margin - pad).max(0);
+    *lock_action_rects() = ar;
+    *lock_hud_screen_rect() = [
+        dst_x + pad,
+        dst_y + pad,
+        dst_x + pad + card_w,
+        dst_y + pad + card_h,
+    ];
+    present_canvas(hwnd, dst_x, dst_y, &canvas);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    (clamped_scroll, max_scroll)
+}
+
+unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) -> (i32, i32) {
     if st.headless || hwnd.0 as isize == 0 {
-        lock_action_rects().worker_cancel_valid = false;
-        return;
+        *lock_action_rects() = HudActionRects::default();
+        *lock_hud_screen_rect() = [0, 0, 0, 0];
+        return (0, 0);
     }
     if st.user_hidden {
-        lock_action_rects().worker_cancel_valid = false;
+        *lock_action_rects() = HudActionRects::default();
+        *lock_hud_screen_rect() = [0, 0, 0, 0];
         let _ = ShowWindow(hwnd, SW_HIDE);
-        return;
+        return (0, 0);
+    }
+    if st.drawer_pinned {
+        return render_pinned_drawer_hud(hwnd, st, phase_sec);
     }
     let scale = hud_dpi_scale(hwnd);
     let work = primary_work_area();
@@ -923,7 +2377,7 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     let expanded = is_animated_state(&st.state) || (recently_finished && has_feed);
     let has_worker = st.worker.is_some();
 
-    let card_w_dp: f32 = if expanded || has_worker { 436.0 } else { 368.0 };
+    let card_w_dp: f32 = if expanded || has_worker { 436.0 } else { 386.0 };
     let pad_dp: f32 = 14.0;
 
     let step_count = if expanded { st.steps.len().min(5) } else { 0 };
@@ -992,13 +2446,13 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
 
     let screen_dc = GetDC(HWND::default());
     if screen_dc.is_invalid() {
-        return;
+        return (0, 0);
     }
     let Some((scratch_dc, scratch_bmp, scratch_ptr)) =
         create_scratch_dib(screen_dc, total_w, total_h)
     else {
         let _ = ReleaseDC(HWND::default(), screen_dc);
-        return;
+        return (0, 0);
     };
     let scratch_slice =
         std::slice::from_raw_parts_mut(scratch_ptr, (total_w as usize) * (total_h as usize));
@@ -1010,22 +2464,70 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     let f_step = make_font(sp(14.0, scale), 400, &yahei);
     let f_step_bold = make_font(sp(14.0, scale), 600, &yahei);
     let f_mono = make_font(sp(12.5, scale), 600, &mono);
-    let f_hint = make_font(sp(12.0, scale), 400, &yahei);
+    let f_hint = make_font(sp(12.0, scale), 500, &yahei);
 
     let single_left = (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
-    let single_right = (DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0;
+    let single_center = (DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX).0;
     let wrap_left = (DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS).0;
 
     let inner_l = card_x as i32 + sp(16.0, scale);
     let inner_r = (card_x + card_w) as i32 - sp(16.0, scale);
     let text_l = card_x as i32 + sp(42.0, scale);
 
+    let mut ar = HudActionRects {
+        card: [
+            card_x as i32,
+            card_y as i32,
+            (card_x + card_w) as i32,
+            (card_y + card_h) as i32,
+        ],
+        card_valid: true,
+        ..Default::default()
+    };
+
     if !expanded {
-        // Sleek compact idle pill
+        // Sleek compact idle pill + clickable "详情 ▾" badge on the right
+        let btn_lbl = if !st.history.is_empty() {
+            format!("详情({}) ▾", st.history.len())
+        } else {
+            "详情 ▾".to_string()
+        };
+        let btn_w = sp(if !st.history.is_empty() { 76.0 } else { 62.0 }, scale);
+        let btn_h = sp(25.0, scale);
+        let btn_l = inner_r - btn_w;
+        let btn_t = card_y as i32 + sp(18.0, scale);
+        canvas.fill_round_rect(
+            btn_l as f32,
+            btn_t as f32,
+            btn_w as f32,
+            btn_h as f32,
+            sp(8.0, scale) as f32,
+            Rgba::new(255, 255, 255, 16),
+            Some(Rgba::new(255, 255, 255, 42)),
+        );
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            RECT {
+                left: btn_l,
+                top: btn_t,
+                right: btn_l + btn_w,
+                bottom: btn_t + btn_h,
+            },
+            &btn_lbl,
+            Rgba::new(218, 228, 240, 238),
+            single_center,
+        );
+        ar.toggle_drawer = [btn_l, btn_t, btn_l + btn_w, btn_t + btn_h];
+        ar.toggle_drawer_valid = true;
+
+        let text_r = btn_l - sp(8.0, scale);
         let title_r = RECT {
             left: text_l,
             top: card_y as i32 + sp(10.0, scale),
-            right: inner_r,
+            right: text_r,
             bottom: card_y as i32 + sp(33.0, scale),
         };
         draw_canvas_text(
@@ -1039,14 +2541,14 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
             single_left,
         );
         let sub_txt = if st.detail.is_empty() {
-            "等待语音指令 · Alt+Shift+M 静音"
+            "点击查看详情 · Alt+Shift+M 静音"
         } else {
             &st.detail
         };
         let sub_r = RECT {
             left: text_l,
             top: card_y as i32 + sp(33.0, scale),
-            right: inner_r,
+            right: text_r,
             bottom: card_y as i32 + sp(54.0, scale),
         };
         draw_canvas_text(
@@ -1060,14 +2562,45 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
             single_left,
         );
     } else {
-        // Header row: Phase Title + Live Timer Pill + Right Hint
+        // Header row: Phase Title + Live Timer Pill + Interactive "展开 ▾" button
         let header_top = card_y as i32 + sp(12.0, scale);
         let header_bot = card_y as i32 + sp(38.0, scale);
+
+        let exp_w = sp(64.0, scale);
+        let exp_h = sp(23.0, scale);
+        let exp_l = inner_r - exp_w;
+        let exp_t = card_y as i32 + sp(14.0, scale);
+        canvas.fill_round_rect(
+            exp_l as f32,
+            exp_t as f32,
+            exp_w as f32,
+            exp_h as f32,
+            sp(8.0, scale) as f32,
+            Rgba::new(255, 255, 255, 16),
+            Some(Rgba::new(255, 255, 255, 42)),
+        );
+        draw_canvas_text(
+            &mut canvas,
+            scratch_dc,
+            scratch_slice,
+            f_hint,
+            RECT {
+                left: exp_l,
+                top: exp_t,
+                right: exp_l + exp_w,
+                bottom: exp_t + exp_h,
+            },
+            "展开 ▾",
+            Rgba::new(226, 232, 240, 242),
+            single_center,
+        );
+        ar.toggle_drawer = [exp_l, exp_t, exp_l + exp_w, exp_t + exp_h];
+        ar.toggle_drawer_valid = true;
 
         let title_r = RECT {
             left: text_l,
             top: header_top,
-            right: text_l + sp(132.0, scale),
+            right: (exp_l - sp(68.0, scale)).max(text_l + sp(132.0, scale)),
             bottom: header_bot,
         };
         draw_canvas_text(
@@ -1094,7 +2627,7 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
             st.final_elapsed_ms
         };
         if let Some(ms) = elapsed_ms {
-            let pill_x = text_l + sp(96.0, scale);
+            let pill_x = exp_l - sp(8.0, scale) - sp(56.0, scale);
             let pill_y = card_y as i32 + sp(15.0, scale);
             let pill_w = sp(56.0, scale);
             let pill_h = sp(21.0, scale);
@@ -1122,35 +2655,9 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
                 tr,
                 &timer_str,
                 accent.with_alpha(245),
-                (DT_VCENTER
-                    | DT_SINGLELINE
-                    | DT_NOPREFIX
-                    | windows::Win32::Graphics::Gdi::DT_CENTER)
-                    .0,
+                single_center,
             );
         }
-
-        let hint_str = if is_active_work_state(&st.state) {
-            "Alt+Shift+S 停"
-        } else {
-            "Alt+Shift+M 静音"
-        };
-        let hint_r = RECT {
-            left: inner_r - sp(120.0, scale),
-            top: header_top,
-            right: inner_r,
-            bottom: header_bot,
-        };
-        draw_canvas_text(
-            &mut canvas,
-            scratch_dc,
-            scratch_slice,
-            f_hint,
-            hint_r,
-            hint_str,
-            Rgba::new(116, 132, 156, 220),
-            single_right,
-        );
 
         let mut cursor_y = card_y as i32 + sp(46.0, scale);
 
@@ -1369,138 +2876,21 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     if let Some(ref w) = st.worker {
         let strip_h = sp(48.0, scale);
         let strip_y = (card_y + card_h) as i32 - sp(10.0, scale) - strip_h;
-        let strip_x = inner_l;
-        let strip_w = inner_r - inner_l;
-
-        // Hairline divider above dock strip
-        canvas.fill_round_rect(
-            strip_x as f32,
-            (strip_y - sp(6.0, scale)) as f32,
-            strip_w as f32,
-            sp(1.0, scale).max(1) as f32,
-            0.5,
-            Rgba::new(255, 255, 255, 22),
-            None,
-        );
-
-        let w_accent = if w.yielded_for_fg {
-            Rgba::new(251, 191, 36, 255) // Warm amber when yielding to foreground voice/GUI
-        } else {
-            Rgba::new(129, 140, 248, 255) // Soft indigo while running
-        };
-        let w_pulse = 0.5 + 0.5 * (phase_sec * 3.0).sin();
-        canvas.fill_round_rect(
-            strip_x as f32,
-            strip_y as f32,
-            strip_w as f32,
-            strip_h as f32,
-            sp(10.0, scale) as f32,
-            w_accent.with_alpha(20),
-            Some(w_accent.with_alpha(66)),
-        );
-        canvas.draw_glow_dot(
-            strip_x as f32 + sp(14.0, scale) as f32,
-            strip_y as f32 + sp(14.0, scale) as f32,
-            sp(3.6, scale) as f32,
-            sp(8.0 + 2.5 * w_pulse, scale) as f32,
-            w_accent,
-            0.70 + 0.30 * w_pulse,
-        );
-
-        // Clickable Cancel pill on the right
-        let btn_w = sp(48.0, scale);
-        let btn_h = sp(24.0, scale);
-        let btn_l = strip_x + strip_w - btn_w - sp(8.0, scale);
-        let btn_t = strip_y + (strip_h - btn_h) / 2;
-        let btn_r = btn_l + btn_w;
-        let btn_b = btn_t + btn_h;
-        canvas.fill_round_rect(
-            btn_l as f32,
-            btn_t as f32,
-            btn_w as f32,
-            btn_h as f32,
-            sp(7.0, scale) as f32,
-            Rgba::new(251, 113, 133, 38),
-            Some(Rgba::new(251, 113, 133, 130)),
-        );
-        let btn_rect = RECT {
-            left: btn_l,
-            top: btn_t,
-            right: btn_r,
-            bottom: btn_b,
-        };
-        draw_canvas_text(
-            &mut canvas,
-            scratch_dc,
-            scratch_slice,
-            f_hint,
-            btn_rect,
-            "取消",
-            Rgba::new(254, 205, 211, 255),
-            (DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CENTER).0,
-        );
-        {
-            let mut ar = lock_action_rects();
-            ar.worker_cancel = [btn_l, btn_t, btn_r, btn_b];
-            ar.worker_cancel_valid = true;
-        }
-
-        let extra_cnt = if w.running_count > 1 {
-            format!(" (+{})", w.running_count - 1)
-        } else {
-            String::new()
-        };
-        let yield_badge = if w.yielded_for_fg {
-            " · 让路前台"
-        } else {
-            ""
-        };
-        let header_txt = format!(
-            "慢脑 {}{} · {}s{}",
-            w.job_id, extra_cnt, w.elapsed_sec, yield_badge
-        );
-        let wh_r = RECT {
-            left: strip_x + sp(26.0, scale),
-            top: strip_y + sp(4.0, scale),
-            right: btn_l - sp(6.0, scale),
-            bottom: strip_y + sp(23.0, scale),
-        };
-        draw_canvas_text(
+        draw_worker_dock_strip(
             &mut canvas,
             scratch_dc,
             scratch_slice,
             f_step_bold,
-            wh_r,
-            &header_txt,
-            Rgba::new(238, 242, 255, 250),
-            single_left,
-        );
-
-        let detail_txt = if !w.stage.trim().is_empty() {
-            w.stage.as_str()
-        } else if !w.recent_step.trim().is_empty() {
-            w.recent_step.as_str()
-        } else {
-            w.task_preview.as_str()
-        };
-        let wd_r = RECT {
-            left: strip_x + sp(26.0, scale),
-            top: strip_y + sp(24.0, scale),
-            right: btn_l - sp(6.0, scale),
-            bottom: strip_y + strip_h - sp(4.0, scale),
-        };
-        draw_canvas_text(
-            &mut canvas,
-            scratch_dc,
-            scratch_slice,
             f_hint,
-            wd_r,
-            detail_txt,
-            Rgba::new(199, 210, 254, 225),
-            single_left,
+            w,
+            inner_l,
+            inner_r,
+            strip_y,
+            strip_h,
+            scale,
+            phase_sec,
+            &mut ar,
         );
-    } else {
-        lock_action_rects().worker_cancel_valid = false;
     }
 
     let _ = DeleteObject(f_title);
@@ -1517,8 +2907,16 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) {
     let pad = sp(pad_dp, scale);
     let dst_x = (work.right - (card_w as i32) - margin - pad).max(work.left);
     let dst_y = (work.top + margin - pad).max(0);
+    *lock_action_rects() = ar;
+    *lock_hud_screen_rect() = [
+        dst_x + pad,
+        dst_y + pad,
+        dst_x + pad + (card_w as i32),
+        dst_y + pad + (card_h as i32),
+    ];
     present_canvas(hwnd, dst_x, dst_y, &canvas);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    (0, 0)
 }
 
 unsafe fn render_confirm_hud(hwnd: HWND, cv: &ConfirmOverlayView, phase_sec: f32) {
@@ -1785,6 +3183,12 @@ unsafe fn render_confirm_hud(hwnd: HWND, cv: &ConfirmOverlayView, phase_sec: f32
         win_origin: [dst_x, dst_y],
         valid: true,
     };
+    *lock_hud_screen_rect() = [
+        dst_x + pad,
+        dst_y + pad,
+        dst_x + pad + (card_w as i32),
+        dst_y + pad + (card_h as i32),
+    ];
     present_canvas(hwnd, dst_x, dst_y, &canvas);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
@@ -2090,17 +3494,44 @@ unsafe fn tick_visuals(hwnd: HWND) {
     let phase_sec = wins.boot_at.elapsed().as_secs_f32();
 
     sync_tray_icon(hwnd, wins, &st_snap);
-    let worker_interactive =
-        confirm_snap.is_none() && st_snap.worker.is_some() && !st_snap.user_hidden;
-    set_hud_interactive(hwnd, wins, confirm_snap.is_some() || worker_interactive);
-    if let Some(ref cv) = confirm_snap {
-        lock_action_rects().worker_cancel_valid = false;
-        render_confirm_hud(hwnd, cv, phase_sec);
-        render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
+    let hud_visible = confirm_snap.is_some() || !st_snap.user_hidden;
+    if hud_webview::is_webview_active() {
+        // WebView2 macOS glass card owns the top-right HUD; hide legacy GDI card while
+        // keeping pure-Rust Halo, Edge Aura, Tray, and Hooks running at 0ms latency.
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        set_hud_interactive(hwnd, wins, false);
+        DRAWER_PINNED.store(false, Ordering::SeqCst);
+        WV_HOST.with(|cell| {
+            if let Some(wv) = cell.borrow().as_ref() {
+                wv.set_visible(hud_visible);
+            }
+        });
+        if confirm_snap.is_some() {
+            render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
+        } else {
+            lock_confirm_rects().valid = false;
+            render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+        }
     } else {
-        lock_confirm_rects().valid = false;
-        render_main_hud(hwnd, &st_snap, phase_sec);
-        render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+        set_hud_interactive(hwnd, wins, hud_visible);
+        DRAWER_PINNED.store(
+            confirm_snap.is_none() && !st_snap.user_hidden && st_snap.drawer_pinned,
+            Ordering::SeqCst,
+        );
+        if let Some(ref cv) = confirm_snap {
+            *lock_action_rects() = HudActionRects::default();
+            render_confirm_hud(hwnd, cv, phase_sec);
+            render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
+        } else {
+            lock_confirm_rects().valid = false;
+            let (clamped_scroll, max_scroll) = render_main_hud(hwnd, &st_snap, phase_sec);
+            if clamped_scroll != st_snap.scroll_y || max_scroll != st_snap.max_scroll_y {
+                let mut g = lock_state();
+                g.scroll_y = clamped_scroll;
+                g.max_scroll_y = max_scroll;
+            }
+            render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+        }
     }
 
     let mut halo_active = false;
@@ -2115,16 +3546,22 @@ unsafe fn tick_visuals(hwnd: HWND) {
         wins.halo_visible = false;
     }
 
-    let waiting_collapse = st_snap
-        .finished_at
-        .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS + 1))
+    let waiting_collapse = !st_snap.drawer_pinned
+        && st_snap
+            .finished_at
+            .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS + 1))
+            .unwrap_or(false);
+    let copy_flashing = st_snap
+        .copy_flash_until
+        .map(|t| Instant::now() < t + Duration::from_millis(200))
         .unwrap_or(false);
     let need_timer = confirm_snap.is_some()
         || is_animated_state(&st_snap.state)
         || st_snap.worker.is_some()
         || halo_active
         || st_snap.border_alpha > 0.015
-        || waiting_collapse;
+        || waiting_collapse
+        || copy_flashing;
 
     if need_timer && !wins.anim_running {
         let _ = SetTimer(hwnd, TIMER_ANIM, ANIM_INTERVAL_MS, None);
@@ -2147,12 +3584,19 @@ unsafe extern "system" fn passive_wnd_proc(
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_CONFIRM_START | WM_TIMER => {
+            if msg == WM_HUD_UPDATE {
+                HUD_UPDATE_QUEUED.store(false, Ordering::Release);
+            }
             tick_visuals(hwnd);
             LRESULT(0)
         }
         WM_HALO_CLEAR => {
             *lock_halo() = None;
             tick_visuals(hwnd);
+            LRESULT(0)
+        }
+        WM_HUD_SHOW_MENU => {
+            show_tray_menu(hwnd);
             LRESULT(0)
         }
         WM_HUD_BALLOON => {
@@ -2191,7 +3635,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_NCHITTEST => {
             let rects = *lock_confirm_rects();
             let action_rects = *lock_action_rects();
-            if rects.valid || action_rects.worker_cancel_valid {
+            if rects.valid || action_rects.card_valid {
                 let sx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
                 let sy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
                 let mut wr = RECT::default();
@@ -2205,14 +3649,52 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     {
                         return LRESULT(HTCLIENT as isize);
                     }
-                    if action_rects.worker_cancel_valid
-                        && point_in_rect(cx, cy, action_rects.worker_cancel)
-                    {
+                    if action_rects.card_valid && point_in_rect(cx, cy, action_rects.card) {
                         return LRESULT(HTCLIENT as isize);
                     }
                 }
             }
             LRESULT(HTTRANSPARENT as isize)
+        }
+        WM_HUD_WHEEL | WM_MOUSEWHEEL => {
+            let delta = if msg == WM_HUD_WHEEL {
+                PENDING_WHEEL_DELTA.swap(0, Ordering::AcqRel)
+            } else {
+                ((wp.0 >> 16) & 0xFFFF) as i16 as i32
+            };
+            let scale = hud_dpi_scale(hwnd);
+            let step_px = sp(48.0, scale).max(24);
+            let moved = {
+                let mut g = lock_state();
+                if g.drawer_pinned && g.max_scroll_y > 0 && delta != 0 {
+                    let raw = (-(delta as f32) / 120.0 * step_px as f32).round() as i32;
+                    let delta_px = if raw == 0 {
+                        if delta > 0 { -1 } else { 1 }
+                    } else {
+                        raw
+                    };
+                    let next = (g.scroll_y + delta_px).clamp(0, g.max_scroll_y);
+                    let changed = next != g.scroll_y;
+                    g.scroll_y = next;
+                    changed
+                } else {
+                    false
+                }
+            };
+            if moved {
+                tick_visuals(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let rects = *lock_confirm_rects();
+            let action_rects = *lock_action_rects();
+            let cx = (lp.0 as i32 & 0xFFFF) as i16 as i32;
+            let cy = ((lp.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
+            if !rects.valid && action_rects.card_valid && point_in_rect(cx, cy, action_rects.card) {
+                show_tray_menu(hwnd);
+            }
+            LRESULT(0)
         }
         WM_LBUTTONUP => {
             let rects = *lock_confirm_rects();
@@ -2235,6 +3717,77 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 && point_in_rect(cx, cy, action_rects.worker_cancel)
             {
                 emit_hud_signal(HudSignal::CancelWorkers);
+            } else if action_rects.copy_btn_valid && point_in_rect(cx, cy, action_rects.copy_btn) {
+                let text = {
+                    let g = lock_state();
+                    build_copyable_text(&g)
+                };
+                if copy_text_to_clipboard(hwnd, &text) {
+                    lock_state().copy_flash_until =
+                        Some(Instant::now() + Duration::from_millis(1800));
+                    tick_visuals(hwnd);
+                }
+            } else if action_rects.workspace_btn_valid
+                && point_in_rect(cx, cy, action_rects.workspace_btn)
+            {
+                emit_hud_signal(HudSignal::OpenWorkspace);
+            } else if action_rects.hist_prev_valid
+                && point_in_rect(cx, cy, action_rects.hist_prev)
+            {
+                {
+                    let mut g = lock_state();
+                    let view_idx = resolve_drawer_view(&g).hist_idx;
+                    let next_idx = match view_idx {
+                        Some(i) => (i + 1).min(g.history.len().saturating_sub(1)),
+                        None => 0,
+                    };
+                    if next_idx < g.history.len() {
+                        g.selected_history = Some(next_idx);
+                        g.scroll_y = 0;
+                    }
+                }
+                tick_visuals(hwnd);
+            } else if action_rects.hist_next_valid
+                && point_in_rect(cx, cy, action_rects.hist_next)
+            {
+                {
+                    let mut g = lock_state();
+                    if let Some(i) = g.selected_history {
+                        if i > 0 {
+                            g.selected_history = Some(i - 1);
+                        } else {
+                            g.selected_history = None;
+                        }
+                        g.scroll_y = 0;
+                    }
+                }
+                tick_visuals(hwnd);
+            } else if action_rects.toggle_drawer_valid
+                && point_in_rect(cx, cy, action_rects.toggle_drawer)
+            {
+                {
+                    let mut g = lock_state();
+                    g.drawer_pinned = !g.drawer_pinned;
+                    g.scroll_y = 0;
+                    if !g.drawer_pinned {
+                        g.selected_history = None;
+                    }
+                }
+                tick_visuals(hwnd);
+            } else if action_rects.card_valid && point_in_rect(cx, cy, action_rects.card) {
+                let opened = {
+                    let mut g = lock_state();
+                    if !g.drawer_pinned {
+                        g.drawer_pinned = true;
+                        g.scroll_y = 0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if opened {
+                    tick_visuals(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -2253,6 +3806,14 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_HUD_QUIT => {
             let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            WV_HOST.with(|cell| {
+                if let Some(mut wv) = cell.borrow_mut().take() {
+                    wv.destroy();
+                }
+            });
+            if let Some(hub) = lock_hub().take() {
+                hub.shutdown();
+            }
             if let Some(mut wins) = GLOBAL_WINDOWS
                 .get_or_init(|| Mutex::new(None))
                 .lock()
@@ -2309,6 +3870,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 #[derive(Clone)]
 pub struct HudHandle {
     hwnd: Arc<Mutex<isize>>,
+    hub: Option<HudHub>,
 }
 
 impl HudHandle {
@@ -2325,22 +3887,58 @@ impl HudHandle {
         }
         TAKEOVER_ENABLED.store(takeover, Ordering::SeqCst);
         CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
+        DRAWER_PINNED.store(false, Ordering::SeqCst);
+        HUD_UPDATE_QUEUED.store(false, Ordering::SeqCst);
+        PENDING_WHEEL_DELTA.store(0, Ordering::SeqCst);
         LAST_ESC_MS.store(0, Ordering::SeqCst);
         let _ = HOOK_BOOT_TIME.get_or_init(Instant::now);
         *lock_halo() = None;
         *lock_confirm() = None;
         *lock_confirm_rects() = ConfirmButtonRects::default();
         *lock_action_rects() = HudActionRects::default();
+        *lock_hud_screen_rect() = [0, 0, 0, 0];
         *lock_balloon() = None;
         *GLOBAL_SIGNAL_TX
             .get_or_init(|| Mutex::new(None))
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+
+        let want_webview =
+            !headless && std::env::var("DIVE_HUD_NATIVE").as_deref() != Ok("1");
+        let hub = if want_webview {
+            tokio::runtime::Handle::try_current().ok().and_then(|rt| {
+                let resolver: kv_core::hud_hub::ConfirmResolver = Arc::new(|dec| {
+                    let _ = resolve_active_confirm(dec);
+                    if let Some(h) = GLOBAL_HUD_HWND
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .map(|g| *g)
+                    {
+                        if h != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(h as *mut core::ffi::c_void),
+                                    WM_HUD_UPDATE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                });
+                HudHub::start_with_handle(&rt, tx, Some(resolver)).ok()
+            })
+        } else {
+            None
+        };
+        let wv_url = hub.as_ref().map(|h| h.url_for_platform("win"));
+        *lock_hub() = hub.clone();
 
         std::thread::Builder::new()
             .name("kv-hud".into())
             .spawn(move || unsafe {
                 let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
                 let hinst = GetModuleHandleW(None).unwrap_or_default();
 
                 let cls_hud = w!("KvDiveHudGlassClass");
@@ -2382,6 +3980,9 @@ impl HudHandle {
                     hinst,
                     None,
                 ) else {
+                    if com_ok {
+                        CoUninitialize();
+                    }
                     return;
                 };
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -2451,6 +4052,17 @@ impl HudHandle {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
 
+                if let Some(url) = wv_url {
+                    let hwnd_ready = hwnd;
+                    if let Some(host) = WebViewHudHost::create(hwnd, url, move || {
+                        let _ = PostMessageW(hwnd_ready, WM_HUD_UPDATE, WPARAM(0), LPARAM(0));
+                    }) {
+                        WV_HOST.with(|cell| {
+                            *cell.borrow_mut() = Some(host);
+                        });
+                    }
+                }
+
                 if !headless {
                     tick_visuals(hwnd);
                 }
@@ -2465,7 +4077,7 @@ impl HudHandle {
                 } else {
                     None
                 };
-                let hk_ms = if takeover {
+                let hk_ms = if takeover || !headless {
                     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).ok()
                 } else {
                     None
@@ -2477,6 +4089,11 @@ impl HudHandle {
                     DispatchMessageW(&msg);
                 }
 
+                WV_HOST.with(|cell| {
+                    if let Some(mut wv) = cell.borrow_mut().take() {
+                        wv.destroy();
+                    }
+                });
                 let _ = UnregisterHotKey(hwnd, HK_STOP);
                 let _ = UnregisterHotKey(hwnd, HK_MUTE);
                 if let Some(k) = hk_kb {
@@ -2485,15 +4102,28 @@ impl HudHandle {
                 if let Some(m) = hk_ms {
                     let _ = UnhookWindowsHookEx(m);
                 }
+                if com_ok {
+                    CoUninitialize();
+                }
             })
             .expect("spawn hud thread");
 
-        Self { hwnd: hwnd_slot }
+        Self {
+            hwnd: hwnd_slot,
+            hub,
+        }
+    }
+
+    pub fn hud_url(&self) -> Option<String> {
+        self.hub.as_ref().map(|h| h.url_for_platform("browser"))
     }
 
     fn notify(&self, msg: u32) {
         let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
+            if msg == WM_HUD_UPDATE && HUD_UPDATE_QUEUED.swap(true, Ordering::AcqRel) {
+                return;
+            }
             unsafe {
                 let _ = PostMessageW(HWND(h as *mut core::ffi::c_void), msg, WPARAM(0), LPARAM(0));
             }
@@ -2501,6 +4131,9 @@ impl HudHandle {
     }
 
     pub fn update(&self, ev: &HudEvent) {
+        if let Some(ref hub) = self.hub {
+            hub.update(ev);
+        }
         {
             let mut st = lock_state();
             st.state = ev.state.clone();
@@ -2514,6 +4147,8 @@ impl HudHandle {
                 } else if ev.state == "listening" {
                     st.prompt.clear();
                     st.steps.clear();
+                    st.selected_history = None;
+                    st.scroll_y = 0;
                     st.turn_started = Some(Instant::now());
                     st.final_elapsed_ms = None;
                 }
@@ -2528,16 +4163,28 @@ impl HudHandle {
         self.notify(WM_HUD_UPDATE);
     }
 
+    /// Push live microphone RMS audio level (`0.0..1.0`) for the Dynamic Island voice waveform.
+    pub fn set_audio_level(&self, level: f32) {
+        if let Some(ref hub) = self.hub {
+            hub.set_audio_level(level);
+        }
+    }
+
     /// Start tracking a new assistant turn in the expanded live activity card.
     pub fn begin_turn(&self, prompt: &str) {
+        if let Some(ref hub) = self.hub {
+            hub.begin_turn(prompt);
+        }
         {
             let mut st = lock_state();
             st.state = "thinking".into();
             st.label = "思考中".into();
             st.detail.clear();
-            st.prompt = prompt.trim().chars().take(48).collect();
+            st.prompt = prompt.trim().chars().take(300).collect();
             st.reply.clear();
             st.steps.clear();
+            st.selected_history = None;
+            st.scroll_y = 0;
             st.turn_started = Some(Instant::now());
             st.final_elapsed_ms = None;
             st.finished_at = None;
@@ -2547,6 +4194,9 @@ impl HudHandle {
 
     /// Append a live step into the scrolling activity feed (auto-completing the prior step).
     pub fn push_activity(&self, ev: &ActivityEvent) {
+        if let Some(ref hub) = self.hub {
+            hub.push_activity(ev);
+        }
         {
             let mut st = lock_state();
             if let Some(prev) = st.steps.back_mut() {
@@ -2575,40 +4225,125 @@ impl HudHandle {
                 kind: ev.kind,
                 elapsed_ms: ev.elapsed_ms,
                 summary: ev.summary.clone(),
+                detail: ev.detail.trim().chars().take(240).collect(),
                 done: matches!(ev.kind, ActivityKind::Done),
             });
-            while st.steps.len() > 8 {
+            while st.steps.len() > MAX_STEP_ROWS {
                 st.steps.pop_front();
             }
         }
         self.notify(WM_HUD_UPDATE);
     }
 
-    /// Mark the active turn complete, display the wrapped reply card, and schedule auto-collapse.
+    /// Mark the active turn complete, store full reply/steps into history, display the
+    /// wrapped reply card, and schedule auto-collapse (unless the drawer is pinned open).
     pub fn finish_turn(&self, state: &str, label: &str, reply: &str, elapsed_ms: u64) {
+        self.finish_turn_with_artifacts(state, label, reply, elapsed_ms, &[]);
+    }
+
+    /// Variant of `finish_turn` that also attaches explicit generated file paths as clickable chips.
+    pub fn finish_turn_with_artifacts(
+        &self,
+        state: &str,
+        label: &str,
+        reply: &str,
+        elapsed_ms: u64,
+        artifacts: &[String],
+    ) {
+        if let Some(ref hub) = self.hub {
+            hub.finish_turn(state, label, reply, elapsed_ms, artifacts);
+        }
         {
             let mut st = lock_state();
             for row in &mut st.steps {
                 row.done = true;
             }
+            let full_reply: String = reply.trim().chars().take(4000).collect();
+            let first_line = full_reply
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
             st.state = state.into();
             st.label = label.into();
-            st.detail = if reply.is_empty() {
-                "等待语音指令…".into()
+            st.detail = if first_line.is_empty() {
+                "点击查看详情 · 等待语音指令…".into()
             } else {
-                reply.chars().take(42).collect()
+                first_line.chars().take(48).collect()
             };
-            st.reply = reply.trim().chars().take(180).collect();
+            st.reply = full_reply.clone();
             st.final_elapsed_ms = Some(elapsed_ms);
             st.turn_started = None;
             st.finished_at = Some(Instant::now());
+            if !st.prompt.is_empty() || !full_reply.is_empty() || !st.steps.is_empty() {
+                let entry = HistoryEntry {
+                    state: state.into(),
+                    label: label.into(),
+                    prompt: st.prompt.clone(),
+                    reply: full_reply,
+                    elapsed_ms: Some(elapsed_ms),
+                    steps: st.steps.iter().cloned().collect(),
+                };
+                st.history.push_front(entry);
+                while st.history.len() > MAX_HISTORY_ENTRIES {
+                    st.history.pop_back();
+                }
+                st.selected_history = None;
+                st.scroll_y = 0;
+            }
         }
         self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Programmatically pin or collapse the expandable top-right detail drawer.
+    pub fn set_drawer_pinned(&self, pinned: bool) {
+        if let Some(ref hub) = self.hub {
+            hub.set_drawer_open(pinned);
+        }
+        {
+            let mut st = lock_state();
+            st.drawer_pinned = pinned;
+            st.scroll_y = 0;
+            if !pinned {
+                st.selected_history = None;
+            }
+        }
+        self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Scroll the pinned detail drawer by a pixel delta (positive = down, negative = up).
+    pub fn scroll_drawer_by(&self, delta_px: i32) {
+        {
+            let mut st = lock_state();
+            if st.drawer_pinned && st.max_scroll_y > 0 {
+                st.scroll_y = (st.scroll_y + delta_px).clamp(0, st.max_scroll_y);
+            }
+        }
+        self.notify(WM_HUD_UPDATE);
+    }
+
+    /// Return `(drawer_pinned, scroll_y, max_scroll_y, history_len)` for integration testing.
+    pub fn drawer_metrics(&self) -> (bool, i32, i32, usize) {
+        let st = lock_state();
+        if let Some(ref hub) = self.hub {
+            if hud_webview::is_webview_active() {
+                return (hub.is_drawer_open(), st.scroll_y, st.max_scroll_y, hub.history_len());
+            }
+        }
+        (st.drawer_pinned, st.scroll_y, st.max_scroll_y, st.history.len())
+    }
+
+    /// Whether the WebView2 macOS glass frontend is currently active.
+    pub fn is_webview_active(&self) -> bool {
+        hud_webview::is_webview_active()
     }
 
     /// Update the integrated slow-brain worker dock strip inside the glass capsule HUD
     /// and system tray tooltip/badge.
     pub fn set_worker_status(&self, status: Option<WorkerHudStatus>) {
+        if let Some(ref hub) = self.hub {
+            hub.set_worker_status(status.clone());
+        }
         let changed = {
             let mut st = lock_state();
             if st.worker == status {
@@ -2659,6 +4394,7 @@ impl HudHandle {
             return ConfirmDecision::Cancelled;
         }
         let timeout_secs = req.timeout_secs.clamp(2, 60);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = lock_confirm();
@@ -2671,11 +4407,14 @@ impl HudHandle {
                 view: ConfirmOverlayView {
                     action_label: req.action_label.clone(),
                     detail: req.detail.clone(),
-                    deadline: Instant::now() + Duration::from_secs(timeout_secs),
+                    deadline,
                 },
                 reply: Some(tx),
             });
             CONFIRM_ACTIVE.store(true, Ordering::SeqCst);
+        }
+        if let Some(ref hub) = self.hub {
+            hub.set_confirm(&req.action_label, &req.detail, deadline);
         }
         if let Some(ref target) = req.target {
             self.emit_halo(target);
@@ -2705,5 +4444,66 @@ impl HudHandle {
 
     pub fn close(&self) {
         self.notify(WM_HUD_QUIT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_step(summary: &str, detail: &str, ms: u64) -> StepRow {
+        StepRow {
+            kind: ActivityKind::Action,
+            elapsed_ms: ms,
+            summary: summary.into(),
+            detail: detail.into(),
+            done: true,
+        }
+    }
+
+    #[test]
+    fn drawer_view_falls_back_to_latest_history_when_live_cleared() {
+        let mut st = HudVisualState::default();
+        st.history.push_front(HistoryEntry {
+            state: "ready".into(),
+            label: "已完成".into(),
+            prompt: "帮我查一下今天的日程".into(),
+            reply: "今天下午 3 点有例会，5 点有评审。".into(),
+            elapsed_ms: Some(2450),
+            steps: vec![sample_step("读取日历", "2 条日程", 1200)],
+        });
+        let view = resolve_drawer_view(&st);
+        assert_eq!(view.prompt, "帮我查一下今天的日程");
+        assert_eq!(view.reply, "今天下午 3 点有例会，5 点有评审。");
+        assert_eq!(view.hist_idx, Some(0));
+        assert_eq!(view.hist_total, 1);
+        assert!(!view.is_live_active);
+        assert_eq!(build_copyable_text(&st), "今天下午 3 点有例会，5 点有评审。");
+    }
+
+    #[test]
+    fn build_copyable_text_formats_steps_and_worker_when_reply_empty() {
+        let mut st = HudVisualState {
+            state: "acting".into(),
+            label: "操作中".into(),
+            prompt: "整理下载目录".into(),
+            ..Default::default()
+        };
+        st.steps.push_back(sample_step("扫描文件", "12 个文件", 450));
+        st.worker = Some(WorkerHudStatus {
+            running_count: 1,
+            job_id: "bg-7".into(),
+            task_preview: "行业调研".into(),
+            stage: "汇总结论".into(),
+            elapsed_sec: 18,
+            recent_step: "写入 markdown".into(),
+            recent_steps: vec!["搜索竞品".into(), "写入 markdown".into()],
+            yielded_for_fg: false,
+        });
+        let txt = build_copyable_text(&st);
+        assert!(txt.contains("指令：整理下载目录"));
+        assert!(txt.contains("[0.5s] 扫描文件 — 12 个文件"));
+        assert!(txt.contains("慢脑 bg-7 (18s)：汇总结论"));
+        assert!(txt.contains("写入 markdown"));
     }
 }

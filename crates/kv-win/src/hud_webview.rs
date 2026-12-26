@@ -1,0 +1,535 @@
+//! Thin native Win32 + WebView2 Acrylic host for the cross-platform macOS-style HUD frontend.
+//! Runs in software-composited mode (`+0 MiB` VRAM, ~87 MB private RAM), keeps `WS_EX_NOACTIVATE`
+//! by default (only allowing focus on-demand when typing in the composer), and stays 100% invisible
+//! to GDI screen captures via `WDA_EXCLUDEFROMCAPTURE`.
+
+#![cfg(windows)]
+
+use serde::Deserialize;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2Controller2, ICoreWebView2EnvironmentOptions, COREWEBVIEW2_COLOR,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+};
+use webview2_com::{
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, WebMessageReceivedEventHandler,
+};
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::EventRegistrationToken;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, IsWindow, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
+    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_MOUSEACTIVATE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+use crate::hud_win::{
+    copy_text_to_clipboard, hud_dpi_scale, primary_work_area, set_webview_confirm_rects,
+    update_hud_screen_rect, WM_HUD_SHOW_MENU,
+};
+
+static WEBVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WEBVIEW_FOCUSABLE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct WebViewGeoState {
+    hud_owner_hwnd: isize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    user_dragged: bool,
+    hidden: bool,
+    prev_fg: isize,
+}
+
+static WV_GEO: OnceLock<Mutex<WebViewGeoState>> = OnceLock::new();
+
+fn lock_geo() -> std::sync::MutexGuard<'static, WebViewGeoState> {
+    WV_GEO
+        .get_or_init(|| Mutex::new(WebViewGeoState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn is_webview_active() -> bool {
+    WEBVIEW_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HostMsg {
+    Resize {
+        w: f32,
+        h: f32,
+    },
+    MoveBy {
+        dx: f32,
+        dy: f32,
+    },
+    SetFocusable {
+        value: bool,
+    },
+    CopyText {
+        text: String,
+    },
+    ContextMenu,
+    ConfirmRects {
+        confirm: [i32; 4],
+        cancel: [i32; 4],
+        stop: [i32; 4],
+    },
+}
+
+pub struct WebViewHudHost {
+    hwnd: HWND,
+    controller: Rc<RefCell<Option<ICoreWebView2Controller>>>,
+}
+
+unsafe fn set_noactivate_style(hwnd: HWND, noactivate: bool) {
+    let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    let next = if noactivate {
+        cur | (WS_EX_NOACTIVATE.0 as i32)
+    } else {
+        cur & !(WS_EX_NOACTIVATE.0 as i32)
+    };
+    if next != cur {
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+    }
+}
+
+unsafe extern "system" fn wv_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => {
+            if WEBVIEW_FOCUSABLE.load(Ordering::Relaxed) {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE
+                && WEBVIEW_FOCUSABLE.swap(false, Ordering::SeqCst)
+            {
+                set_noactivate_style(hwnd, true);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn apply_window_bounds(
+    hwnd: HWND,
+    ctrl: Option<&ICoreWebView2Controller>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        x,
+        y,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+    if let Some(c) = ctrl {
+        let _ = c.SetBounds(RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        });
+    }
+    update_hud_screen_rect([x, y, x + w, y + h]);
+}
+
+unsafe fn handle_host_message(
+    hwnd: HWND,
+    ctrl_holder: &Rc<RefCell<Option<ICoreWebView2Controller>>>,
+    wv_opt: Option<&ICoreWebView2>,
+    raw: &str,
+) {
+    let Ok(msg) = serde_json::from_str::<HostMsg>(raw) else {
+        return;
+    };
+    let scale = hud_dpi_scale(hwnd);
+    let work = primary_work_area();
+    let margin = (18.0 * scale).round() as i32;
+
+    match msg {
+        HostMsg::Resize { w, h } => {
+            let phys_w = (w * scale).round().clamp(120.0, 720.0) as i32;
+            let phys_h = (h * scale).round().clamp(32.0, 960.0) as i32;
+            let (nx, ny, hidden) = {
+                let mut g = lock_geo();
+                let mut nx = if g.user_dragged {
+                    g.x
+                } else {
+                    work.right - phys_w - margin
+                };
+                let mut ny = if g.user_dragged {
+                    g.y
+                } else {
+                    work.top + margin
+                };
+                nx = nx.clamp(work.left, (work.right - phys_w).max(work.left));
+                ny = ny.clamp(work.top, (work.bottom - phys_h).max(work.top));
+                g.x = nx;
+                g.y = ny;
+                g.w = phys_w;
+                g.h = phys_h;
+                (nx, ny, g.hidden)
+            };
+            let ctrl_ref = ctrl_holder.borrow();
+            apply_window_bounds(hwnd, ctrl_ref.as_ref(), nx, ny, phys_w, phys_h);
+            if hidden {
+                update_hud_screen_rect([0, 0, 0, 0]);
+            }
+        }
+        HostMsg::MoveBy { dx, dy } => {
+            let pdx = (dx * scale).round() as i32;
+            let pdy = (dy * scale).round() as i32;
+            if pdx == 0 && pdy == 0 {
+                return;
+            }
+            let (nx, ny, w, h) = {
+                let mut g = lock_geo();
+                g.user_dragged = true;
+                g.x = (g.x + pdx).clamp(work.left, (work.right - g.w).max(work.left));
+                g.y = (g.y + pdy).clamp(work.top, (work.bottom - g.h).max(work.top));
+                (g.x, g.y, g.w, g.h)
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                nx,
+                ny,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            update_hud_screen_rect([nx, ny, nx + w, ny + h]);
+        }
+        HostMsg::SetFocusable { value } => {
+            if value {
+                let cur_fg = GetForegroundWindow();
+                {
+                    let mut g = lock_geo();
+                    if cur_fg.0 as isize != 0 && cur_fg != hwnd {
+                        g.prev_fg = cur_fg.0 as isize;
+                    }
+                }
+                WEBVIEW_FOCUSABLE.store(true, Ordering::SeqCst);
+                set_noactivate_style(hwnd, false);
+                let _ = SetForegroundWindow(hwnd);
+                if let Some(ctrl) = ctrl_holder.borrow().as_ref() {
+                    let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
+                if let Some(wv) = wv_opt {
+                    let js = HSTRING::from("document.getElementById('composer-input')?.focus();");
+                    let _ = wv.ExecuteScript(PCWSTR(js.as_ptr()), None);
+                }
+            } else {
+                WEBVIEW_FOCUSABLE.store(false, Ordering::SeqCst);
+                set_noactivate_style(hwnd, true);
+                let prev = {
+                    let mut g = lock_geo();
+                    let p = g.prev_fg;
+                    g.prev_fg = 0;
+                    p
+                };
+                if prev != 0 {
+                    let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
+                    if IsWindow(prev_hwnd).as_bool() {
+                        let _ = SetForegroundWindow(prev_hwnd);
+                    }
+                }
+            }
+        }
+        HostMsg::CopyText { text } => {
+            let _ = copy_text_to_clipboard(hwnd, &text);
+        }
+        HostMsg::ContextMenu => {
+            let owner = lock_geo().hud_owner_hwnd;
+            if owner != 0 {
+                let _ = PostMessageW(
+                    HWND(owner as *mut core::ffi::c_void),
+                    WM_HUD_SHOW_MENU,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        HostMsg::ConfirmRects {
+            confirm,
+            cancel,
+            stop,
+        } => {
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let scale_rect = |r: [i32; 4]| {
+                [
+                    (r[0] as f32 * scale).round() as i32,
+                    (r[1] as f32 * scale).round() as i32,
+                    (r[2] as f32 * scale).round() as i32,
+                    (r[3] as f32 * scale).round() as i32,
+                ]
+            };
+            set_webview_confirm_rects(
+                scale_rect(confirm),
+                scale_rect(cancel),
+                scale_rect(stop),
+                [wr.left, wr.top],
+            );
+        }
+    }
+}
+
+impl WebViewHudHost {
+    /// Create the transparent Acrylic WebView2 host window on the HUD STA thread and
+    /// begin asynchronously loading `url`.
+    pub unsafe fn create(
+        hud_owner_hwnd: HWND,
+        url: String,
+        on_ready: impl Fn() + 'static,
+    ) -> Option<Self> {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls = w!("KvDiveHudWebViewClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wv_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let work = primary_work_area();
+        let init_w = 240;
+        let init_h = 48;
+        let init_x = (work.right - init_w - 22).max(work.left);
+        let init_y = work.top + 22;
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            cls,
+            w!("KV-Dive HUD WebView"),
+            WS_POPUP,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .ok()?;
+
+        // Native Win11 rounded corners + frosted Acrylic backdrop + capture exclusion
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        // DWMSBT_TRANSIENTWINDOW = 3 (Win11 Acrylic frosted glass)
+        let acrylic: i32 = 3;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &acrylic as *const _ as *const _,
+            std::mem::size_of_val(&acrylic) as u32,
+        );
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+
+        {
+            let mut g = lock_geo();
+            *g = WebViewGeoState {
+                hud_owner_hwnd: hud_owner_hwnd.0 as isize,
+                x: init_x,
+                y: init_y,
+                w: init_w,
+                h: init_h,
+                user_dragged: false,
+                hidden: false,
+                prev_fg: 0,
+            };
+        }
+
+        let controller: Rc<RefCell<Option<ICoreWebView2Controller>>> = Rc::new(RefCell::new(None));
+        let ctrl_env = controller.clone();
+
+        let opts = CoreWebView2EnvironmentOptions::default();
+        // Software-composited Chromium: +0 MiB GPU VRAM, ~87 MB private RAM on Windows 11
+        let extra_args = std::env::var("DIVE_HUD_GPU")
+            .ok()
+            .filter(|v| v == "1")
+            .map(|_| {
+                "--disable-extensions --disable-background-networking --disable-sync"
+            })
+            .unwrap_or(
+                "--disable-gpu --disable-gpu-compositing --disable-extensions --disable-background-networking --disable-sync",
+            );
+        opts.set_additional_browser_arguments(extra_args.to_string());
+        let env_opts: ICoreWebView2EnvironmentOptions = opts.into();
+
+        let udf_base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("KV-Dive")
+            .join("hud-webview-data");
+        let udf_w = HSTRING::from(udf_base.to_string_lossy().as_ref());
+
+        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+            move |res, env| {
+                if let (Ok(()), Some(env)) = (&res, env) {
+                    let ctrl_inner = ctrl_env.clone();
+                    let url_c = url.clone();
+                    let ready_cb = Rc::new(on_ready);
+                    let ready_c = ready_cb.clone();
+                    let ctrl_handler =
+                        CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                            move |cres, ctrl| {
+                                if let (Ok(()), Some(ctrl)) = (&cres, ctrl) {
+                                    let (w, h, hidden) = {
+                                        let g = lock_geo();
+                                        (g.w, g.h, g.hidden)
+                                    };
+                                    let _ = ctrl.SetBounds(RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: w,
+                                        bottom: h,
+                                    });
+                                    let _ = ctrl.SetIsVisible(BOOL(1));
+                                    if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
+                                        let _ = ctrl2.SetDefaultBackgroundColor(
+                                            COREWEBVIEW2_COLOR {
+                                                A: 0,
+                                                R: 0,
+                                                G: 0,
+                                                B: 0,
+                                            },
+                                        );
+                                    }
+                                    if let Ok(wv) = ctrl.CoreWebView2() {
+                                        if let Ok(settings) = wv.Settings() {
+                                            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                                            let _ = settings.SetAreDevToolsEnabled(false);
+                                            let _ = settings.SetIsStatusBarEnabled(false);
+                                            let _ = settings.SetIsZoomControlEnabled(false);
+                                        }
+                                        let ctrl_msg = ctrl_inner.clone();
+                                        let wv_msg = wv.clone();
+                                        let msg_handler = WebMessageReceivedEventHandler::create(
+                                            Box::new(move |_sender, args| {
+                                                if let Some(args) = args {
+                                                    let mut pw = PWSTR::null();
+                                                    if args.TryGetWebMessageAsString(&mut pw).is_ok()
+                                                        && !pw.is_null()
+                                                    {
+                                                        let msg_str = pw.to_string().ok();
+                                                        CoTaskMemFree(Some(pw.0 as *const _));
+                                                        if let Some(s) = msg_str {
+                                                            handle_host_message(
+                                                                hwnd,
+                                                                &ctrl_msg,
+                                                                Some(&wv_msg),
+                                                                &s,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                Ok(())
+                                            }),
+                                        );
+                                        let mut tok = EventRegistrationToken::default();
+                                        let _ = wv.add_WebMessageReceived(&msg_handler, &mut tok);
+                                        let url_w = HSTRING::from(url_c.as_str());
+                                        let _ = wv.Navigate(PCWSTR(url_w.as_ptr()));
+                                    }
+                                    *ctrl_inner.borrow_mut() = Some(ctrl);
+                                    WEBVIEW_ACTIVE.store(true, Ordering::SeqCst);
+                                    if !hidden {
+                                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                        let g = lock_geo();
+                                        update_hud_screen_rect([g.x, g.y, g.x + g.w, g.y + g.h]);
+                                    }
+                                    ready_c();
+                                }
+                                Ok(())
+                            },
+                        ));
+                    let _ = env.CreateCoreWebView2Controller(hwnd, &ctrl_handler);
+                }
+                Ok(())
+            },
+        ));
+
+        if CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            PCWSTR(udf_w.as_ptr()),
+            &env_opts,
+            &env_handler,
+        )
+        .is_err()
+        {
+            let _ = DestroyWindow(hwnd);
+            return None;
+        }
+
+        Some(Self { hwnd, controller })
+    }
+
+    pub unsafe fn set_visible(&self, visible: bool) {
+        let mut g = lock_geo();
+        g.hidden = !visible;
+        if visible {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            update_hud_screen_rect([g.x, g.y, g.x + g.w, g.y + g.h]);
+        } else {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            update_hud_screen_rect([0, 0, 0, 0]);
+        }
+    }
+
+    pub unsafe fn destroy(&mut self) {
+        WEBVIEW_ACTIVE.store(false, Ordering::SeqCst);
+        WEBVIEW_FOCUSABLE.store(false, Ordering::SeqCst);
+        if let Some(ctrl) = self.controller.borrow_mut().take() {
+            let _ = ctrl.Close();
+        }
+        if self.hwnd.0 as isize != 0 {
+            let _ = DestroyWindow(self.hwnd);
+            self.hwnd = HWND::default();
+        }
+        update_hud_screen_rect([0, 0, 0, 0]);
+    }
+}

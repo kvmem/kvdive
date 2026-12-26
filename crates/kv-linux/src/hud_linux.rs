@@ -1,3 +1,4 @@
+pub use kv_core::hud_hub::{HudHub, HudSignal};
 use kv_core::types::{
     ActivityEvent, ConfirmDecision, ConfirmRequest, HaloTarget, HudEvent, WorkerHudStatus,
 };
@@ -6,17 +7,6 @@ use kv_core::types::{ActivityKind, HaloStyle};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HudSignal {
-    Stop,
-    Mute,
-    Takeover,
-    CancelWorkers,
-    OpenWorkspace,
-    PowerResume,
-    Quit,
-}
 
 static SUPPRESS_TAKEOVER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -36,7 +26,7 @@ pub fn suppress_takeover_for(duration_ms: u64) {
 #[cfg(target_os = "linux")]
 mod x11_hud {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
     use std::sync::atomic::AtomicBool;
     use std::sync::{mpsc, Arc, Mutex};
@@ -338,6 +328,221 @@ for line in sys.stdin:
         reply: Option<oneshot::Sender<ConfirmDecision>>,
     }
 
+    const LINUX_WEBKIT_HOST_PY: &str = r#"
+import ctypes, json, os, sys
+try:
+    ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG = SIGKILL
+except Exception:
+    pass
+os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+try:
+    import cairo, gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    try:
+        gi.require_version("WebKit2", "4.1")
+    except Exception:
+        gi.require_version("WebKit2", "4.0")
+    from gi.repository import Gtk, Gdk, WebKit2, GLib
+except Exception:
+    sys.exit(42)
+
+url = sys.argv[1] if len(sys.argv) > 1 else ""
+if not url:
+    sys.exit(2)
+
+win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+win.set_title("KV-Dive HUD")
+screen = win.get_screen()
+visual = screen.get_rgba_visual()
+if visual:
+    win.set_visual(visual)
+win.set_app_paintable(True)
+win.set_decorated(False)
+win.set_keep_above(True)
+win.set_skip_taskbar_hint(True)
+win.set_skip_pager_hint(True)
+win.set_accept_focus(False)
+win.set_focus_on_map(False)
+win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+
+def get_workarea():
+    disp = screen.get_display()
+    mon = disp.get_primary_monitor() if disp else None
+    if mon:
+        wa = mon.get_workarea()
+        if wa.width > 0 and wa.height > 0:
+            return wa.x, wa.y, wa.width, wa.height
+    return 0, 32, max(800, screen.get_width()), max(600, screen.get_height() - 32)
+
+state = {"x": 0, "y": 40, "w": 240, "h": 66, "dragged": False}
+
+def emit_rect():
+    print(f"HUD_RECT {state['x']} {state['y']} {state['x']+state['w']} {state['y']+state['h']}", flush=True)
+
+def place_window(w, h):
+    wx, wy, ww, wh = get_workarea()
+    w = max(120, min(680, int(w)))
+    h = max(44, min(780, int(h)))
+    if not state["dragged"]:
+        x = wx + ww - w - 10
+        y = wy + 8
+    else:
+        x = state["x"]
+        y = state["y"]
+    x = max(wx, min(wx + ww - w, x))
+    y = max(wy, min(wy + wh - h, y))
+    state["x"], state["y"], state["w"], state["h"] = x, y, w, h
+    win.resize(w, h)
+    win.move(x, y)
+    emit_rect()
+
+def on_draw(widget, cr):
+    cr.set_operator(cairo.OPERATOR_CLEAR)
+    cr.paint()
+    cr.set_operator(cairo.OPERATOR_OVER)
+    return False
+win.connect("draw", on_draw)
+
+ucm = WebKit2.UserContentManager()
+def on_host_msg(_ucm, js_res):
+    try:
+        raw = js_res.get_js_value().to_string()
+        msg = json.loads(raw)
+    except Exception:
+        return
+    t = msg.get("type")
+    if t == "resize":
+        place_window(msg.get("w", 240), msg.get("h", 66))
+    elif t == "move_by":
+        wx, wy, ww, wh = get_workarea()
+        dx = int(round(msg.get("dx", 0)))
+        dy = int(round(msg.get("dy", 0)))
+        state["dragged"] = True
+        state["x"] = max(wx, min(wx + ww - state["w"], state["x"] + dx))
+        state["y"] = max(wy, min(wy + wh - state["h"], state["y"] + dy))
+        win.move(state["x"], state["y"])
+        emit_rect()
+    elif t == "set_focusable":
+        val = bool(msg.get("value", False))
+        win.set_accept_focus(val)
+        if val:
+            win.present()
+    elif t == "copy_text":
+        txt = msg.get("text", "")
+        if txt:
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(txt, -1)
+            cb.store()
+    elif t == "confirm_rects":
+        c = msg.get("confirm", [0,0,0,0])
+        ca = msg.get("cancel", [0,0,0,0])
+        st = msg.get("stop", [0,0,0,0])
+        ox, oy = state["x"], state["y"]
+        vals = [c[0]+ox, c[1]+oy, c[2]+ox, c[3]+oy, ca[0]+ox, ca[1]+oy, ca[2]+ox, ca[3]+oy, st[0]+ox, st[1]+oy, st[2]+ox, st[3]+oy]
+        print("CONFIRM_RECTS " + " ".join(str(int(v)) for v in vals), flush=True)
+
+ucm.connect("script-message-received::hudHost", on_host_msg)
+ucm.register_script_message_handler("hudHost")
+
+wv = WebKit2.WebView.new_with_user_content_manager(ucm)
+wv.set_background_color(Gdk.RGBA(0, 0, 0, 0))
+settings = wv.get_settings()
+settings.set_enable_developer_extras(False)
+settings.set_enable_write_console_messages_to_stdout(False)
+wv.connect("context-menu", lambda *_: True)
+wv.load_uri(url)
+win.add(wv)
+place_window(240, 66)
+win.show_all()
+print("WEBKIT_READY", flush=True)
+
+win.connect("destroy", Gtk.main_quit)
+Gtk.main()
+"#;
+
+    struct WebKitHudProcess {
+        child: Child,
+    }
+
+    impl WebKitHudProcess {
+        fn spawn(
+            url: &str,
+            hud_rect: Arc<Mutex<[i32; 4]>>,
+            confirm_rects: Arc<Mutex<Option<ConfirmButtonRects>>>,
+        ) -> Option<Self> {
+            let mut child = Command::new("python3")
+                .args(["-u", "-c", LINUX_WEBKIT_HOST_PY, url])
+                .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+                .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+            std::thread::Builder::new()
+                .name("kv-linux-webkit-io".into())
+                .spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    let mut sent_ready = false;
+                    for line in reader.lines().map_while(Result::ok) {
+                        if line.starts_with("WEBKIT_READY") {
+                            if !sent_ready {
+                                sent_ready = true;
+                                let _ = ready_tx.send(true);
+                            }
+                        } else if let Some(rest) = line.strip_prefix("HUD_RECT ") {
+                            let nums: Vec<i32> = rest
+                                .split_whitespace()
+                                .filter_map(|s| s.parse().ok())
+                                .collect();
+                            if nums.len() == 4 {
+                                if let Ok(mut g) = hud_rect.lock() {
+                                    *g = [nums[0], nums[1], nums[2], nums[3]];
+                                }
+                            }
+                        } else if let Some(rest) = line.strip_prefix("CONFIRM_RECTS ") {
+                            let nums: Vec<i32> = rest
+                                .split_whitespace()
+                                .filter_map(|s| s.parse().ok())
+                                .collect();
+                            if nums.len() == 12 {
+                                if let Ok(mut g) = confirm_rects.lock() {
+                                    *g = Some((
+                                        [nums[0], nums[1], nums[2], nums[3]],
+                                        [nums[4], nums[5], nums[6], nums[7]],
+                                        [nums[8], nums[9], nums[10], nums[11]],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !sent_ready {
+                        let _ = ready_tx.send(false);
+                    }
+                })
+                .ok()?;
+
+            if matches!(ready_rx.recv_timeout(Duration::from_secs(4)), Ok(true)) {
+                Some(Self { child })
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        }
+    }
+
+    impl Drop for WebKitHudProcess {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
     enum HudCmd {
         State(HudEvent),
         Halo(HaloTarget),
@@ -346,6 +551,7 @@ for line in sys.stdin:
             req: ConfirmRequest,
             reply: oneshot::Sender<ConfirmDecision>,
         },
+        ResolveConfirm(ConfirmDecision),
         Close,
     }
 
@@ -354,6 +560,7 @@ for line in sys.stdin:
     #[derive(Clone)]
     pub struct HudHandle {
         tx: Option<mpsc::Sender<HudCmd>>,
+        hub: Option<HudHub>,
         acting: Arc<AtomicBool>,
         headless: bool,
         confirm_rects: Arc<Mutex<Option<ConfirmButtonRects>>>,
@@ -523,10 +730,37 @@ for line in sys.stdin:
             let acting_bg = acting.clone();
             let confirm_rects = Arc::new(Mutex::new(None));
             let confirm_rects_bg = confirm_rects.clone();
+            let hud_screen_rect = Arc::new(Mutex::new([0i32; 4]));
+            let hud_screen_rect_bg = hud_screen_rect.clone();
+
+            let want_webkit =
+                !headless && std::env::var("DIVE_HUD_NATIVE").as_deref() != Ok("1");
+            let hub = if want_webkit {
+                tokio::runtime::Handle::try_current().ok().and_then(|rt| {
+                    let tx_res = tx.clone();
+                    let resolver: kv_core::hud_hub::ConfirmResolver = Arc::new(move |dec| {
+                        let _ = tx_res.send(HudCmd::ResolveConfirm(dec));
+                    });
+                    HudHub::start_with_handle(&rt, sig_tx.clone(), Some(resolver)).ok()
+                })
+            } else {
+                None
+            };
+            let webkit_url = hub.as_ref().map(|h| h.url_for_platform("linux"));
+            let hub_bg = hub.clone();
 
             let spawned = std::thread::Builder::new()
                 .name("kv-linux-hud".into())
                 .spawn(move || {
+                    let _webkit_proc = webkit_url.as_deref().and_then(|url| {
+                        WebKitHudProcess::spawn(
+                            url,
+                            hud_screen_rect_bg.clone(),
+                            confirm_rects_bg.clone(),
+                        )
+                    });
+                    let webkit_active = _webkit_proc.is_some();
+
                     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
                         while let Ok(cmd) = rx.recv() {
                             match cmd {
@@ -536,6 +770,9 @@ for line in sys.stdin:
                                 }
                                 _ => {}
                             }
+                        }
+                        if let Some(ref h) = hub_bg {
+                            h.shutdown();
                         }
                         return;
                     };
@@ -568,8 +805,12 @@ for line in sys.stdin:
                     }
                     let _ = conn.flush();
 
-                    // Floating override-redirect HUD card (never steals focus, click-through)
-                    let mut painter = if !headless { HudPainter::spawn() } else { None };
+                    // Floating override-redirect X11 HUD card (fallback when WebKit2 host is inactive)
+                    let mut painter = if !headless && !webkit_active {
+                        HudPainter::spawn()
+                    } else {
+                        None
+                    };
                     let pill_w: u16 = if painter.is_some() { HUD_W } else { 220 };
                     let pill_h: u16 = if painter.is_some() { HUD_H } else { 14 };
                     let mut hud_win: Option<(Window, Gcontext, i32, i32)> = None;
@@ -578,7 +819,7 @@ for line in sys.stdin:
                     let mut cur_detail = String::from("正在初始化…");
                     let mut cached_bgra: Option<Vec<u8>> = None;
 
-                    if !headless {
+                    if !headless && !webkit_active {
                         if let (Ok(win), Ok(gc)) = (conn.generate_id(), conn.generate_id()) {
                             let x = (sw - pill_w as i32 - 20).max(0) as i16;
                             let y = 40i16;
@@ -678,6 +919,34 @@ for line in sys.stdin:
                                         let _ = conn.flush();
                                     }
                                 }
+                                HudCmd::ResolveConfirm(dec) => {
+                                    // Physical-origin guard: reject WebKit confirm clicks injected
+                                    // during KV-Dive's own synthetic input suppression window.
+                                    if dec == ConfirmDecision::Confirmed {
+                                        let ts = now_ms();
+                                        let sup_until = SUPPRESS_TAKEOVER_UNTIL_MS
+                                            .load(Ordering::SeqCst)
+                                            .max(crate::safety_linux::takeover_suppressed_until_ms());
+                                        if ts < sup_until {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(mut ac) = active_confirm.take() {
+                                        if let Ok(mut g) = confirm_rects_bg.lock() {
+                                            *g = None;
+                                        }
+                                        if let Some(ref h) = hub_bg {
+                                            h.clear_confirm();
+                                        }
+                                        if let Some((old, _)) = halo_win.take() {
+                                            let _ = conn.destroy_window(old);
+                                            let _ = conn.flush();
+                                        }
+                                        if let Some(rtx) = ac.reply.take() {
+                                            let _ = rtx.send(dec);
+                                        }
+                                    }
+                                }
                                 HudCmd::Confirm { req, reply } => {
                                     // Cancel any superseded pending confirmation cleanly.
                                     if let Some(mut prev) = active_confirm.take() {
@@ -685,14 +954,17 @@ for line in sys.stdin:
                                             let _ = ptx.send(ConfirmDecision::Cancelled);
                                         }
                                     }
-                                    let Some((win, gc, hx, hy)) = hud_win else {
+                                    if hud_win.is_none() && !webkit_active {
                                         let _ = reply.send(ConfirmDecision::Cancelled);
                                         continue;
-                                    };
+                                    }
                                     let secs = req.timeout_secs.clamp(2, 60);
                                     let deadline = Instant::now() + Duration::from_secs(secs);
                                     let title = format!("Confirm action? · {}", req.action_label);
                                     let detail = req.detail.clone();
+                                    if let Some(ref h) = hub_bg {
+                                        h.set_confirm(&req.action_label, &req.detail, deadline);
+                                    }
                                     if let Some(h) = req.target {
                                         if let Some((old, _)) = halo_win.take() {
                                             let _ = conn.destroy_window(old);
@@ -756,23 +1028,34 @@ for line in sys.stdin:
                                             }
                                         }
                                     }
-                                    make_confirm_buttons_clickable(&conn, win);
-                                    paint_hud(
-                                        &conn,
-                                        win,
-                                        gc,
-                                        depth,
-                                        pill_w,
-                                        pill_h,
-                                        0xD94E28,
-                                        &title,
-                                        &detail,
-                                        Some(secs),
-                                        &mut painter,
-                                        &mut cached_bgra,
-                                        true,
-                                    );
-                                    let _ = conn.sync();
+                                    if let Some((win, gc, hx, hy)) = hud_win {
+                                        make_confirm_buttons_clickable(&conn, win);
+                                        paint_hud(
+                                            &conn,
+                                            win,
+                                            gc,
+                                            depth,
+                                            pill_w,
+                                            pill_h,
+                                            0xD94E28,
+                                            &title,
+                                            &detail,
+                                            Some(secs),
+                                            &mut painter,
+                                            &mut cached_bgra,
+                                            true,
+                                        );
+                                        let _ = conn.sync();
+                                        let shift =
+                                            |b: [i32; 4]| [b[0] + hx, b[1] + hy, b[2] + hx, b[3] + hy];
+                                        if let Ok(mut g) = confirm_rects_bg.lock() {
+                                            *g = Some((
+                                                shift(BTN_CONFIRM),
+                                                shift(BTN_CANCEL),
+                                                shift(BTN_STOP),
+                                            ));
+                                        }
+                                    }
                                     active_confirm = Some(ActiveConfirm {
                                         action_label: title,
                                         detail,
@@ -780,10 +1063,6 @@ for line in sys.stdin:
                                         last_rem_secs: secs,
                                         reply: Some(reply),
                                     });
-                                    let shift = |b: [i32; 4]| [b[0] + hx, b[1] + hy, b[2] + hx, b[3] + hy];
-                                    if let Ok(mut g) = confirm_rects_bg.lock() {
-                                        *g = Some((shift(BTN_CONFIRM), shift(BTN_CANCEL), shift(BTN_STOP)));
-                                    }
                                 }
                                 HudCmd::Halo(h) => {
                                     if !headless {
@@ -1072,14 +1351,29 @@ for line in sys.stdin:
                                             || rep.mask.contains(KeyButMask::BUTTON3)
                                             || rep.mask.contains(KeyButMask::BUTTON4)
                                             || rep.mask.contains(KeyButMask::BUTTON5);
-                                        if takeover_det.observe(
-                                            ts_ms,
-                                            sup_until,
-                                            crate::safety_linux::last_synthetic_pointer(),
-                                            rep.root_x as i32,
-                                            rep.root_y as i32,
-                                            pressed,
-                                        ) {
+                                        let in_hud = hud_screen_rect_bg
+                                            .lock()
+                                            .ok()
+                                            .map(|r| {
+                                                r[2] > r[0]
+                                                    && r[3] > r[1]
+                                                    && point_in_rect(
+                                                        rep.root_x as i32,
+                                                        rep.root_y as i32,
+                                                        *r,
+                                                    )
+                                            })
+                                            .unwrap_or(false);
+                                        if !in_hud
+                                            && takeover_det.observe(
+                                                ts_ms,
+                                                sup_until,
+                                                crate::safety_linux::last_synthetic_pointer(),
+                                                rep.root_x as i32,
+                                                rep.root_y as i32,
+                                                pressed,
+                                            )
+                                        {
                                             last_takeover = Instant::now();
                                             let _ = crate::safety_linux::cancel_and_release_inputs_now();
                                             let _ = sig_tx.send(HudSignal::Takeover);
@@ -1093,6 +1387,9 @@ for line in sys.stdin:
                             if let Some(mut ac) = active_confirm.take() {
                                 if let Ok(mut g) = confirm_rects_bg.lock() {
                                     *g = None;
+                                }
+                                if let Some(ref h) = hub_bg {
+                                    h.clear_confirm();
                                 }
                                 if let Some((old, _)) = halo_win.take() {
                                     let _ = conn.destroy_window(old);
@@ -1162,11 +1459,16 @@ for line in sys.stdin:
                             let _ = conn.ungrab_key(kc, root, base_mod | lv);
                         }
                     }
+                    drop(_webkit_proc);
+                    if let Some(ref h) = hub_bg {
+                        h.shutdown();
+                    }
                     let _ = conn.flush();
                 });
 
             Self {
                 tx: if spawned.is_ok() { Some(tx) } else { None },
+                hub,
                 acting,
                 headless,
                 confirm_rects,
@@ -1174,6 +1476,9 @@ for line in sys.stdin:
         }
 
         pub fn update(&self, ev: &HudEvent) {
+            if let Some(ref hub) = self.hub {
+                hub.update(ev);
+            }
             self.acting.store(
                 matches!(ev.state.as_str(), "acting" | "thinking"),
                 Ordering::SeqCst,
@@ -1183,7 +1488,16 @@ for line in sys.stdin:
             }
         }
 
+        pub fn set_audio_level(&self, level: f32) {
+            if let Some(ref hub) = self.hub {
+                hub.set_audio_level(level);
+            }
+        }
+
         pub fn begin_turn(&self, prompt: &str) {
+            if let Some(ref hub) = self.hub {
+                hub.begin_turn(prompt);
+            }
             self.update(&HudEvent {
                 state: "thinking".into(),
                 label: "思考中".into(),
@@ -1194,25 +1508,48 @@ for line in sys.stdin:
         }
 
         pub fn push_activity(&self, ev: &ActivityEvent) {
+            if let Some(ref hub) = self.hub {
+                hub.push_activity(ev);
+            }
             let state = match ev.kind {
                 ActivityKind::Action => "acting",
                 ActivityKind::Done => "ready",
                 _ => "thinking",
             };
-            self.update(&HudEvent {
-                state: state.into(),
-                label: if state == "acting" {
-                    "操作中".into()
-                } else {
-                    "思考中".into()
-                },
-                detail: ev.summary.clone(),
-                sound: false,
-                tts: String::new(),
-            });
+            self.acting.store(
+                matches!(state, "acting" | "thinking"),
+                Ordering::SeqCst,
+            );
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(HudCmd::State(HudEvent {
+                    state: state.into(),
+                    label: if state == "acting" {
+                        "操作中".into()
+                    } else {
+                        "思考中".into()
+                    },
+                    detail: ev.summary.clone(),
+                    sound: false,
+                    tts: String::new(),
+                }));
+            }
         }
 
         pub fn finish_turn(&self, state: &str, label: &str, reply: &str, elapsed_ms: u64) {
+            self.finish_turn_with_artifacts(state, label, reply, elapsed_ms, &[]);
+        }
+
+        pub fn finish_turn_with_artifacts(
+            &self,
+            state: &str,
+            label: &str,
+            reply: &str,
+            elapsed_ms: u64,
+            artifacts: &[String],
+        ) {
+            if let Some(ref hub) = self.hub {
+                hub.finish_turn(state, label, reply, elapsed_ms, artifacts);
+            }
             let done_label = if elapsed_ms > 0 && label == "已完成" {
                 format!("已完成 · {:.2}s", elapsed_ms as f64 / 1000.0)
             } else {
@@ -1225,17 +1562,20 @@ for line in sys.stdin:
                 .chars()
                 .take(140)
                 .collect();
-            self.update(&HudEvent {
-                state: state.into(),
-                label: done_label,
-                detail: if clean.is_empty() {
-                    "等待语音指令…".into()
-                } else {
-                    clean
-                },
-                sound: false,
-                tts: String::new(),
-            });
+            self.acting.store(false, Ordering::SeqCst);
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(HudCmd::State(HudEvent {
+                    state: state.into(),
+                    label: done_label,
+                    detail: if clean.is_empty() {
+                        "等待语音指令…".into()
+                    } else {
+                        clean
+                    },
+                    sound: false,
+                    tts: String::new(),
+                }));
+            }
         }
 
         pub fn emit_halo(&self, halo: &HaloTarget) {
@@ -1244,7 +1584,11 @@ for line in sys.stdin:
             }
         }
 
-        pub fn set_worker_status(&self, _status: Option<WorkerHudStatus>) {}
+        pub fn set_worker_status(&self, status: Option<WorkerHudStatus>) {
+            if let Some(ref hub) = self.hub {
+                hub.set_worker_status(status);
+            }
+        }
 
         pub fn notify_balloon(&self, _title: &str, _body: &str) {}
 
@@ -1306,9 +1650,19 @@ mod stub_hud {
             Self
         }
         pub fn update(&self, _ev: &HudEvent) {}
+        pub fn set_audio_level(&self, _level: f32) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
+        pub fn finish_turn_with_artifacts(
+            &self,
+            _state: &str,
+            _label: &str,
+            _reply: &str,
+            _elapsed_ms: u64,
+            _artifacts: &[String],
+        ) {
+        }
         pub fn set_worker_status(&self, _status: Option<WorkerHudStatus>) {}
         pub fn notify_balloon(&self, _title: &str, _body: &str) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}

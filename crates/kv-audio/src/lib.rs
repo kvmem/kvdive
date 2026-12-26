@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 pub enum VoiceEvent {
     MicReady(String),
     SpeechStart,
+    AudioLevel(f32),
     PreviewText(String),
     Transcribing,
     Transcript {
@@ -97,6 +98,10 @@ impl VoicePipeline {
                 Vec<u8>,
                 tokio::task::JoinHandle<Result<asr::AsrResult>>,
             )> = None;
+            let mut in_speech = false;
+            let mut last_level_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(200))
+                .unwrap_or_else(std::time::Instant::now);
 
             loop {
                 let chunk = tokio::select! {
@@ -106,9 +111,26 @@ impl VoicePipeline {
                         None => break,
                     }
                 };
+                if in_speech && last_level_emit.elapsed() >= std::time::Duration::from_millis(60) {
+                    let n = chunk.len() / 2;
+                    if n > 0 {
+                        let mut sum_sq = 0.0f64;
+                        for i in 0..n {
+                            let s =
+                                i16::from_le_bytes([chunk[2 * i], chunk[2 * i + 1]]) as f64 / 32768.0;
+                            sum_sq += s * s;
+                        }
+                        let rms = (sum_sq / n as f64).sqrt() as f32;
+                        // Map speech RMS (~0.005..0.18) smoothly onto 0.0..1.0
+                        let level = ((rms * 6.5).sqrt()).clamp(0.0, 1.0);
+                        let _ = ev_tx.send(VoiceEvent::AudioLevel(level));
+                        last_level_emit = std::time::Instant::now();
+                    }
+                }
                 for out in detector.feed(&chunk) {
                     match out {
                         VadOutput::SpeechStart => {
+                            in_speech = true;
                             if let Some(tok) = active_preview_cancel.take() {
                                 tok.cancel();
                             }
@@ -151,6 +173,8 @@ impl VoicePipeline {
                             cached_preview = Some((pcm, handle));
                         }
                         VadOutput::Final(pcm) => {
+                            in_speech = false;
+                            let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
                             let mut reused = false;
                             let res = if let Some((cand_pcm, handle)) = cached_preview.take() {

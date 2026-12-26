@@ -393,6 +393,63 @@ impl Canvas {
         }
     }
 
+    /// Alpha-composite a horizontal slice `[src_y .. src_y + view_h]` of a premultiplied-BGRA
+    /// `src` canvas onto `self` at `(dst_x, dst_y)` using exact Porter-Duff source-over blending.
+    pub fn blit_premultiplied_subrect(
+        &mut self,
+        src: &Canvas,
+        src_y: i32,
+        dst_x: i32,
+        dst_y: i32,
+        view_h: i32,
+    ) {
+        if view_h <= 0 || src.width <= 0 || src.height <= 0 {
+            return;
+        }
+        let copy_w = src.width.min(self.width - dst_x);
+        if copy_w <= 0 {
+            return;
+        }
+        for row in 0..view_h {
+            let sy = src_y + row;
+            let dy = dst_y + row;
+            if sy < 0 || sy >= src.height || dy < 0 || dy >= self.height {
+                continue;
+            }
+            let s_off = (sy as usize) * (src.width as usize);
+            let d_off = (dy as usize) * (self.width as usize);
+            for col in 0..copy_w {
+                let dx = dst_x + col;
+                if dx < 0 || dx >= self.width {
+                    continue;
+                }
+                let spx = src.pixels[s_off + col as usize];
+                let sa = (spx >> 24) & 0xFF;
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 {
+                    self.pixels[d_off + dx as usize] = spx;
+                    continue;
+                }
+                let sr = (spx >> 16) & 0xFF;
+                let sg = (spx >> 8) & 0xFF;
+                let sb = spx & 0xFF;
+                let dpx = self.pixels[d_off + dx as usize];
+                let inv = 255 - sa;
+                let da = (dpx >> 24) & 0xFF;
+                let dr = (dpx >> 16) & 0xFF;
+                let dg = (dpx >> 8) & 0xFF;
+                let db = dpx & 0xFF;
+                let oa = (sa + (da * inv + 127) / 255).min(255);
+                let or = (sr + (dr * inv + 127) / 255).min(oa);
+                let og = (sg + (dg * inv + 127) / 255).min(oa);
+                let ob = (sb + (db * inv + 127) / 255).min(oa);
+                self.pixels[d_off + dx as usize] = (oa << 24) | (or << 16) | (og << 8) | ob;
+            }
+        }
+    }
+
     /// Composite grayscale anti-aliased text mask (`scratch_bgra` rendered white-on-black)
     /// into this premultiplied canvas with the desired text color.
     pub fn composite_text_mask(
@@ -533,5 +590,42 @@ mod tests {
         let center_a = (c_idle.pixels[16 * 32 + 16] >> 24) & 0xFF;
         assert!(center_a > 200, "tray badge center should be opaque");
         assert_ne!(c_idle.pixels[25 * 32 + 25], c_busy.pixels[25 * 32 + 25]);
+    }
+
+    #[test]
+    fn blit_premultiplied_subrect_clips_and_preserves_alpha_invariant() {
+        let mut dst = Canvas::new(60, 40);
+        dst.fill_round_rect(
+            0.0,
+            0.0,
+            60.0,
+            40.0,
+            4.0,
+            Rgba::new(15, 20, 32, 230),
+            None,
+        );
+        let mut src = Canvas::new(40, 80);
+        src.fill_round_rect(
+            4.0,
+            30.0,
+            32.0,
+            24.0,
+            6.0,
+            Rgba::new(56, 189, 248, 160),
+            None,
+        );
+        // Blit slice starting at src_y=25 with height=20 into dst at (10, 10)
+        dst.blit_premultiplied_subrect(&src, 25, 10, 10, 20);
+        for &px in &dst.pixels {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a);
+        }
+        // Pixel at dst (25, 20) corresponds to src (15, 35) -> tinted bright cyan/blue
+        let tinted = dst.pixels[20 * 60 + 25];
+        let base = dst.pixels[5 * 60 + 5];
+        assert!((tinted & 0xFF) > (base & 0xFF));
     }
 }

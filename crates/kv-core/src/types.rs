@@ -238,6 +238,8 @@ pub struct WorkerHudStatus {
     pub stage: String,
     pub elapsed_sec: u64,
     pub recent_step: String,
+    #[serde(default)]
+    pub recent_steps: Vec<String>,
     pub yielded_for_fg: bool,
 }
 
