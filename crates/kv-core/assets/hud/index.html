@@ -1,0 +1,1546 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>KV-Dive HUD</title>
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    --font-mono: "SF Mono", "Cascadia Mono", "Consolas", "JetBrains Mono", monospace;
+
+    --surface: rgba(24, 24, 28, 0.80);
+    --surface-elevated: rgba(255, 255, 255, 0.055);
+    --surface-hover: rgba(255, 255, 255, 0.105);
+    --surface-active: rgba(255, 255, 255, 0.16);
+    --border-outer: rgba(255, 255, 255, 0.14);
+    --border-subtle: rgba(255, 255, 255, 0.085);
+    --top-sheen: rgba(255, 255, 255, 0.17);
+
+    --text-primary: rgba(255, 255, 255, 0.94);
+    --text-secondary: rgba(235, 235, 245, 0.64);
+    --text-tertiary: rgba(235, 235, 245, 0.38);
+
+    --accent: #30d158;
+    --accent-soft: rgba(48, 209, 88, 0.16);
+    --accent-border: rgba(48, 209, 88, 0.36);
+
+    --apple-red: #ff453a;
+    --apple-orange: #ff9f0a;
+    --apple-green: #30d158;
+    --apple-blue: #0a84ff;
+    --apple-indigo: #5e5ce6;
+
+    --radius-card: 16px;
+    --radius-pill: 20px;
+    --spring: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent !important;
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  /* Platform-tuned framing:
+     - Win11 Acrylic paints the full HWND rounded by DWM (8px), so zero outer margin prevents double edges.
+     - Linux X11 RGBA has true per-pixel alpha, so 12px outer padding holds a smooth macOS shadow. */
+  body.platform-win {
+    --surface: rgba(26, 26, 31, 0.72);
+    --radius-card: 10px;
+    --radius-pill: 10px;
+  }
+  body.platform-win #stage {
+    padding: 0;
+  }
+  body.platform-win .shell {
+    box-shadow: inset 0 1px 0 var(--top-sheen);
+  }
+
+  body.platform-linux {
+    --surface: rgba(22, 23, 28, 0.90);
+    --radius-card: 16px;
+    --radius-pill: 22px;
+  }
+  body.platform-linux #stage {
+    padding: 10px 12px 16px 12px;
+  }
+  body.platform-linux .shell {
+    box-shadow:
+      0 18px 42px rgba(0, 0, 0, 0.50),
+      0 4px 12px rgba(0, 0, 0, 0.32),
+      inset 0 1px 0 var(--top-sheen);
+  }
+
+  body.platform-browser {
+    background: radial-gradient(circle at 20% 20%, #1c2233 0%, #0d1017 100%) !important;
+    display: flex;
+    align-items: flex-start;
+    justify-content: flex-end;
+    padding: 20px;
+  }
+  body.platform-browser .shell {
+    box-shadow:
+      0 24px 56px rgba(0, 0, 0, 0.55),
+      inset 0 1px 0 var(--top-sheen);
+  }
+
+  #stage {
+    display: inline-block;
+    width: fit-content;
+    height: fit-content;
+  }
+
+  /* Semantic Apple palette */
+  .shell[data-state="ready"]        { --accent: #30d158; --accent-soft: rgba(48,209,88,0.16);   --accent-border: rgba(48,209,88,0.34); }
+  .shell[data-state="listening"],
+  .shell[data-state="preview"]      { --accent: #0a84ff; --accent-soft: rgba(10,132,255,0.18);  --accent-border: rgba(10,132,255,0.40); }
+  .shell[data-state="transcribing"] { --accent: #ff9f0a; --accent-soft: rgba(255,159,10,0.17);  --accent-border: rgba(255,159,10,0.38); }
+  .shell[data-state="thinking"]     { --accent: #bf5af2; --accent-soft: rgba(191,90,242,0.17);  --accent-border: rgba(191,90,242,0.38); }
+  .shell[data-state="acting"]       { --accent: #64d2ff; --accent-soft: rgba(100,210,255,0.17); --accent-border: rgba(100,210,255,0.38); }
+  .shell[data-state="confirm"],
+  .shell[data-state="takeover"]     { --accent: #ff9f0a; --accent-soft: rgba(255,159,10,0.18);  --accent-border: rgba(255,159,10,0.42); }
+  .shell[data-state="muted"]        { --accent: #8e8e93; --accent-soft: rgba(142,142,147,0.16); --accent-border: rgba(142,142,147,0.30); }
+  .shell[data-state="error"]        { --accent: #ff453a; --accent-soft: rgba(255,69,58,0.18);   --accent-border: rgba(255,69,58,0.42); }
+
+  .shell {
+    position: relative;
+    background:
+      radial-gradient(220px 110px at 22px 0px, var(--accent-soft), transparent 72%),
+      var(--surface);
+    border: 1px solid var(--border-outer);
+    border-radius: var(--radius-card);
+    overflow: hidden;
+    transition: width 220ms var(--spring), border-radius 220ms var(--spring), background 260ms ease;
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+  }
+
+  .shell.mode-pill {
+    width: 212px;
+    border-radius: var(--radius-pill);
+  }
+  .shell.mode-pill.has-worker {
+    width: 274px;
+  }
+  .shell.mode-listen {
+    width: 320px;
+    border-radius: var(--radius-pill);
+  }
+  .shell.mode-live {
+    width: 392px;
+  }
+  .shell.mode-drawer {
+    width: 432px;
+  }
+  .shell.mode-confirm {
+    width: 424px;
+    border-color: rgba(255, 159, 10, 0.42);
+  }
+
+  /* Status Orb */
+  .orb {
+    position: relative;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: 0 0 auto;
+    box-shadow: 0 0 10px var(--accent);
+    transition: background 200ms ease, box-shadow 200ms ease;
+  }
+  .orb.pulse::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 1.5px solid var(--accent);
+    opacity: 0;
+    animation: orb-ring 1.7s var(--spring) infinite;
+  }
+  @keyframes orb-ring {
+    0%   { transform: scale(0.75); opacity: 0.72; }
+    100% { transform: scale(2.15); opacity: 0; }
+  }
+
+  /* Icon & Pill Buttons (Apple Control Center micro-interactions) */
+  button {
+    font-family: inherit;
+    border: none;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+    padding: 0;
+    outline: none;
+  }
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    background: transparent;
+    transition: background 140ms ease, color 140ms ease, transform 120ms var(--spring);
+    flex: 0 0 auto;
+  }
+  .icon-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+  .icon-btn:active {
+    background: var(--surface-active);
+    transform: scale(0.92);
+  }
+  .icon-btn.danger:hover {
+    background: rgba(255, 69, 58, 0.20);
+    color: #ff6961;
+  }
+  .icon-btn.active-muted {
+    background: rgba(255, 69, 58, 0.16);
+    color: #ff6961;
+  }
+  .icon-btn svg, .pill-btn svg {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .pill-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms var(--spring);
+    white-space: nowrap;
+  }
+  .pill-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+    border-color: rgba(255, 255, 255, 0.18);
+  }
+  .pill-btn:active {
+    transform: scale(0.96);
+  }
+  .pill-btn.success {
+    background: rgba(48, 209, 88, 0.18);
+    border-color: rgba(48, 209, 88, 0.42);
+    color: #7ee79f;
+  }
+  .pill-btn.danger {
+    background: rgba(255, 69, 58, 0.15);
+    border-color: rgba(255, 69, 58, 0.34);
+    color: #ff8a80;
+  }
+  .pill-btn.danger:hover {
+    background: rgba(255, 69, 58, 0.25);
+    color: #ffd0cc;
+  }
+  .pill-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+    transform: none;
+  }
+
+  .timer-pill {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    line-height: 1.4;
+    flex: 0 0 auto;
+  }
+
+  /* ==================== 1. IDLE DYNAMIC PILL ==================== */
+  .pill-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 8px 0 13px;
+    cursor: grab;
+  }
+  .pill-bar:active { cursor: grabbing; }
+  .pill-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .pill-title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .pill-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09);
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    flex: 0 0 auto;
+  }
+  .pill-badge.worker-dot {
+    background: rgba(94, 92, 230, 0.25);
+    color: #b5b4ff;
+  }
+  .pill-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  /* ==================== 2. VOICE WAVEFORM PILL ==================== */
+  .listen-bar {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 10px 12px 10px 14px;
+    cursor: grab;
+  }
+  .waveform {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 22px;
+    flex: 0 0 auto;
+  }
+  .waveform span {
+    width: 3px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--accent);
+    transition: height 65ms ease-out;
+  }
+  .listen-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .listen-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.25;
+  }
+  .listen-preview {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+
+  /* ==================== 3 & 4. LIVE CARD & PINNED DRAWER ==================== */
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 11px 11px 9px 14px;
+    cursor: grab;
+  }
+  .header:active { cursor: grabbing; }
+  .header-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.012em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .header-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+  }
+
+  /* Toolbar inside pinned drawer */
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 12px 9px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .pager-label {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    padding: 0 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .nav-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .nav-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+  .nav-btn:disabled { opacity: 0.30; cursor: default; }
+  .nav-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Scrollable body viewport */
+  .body {
+    padding: 10px 13px 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .shell.mode-drawer .body {
+    max-height: 410px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scroll-behavior: smooth;
+  }
+  .shell.mode-drawer .body::-webkit-scrollbar {
+    width: 5px;
+  }
+  .shell.mode-drawer .body::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .shell.mode-drawer .body::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.20);
+    border-radius: 999px;
+  }
+  .shell.mode-drawer .body::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.34);
+  }
+
+  .prompt-chip {
+    font-size: 12.5px;
+    line-height: 1.48;
+    color: rgba(235, 235, 245, 0.84);
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 8px 11px;
+    user-select: text;
+    -webkit-user-select: text;
+    word-break: break-word;
+  }
+  .shell.mode-live .prompt-chip {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 6px 10px;
+  }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-tertiary);
+    margin-bottom: -4px;
+    padding-left: 2px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* Rich Markdown Reply Surface */
+  .reply-card {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.065), rgba(255, 255, 255, 0.035));
+    border: 1px solid var(--border-subtle);
+    border-left: 2.5px solid var(--accent);
+    border-radius: 11px;
+    padding: 10px 12px;
+    font-size: 13px;
+    line-height: 1.60;
+    color: var(--text-primary);
+    user-select: text;
+    -webkit-user-select: text;
+    word-break: break-word;
+  }
+  .shell.mode-live .reply-card {
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .reply-card p { margin: 0 0 8px 0; }
+  .reply-card p:last-child { margin-bottom: 0; }
+  .reply-card h1, .reply-card h2, .reply-card h3, .reply-card h4 {
+    margin: 10px 0 5px 0;
+    font-weight: 650;
+    color: #ffffff;
+    line-height: 1.35;
+  }
+  .reply-card h1:first-child, .reply-card h2:first-child, .reply-card h3:first-child { margin-top: 0; }
+  .reply-card h1 { font-size: 14.5px; }
+  .reply-card h2 { font-size: 13.8px; }
+  .reply-card h3, .reply-card h4 { font-size: 13px; }
+  .reply-card ul, .reply-card ol {
+    margin: 4px 0 8px 0;
+    padding-left: 18px;
+  }
+  .reply-card li { margin: 3px 0; }
+  .reply-card strong { color: #ffffff; font-weight: 650; }
+  .reply-card blockquote {
+    margin: 6px 0;
+    padding: 4px 10px;
+    border-left: 2px solid rgba(255, 255, 255, 0.22);
+    color: var(--text-secondary);
+  }
+  .reply-card code {
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.09);
+    color: #93c5fd;
+  }
+  .code-wrap {
+    position: relative;
+    margin: 7px 0;
+    border-radius: 9px;
+    background: rgba(0, 0, 0, 0.34);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  .code-wrap pre {
+    margin: 0;
+    padding: 9px 10px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.48;
+    color: rgba(235, 240, 250, 0.90);
+  }
+  .code-wrap pre code { background: none; padding: 0; color: inherit; }
+  .code-copy-btn {
+    position: absolute;
+    top: 5px;
+    right: 6px;
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.10);
+    color: var(--text-secondary);
+  }
+  .code-copy-btn:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+
+  /* Clickable macOS File Attachment Chips */
+  .artifacts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .file-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: rgba(10, 132, 255, 0.13);
+    border: 1px solid rgba(10, 132, 255, 0.30);
+    color: #82c4ff;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background 140ms ease, transform 120ms var(--spring);
+  }
+  .file-chip:hover {
+    background: rgba(10, 132, 255, 0.24);
+    color: #c7e5ff;
+  }
+  .file-chip:active { transform: scale(0.97); }
+  .file-chip span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .file-chip svg { width: 13px; height: 13px; flex: 0 0 auto; stroke: currentColor; fill: none; stroke-width: 1.7; }
+
+  /* Step Timeline */
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .step-row {
+    display: grid;
+    grid-template-columns: 15px 38px 1fr;
+    gap: 6px;
+    align-items: start;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.032);
+    font-size: 12.2px;
+    line-height: 1.42;
+  }
+  .step-row.current {
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+  .step-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 17px;
+  }
+  .step-icon svg {
+    width: 12px;
+    height: 12px;
+    stroke: var(--apple-green);
+    fill: none;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .step-spinner {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 8px var(--accent);
+    animation: breathe 1.2s ease-in-out infinite;
+  }
+  @keyframes breathe {
+    0%, 100% { opacity: 0.45; transform: scale(0.82); }
+    50%      { opacity: 1.0;  transform: scale(1.1); }
+  }
+  .step-ts {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--text-tertiary);
+    padding-top: 1px;
+  }
+  .step-row.current .step-ts { color: var(--accent); }
+  .step-main { min-width: 0; }
+  .step-summary {
+    color: rgba(240, 244, 250, 0.88);
+    word-break: break-word;
+  }
+  .step-row.current .step-summary { color: #ffffff; font-weight: 550; }
+  .step-detail {
+    margin-top: 2px;
+    font-size: 11.3px;
+    color: var(--text-secondary);
+    word-break: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  /* Slow-brain detail box inside scrollable body */
+  .worker-box {
+    background: rgba(94, 92, 230, 0.12);
+    border: 1px solid rgba(94, 92, 230, 0.30);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: rgba(226, 228, 255, 0.90);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .worker-box .w-line { margin-top: 3px; color: rgba(210, 214, 255, 0.78); }
+
+  /* Empty welcome guide with macOS keycaps */
+  .guide-card {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
+    padding: 12px 13px;
+    font-size: 12.4px;
+    line-height: 1.58;
+    color: var(--text-secondary);
+  }
+  .guide-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 5px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  .guide-row:last-child { border-bottom: none; padding-bottom: 0; }
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1.5px 5.5px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: var(--text-primary);
+  }
+
+  /* Fixed Bottom Slow-Brain Dock */
+  .worker-dock {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border-subtle);
+    background: rgba(94, 92, 230, 0.12);
+  }
+  .worker-dock.yielding {
+    background: rgba(255, 159, 10, 0.12);
+  }
+  .worker-dock-info { flex: 1 1 auto; min-width: 0; }
+  .worker-dock-head {
+    font-size: 12px;
+    font-weight: 600;
+    color: rgba(235, 238, 255, 0.95);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .worker-dock-sub {
+    font-size: 11.2px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Fixed Bottom Spotlight-style Text Composer (inside Pinned Drawer) */
+  .composer {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 11px 10px 11px;
+    border-top: 1px solid var(--border-subtle);
+    background: rgba(0, 0, 0, 0.16);
+  }
+  .composer input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.065);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+  .composer input::placeholder { color: var(--text-tertiary); }
+  .composer input:focus {
+    border-color: rgba(10, 132, 255, 0.65);
+    background: rgba(255, 255, 255, 0.10);
+  }
+  .send-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--apple-blue);
+    color: #fff;
+    flex: 0 0 auto;
+    transition: opacity 140ms ease, transform 120ms var(--spring);
+  }
+  .send-btn:hover { opacity: 0.92; }
+  .send-btn:active { transform: scale(0.93); }
+  .send-btn:disabled { opacity: 0.32; cursor: default; transform: none; }
+  .send-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ==================== 5. MACOS HIGH-RISK CONFIRM SHEET ==================== */
+  .confirm-wrap {
+    padding: 13px 15px 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .confirm-top {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .confirm-title {
+    flex: 1 1 auto;
+    font-size: 14px;
+    font-weight: 650;
+    color: #ffe8c2;
+  }
+  .confirm-action {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ffffff;
+    line-height: 1.4;
+  }
+  .confirm-detail {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+  .confirm-btns {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .confirm-hint {
+    font-size: 11px;
+    color: var(--text-tertiary);
+  }
+  .confirm-btn-group {
+    display: flex;
+    gap: 7px;
+  }
+  .mac-btn {
+    height: 30px;
+    padding: 0 13px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: filter 140ms ease, transform 120ms var(--spring);
+  }
+  .mac-btn:hover { filter: brightness(1.08); }
+  .mac-btn:active { transform: scale(0.96); }
+  .mac-btn.primary { background: #ffffff; color: #14161d; }
+  .mac-btn.neutral { background: rgba(255, 255, 255, 0.11); color: #f1f5f9; border: 1px solid rgba(255, 255, 255, 0.14); }
+  .mac-btn.stop    { background: var(--apple-red); color: #ffffff; }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body class="platform-browser">
+<div id="stage">
+  <div id="shell" class="shell mode-pill" data-state="ready"></div>
+</div>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  const TOKEN = qs.get("token") || "";
+  const PLATFORM = qs.get("platform") || "browser";
+  document.body.className = "platform-" + PLATFORM;
+
+  const ICONS = {
+    mic: '<svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    micOff: '<svg viewBox="0 0 24 24"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 10"/><path d="M5 10a7 7 0 0 0 10.6 6"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v2a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    chevDown: '<svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>',
+    chevUp: '<svg viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></svg>',
+    chevLeft: '<svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>',
+    chevRight: '<svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>',
+    stop: '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none"/></svg>',
+    copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    check: '<svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>',
+    folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    file: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+    send: '<svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
+    shield: '<svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+  };
+
+  function postHost(msg) {
+    try {
+      if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+        window.chrome.webview.postMessage(JSON.stringify(msg));
+        return true;
+      }
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hudHost) {
+        window.webkit.messageHandlers.hudHost.postMessage(JSON.stringify(msg));
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function sendAction(payload) {
+    try {
+      await fetch("/api/action?token=" + encodeURIComponent(TOKEN), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (_) {}
+  }
+
+  function escHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // Lightweight, safe Markdown renderer (headings, bold/italic, lists, blockquotes, inline & fenced code)
+  function renderMarkdown(raw) {
+    const src = String(raw || "").replace(/\r\n/g, "\n").trim();
+    if (!src) return "";
+    const codeBlocks = [];
+    const withPlaceholders = src.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(code.replace(/\n$/, ""));
+      return "\n@@CODEBLOCK_" + idx + "@@\n";
+    });
+
+    function inlineFmt(text) {
+      let s = escHtml(text);
+      s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+      return s;
+    }
+
+    const lines = withPlaceholders.split("\n");
+    const out = [];
+    let listTag = null;
+    let para = [];
+
+    function flushPara() {
+      if (para.length) {
+        out.push("<p>" + para.map(inlineFmt).join("<br>") + "</p>");
+        para = [];
+      }
+    }
+    function closeList() {
+      if (listTag) {
+        out.push("</" + listTag + ">");
+        listTag = null;
+      }
+    }
+
+    for (const line of lines) {
+      const t = line.trim();
+      const cb = t.match(/^@@CODEBLOCK_(\d+)@@$/);
+      if (cb) {
+        flushPara(); closeList();
+        const code = codeBlocks[Number(cb[1])] || "";
+        const enc = encodeURIComponent(code);
+        out.push(
+          '<div class="code-wrap"><button class="code-copy-btn" data-code="' + enc + '">复制</button><pre><code>' +
+          escHtml(code) + "</code></pre></div>"
+        );
+        continue;
+      }
+      if (!t) { flushPara(); closeList(); continue; }
+      const h = t.match(/^(#{1,4})\s+(.+)$/);
+      if (h) {
+        flushPara(); closeList();
+        const lvl = h[1].length;
+        out.push("<h" + lvl + ">" + inlineFmt(h[2]) + "</h" + lvl + ">");
+        continue;
+      }
+      if (t.startsWith("> ")) {
+        flushPara(); closeList();
+        out.push("<blockquote>" + inlineFmt(t.slice(2)) + "</blockquote>");
+        continue;
+      }
+      const ul = t.match(/^[-*•]\s+(.+)$/);
+      if (ul) {
+        flushPara();
+        if (listTag !== "ul") { closeList(); out.push("<ul>"); listTag = "ul"; }
+        out.push("<li>" + inlineFmt(ul[1]) + "</li>");
+        continue;
+      }
+      const ol = t.match(/^\d+[.)、]\s+(.+)$/);
+      if (ol) {
+        flushPara();
+        if (listTag !== "ol") { closeList(); out.push("<ol>"); listTag = "ol"; }
+        out.push("<li>" + inlineFmt(ol[1]) + "</li>");
+        continue;
+      }
+      closeList();
+      para.push(line);
+    }
+    flushPara(); closeList();
+    return out.join("");
+  }
+
+  let snap = {
+    seq: 0, state: "ready", label: "KV-Dive 就绪", detail: "", prompt: "", reply: "",
+    elapsed_ms: null, turn_active: false, recently_finished: false, audio_level: 0,
+    steps: [], artifacts: [], history: [], worker: null, confirm: null, drawer_open: false,
+  };
+  let selectedHistIdx = null;
+  let copyFlashTimer = null;
+  let copyFlashed = false;
+  let draftText = "";
+  let inputFocused = false;
+  let lastSize = { w: 0, h: 0 };
+  let lastRenderKey = "";
+
+  const stageEl = document.getElementById("stage");
+  const shellEl = document.getElementById("shell");
+
+  function fmtSec(ms) {
+    if (ms === null || ms === undefined) return "";
+    return (ms / 1000).toFixed(1) + "s";
+  }
+
+  function resolveView() {
+    const hist = snap.history || [];
+    if (selectedHistIdx !== null && hist[selectedHistIdx]) {
+      const h = hist[selectedHistIdx];
+      return {
+        state: h.state, label: h.label, prompt: h.prompt, reply: h.reply,
+        elapsed_ms: h.elapsed_ms, steps: h.steps || [], artifacts: h.artifacts || [],
+        isLiveActive: false, histIdx: selectedHistIdx, histTotal: hist.length,
+      };
+    }
+    const liveHas = !!(snap.prompt || snap.reply || (snap.steps && snap.steps.length));
+    if (snap.turn_active || liveHas) {
+      return {
+        state: snap.state, label: snap.label, prompt: snap.prompt, reply: snap.reply,
+        elapsed_ms: snap.elapsed_ms, steps: snap.steps || [], artifacts: snap.artifacts || [],
+        isLiveActive: !!snap.turn_active,
+        histIdx: (!snap.turn_active && hist.length > 0) ? 0 : null,
+        histTotal: hist.length,
+      };
+    }
+    if (hist.length > 0) {
+      const h = hist[0];
+      return {
+        state: h.state, label: h.label, prompt: h.prompt, reply: h.reply,
+        elapsed_ms: h.elapsed_ms, steps: h.steps || [], artifacts: h.artifacts || [],
+        isLiveActive: false, histIdx: 0, histTotal: hist.length,
+      };
+    }
+    return {
+      state: snap.state, label: snap.label, prompt: "", reply: "",
+      elapsed_ms: snap.elapsed_ms, steps: [], artifacts: [],
+      isLiveActive: false, histIdx: null, histTotal: 0,
+    };
+  }
+
+  function buildCopyText(view) {
+    if (view.reply && view.reply.trim()) return view.reply.trim();
+    const parts = [];
+    if (view.prompt && view.prompt.trim()) parts.push("指令：" + view.prompt.trim());
+    if (view.steps && view.steps.length) {
+      parts.push(view.steps.map(s => {
+        const d = s.detail && s.detail.trim() ? " — " + s.detail.trim() : "";
+        return "[" + fmtSec(s.elapsed_ms) + "] " + s.summary + d;
+      }).join("\n"));
+    }
+    if (snap.worker) {
+      const w = snap.worker;
+      const lines = ["慢脑 " + w.job_id + " (" + w.elapsed_sec + "s)：" + w.stage];
+      (w.recent_steps || []).forEach(rs => lines.push("  - " + rs));
+      parts.push(lines.join("\n"));
+    }
+    return parts.join("\n\n");
+  }
+
+  function doCopy(text, onDone) {
+    if (!text) return;
+    if (!postHost({ type: "copy_text", text })) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+    }
+    if (onDone) onDone();
+  }
+
+  function computeMode() {
+    if (snap.confirm) return "confirm";
+    if (snap.drawer_open) return "drawer";
+    const isListen = snap.state === "listening" || snap.state === "preview" || snap.state === "transcribing";
+    if (isListen && !(snap.steps && snap.steps.length)) return "listen";
+    const hasFeed = !!(snap.prompt || snap.reply || (snap.steps && snap.steps.length));
+    if (snap.turn_active || (snap.recently_finished && hasFeed)) return "live";
+    return "pill";
+  }
+
+  function renderWorkerDock() {
+    const w = snap.worker;
+    if (!w) return "";
+    const extra = w.running_count > 1 ? " (+" + (w.running_count - 1) + ")" : "";
+    const yTag = w.yielded_for_fg ? " · 让路前台" : "";
+    const sub = w.stage || w.recent_step || w.task_preview || "";
+    return (
+      '<div class="worker-dock' + (w.yielded_for_fg ? ' yielding' : '') + '">' +
+        '<span class="orb pulse" style="--accent:' + (w.yielded_for_fg ? '#ff9f0a' : '#5e5ce6') + '"></span>' +
+        '<div class="worker-dock-info">' +
+          '<div class="worker-dock-head">慢脑 ' + escHtml(w.job_id) + extra + ' · ' + w.elapsed_sec + 's' + yTag + '</div>' +
+          '<div class="worker-dock-sub">' + escHtml(sub) + '</div>' +
+        '</div>' +
+        '<button class="pill-btn danger" data-act="cancel-worker">取消</button>' +
+      '</div>'
+    );
+  }
+
+  function renderArtifacts(list) {
+    if (!list || !list.length) return "";
+    return '<div class="artifacts">' + list.map(p => {
+      const base = p.split(/[\\/]/).pop() || p;
+      return '<button class="file-chip" data-open-file="' + encodeURIComponent(p) + '" title="' + escHtml(p) + '">' +
+        ICONS.file + '<span>' + escHtml(base) + '</span></button>';
+    }).join("") + '</div>';
+  }
+
+  function renderSteps(steps, isLiveActive, limit) {
+    if (!steps || !steps.length) return "";
+    const slice = limit ? steps.slice(-limit) : steps;
+    return '<div class="steps">' + slice.map((s, idx) => {
+      const isCur = isLiveActive && !s.done && idx === slice.length - 1;
+      const icon = isCur ? '<span class="step-spinner"></span>' : ICONS.check;
+      const det = (!limit && s.detail && s.detail.trim()) ? '<div class="step-detail">' + escHtml(s.detail.trim()) + '</div>' : '';
+      return '<div class="step-row' + (isCur ? ' current' : '') + '">' +
+        '<span class="step-icon">' + icon + '</span>' +
+        '<span class="step-ts">' + fmtSec(s.elapsed_ms) + '</span>' +
+        '<div class="step-main"><div class="step-summary">' + escHtml(s.summary) + '</div>' + det + '</div>' +
+      '</div>';
+    }).join("") + '</div>';
+  }
+
+  function updateWaveform() {
+    const bars = shellEl.querySelectorAll(".waveform span");
+    if (!bars.length) return;
+    const lvl = Math.max(0.08, Math.min(1.0, snap.audio_level || 0));
+    const t = performance.now() / 160;
+    const weights = [0.55, 0.92, 1.0, 0.85, 0.50];
+    bars.forEach((b, i) => {
+      const wave = 0.55 + 0.45 * Math.sin(t + i * 1.15);
+      const h = Math.round(5 + 16 * Math.min(1, lvl * 1.15 + 0.12) * weights[i] * wave);
+      b.style.height = h + "px";
+    });
+  }
+
+  function render() {
+    const mode = computeMode();
+    const view = resolveView();
+    const activeState = mode === "confirm" ? "confirm" : (mode === "drawer" ? view.state : snap.state);
+    shellEl.dataset.state = activeState;
+    shellEl.className = "shell mode-" + mode + (snap.worker ? " has-worker" : "");
+
+    // Avoid tearing down DOM while user is typing in the composer unless content actually changed
+    const bodyElBefore = shellEl.querySelector(".body");
+    const prevScroll = bodyElBefore ? bodyElBefore.scrollTop : 0;
+
+    let html = "";
+    if (mode === "confirm") {
+      const c = snap.confirm;
+      html =
+        '<div class="confirm-wrap">' +
+          '<div class="confirm-top">' +
+            '<span class="orb pulse"></span>' +
+            '<div class="confirm-title">确认高危操作</div>' +
+            '<span class="timer-pill">' + c.remaining_secs + 's</span>' +
+          '</div>' +
+          '<div class="confirm-action">' + escHtml(c.action_label) + '</div>' +
+          (c.detail ? '<div class="confirm-detail">' + escHtml(c.detail) + '</div>' : '') +
+          '<div class="confirm-btns">' +
+            '<span class="confirm-hint">连按两次 Esc 急停</span>' +
+            '<div class="confirm-btn-group">' +
+              '<button class="mac-btn primary" data-confirm="confirmed">确认执行</button>' +
+              '<button class="mac-btn neutral" data-confirm="cancelled">取消</button>' +
+              '<button class="mac-btn stop" data-confirm="stopped">停止</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+    } else if (mode === "pill") {
+      const muted = snap.state === "muted";
+      const histCount = (snap.history || []).length;
+      const titleTxt = muted ? "已静音" : (snap.worker ? ("慢脑 " + snap.worker.elapsed_sec + "s") : "KV-Dive");
+      html =
+        '<div class="pill-bar" data-drag="1">' +
+          '<span class="orb' + (snap.worker ? ' pulse' : '') + '"></span>' +
+          '<div class="pill-text" data-act="open-drawer" title="点击展开详情">' +
+            '<span class="pill-title">' + escHtml(titleTxt) + '</span>' +
+            (snap.worker ? '<span class="pill-badge worker-dot">运行中</span>' :
+              (histCount > 0 ? '<span class="pill-badge">' + histCount + '</span>' : '')) +
+          '</div>' +
+          '<div class="pill-actions">' +
+            '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="' + (muted ? '恢复监听 (Alt+Shift+M)' : '静音 (Alt+Shift+M)') + '">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
+            '<button class="icon-btn" data-act="open-drawer" title="展开详情">' + ICONS.chevDown + '</button>' +
+          '</div>' +
+        '</div>';
+    } else if (mode === "listen") {
+      const sub = snap.prompt || snap.detail || "请说出指令…";
+      html =
+        '<div class="listen-bar" data-drag="1">' +
+          '<div class="waveform"><span></span><span></span><span></span><span></span><span></span></div>' +
+          '<div class="listen-copy" data-act="open-drawer">' +
+            '<div class="listen-label">' + escHtml(snap.label || "正在聆听…") + '</div>' +
+            '<div class="listen-preview">' + escHtml(sub) + '</div>' +
+          '</div>' +
+          '<button class="icon-btn" data-act="open-drawer" title="展开详情">' + ICONS.chevDown + '</button>' +
+        '</div>';
+    } else if (mode === "live") {
+      const timer = snap.elapsed_ms != null ? '<span class="timer-pill">' + fmtSec(snap.elapsed_ms) + '</span>' : '';
+      const stopBtn = snap.turn_active ? '<button class="icon-btn danger" data-act="stop" title="急停 (Alt+Shift+S)">' + ICONS.stop + '</button>' : '';
+      html =
+        '<div class="header" data-drag="1">' +
+          '<span class="orb' + (snap.turn_active ? ' pulse' : '') + '"></span>' +
+          '<div class="header-title" data-act="open-drawer">' + escHtml(snap.label || "KV-Dive") + '</div>' +
+          '<div class="header-controls">' +
+            timer + stopBtn +
+            '<button class="pill-btn" data-act="open-drawer">展开' + ICONS.chevDown + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="body">' +
+          (snap.prompt ? '<div class="prompt-chip" data-act="open-drawer">“' + escHtml(snap.prompt) + '”</div>' : '') +
+          renderSteps(snap.steps, snap.turn_active, 4) +
+          (!snap.turn_active && snap.reply ? '<div class="reply-card" data-act="open-drawer">' + renderMarkdown(snap.reply) + '</div>' : '') +
+          (!snap.turn_active ? renderArtifacts(snap.artifacts) : '') +
+        '</div>' +
+        renderWorkerDock();
+    } else {
+      // mode === "drawer" (Pinned macOS Detail Drawer)
+      const muted = snap.state === "muted";
+      const timer = view.elapsed_ms != null ? '<span class="timer-pill">' + fmtSec(view.elapsed_ms) + '</span>' : '';
+      const stopBtn = snap.turn_active ? '<button class="icon-btn danger" data-act="stop" title="急停 (Alt+Shift+S)">' + ICONS.stop + '</button>' : '';
+      const canPrev = view.histIdx !== null ? (view.histIdx + 1 < view.histTotal) : (view.histTotal > 0 && snap.turn_active);
+      const canNext = view.histIdx !== null ? (view.histIdx > 0 || (selectedHistIdx !== null && snap.turn_active)) : false;
+      const pagerLabel = view.histIdx !== null
+        ? ("第 " + Math.max(1, view.histTotal - view.histIdx) + "/" + view.histTotal + " 轮")
+        : "当前进行中";
+
+      const leftBar = (view.histTotal > 1 || selectedHistIdx !== null)
+        ? ('<div class="pager">' +
+            '<button class="nav-btn" data-act="hist-prev"' + (canPrev ? '' : ' disabled') + ' title="上一轮">' + ICONS.chevLeft + '</button>' +
+            '<span class="pager-label">' + pagerLabel + '</span>' +
+            '<button class="nav-btn" data-act="hist-next"' + (canNext ? '' : ' disabled') + ' title="下一轮">' + ICONS.chevRight + '</button>' +
+           '</div>')
+        : ('<span class="pager-label">' + (view.steps.length ? ("共 " + view.steps.length + " 步") : "随时输入或语音指令") + '</span>');
+
+      const copyText = buildCopyText(view);
+      const replyBlock = view.reply && view.reply.trim()
+        ? ('<div class="section-label"><span>回复</span></div>' +
+           '<div class="reply-card">' + renderMarkdown(view.reply) + '</div>' +
+           renderArtifacts(view.artifacts))
+        : '';
+      const stepsBlock = view.steps.length
+        ? ('<div class="section-label"><span>执行过程</span><span>' + view.steps.length + ' 步</span></div>' +
+           renderSteps(view.steps, view.isLiveActive, 0))
+        : '';
+
+      let workerBlock = '';
+      if (snap.worker) {
+        const w = snap.worker;
+        const lines = [];
+        if (w.task_preview) lines.push("<div><strong>任务：</strong>" + escHtml(w.task_preview) + "</div>");
+        if (w.stage) lines.push('<div class="w-line">阶段：' + escHtml(w.stage) + '</div>');
+        (w.recent_steps || []).slice(-8).forEach(s => {
+          lines.push('<div class="w-line">• ' + escHtml(s) + '</div>');
+        });
+        workerBlock = '<div class="section-label"><span>后台慢脑</span><span>' + w.elapsed_sec + 's</span></div><div class="worker-box">' + lines.join("") + '</div>';
+      }
+
+      const isEmpty = !view.prompt && !replyBlock && !stepsBlock && !workerBlock;
+      const guideBlock = isEmpty ? (
+        '<div class="guide-card">' +
+          '<div class="guide-row"><span>直接说话或在下方打字下达桌面/调研任务</span></div>' +
+          '<div class="guide-row"><span>静音 / 恢复监听</span><span><kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>M</kbd></span></div>' +
+          '<div class="guide-row"><span>立即急停全部任务</span><span><kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>S</kbd></span></div>' +
+          '<div class="guide-row"><span>快速急停</span><span><kbd>Esc</kbd> ×2</span></div>' +
+        '</div>'
+      ) : '';
+
+      const orderedMain = view.isLiveActive ? (stepsBlock + replyBlock) : (replyBlock + stepsBlock);
+
+      html =
+        '<div class="header" data-drag="1">' +
+          '<span class="orb' + (view.isLiveActive ? ' pulse' : '') + '"></span>' +
+          '<div class="header-title">' + escHtml(view.label || "KV-Dive") + '</div>' +
+          '<div class="header-controls">' +
+            timer +
+            '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="静音切换">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
+            stopBtn +
+            '<button class="pill-btn" data-act="close-drawer">收起' + ICONS.chevUp + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="toolbar">' +
+          leftBar +
+          '<div class="toolbar-right">' +
+            (copyText || copyFlashed
+              ? '<button class="pill-btn' + (copyFlashed ? ' success' : '') + '" data-act="copy">' + (copyFlashed ? ICONS.check + '已复制' : ICONS.copy + '复制') + '</button>'
+              : '') +
+            '<button class="pill-btn" data-act="workspace">' + ICONS.folder + '工作区</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="body">' +
+          (view.prompt ? '<div class="prompt-chip">“' + escHtml(view.prompt) + '”</div>' : '') +
+          orderedMain +
+          workerBlock +
+          guideBlock +
+        '</div>' +
+        renderWorkerDock() +
+        '<form class="composer" id="composer-form">' +
+          '<input id="composer-input" type="text" autocomplete="off" placeholder="输入指令或粘贴链接，回车执行…" value="' + escHtml(draftText) + '" />' +
+          '<button class="send-btn" type="submit" title="发送指令"' + (draftText.trim() ? '' : ' disabled') + '>' + ICONS.send + '</button>' +
+        '</form>';
+    }
+
+    // Only replace DOM if rendered markup changed (keeps selection & input caret intact!)
+    if (html !== lastRenderKey) {
+      const wasFocused = inputFocused;
+      shellEl.innerHTML = html;
+      lastRenderKey = html;
+      const newBody = shellEl.querySelector(".body");
+      if (newBody && prevScroll > 0) newBody.scrollTop = prevScroll;
+      const inp = document.getElementById("composer-input");
+      if (inp) {
+        inp.addEventListener("pointerdown", () => {
+          inputFocused = true;
+          postHost({ type: "set_focusable", value: true });
+        });
+        inp.addEventListener("focus", () => {
+          inputFocused = true;
+          postHost({ type: "set_focusable", value: true });
+        });
+        inp.addEventListener("blur", () => {
+          inputFocused = false;
+          postHost({ type: "set_focusable", value: false });
+        });
+        inp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Escape") {
+            inp.blur();
+            inputFocused = false;
+            postHost({ type: "set_focusable", value: false });
+          }
+        });
+        inp.addEventListener("input", () => {
+          draftText = inp.value;
+          const sb = shellEl.querySelector(".send-btn");
+          if (sb) sb.disabled = !draftText.trim();
+        });
+        if (wasFocused) {
+          inp.focus();
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+      }
+      const form = document.getElementById("composer-form");
+      if (form) {
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const txt = draftText.trim();
+          if (!txt) return;
+          draftText = "";
+          const iEl = document.getElementById("composer-input");
+          if (iEl) { iEl.value = ""; iEl.blur(); }
+          inputFocused = false;
+          postHost({ type: "set_focusable", value: false });
+          sendAction({ type: "submit_prompt", text: txt });
+        });
+      }
+      syncWindowSize();
+    }
+    if (mode === "listen") updateWaveform();
+  }
+
+  function syncWindowSize() {
+    requestAnimationFrame(() => {
+      const rect = stageEl.getBoundingClientRect();
+      const w = Math.ceil(rect.width);
+      const h = Math.ceil(rect.height);
+      if (w > 20 && h > 20 && (Math.abs(w - lastSize.w) > 1 || Math.abs(h - lastSize.h) > 1)) {
+        lastSize = { w, h };
+        postHost({ type: "resize", w, h });
+      }
+      if (computeMode() === "confirm") {
+        const b1 = shellEl.querySelector('[data-confirm="confirmed"]');
+        const b2 = shellEl.querySelector('[data-confirm="cancelled"]');
+        const b3 = shellEl.querySelector('[data-confirm="stopped"]');
+        if (b1 && b2 && b3) {
+          const toArr = (el) => {
+            const r = el.getBoundingClientRect();
+            return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)];
+          };
+          postHost({ type: "confirm_rects", confirm: toArr(b1), cancel: toArr(b2), stop: toArr(b3) });
+        }
+      }
+    });
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => syncWindowSize()).observe(stageEl);
+  }
+
+  // Smooth non-activating window dragging on pill / header bar
+  let dragState = null;
+  document.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest("button, input, a, .reply-card, .prompt-chip, .step-detail, .worker-box")) return;
+    const handle = e.target.closest("[data-drag]");
+    if (!handle) return;
+    dragState = { x: e.screenX, y: e.screenY, moved: false };
+    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!dragState) return;
+    const dx = Math.round(e.screenX - dragState.x);
+    const dy = Math.round(e.screenY - dragState.y);
+    if (!dragState.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+    dragState.moved = true;
+    dragState.x = e.screenX;
+    dragState.y = e.screenY;
+    postHost({ type: "move_by", dx, dy });
+  });
+  document.addEventListener("pointerup", () => {
+    if (dragState && dragState.moved) {
+      setTimeout(() => { dragState = null; }, 40);
+    } else {
+      dragState = null;
+    }
+  });
+
+  // Right-click opens native system context menu
+  document.addEventListener("contextmenu", (e) => {
+    if (e.target.closest("input")) return;
+    e.preventDefault();
+    postHost({ type: "context_menu" });
+  });
+
+  // Delegated click handlers
+  shellEl.addEventListener("click", (e) => {
+    if (dragState && dragState.moved) return;
+
+    const codeBtn = e.target.closest("[data-code]");
+    if (codeBtn) {
+      const code = decodeURIComponent(codeBtn.dataset.code || "");
+      doCopy(code, () => {
+        codeBtn.textContent = "已复制";
+        setTimeout(() => { codeBtn.textContent = "复制"; }, 1400);
+      });
+      return;
+    }
+
+    const fileBtn = e.target.closest("[data-open-file]");
+    if (fileBtn) {
+      const path = decodeURIComponent(fileBtn.dataset.openFile || "");
+      if (path) sendAction({ type: "open_file", path });
+      return;
+    }
+
+    const confirmBtn = e.target.closest("[data-confirm]");
+    if (confirmBtn) {
+      sendAction({ type: "confirm_decision", decision: confirmBtn.dataset.confirm });
+      return;
+    }
+
+    const actEl = e.target.closest("[data-act]");
+    if (!actEl) return;
+    const act = actEl.dataset.act;
+    if (act === "open-drawer") {
+      snap.drawer_open = true;
+      sendAction({ type: "drawer_changed", open: true });
+      render();
+    } else if (act === "close-drawer") {
+      snap.drawer_open = false;
+      selectedHistIdx = null;
+      inputFocused = false;
+      postHost({ type: "set_focusable", value: false });
+      sendAction({ type: "drawer_changed", open: false });
+      render();
+    } else if (act === "mute") {
+      sendAction({ type: "mute" });
+    } else if (act === "stop") {
+      sendAction({ type: "stop" });
+    } else if (act === "cancel-worker") {
+      sendAction({ type: "cancel_workers" });
+    } else if (act === "workspace") {
+      sendAction({ type: "open_workspace" });
+    } else if (act === "copy") {
+      const txt = buildCopyText(resolveView());
+      doCopy(txt, () => {
+        copyFlashed = true;
+        clearTimeout(copyFlashTimer);
+        render();
+        copyFlashTimer = setTimeout(() => { copyFlashed = false; render(); }, 1600);
+      });
+    } else if (act === "hist-prev") {
+      const view = resolveView();
+      const total = (snap.history || []).length;
+      if (total > 0) {
+        selectedHistIdx = view.histIdx !== null ? Math.min(view.histIdx + 1, total - 1) : 0;
+        render();
+      }
+    } else if (act === "hist-next") {
+      if (selectedHistIdx !== null) {
+        selectedHistIdx = selectedHistIdx > 0 ? selectedHistIdx - 1 : null;
+        render();
+      }
+    }
+  });
+
+  // Organic 25 FPS animation for voice waveform while listening
+  setInterval(() => {
+    if (computeMode() === "listen") updateWaveform();
+  }, 45);
+
+  // SSE live state stream with instant reconnect
+  function connectSse() {
+    const es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
+    es.onmessage = (ev) => {
+      try {
+        const next = JSON.parse(ev.data);
+        const wasActive = snap.turn_active;
+        snap = next;
+        if (!wasActive && snap.turn_active) {
+          selectedHistIdx = null;
+        }
+        render();
+      } catch (_) {}
+    };
+    es.onerror = () => {
+      try { es.close(); } catch (_) {}
+      setTimeout(connectSse, 1000);
+    };
+  }
+
+  render();
+  if (TOKEN) connectSse();
+})();
+</script>
+</body>
+</html>

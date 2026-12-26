@@ -176,8 +176,13 @@ mod windows_native_tests {
         };
         let hud_probe = hud.clone();
         let probe = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            hud_probe.confirm_button_rects_screen()
+            for _ in 0..24 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Some(r) = hud_probe.confirm_button_rects_screen() {
+                    return Some(r);
+                }
+            }
+            None
         });
         let dec = hud.request_confirmation(&req).await;
         assert_eq!(dec, ConfirmDecision::TimedOut);
@@ -194,6 +199,87 @@ mod windows_native_tests {
         hud.clear_halo();
         hud.finish_turn("ready", "已完成", "已完成操作，当前页面已更新。", 1150);
         tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Exercise voice waveform level + expandable pinned detail drawer + history
+        hud.update(&HudEvent {
+            state: "listening".into(),
+            label: "正在聆听…".into(),
+            detail: "请说出指令".into(),
+            sound: false,
+            tts: String::new(),
+        });
+        hud.set_audio_level(0.65);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        hud.begin_turn("帮我调研国产具身智能机器人的核心赛道与代表公司，并总结成清晰要点。");
+        for i in 1..=8 {
+            hud.push_activity(&ActivityEvent {
+                kind: if i % 2 == 0 {
+                    ActivityKind::Action
+                } else {
+                    ActivityKind::Observe
+                },
+                elapsed_ms: i * 320,
+                summary: format!("步骤 {}：检索并交叉核对核心厂商动态与公开融资信息", i),
+                detail: format!("已核对第 {} 组数据来源，确认核心指标、量产节点与开源生态细节", i),
+            });
+        }
+        let long_reply = "调研结论已整理完成，要点如下：\n\n\
+            1. 工业与特种场景率先落地：头部企业聚焦汽车总装、物流分拣与巡检，强调双臂协同与端到端抓取稳定性。\n\n\
+            2. 核心零部件国产化加速：谐波/行星减速器、空心杯电机、六维力传感器与灵巧手成本在 18 个月内显著下探。\n\n\
+            3. 数据与仿真飞轮成为分水岭：真实遥操作数据结合高保真物理仿真已成为 VLA 模型泛化的主要路径。\n\n\
+            4. 商业化节奏分化：年内交付仍以科研、展厅与试点产线为主，大规模泛工业交付取决于可靠性与维护成本。\n\n\
+            完整 Markdown 报告已写入工作区 `output/embodied_ai_report.md`，可点击上方“工作区”直接打开，或点“复制”粘贴给同事。";
+        hud.finish_turn("ready", "已完成", long_reply, 3420);
+        hud.set_drawer_pinned(true);
+        let mut metrics = (false, 0, 0, 0);
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            metrics = hud.drawer_metrics();
+            if metrics.0 && (hud.is_webview_active() || metrics.2 > 0) {
+                break;
+            }
+        }
+        let (pinned, scroll_y, max_scroll, hist_len) = metrics;
+        assert!(pinned, "drawer should be pinned open");
+        assert!(
+            hist_len >= 2,
+            "expected at least 2 finished turns in drawer history, got {}",
+            hist_len
+        );
+        if !hud.is_webview_active() {
+            assert_eq!(scroll_y, 0, "freshly opened native drawer should start at scroll top");
+            assert!(
+                max_scroll > 0,
+                "long reply + 8 detailed steps must exceed viewport and enable scrolling (got max_scroll={})",
+                max_scroll
+            );
+            hud.scroll_drawer_by(160);
+            let mut scrolled_metrics = hud.drawer_metrics();
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                scrolled_metrics = hud.drawer_metrics();
+                if scrolled_metrics.1 > 0 {
+                    break;
+                }
+            }
+            let (_, scrolled_y, max_scroll_after, _) = scrolled_metrics;
+            assert!(
+                scrolled_y > 0 && scrolled_y <= max_scroll_after,
+                "drawer scroll should advance cleanly: scroll_y={} max_scroll={}",
+                scrolled_y,
+                max_scroll_after
+            );
+        } else {
+            assert!(
+                hud.hud_url().is_some(),
+                "expected authenticated localhost HUD URL when WebView2 frontend is active"
+            );
+        }
+        hud.set_drawer_pinned(false);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (pinned_after, _, _, _) = hud.drawer_metrics();
+        assert!(!pinned_after, "drawer should collapse cleanly");
+
         // Exercise integrated slow-brain worker dock strip (running + yielding) and tray balloon
         hud.set_worker_status(Some(kv_core::types::WorkerHudStatus {
             running_count: 1,
@@ -202,6 +288,7 @@ mod windows_native_tests {
             stage: "正在汇总数据…".into(),
             elapsed_sec: 12,
             recent_step: "读取结果文件".into(),
+            recent_steps: vec!["扫描实验目录".into(), "读取结果文件".into()],
             yielded_for_fg: false,
         }));
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -212,6 +299,7 @@ mod windows_native_tests {
             stage: "等待前台语音完成…".into(),
             elapsed_sec: 14,
             recent_step: String::new(),
+            recent_steps: vec![],
             yielded_for_fg: true,
         }));
         tokio::time::sleep(Duration::from_millis(80)).await;

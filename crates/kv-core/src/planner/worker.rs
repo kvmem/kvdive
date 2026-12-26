@@ -494,6 +494,43 @@ pub fn open_worker_workspace(cfg: Option<&WorkerConfig>) -> bool {
     open_in_default_viewer(&dir)
 }
 
+/// Safely open a generated artifact file (absolute or relative to the slow-brain workspace)
+/// in the system default application. Refuses path traversal (`..`).
+pub fn open_workspace_file(cfg: Option<&WorkerConfig>, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let workdir = cfg
+        .map(resolve_workdir)
+        .unwrap_or_else(|| home_dir().join("KV-Dive-Workspace"));
+    let expanded = expand_path(trimmed);
+    let is_abs = expanded.is_absolute();
+    let candidate = if is_abs {
+        expanded.clone()
+    } else {
+        // Reject parent traversal on relative paths
+        if expanded
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        workdir.join(&expanded)
+    };
+    if candidate.is_file() {
+        return open_in_default_viewer(&candidate);
+    }
+    // Also check workdir/output/<filename> when a short path was referenced
+    if !is_abs {
+        let alt = workdir.join("output").join(&expanded);
+        if alt.is_file() {
+            return open_in_default_viewer(&alt);
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn is_windows_batch_cmd(program: &std::ffi::OsStr) -> bool {
     let low = program.to_string_lossy().to_ascii_lowercase();

@@ -1,0 +1,846 @@
+//! Cross-platform HUD state hub + localhost SSE/HTTP server for the shared macOS-style
+//! lightweight web frontend (Windows WebView2, Linux GTK3/WebKit2, and browser fallback).
+
+use crate::types::{ActivityEvent, ActivityKind, ConfirmDecision, HudEvent, WorkerHudStatus};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
+
+const HUD_HTML: &str = include_str!("../assets/hud/index.html");
+const MAX_STEP_ROWS: usize = 32;
+const MAX_HISTORY_ENTRIES: usize = 6;
+const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
+
+/// Unified user/system HUD signal shared across Windows and Linux runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HudSignal {
+    Stop,
+    Mute,
+    Takeover,
+    CancelWorkers,
+    OpenWorkspace,
+    OpenFile(String),
+    SubmitPrompt(String),
+    PowerResume,
+    Quit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudStep {
+    pub kind: ActivityKind,
+    pub elapsed_ms: u64,
+    pub summary: String,
+    pub detail: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudHistoryItem {
+    pub id: u64,
+    pub state: String,
+    pub label: String,
+    pub prompt: String,
+    pub reply: String,
+    pub elapsed_ms: Option<u64>,
+    pub steps: Vec<HudStep>,
+    pub artifacts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudConfirmView {
+    pub action_label: String,
+    pub detail: String,
+    pub remaining_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudSnapshot {
+    pub seq: u64,
+    pub state: String,
+    pub label: String,
+    pub detail: String,
+    pub prompt: String,
+    pub reply: String,
+    pub elapsed_ms: Option<u64>,
+    pub turn_active: bool,
+    pub recently_finished: bool,
+    pub audio_level: f32,
+    pub steps: Vec<HudStep>,
+    pub artifacts: Vec<String>,
+    pub history: Vec<HudHistoryItem>,
+    pub worker: Option<WorkerHudStatus>,
+    pub confirm: Option<HudConfirmView>,
+    pub drawer_open: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HudUiAction {
+    Mute,
+    Stop,
+    CancelWorkers,
+    OpenWorkspace,
+    OpenFile { path: String },
+    SubmitPrompt { text: String },
+    ConfirmDecision { decision: String },
+    DrawerChanged { open: bool },
+    Quit,
+}
+
+struct PendingConfirmView {
+    action_label: String,
+    detail: String,
+    deadline: Instant,
+}
+
+struct HudHubInner {
+    seq: u64,
+    next_hist_id: u64,
+    state: String,
+    label: String,
+    detail: String,
+    prompt: String,
+    reply: String,
+    turn_started: Option<Instant>,
+    final_elapsed_ms: Option<u64>,
+    finished_at: Option<Instant>,
+    audio_level: f32,
+    steps: VecDeque<HudStep>,
+    artifacts: Vec<String>,
+    history: VecDeque<HudHistoryItem>,
+    worker: Option<WorkerHudStatus>,
+    confirm: Option<PendingConfirmView>,
+    drawer_open: bool,
+}
+
+impl Default for HudHubInner {
+    fn default() -> Self {
+        Self {
+            seq: 1,
+            next_hist_id: 1,
+            state: "ready".into(),
+            label: "KV-Dive 就绪".into(),
+            detail: "等待语音指令…".into(),
+            prompt: String::new(),
+            reply: String::new(),
+            turn_started: None,
+            final_elapsed_ms: None,
+            finished_at: None,
+            audio_level: 0.0,
+            steps: VecDeque::new(),
+            artifacts: Vec::new(),
+            history: VecDeque::new(),
+            worker: None,
+            confirm: None,
+            drawer_open: false,
+        }
+    }
+}
+
+/// Callback invoked whenever a UI button/input emits an action (runs inside Tokio runtime).
+pub type ConfirmResolver = Arc<dyn Fn(ConfirmDecision) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct HudHub {
+    inner: Arc<Mutex<HudHubInner>>,
+    ver_tx: Arc<watch::Sender<u64>>,
+    port: u16,
+    token: String,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+}
+
+fn is_active_turn_state(state: &str) -> bool {
+    matches!(
+        state,
+        "listening" | "preview" | "transcribing" | "thinking" | "acting"
+    )
+}
+
+/// Extract clean workspace / report file paths mentioned in a reply or worker summary
+/// so the HUD can surface clickable macOS-style attachment chips.
+pub fn extract_artifact_paths(text: &str, explicit: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |cand: &str| {
+        let trimmed = cand
+            .trim()
+            .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '，' | '。' | '；' | ',' | '.'));
+        if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let valid_ext = [
+            ".md", ".html", ".htm", ".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".png", ".jpg",
+            ".jpeg", ".svg", ".txt", ".json",
+        ]
+        .iter()
+        .any(|ext| low.ends_with(ext));
+        if valid_ext && !out.iter().any(|x| x == trimmed) && out.len() < 5 {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    for p in explicit {
+        push_unique(p);
+    }
+
+    // Match backticked paths, Windows drive paths, Unix home/abs paths, or relative dir/file.ext
+    for raw_tok in text.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '（' | '）' | '，' | '。' | '：')) {
+        if raw_tok.contains('/') || raw_tok.contains('\\') {
+            push_unique(raw_tok);
+        }
+    }
+    out
+}
+
+fn generate_token() -> String {
+    use sha2::{Digest, Sha256};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(b"kv-dive-hud-hub-v1");
+    let digest = hasher.finalize();
+    digest[..12].iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+impl HudHub {
+    /// Start the localhost SSE/HTTP server for the cross-platform HUD frontend.
+    /// Must be called from a Tokio runtime context (or passes an existing `Handle`).
+    pub fn start_with_handle(
+        rt: &tokio::runtime::Handle,
+        signal_tx: mpsc::UnboundedSender<HudSignal>,
+        confirm_resolver: Option<ConfirmResolver>,
+    ) -> anyhow::Result<Self> {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        std_listener.set_nonblocking(true)?;
+        let port = std_listener.local_addr()?.port();
+        let token = generate_token();
+
+        let inner = Arc::new(Mutex::new(HudHubInner::default()));
+        let (ver_tx, _ver_rx) = watch::channel(1u64);
+        let ver_tx = Arc::new(ver_tx);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
+
+        let inner_srv = inner.clone();
+        let ver_srv = ver_tx.clone();
+        let tok_srv = token.clone();
+        let sig_srv = signal_tx;
+        let conf_srv = confirm_resolver;
+
+        rt.spawn(async move {
+            let Ok(listener) = TcpListener::from_std(std_listener) else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _addr)) = accept_res else {
+                            continue;
+                        };
+                        let inner_c = inner_srv.clone();
+                        let ver_c = ver_srv.clone();
+                        let tok_c = tok_srv.clone();
+                        let sig_c = sig_srv.clone();
+                        let conf_c = conf_srv.clone();
+                        let shut_c = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_http_conn(stream, inner_c, ver_c, tok_c, sig_c, conf_c, shut_c).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            inner,
+            ver_tx,
+            port,
+            token,
+            shutdown_tx,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Build the authenticated localhost URL for a native WebView shell (`win` or `linux`).
+    pub fn url_for_platform(&self, platform: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/?token={}&platform={}",
+            self.port, self.token, platform
+        )
+    }
+
+    fn bump(&self, g: &mut HudHubInner) {
+        g.seq = g.seq.saturating_add(1);
+        let _ = self.ver_tx.send(g.seq);
+    }
+
+    pub fn snapshot(&self) -> HudSnapshot {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        snapshot_from_inner(&g)
+    }
+
+    pub fn update(&self, ev: &HudEvent) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.state = ev.state.clone();
+        g.label = ev.label.clone();
+        g.detail = ev.detail.clone();
+        if matches!(ev.state.as_str(), "listening" | "preview" | "transcribing") {
+            g.finished_at = None;
+            g.reply.clear();
+            g.artifacts.clear();
+            if ev.state == "preview" {
+                g.prompt = ev.detail.clone();
+            } else if ev.state == "listening" {
+                g.prompt.clear();
+                g.steps.clear();
+                g.turn_started = Some(Instant::now());
+                g.final_elapsed_ms = None;
+            }
+        } else if matches!(ev.state.as_str(), "muted" | "takeover") {
+            g.turn_started = None;
+            g.finished_at = None;
+            g.audio_level = 0.0;
+            g.steps.clear();
+            g.prompt.clear();
+            g.reply.clear();
+            g.artifacts.clear();
+        } else if ev.state == "ready" {
+            g.audio_level = 0.0;
+        }
+        self.bump(&mut g);
+    }
+
+    pub fn set_audio_level(&self, level: f32) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let clamped = level.clamp(0.0, 1.0);
+        if (g.audio_level - clamped).abs() >= 0.03 {
+            g.audio_level = clamped;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn begin_turn(&self, prompt: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.state = "thinking".into();
+        g.label = "思考中".into();
+        g.detail.clear();
+        g.prompt = prompt.trim().chars().take(300).collect();
+        g.reply.clear();
+        g.artifacts.clear();
+        g.steps.clear();
+        g.audio_level = 0.0;
+        g.turn_started = Some(Instant::now());
+        g.final_elapsed_ms = None;
+        g.finished_at = None;
+        self.bump(&mut g);
+    }
+
+    pub fn push_activity(&self, ev: &ActivityEvent) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = g.steps.back_mut() {
+            prev.done = true;
+        }
+        match ev.kind {
+            ActivityKind::Thinking => {
+                g.state = "thinking".into();
+                g.label = "思考中".into();
+            }
+            ActivityKind::Observe => {
+                g.state = "thinking".into();
+                g.label = "观察界面".into();
+            }
+            ActivityKind::Action => {
+                g.state = "acting".into();
+                g.label = "操作中".into();
+            }
+            ActivityKind::Done => {
+                g.state = "ready".into();
+                g.label = "已完成".into();
+            }
+            ActivityKind::Info => {}
+        }
+        g.steps.push_back(HudStep {
+            kind: ev.kind,
+            elapsed_ms: ev.elapsed_ms,
+            summary: ev.summary.clone(),
+            detail: ev.detail.trim().chars().take(240).collect(),
+            done: matches!(ev.kind, ActivityKind::Done),
+        });
+        while g.steps.len() > MAX_STEP_ROWS {
+            g.steps.pop_front();
+        }
+        self.bump(&mut g);
+    }
+
+    pub fn finish_turn(
+        &self,
+        state: &str,
+        label: &str,
+        reply: &str,
+        elapsed_ms: u64,
+        explicit_artifacts: &[String],
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for row in &mut g.steps {
+            row.done = true;
+        }
+        let full_reply: String = reply.trim().chars().take(4000).collect();
+        let artifacts = extract_artifact_paths(&full_reply, explicit_artifacts);
+        let first_line = full_reply
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        g.state = state.into();
+        g.label = label.into();
+        g.detail = if first_line.is_empty() {
+            "等待语音指令…".into()
+        } else {
+            first_line.chars().take(48).collect()
+        };
+        g.reply = full_reply.clone();
+        g.artifacts = artifacts.clone();
+        g.final_elapsed_ms = Some(elapsed_ms);
+        g.turn_started = None;
+        g.audio_level = 0.0;
+        g.finished_at = Some(Instant::now());
+        if !g.prompt.is_empty() || !full_reply.is_empty() || !g.steps.is_empty() {
+            let id = g.next_hist_id;
+            g.next_hist_id = g.next_hist_id.saturating_add(1);
+            let item = HudHistoryItem {
+                id,
+                state: state.into(),
+                label: label.into(),
+                prompt: g.prompt.clone(),
+                reply: full_reply,
+                elapsed_ms: Some(elapsed_ms),
+                steps: g.steps.iter().cloned().collect(),
+                artifacts,
+            };
+            g.history.push_front(item);
+            while g.history.len() > MAX_HISTORY_ENTRIES {
+                g.history.pop_back();
+            }
+        }
+        self.bump(&mut g);
+    }
+
+    pub fn set_worker_status(&self, status: Option<WorkerHudStatus>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.worker != status {
+            g.worker = status;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_confirm(&self, action_label: &str, detail: &str, deadline: Instant) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.confirm = Some(PendingConfirmView {
+            action_label: action_label.to_string(),
+            detail: detail.to_string(),
+            deadline,
+        });
+        self.bump(&mut g);
+    }
+
+    pub fn clear_confirm(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.confirm.take().is_some() {
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_drawer_open(&self, open: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.drawer_open != open {
+            g.drawer_open = open;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn is_drawer_open(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drawer_open
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history
+            .len()
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
+    let turn_active = is_active_turn_state(&g.state);
+    let elapsed_ms = if turn_active {
+        g.turn_started.map(|t| t.elapsed().as_millis() as u64)
+    } else {
+        g.final_elapsed_ms
+    };
+    let recently_finished = g
+        .finished_at
+        .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS))
+        .unwrap_or(false);
+    let confirm = g.confirm.as_ref().map(|c| {
+        let rem = c
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32()
+            .ceil()
+            .max(0.0) as u64;
+        HudConfirmView {
+            action_label: c.action_label.clone(),
+            detail: c.detail.clone(),
+            remaining_secs: rem,
+        }
+    });
+    HudSnapshot {
+        seq: g.seq,
+        state: g.state.clone(),
+        label: g.label.clone(),
+        detail: g.detail.clone(),
+        prompt: g.prompt.clone(),
+        reply: g.reply.clone(),
+        elapsed_ms,
+        turn_active,
+        recently_finished,
+        audio_level: g.audio_level,
+        steps: g.steps.iter().cloned().collect(),
+        artifacts: g.artifacts.clone(),
+        history: g.history.iter().cloned().collect(),
+        worker: g.worker.clone(),
+        confirm,
+        drawer_open: g.drawer_open,
+    }
+}
+
+fn query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let (_, q) = target.split_once('?')?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+async fn write_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    stream.write_all(hdr.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+async fn handle_http_conn(
+    stream: tokio::net::TcpStream,
+    inner: Arc<Mutex<HudHubInner>>,
+    ver_tx: Arc<watch::Sender<u64>>,
+    token: String,
+    signal_tx: mpsc::UnboundedSender<HudSignal>,
+    confirm_resolver: Option<ConfirmResolver>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).await? == 0 {
+        return Ok(());
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    let mut content_len: usize = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0).min(65536);
+            }
+        }
+    }
+
+    let path = target.split('?').next().unwrap_or("/");
+    let provided_tok = query_param(target, "token").unwrap_or("");
+    if provided_tok != token {
+        let mut s = reader.into_inner();
+        let _ = write_http_response(&mut s, "403 Forbidden", "text/plain", b"forbidden").await;
+        return Ok(());
+    }
+
+    match (method, path) {
+        ("GET", "/") => {
+            let mut s = reader.into_inner();
+            write_http_response(
+                &mut s,
+                "200 OK",
+                "text/html; charset=utf-8",
+                HUD_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/api/state") => {
+            let snap = {
+                let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                snapshot_from_inner(&g)
+            };
+            let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, "200 OK", "application/json", &body).await?;
+        }
+        ("POST", "/api/action") => {
+            let mut body_buf = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut body_buf).await?;
+            }
+            if let Ok(act) = serde_json::from_slice::<HudUiAction>(&body_buf) {
+                match act {
+                    HudUiAction::Mute => {
+                        let _ = signal_tx.send(HudSignal::Mute);
+                    }
+                    HudUiAction::Stop => {
+                        if let Some(ref res) = confirm_resolver {
+                            res(ConfirmDecision::Stopped);
+                        }
+                        let _ = signal_tx.send(HudSignal::Stop);
+                    }
+                    HudUiAction::CancelWorkers => {
+                        let _ = signal_tx.send(HudSignal::CancelWorkers);
+                    }
+                    HudUiAction::OpenWorkspace => {
+                        let _ = signal_tx.send(HudSignal::OpenWorkspace);
+                    }
+                    HudUiAction::OpenFile { path } => {
+                        let trimmed = path.trim();
+                        if !trimmed.is_empty() {
+                            let _ = signal_tx.send(HudSignal::OpenFile(trimmed.to_string()));
+                        }
+                    }
+                    HudUiAction::SubmitPrompt { text } => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            let _ = signal_tx.send(HudSignal::SubmitPrompt(trimmed.to_string()));
+                        }
+                    }
+                    HudUiAction::ConfirmDecision { decision } => {
+                        let dec = match decision.as_str() {
+                            "confirmed" => ConfirmDecision::Confirmed,
+                            "stopped" => {
+                                let _ = signal_tx.send(HudSignal::Stop);
+                                ConfirmDecision::Stopped
+                            }
+                            _ => ConfirmDecision::Cancelled,
+                        };
+                        if let Some(ref res) = confirm_resolver {
+                            res(dec);
+                        }
+                    }
+                    HudUiAction::DrawerChanged { open } => {
+                        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.drawer_open != open {
+                            g.drawer_open = open;
+                            g.seq = g.seq.saturating_add(1);
+                            let _ = ver_tx.send(g.seq);
+                        }
+                    }
+                    HudUiAction::Quit => {
+                        let _ = signal_tx.send(HudSignal::Quit);
+                    }
+                }
+            }
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, "200 OK", "application/json", b"{\"ok\":true}").await?;
+        }
+        ("GET", "/api/events") => {
+            let mut s = reader.into_inner();
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            s.write_all(hdr.as_bytes()).await?;
+            let mut ver_rx = ver_tx.subscribe();
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_payload = String::new();
+            let mut idle_ticks: u32 = 0;
+
+            loop {
+                let payload = {
+                    let g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let snap = snapshot_from_inner(&g);
+                    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
+                };
+                if payload != last_payload {
+                    let frame = format!("data: {}\n\n", payload);
+                    if s.write_all(frame.as_bytes()).await.is_err() || s.flush().await.is_err() {
+                        break;
+                    }
+                    last_payload = payload;
+                    idle_ticks = 0;
+                } else {
+                    idle_ticks = idle_ticks.saturating_add(1);
+                    if idle_ticks >= 24 {
+                        if s.write_all(b": ping\n\n").await.is_err() || s.flush().await.is_err() {
+                            break;
+                        }
+                        idle_ticks = 0;
+                    }
+                }
+
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    res = ver_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {}
+                }
+            }
+        }
+        _ => {
+            let mut s = reader.into_inner();
+            write_http_response(&mut s, "404 Not Found", "text/plain", b"not found").await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_artifact_paths_finds_explicit_and_markdown_files_without_urls() {
+        let text = "报告已写入 `output/market_2026.md`，参考 https://example.com/demo.html 和 reports\\chart.png。";
+        let files = extract_artifact_paths(text, &["D:\\work\\summary.html".into()]);
+        assert_eq!(files[0], "D:\\work\\summary.html");
+        assert!(files.iter().any(|f| f == "output/market_2026.md"));
+        assert!(files.iter().any(|f| f == "reports\\chart.png"));
+        assert!(!files.iter().any(|f| f.contains("https://")));
+    }
+
+    #[tokio::test]
+    async fn hud_hub_serves_html_state_and_dispatches_authenticated_actions() {
+        let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
+        let hub = HudHub::start_with_handle(&tokio::runtime::Handle::current(), sig_tx, None)
+            .expect("start hub");
+        hub.begin_turn("帮我调研 AI 基础设施趋势");
+        hub.push_activity(&ActivityEvent {
+            kind: ActivityKind::Observe,
+            elapsed_ms: 350,
+            summary: "读取当前界面".into(),
+            detail: "检测到浏览器标签页".into(),
+        });
+        hub.finish_turn(
+            "ready",
+            "已完成",
+            "## 调研结论\n\n已写入 `output/ai_infra.md`。",
+            2150,
+            &[],
+        );
+
+        let client = reqwest::Client::new();
+        // Unauthorized request rejected with 403
+        let r_unauth = client
+            .get(format!("http://127.0.0.1:{}/api/state?token=wrong", hub.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), 403);
+
+        // Authorized HTML & JSON state
+        let html = client
+            .get(hub.url_for_platform("win"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("KV-Dive HUD"));
+
+        let snap: HudSnapshot = client
+            .get(format!(
+                "http://127.0.0.1:{}/api/state?token={}",
+                hub.port(),
+                hub.token()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap.history.len(), 1);
+        assert_eq!(snap.artifacts, vec!["output/ai_infra.md".to_string()]);
+
+        // Action dispatch (submit_prompt + open_file)
+        let r_act = client
+            .post(format!(
+                "http://127.0.0.1:{}/api/action?token={}",
+                hub.port(),
+                hub.token()
+            ))
+            .json(&serde_json::json!({ "type": "submit_prompt", "text": "打开计算器" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_act.status(), 200);
+        let sig = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig, HudSignal::SubmitPrompt("打开计算器".into()));
+
+        hub.shutdown();
+    }
+}

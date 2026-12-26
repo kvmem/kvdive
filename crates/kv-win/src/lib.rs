@@ -6,6 +6,8 @@ mod apps_win;
 #[cfg(windows)]
 mod capture_win;
 #[cfg(windows)]
+mod hud_webview;
+#[cfg(windows)]
 mod hud_win;
 #[cfg(windows)]
 mod input_win;
@@ -23,19 +25,9 @@ pub use hud_win::{HudHandle, HudSignal};
 mod stub {
     use anyhow::{anyhow, Result};
     use async_trait::async_trait;
+    pub use kv_core::hud_hub::HudSignal;
     use kv_core::types::*;
     use tokio::sync::mpsc::UnboundedSender;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum HudSignal {
-        Stop,
-        Mute,
-        Takeover,
-        CancelWorkers,
-        OpenWorkspace,
-        PowerResume,
-        Quit,
-    }
 
     #[derive(Clone)]
     pub struct HudHandle;
@@ -45,9 +37,19 @@ mod stub {
             Self
         }
         pub fn update(&self, _ev: &HudEvent) {}
+        pub fn set_audio_level(&self, _level: f32) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
+        pub fn finish_turn_with_artifacts(
+            &self,
+            _state: &str,
+            _label: &str,
+            _reply: &str,
+            _elapsed_ms: u64,
+            _artifacts: &[String],
+        ) {
+        }
         pub fn set_worker_status(&self, _status: Option<WorkerHudStatus>) {}
         pub fn notify_balloon(&self, _title: &str, _body: &str) {}
         pub fn emit_halo(&self, _halo: &HaloTarget) {}
