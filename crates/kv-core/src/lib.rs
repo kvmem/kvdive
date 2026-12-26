@@ -1,5 +1,6 @@
 pub mod folder;
 pub mod grounding;
+pub mod hud_hub;
 pub mod mcp;
 pub mod planner;
 pub mod prefs;

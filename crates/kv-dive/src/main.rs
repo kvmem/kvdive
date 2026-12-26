@@ -833,12 +833,13 @@ async fn run_chat_mode(
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+    let stdin_tx_bg = stdin_tx.clone();
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut line = String::new();
         while stdin.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
             let trimmed = line.trim().to_string();
-            let _ = stdin_tx.send(trimmed);
+            let _ = stdin_tx_bg.send(trimmed);
             line.clear();
         }
     });
@@ -930,6 +931,15 @@ async fn run_chat_mode(
                         let _ = kv_core::planner::worker::open_worker_workspace(
                             engine.config().worker.as_ref(),
                         );
+                    }
+                    HudSignal::OpenFile(path) => {
+                        let _ = kv_core::planner::worker::open_workspace_file(
+                            engine.config().worker.as_ref(),
+                            &path,
+                        );
+                    }
+                    HudSignal::SubmitPrompt(text) => {
+                        let _ = stdin_tx.send(text);
                     }
                     HudSignal::PowerResume => {}
                     HudSignal::Quit => {
@@ -1081,6 +1091,44 @@ async fn run_mic_mode(
                             engine.config().worker.as_ref(),
                         );
                     }
+                    HudSignal::OpenFile(path) => {
+                        let _ = kv_core::planner::worker::open_workspace_file(
+                            engine.config().worker.as_ref(),
+                            &path,
+                        );
+                    }
+                    HudSignal::SubmitPrompt(text) => {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            if matches!(trimmed.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
+                                emergency_release_os_inputs();
+                                let _ = engine.stop_and_reset("hud_text_stop").await;
+                                if let Some(h) = active_task.take() {
+                                    drain_or_abort(h, 150).await;
+                                }
+                                hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                            } else {
+                                if let Some(h) = active_task.take() {
+                                    let _ = engine.interrupt("hud_text_steer").await;
+                                    drain_or_abort(h, 200).await;
+                                }
+                                let eng = engine.clone();
+                                let hud_c = hud.clone();
+                                clear_os_input_cancel();
+                                active_task = Some(tokio::spawn(async move {
+                                    println!("[HUD指令] {}", trimmed);
+                                    hud_c.begin_turn(&trimmed);
+                                    let res = eng.run(&trimmed).await;
+                                    println!("{}", format_turn_banner(&res));
+                                    if res.cancelled {
+                                        hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+                                    } else {
+                                        hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                                    }
+                                }));
+                            }
+                        }
+                    }
                     HudSignal::PowerResume => {
                         println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与 KVMem…");
                         hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与本地推理…");
@@ -1122,6 +1170,9 @@ async fn run_mic_mode(
                             let _ = engine.on_speech_start().await;
                             hud_state(&hud, "listening", "正在聆听…", "请说出你的指令");
                         }
+                    }
+                    VoiceEvent::AudioLevel(level) => {
+                        hud.set_audio_level(level);
                     }
                     VoiceEvent::PreviewText(txt) => {
                         let is_busy = active_task
@@ -1309,7 +1360,11 @@ async fn run_mcp_mode(
                 HudSignal::OpenWorkspace => {
                     let _ = kv_core::planner::worker::open_worker_workspace(None);
                 }
-                HudSignal::Mute
+                HudSignal::OpenFile(path) => {
+                    let _ = kv_core::planner::worker::open_workspace_file(None, &path);
+                }
+                HudSignal::SubmitPrompt(_)
+                | HudSignal::Mute
                 | HudSignal::CancelWorkers
                 | HudSignal::PowerResume
                 | HudSignal::Quit => {}
@@ -1588,7 +1643,23 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
             } else {
                 format!("{} ({:.1}s){}", ev.job_id, secs, opened)
             };
+            let full_summary = ev.outcome.summary.trim();
+            let hud_reply = if !full_summary.is_empty() {
+                let mut s = format!("【{} · {:.1}s】\n{}", ev.job_id, secs, full_summary);
+                if !opened.is_empty() {
+                    s.push_str(&format!("\n{}", opened.trim()));
+                }
+                s
+            } else {
+                body.clone()
+            };
             let elapsed_ms = ev.outcome.elapsed_ms;
+            let opened_artifacts: Vec<String> = ev
+                .outcome
+                .opened_file
+                .iter()
+                .cloned()
+                .collect();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     hud_c.notify_balloon(&label, &body);
@@ -1597,7 +1668,13 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
                         None => false,
                     };
                     if !busy {
-                        hud_c.finish_turn("ready", &label, &body, elapsed_ms);
+                        hud_c.finish_turn_with_artifacts(
+                            "ready",
+                            &label,
+                            &hud_reply,
+                            elapsed_ms,
+                            &opened_artifacts,
+                        );
                     }
                 });
             }
@@ -1636,6 +1713,7 @@ fn spawn_worker_hud_poller(
                     stage: first.live_stage.clone(),
                     elapsed_sec: first.elapsed_ms / 1000,
                     recent_step: first.recent_steps.last().cloned().unwrap_or_default(),
+                    recent_steps: first.recent_steps.clone(),
                     yielded_for_fg: yielded,
                 }));
             } else {

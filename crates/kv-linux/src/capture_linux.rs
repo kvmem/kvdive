@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::protocol::composite::ConnectionExt as CompositeExt;
 use x11rb::protocol::shm::{self, ConnectionExt as ShmExt};
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
@@ -367,6 +368,36 @@ fn encode_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) -> Result<Str
     ))
 }
 
+/// Try capturing a sub-rectangle directly from the window's XComposite offscreen pixmap.
+/// Under compositing WMs (GNOME Mutter, KWin, picom) this captures ONLY the target window's
+/// own surface, automatically excluding any overlapping always-on-top HUD overlays.
+fn grab_window_composite_rgb(
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    rel_x: i32,
+    rel_y: i32,
+    w: i32,
+    h: i32,
+) -> Option<RgbImage> {
+    if rel_x < 0 || rel_y < 0 || w <= 0 || h <= 0 {
+        return None;
+    }
+    let pixmap = conn.generate_id().ok()?;
+    if conn.composite_name_window_pixmap(win, pixmap).is_err() {
+        return None;
+    }
+    let res = (|| -> Option<RgbImage> {
+        let geom = conn.get_geometry(pixmap).ok()?.reply().ok()?;
+        if (geom.width as i32) < rel_x + w || (geom.height as i32) < rel_y + h {
+            return None;
+        }
+        grab_region_rgb(conn, screen_num, pixmap, rel_x, rel_y, w, h).ok()
+    })();
+    let _ = conn.free_pixmap(pixmap);
+    res
+}
+
 pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String> {
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
     let img = with_x11(|conn, screen_num, root, sw, sh, atoms| {
@@ -377,6 +408,11 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
         let t = r.top.max(0);
         let rr = r.right.min(sw);
         let bb = r.bottom.min(sh);
+        if let Some(comp_img) =
+            grab_window_composite_rgb(conn, screen_num, win, l - r.left, t - r.top, rr - l, bb - t)
+        {
+            return Ok(comp_img);
+        }
         grab_region_rgb(conn, screen_num, root, l, t, rr - l, bb - t)
     })?;
     encode_jpeg_data_url(img, max_edge, 85)
@@ -406,6 +442,17 @@ pub fn capture_window_region_sync(
         let ct = (t + (wh * ry1 as f64 / 1000.0).floor() as i32).clamp(0, sh - 1);
         let cr = (l + (ww * rx2 as f64 / 1000.0).ceil() as i32).clamp(cl + 16, sw);
         let cb = (t + (wh * ry2 as f64 / 1000.0).ceil() as i32).clamp(ct + 16, sh);
+        if let Some(comp_img) = grab_window_composite_rgb(
+            conn,
+            screen_num,
+            win,
+            cl - r.left,
+            ct - r.top,
+            cr - cl,
+            cb - ct,
+        ) {
+            return Ok(comp_img);
+        }
         grab_region_rgb(conn, screen_num, root, cl, ct, cr - cl, cb - ct)
     })?;
     encode_jpeg_data_url(img, max_edge, 90)
