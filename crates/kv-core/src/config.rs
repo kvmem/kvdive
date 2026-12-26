@@ -1,0 +1,169 @@
+//! Unified runtime configuration snapshot & validation (`--dump-config`).
+//!
+//! Centralizes environment variable parsing, range validation, and safe diagnostic dumping
+//! so CLI subcommands (`--dump-config`, `doctor`, `init`) and runtime modules share a single
+//! source of truth instead of scattered ad-hoc `std::env::var` lookups.
+
+use crate::types::EngineConfig;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeConfigSnapshot {
+    pub version: String,
+    pub kvmem_url: String,
+    pub model: String,
+    pub allow_desktop_apps: bool,
+    pub allow_system_input: bool,
+    pub confirm_destructive: bool,
+    pub shell_actions: bool,
+    pub compact_enabled: bool,
+    pub visual_enabled: bool,
+    pub window_visual_refine: bool,
+    pub visual_max_edge: u32,
+    pub visual_followup_edge: u32,
+    pub overlay_max_edge: u32,
+    pub vision_window_max: usize,
+    pub adaptive_think_budget: bool,
+    pub hud_enabled: bool,
+    pub hud_native: bool,
+    pub sound_enabled: bool,
+    pub takeover_enabled: bool,
+    pub vad_threshold: f32,
+    pub vad_silence_ms: u32,
+    pub vad_preroll_ms: u32,
+    pub stream_asr: bool,
+    pub asr_backend: String,
+    pub worker_configured: bool,
+    pub worker_concurrency: usize,
+    pub async_worker: bool,
+    pub trace_enabled: bool,
+    pub trace_path: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                default
+            } else {
+                t != "0" && !t.eq_ignore_ascii_case("false")
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn env_u32_clamped(key: &str, default: u32, lo: u32, hi: u32, warnings: &mut Vec<String>) -> u32 {
+    match std::env::var(key) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u32>() {
+            Ok(v) if (lo..=hi).contains(&v) => v,
+            Ok(v) => {
+                let c = v.clamp(lo, hi);
+                warnings.push(format!("{}={} out of range [{}..={}]; clamped to {}", key, v, lo, hi, c));
+                c
+            }
+            Err(_) => {
+                warnings.push(format!("{}={:?} invalid integer; using default {}", key, raw, default));
+                default
+            }
+        },
+        _ => default,
+    }
+}
+
+fn env_f32_clamped(key: &str, default: f32, lo: f32, hi: f32, warnings: &mut Vec<String>) -> f32 {
+    match std::env::var(key) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() && (lo..=hi).contains(&v) => v,
+            Ok(v) if v.is_finite() => {
+                let c = v.clamp(lo, hi);
+                warnings.push(format!("{}={} out of range [{:.2}..={:.2}]; clamped to {:.2}", key, v, lo, hi, c));
+                c
+            }
+            _ => {
+                warnings.push(format!("{}={:?} invalid float; using default {:.2}", key, raw, default));
+                default
+            }
+        },
+        _ => default,
+    }
+}
+
+impl RuntimeConfigSnapshot {
+    pub fn from_engine_config(cfg: &EngineConfig) -> Self {
+        let mut warnings = Vec::new();
+        let vad_threshold = env_f32_clamped("DIVE_VAD_THRESHOLD", 0.45, 0.20, 0.90, &mut warnings);
+        let vad_silence_ms = env_u32_clamped("DIVE_VAD_SILENCE_MS", 650, 250, 3000, &mut warnings);
+        let vad_preroll_ms = env_u32_clamped("DIVE_VAD_PREROLL_MS", 650, 150, 2000, &mut warnings);
+        let vision_window_max =
+            env_u32_clamped("DIVE_VISION_WINDOW_MAX", 28, 0, 64, &mut warnings) as usize;
+        let visual_followup_edge =
+            env_u32_clamped("DIVE_VISUAL_FOLLOWUP_EDGE", 896, 384, 1920, &mut warnings);
+        let worker_concurrency =
+            env_u32_clamped("DIVE_WORKER_CONCURRENCY", 1, 1, 8, &mut warnings) as usize;
+
+        if !cfg.kvmem_url.starts_with("http://127.0.0.1")
+            && !cfg.kvmem_url.starts_with("http://localhost")
+            && !cfg.kvmem_url.starts_with("https://")
+        {
+            warnings.push(format!(
+                "KVMEM_URL ({}) is neither loopback nor HTTPS — desktop observations may leave this host unencrypted",
+                cfg.kvmem_url
+            ));
+        }
+
+        let trace_path = crate::runtime::trace::resolve_trace_path();
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            kvmem_url: cfg.kvmem_url.clone(),
+            model: cfg.model.clone(),
+            allow_desktop_apps: cfg.allow_apps,
+            allow_system_input: cfg.allow_system_input,
+            confirm_destructive: cfg.confirm_destructive,
+            shell_actions: cfg.shell_actions,
+            compact_enabled: cfg.compact_enabled,
+            visual_enabled: cfg.visual_enabled,
+            window_visual_refine: cfg.window_visual_refine,
+            visual_max_edge: cfg.visual_max_edge,
+            visual_followup_edge,
+            overlay_max_edge: cfg.overlay_max_edge,
+            vision_window_max,
+            adaptive_think_budget: env_bool("DIVE_ADAPTIVE_THINK_BUDGET", true),
+            hud_enabled: env_bool("DIVE_HUD", true),
+            hud_native: env_bool("DIVE_HUD_NATIVE", false),
+            sound_enabled: env_bool("DIVE_SOUND", true),
+            takeover_enabled: env_bool("DIVE_TAKEOVER", true),
+            vad_threshold,
+            vad_silence_ms,
+            vad_preroll_ms,
+            stream_asr: env_bool("DIVE_STREAM_ASR", true),
+            asr_backend: std::env::var("DIVE_ASR_BACKEND").unwrap_or_else(|_| "auto".into()),
+            worker_configured: cfg.worker.is_some(),
+            worker_concurrency,
+            async_worker: cfg.async_worker,
+            trace_enabled: trace_path.is_some(),
+            trace_path: trace_path.map(|p| p.to_string_lossy().into_owned()),
+            warnings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_config_snapshot_serializes_cleanly() {
+        let cfg = EngineConfig {
+            kvmem_url: "http://127.0.0.1:18200".into(),
+            ..Default::default()
+        };
+        let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
+        let json = serde_json::to_value(&snap).expect("serialize");
+        assert_eq!(json["kvmem_url"], "http://127.0.0.1:18200");
+        assert!(json["hud_enabled"].is_boolean());
+        assert!(json["vad_silence_ms"].as_u64().unwrap() >= 250);
+    }
+}

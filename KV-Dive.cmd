@@ -32,6 +32,18 @@ if /I "%~1"=="--check" (
   "%BIN%" --check
   exit /b %ERRORLEVEL%
 )
+if /I "%~1"=="--dump-config" (
+  "%BIN%" --dump-config
+  exit /b %ERRORLEVEL%
+)
+if /I "%~1"=="init" (
+  "%BIN%" %*
+  exit /b %ERRORLEVEL%
+)
+if /I "%~1"=="doctor" (
+  "%BIN%" %*
+  exit /b %ERRORLEVEL%
+)
 if /I "%~1"=="--list-inputs" (
   "%BIN%" --list-inputs
   exit /b %ERRORLEVEL%

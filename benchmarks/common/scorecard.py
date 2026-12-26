@@ -13,7 +13,15 @@ def normalize_suite_report(suite_name: str, data: dict[str, Any]) -> dict[str, A
     for item in raw_tasks:
         tid = str(item.get("id") or item.get("task_id") or "")
         passed = bool(item.get("pass") if "pass" in item else item.get("passed", False))
-        kverr = int(item.get("kvmem_errors") or item.get("kvmem_error_calls") or 0)
+        kv_nested = item.get("kvmem") if isinstance(item.get("kvmem"), dict) else {}
+        kverr = int(
+            item.get("kvmem_errors")
+            or item.get("kvmem_error_calls")
+            or kv_nested.get("kvmem_errors")
+            or kv_nested.get("kvmem_error_calls")
+            or kv_nested.get("error_calls")
+            or 0
+        )
         clean_pass = bool(item.get("clean_pass")) if "clean_pass" in item else (passed and kverr == 0)
         wall_ms = float(
             item.get("wall_ms")
@@ -21,19 +29,47 @@ def normalize_suite_report(suite_name: str, data: dict[str, Any]) -> dict[str, A
             else float(item.get("wall_s") or 0.0) * 1000.0
         )
         ttfa_ms = float(item.get("ttfa_ms") or 0.0)
-        steps = int(item.get("steps") or item.get("actions") or 0)
-        llm_calls = int(item.get("llm_calls") or 0)
-        prompt_tokens = int(item.get("prompt_tokens") or 0)
+        if item.get("n_steps") is not None:
+            steps = int(item["n_steps"])
+        else:
+            raw_steps = item.get("steps")
+            if isinstance(raw_steps, list):
+                steps = len(raw_steps)
+            elif raw_steps is not None:
+                steps = int(raw_steps)
+            else:
+                raw_act = item.get("actions")
+                steps = len(raw_act) if isinstance(raw_act, list) else int(raw_act or 0)
+        raw_llm = item.get("llm_calls") if item.get("llm_calls") is not None else kv_nested.get("llm_calls")
+        llm_calls = len(raw_llm) if isinstance(raw_llm, list) else int(raw_llm or 0)
+        prompt_tokens = int(item.get("prompt_tokens") or kv_nested.get("prompt_tokens") or 0)
         non_llm_ms = float(
             item.get("non_llm_ms")
             if item.get("non_llm_ms") is not None
-            else float(item.get("non_llm_s") or 0.0) * 1000.0
+            else (
+                kv_nested.get("non_llm_ms")
+                if kv_nested.get("non_llm_ms") is not None
+                else float(item.get("non_llm_s") or 0.0) * 1000.0
+            )
         )
-        kv_reuse_pct = float(
+        raw_reuse = (
             item.get("kv_reuse_pct")
             if item.get("kv_reuse_pct") is not None
-            else float(item.get("kv_hit_rate") or 0.0) * 100.0
+            else (
+                kv_nested.get("kv_reuse_pct")
+                if kv_nested.get("kv_reuse_pct") is not None
+                else (
+                    float(item["kv_hit_rate"]) * 100.0
+                    if item.get("kv_hit_rate") is not None
+                    else (
+                        (float(kv_nested.get("reused_tokens") or 0) / float(kv_nested["prompt_tokens"])) * 100.0
+                        if kv_nested.get("prompt_tokens")
+                        else 0.0
+                    )
+                )
+            )
         )
+        kv_reuse_pct = float(raw_reuse or 0.0)
         split = str(item.get("split") or ("heldout" if "unseen" in str(item.get("name", "")).lower() else "dev"))
         category = str(item.get("category") or item.get("track") or "general")
         tasks.append(
@@ -63,17 +99,19 @@ def normalize_suite_report(suite_name: str, data: dict[str, Any]) -> dict[str, A
     heldout = [t for t in tasks if t["split"] == "heldout"]
     heldout_pass = sum(1 for t in heldout if t["pass"])
     total_wall_ms = sum(t["wall_ms"] for t in tasks)
-    total_steps = sum(t["steps"] for t in tasks)
-    total_llm = sum(t["llm_calls"] for t in tasks)
-    total_kverr = sum(t["kvmem_errors"] for t in tasks)
-    total_prompt = sum(t["prompt_tokens"] for t in tasks)
-    total_non_llm_ms = sum(t["non_llm_ms"] for t in tasks)
+    total_steps = sum(t["steps"] for t in tasks) or int(data.get("total_steps") or 0)
+    total_llm = sum(t["llm_calls"] for t in tasks) or int(data.get("total_llm_calls") or 0)
+    total_kverr = sum(t["kvmem_errors"] for t in tasks) or int(data.get("total_kvmem_errors") or 0)
+    total_prompt = sum(t["prompt_tokens"] for t in tasks) or int(data.get("total_prompt_tokens") or 0)
+    total_non_llm_ms = sum(t["non_llm_ms"] for t in tasks) or float(data.get("total_non_llm_ms") or 0.0)
     ttfas = [t["ttfa_ms"] for t in tasks if t["ttfa_ms"] > 0]
     reuses = [t["kv_reuse_pct"] for t in tasks if t["kv_reuse_pct"] > 0]
 
     # Pull suite-level summary overrides when per-task kv_reuse/ttfa aren't populated
     summ = data.get("summary") or {}
-    if not reuses and summ.get("overall_kv_hit_rate") is not None:
+    if data.get("overall_kv_reuse_pct") is not None:
+        kv_reuse_avg = round(float(data["overall_kv_reuse_pct"]), 1)
+    elif not reuses and summ.get("overall_kv_hit_rate") is not None:
         kv_reuse_avg = round(float(summ["overall_kv_hit_rate"]) * 100.0, 1)
     elif not reuses and summ.get("kv_reuse_pct") is not None:
         kv_reuse_avg = round(float(summ["kv_reuse_pct"]), 1)

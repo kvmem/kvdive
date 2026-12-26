@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 async-trait = "0.1"
+clap.workspace = true
 kv-audio = { path = "../kv-audio" }
 kv-client = { path = "../kv-client" }
 kv-core = { path = "../kv-core" }

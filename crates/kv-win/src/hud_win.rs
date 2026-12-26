@@ -8,7 +8,6 @@ use kv_core::types::{
     WorkerHudStatus,
 };
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -102,118 +101,11 @@ const HK_STOP: i32 = 1;
 const HK_MUTE: i32 = 2;
 const HK_SPOTLIGHT: i32 = 3;
 
-#[derive(Clone)]
-struct StepRow {
-    kind: ActivityKind,
-    elapsed_ms: u64,
-    summary: String,
-    detail: String,
-    done: bool,
-}
-
-#[derive(Clone)]
-struct HistoryEntry {
-    state: String,
-    label: String,
-    prompt: String,
-    reply: String,
-    elapsed_ms: Option<u64>,
-    steps: Vec<StepRow>,
-}
-
-#[derive(Clone)]
-struct HudVisualState {
-    state: String,
-    label: String,
-    detail: String,
-    prompt: String,
-    reply: String,
-    turn_started: Option<Instant>,
-    final_elapsed_ms: Option<u64>,
-    finished_at: Option<Instant>,
-    steps: VecDeque<StepRow>,
-    history: VecDeque<HistoryEntry>,
-    worker: Option<WorkerHudStatus>,
-    user_hidden: bool,
-    headless: bool,
-    drawer_pinned: bool,
-    selected_history: Option<usize>,
-    scroll_y: i32,
-    max_scroll_y: i32,
-    copy_flash_until: Option<Instant>,
-    border_alpha: f32,
-}
-
-impl Default for HudVisualState {
-    fn default() -> Self {
-        Self {
-            state: "ready".into(),
-            label: "KV-Dive 就绪".into(),
-            detail: "等待语音指令…".into(),
-            prompt: String::new(),
-            reply: String::new(),
-            turn_started: None,
-            final_elapsed_ms: None,
-            finished_at: None,
-            steps: VecDeque::new(),
-            history: VecDeque::new(),
-            worker: None,
-            user_hidden: false,
-            headless: false,
-            drawer_pinned: false,
-            selected_history: None,
-            scroll_y: 0,
-            max_scroll_y: 0,
-            copy_flash_until: None,
-            border_alpha: 0.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct HudActionRects {
-    card: [i32; 4],
-    card_valid: bool,
-    toggle_drawer: [i32; 4],
-    toggle_drawer_valid: bool,
-    copy_btn: [i32; 4],
-    copy_btn_valid: bool,
-    workspace_btn: [i32; 4],
-    workspace_btn_valid: bool,
-    hist_prev: [i32; 4],
-    hist_prev_valid: bool,
-    hist_next: [i32; 4],
-    hist_next_valid: bool,
-    worker_cancel: [i32; 4],
-    worker_cancel_valid: bool,
-}
-
-#[derive(Clone)]
-struct HaloAnimState {
-    target: HaloTarget,
-    started_at: Instant,
-}
-
-#[derive(Clone)]
-struct ConfirmOverlayView {
-    action_label: String,
-    detail: String,
-    deadline: Instant,
-}
-
-struct PendingConfirm {
-    view: ConfirmOverlayView,
-    reply: Option<oneshot::Sender<ConfirmDecision>>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ConfirmButtonRects {
-    confirm: [i32; 4],
-    cancel: [i32; 4],
-    stop: [i32; 4],
-    win_origin: [i32; 2],
-    valid: bool,
-}
+use crate::hud_state::{
+    build_copyable_text, is_active_work_state, is_animated_state, point_in_rect,
+    resolve_drawer_view, ConfirmButtonRects, ConfirmOverlayView, HaloAnimState, HistoryEntry,
+    HudActionRects, HudVisualState, PendingConfirm, StepRow,
+};
 
 struct HudRuntimeWindows {
     hud: HWND,
@@ -772,10 +664,6 @@ fn resolve_active_confirm(decision: ConfirmDecision) -> bool {
     }
 }
 
-fn point_in_rect(x: i32, y: i32, r: [i32; 4]) -> bool {
-    x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
-}
-
 unsafe fn set_hud_interactive(hwnd: HWND, wins: &mut HudRuntimeWindows, interactive: bool) {
     if wins.interactive == interactive {
         return;
@@ -1107,17 +995,6 @@ unsafe fn create_scratch_dib(screen_dc: HDC, w: i32, h: i32) -> Option<(HDC, HBI
     Some((dc, bmp, ptr as *mut u32))
 }
 
-fn is_active_work_state(state: &str) -> bool {
-    matches!(state, "thinking" | "acting")
-}
-
-fn is_animated_state(state: &str) -> bool {
-    matches!(
-        state,
-        "listening" | "preview" | "transcribing" | "thinking" | "acting"
-    )
-}
-
 unsafe fn measure_wrapped_height(dc: HDC, font: HFONT, text: &str, width: i32) -> i32 {
     if text.is_empty() || width <= 8 {
         return 0;
@@ -1140,128 +1017,6 @@ unsafe fn measure_wrapped_height(dc: HDC, font: HFONT, text: &str, width: i32) -
     );
     SelectObject(dc, old_font);
     h.max(r.bottom - r.top).max(0)
-}
-
-struct DrawerView<'a> {
-    state: &'a str,
-    label: &'a str,
-    prompt: &'a str,
-    reply: &'a str,
-    elapsed_ms: Option<u64>,
-    steps: Vec<&'a StepRow>,
-    is_live_active: bool,
-    hist_idx: Option<usize>,
-    hist_total: usize,
-}
-
-fn resolve_drawer_view<'a>(st: &'a HudVisualState) -> DrawerView<'a> {
-    let hist_total = st.history.len();
-    if let Some(idx) = st.selected_history {
-        if let Some(entry) = st.history.get(idx) {
-            return DrawerView {
-                state: &entry.state,
-                label: &entry.label,
-                prompt: &entry.prompt,
-                reply: &entry.reply,
-                elapsed_ms: entry.elapsed_ms,
-                steps: entry.steps.iter().collect(),
-                is_live_active: false,
-                hist_idx: Some(idx),
-                hist_total,
-            };
-        }
-    }
-    let live_has_content =
-        !st.prompt.is_empty() || !st.reply.is_empty() || !st.steps.is_empty();
-    let live_active =
-        is_active_work_state(&st.state) || matches!(st.state.as_str(), "listening" | "preview" | "transcribing");
-    if live_active || live_has_content {
-        let elapsed_ms = if live_active {
-            st.turn_started.map(|t| t.elapsed().as_millis() as u64)
-        } else {
-            st.final_elapsed_ms
-        };
-        return DrawerView {
-            state: &st.state,
-            label: &st.label,
-            prompt: &st.prompt,
-            reply: &st.reply,
-            elapsed_ms,
-            steps: st.steps.iter().collect(),
-            is_live_active: live_active,
-            hist_idx: if !live_active && hist_total > 0 {
-                Some(0)
-            } else {
-                None
-            },
-            hist_total,
-        };
-    }
-    if let Some(latest) = st.history.front() {
-        return DrawerView {
-            state: &latest.state,
-            label: &latest.label,
-            prompt: &latest.prompt,
-            reply: &latest.reply,
-            elapsed_ms: latest.elapsed_ms,
-            steps: latest.steps.iter().collect(),
-            is_live_active: false,
-            hist_idx: Some(0),
-            hist_total,
-        };
-    }
-    DrawerView {
-        state: &st.state,
-        label: &st.label,
-        prompt: "",
-        reply: "",
-        elapsed_ms: st.final_elapsed_ms,
-        steps: Vec::new(),
-        is_live_active: false,
-        hist_idx: None,
-        hist_total,
-    }
-}
-
-fn build_copyable_text(st: &HudVisualState) -> String {
-    let view = resolve_drawer_view(st);
-    if !view.reply.trim().is_empty() {
-        return view.reply.trim().to_string();
-    }
-    let mut parts = Vec::new();
-    if !view.prompt.trim().is_empty() {
-        parts.push(format!("指令：{}", view.prompt.trim()));
-    }
-    if !view.steps.is_empty() {
-        let lines: Vec<String> = view
-            .steps
-            .iter()
-            .map(|s| {
-                if s.detail.trim().is_empty() {
-                    format!("[{:.1}s] {}", s.elapsed_ms as f64 / 1000.0, s.summary)
-                } else {
-                    format!(
-                        "[{:.1}s] {} — {}",
-                        s.elapsed_ms as f64 / 1000.0,
-                        s.summary,
-                        s.detail.trim()
-                    )
-                }
-            })
-            .collect();
-        parts.push(lines.join("\n"));
-    }
-    if let Some(ref w) = st.worker {
-        let mut wlines = vec![format!(
-            "慢脑 {} ({}s)：{}",
-            w.job_id, w.elapsed_sec, w.stage
-        )];
-        for rs in &w.recent_steps {
-            wlines.push(format!("  - {}", rs));
-        }
-        parts.push(wlines.join("\n"));
-    }
-    parts.join("\n\n")
 }
 
 #[allow(clippy::too_many_arguments)]

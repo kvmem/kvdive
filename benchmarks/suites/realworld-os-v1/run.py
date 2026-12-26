@@ -323,7 +323,14 @@ def _run_turns(client: EvalServerClient, sampler: KvMemMetricsSampler, turns: li
         outcome = resp.get("outcome") or {}
         if idx == 0:
             ttfa_ms = int(outcome.get("ttfa_ms") or outcome.get("elapsed_ms") or 0)
-        steps += int(outcome.get("actions") or outcome.get("steps") or 1)
+        raw_actions = outcome.get("actions")
+        if isinstance(raw_actions, list):
+            steps += max(1, len(raw_actions))
+        elif raw_actions is not None:
+            steps += int(raw_actions)
+        else:
+            raw_steps = outcome.get("steps")
+            steps += len(raw_steps) if isinstance(raw_steps, list) else int(raw_steps or 1)
         last_reply = str(outcome.get("reply") or "")
     wall_ms = (time.perf_counter() - t0) * 1000.0
     after = sampler.snapshot_requests()

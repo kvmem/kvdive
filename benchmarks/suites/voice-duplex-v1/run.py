@@ -45,7 +45,7 @@ from fixtures import (  # noqa: E402
 def parse_test_audio_output(stdout: str, stderr: str, rc: int) -> dict[str, Any]:
     blob = stdout + "\n" + stderr
     m_vad = re.search(r"VAD OK:\s*candidates=(\d+)\s+finals=(\d+)\s+first_ms=(\d+)", blob)
-    m_asr = re.search(r"ASR OK \(([^)]+)\):\s*load_ms=(\d+)\s+infer_ms=(\d+)\s+audio_ms=(\d+)\s+text=(.*)", blob)
+    m_asr = re.search(r"ASR OK \((.+?)\):\s*load_ms=(\d+)\s+infer_ms=(\d+)\s+audio_ms=(\d+)\s+text=(.*)", blob)
     return {
         "rc": rc,
         "vad_ok": m_vad is not None,
@@ -137,7 +137,7 @@ def run_verifier_self_test() -> int:
 
     # Test output parser
     p_ok = parse_test_audio_output(
-        "VAD OK: candidates=1 finals=1 first_ms=980\nASR OK (sensevoice): load_ms=90 infer_ms=65 audio_ms=980 text=帮我打开计算器\n",
+        "VAD OK: candidates=1 finals=1 first_ms=980\nASR OK (SenseVoice-Small (CPU ONNX)): load_ms=90 infer_ms=65 audio_ms=980 text=帮我打开计算器\n",
         "",
         0,
     )

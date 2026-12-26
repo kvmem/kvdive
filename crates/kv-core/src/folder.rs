@@ -152,6 +152,17 @@ pub fn apply_folder_op(folder_path: &str, op: &FolderOp) -> Result<String> {
             if !is_safe_child_name(from) || !is_safe_child_name(to) {
                 return Err(anyhow!("非法文件名"));
             }
+            let ext_a = Path::new(from)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let ext_b = Path::new(to)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            if !ext_a.eq_ignore_ascii_case(ext_b) {
+                return Err(anyhow!("安全限制：禁止在重命名时更改文件扩展名"));
+            }
             let src = base.join(from);
             let dst = base.join(to);
             if !src.is_file() {

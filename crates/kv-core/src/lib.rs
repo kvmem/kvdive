@@ -1,3 +1,4 @@
+pub mod config;
 pub mod folder;
 pub mod grounding;
 pub mod hud_hub;

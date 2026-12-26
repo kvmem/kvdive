@@ -1057,6 +1057,30 @@ impl DesktopEngine {
                 );
             }
         }
+        let kv_hit_pct = if outcome.prompt_tokens > 0 {
+            ((outcome.cached_tokens as f64 / outcome.prompt_tokens as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let include_txt = crate::runtime::trace::include_text_in_trace();
+        crate::runtime::trace::record_turn_trace(&crate::runtime::trace::TurnTraceRecord {
+            ts_epoch_ms: crate::runtime::trace::now_epoch_ms(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            route: outcome.route.clone(),
+            turn_mode: outcome.turn_mode.clone(),
+            elapsed_ms: outcome.elapsed_ms,
+            ttfa_ms: outcome.ttfa_ms,
+            actions: outcome.actions_dispatched,
+            kv_hit_pct,
+            prompt_tokens: outcome.prompt_tokens,
+            cached_tokens: outcome.cached_tokens,
+            prewarm_hit: outcome.prewarm_hit,
+            cancelled: outcome.cancelled,
+            spoken_chars: raw.chars().count(),
+            reply_chars: outcome.reply.chars().count(),
+            spoken_preview: include_txt.then(|| raw.chars().take(120).collect()),
+            reply_preview: include_txt.then(|| outcome.reply.chars().take(160).collect()),
+        });
         outcome
     }
 }

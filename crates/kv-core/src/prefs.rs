@@ -45,6 +45,63 @@ fn default_settings_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Canonical per-user settings file path created by `kv-dive init`.
+pub fn default_user_settings_path() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("KVDIVE_SETTINGS").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("KV-Dive.settings.json");
+        }
+        PathBuf::from("KV-Dive.settings.json")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("kv-dive").join("settings.json");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("kv-dive")
+                .join("settings.json");
+        }
+        PathBuf::from("KV-Dive.settings.json")
+    }
+}
+
+/// Write a clean default settings JSON file, creating parent directories if needed.
+pub fn write_default_settings(
+    path: &Path,
+    allow_apps: bool,
+    allow_system_input: bool,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let payload = serde_json::json!({
+        "allowDesktopApps": allow_apps,
+        "allowSystemInput": allow_system_input,
+        "inputDevice": "",
+        "defaultApps": {},
+        "worker": {
+            "cmd": "",
+            "args": ["{prompt}"],
+            "workdir": "~/KV-Dive-Workspace",
+            "timeoutSec": 240,
+            "showTerminal": false,
+            "env": {}
+        }
+    });
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, format!("{}\n", text))
+}
+
 pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
     let mut candidates = Vec::new();
     if let Some(explicit) = std::env::var_os("KVDIVE_SETTINGS").filter(|v| !v.is_empty()) {
@@ -124,6 +181,13 @@ mod tests {
         assert_eq!(w.cmd, "my-agent");
         assert_eq!(w.args, vec!["--json", "{prompt}"]);
         assert_eq!(w.timeout_sec, 180);
+
+        let init_path = dir.join("nested").join("settings.json");
+        write_default_settings(&init_path, true, true).unwrap();
+        assert!(init_path.is_file());
+        let loaded = load_preferences(Some(init_path.parent().unwrap()));
+        assert!(loaded.allow_apps);
+        assert!(loaded.allow_system_input);
         let _ = fs::remove_dir_all(&dir);
     }
 }

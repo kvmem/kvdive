@@ -1,0 +1,125 @@
+//! Structured CLI argument definition (`clap`) and setup/diagnostics subcommands.
+
+pub mod eval;
+pub mod modes;
+pub mod setup;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+/// Native Rust local voice & MCP desktop agent powered by KVMem.
+#[derive(Debug, Parser)]
+#[command(
+    name = "kv-dive",
+    version,
+    about = "Native Rust local voice & MCP desktop agent",
+    disable_version_flag = false
+)]
+pub struct CliArgs {
+    /// Start full-duplex local voice assistant (default when no mode flag or subcommand is given)
+    #[arg(long)]
+    pub mic: bool,
+
+    /// Start interactive non-blocking terminal chat mode
+    #[arg(long)]
+    pub chat: bool,
+
+    /// Start stdio JSON-RPC 2.0 MCP server (16 fast/full desktop tools)
+    #[arg(long)]
+    pub mcp: bool,
+
+    /// Execute a single natural-language desktop command and print JSON outcome
+    #[arg(long, value_name = "TASK")]
+    pub run: Option<String>,
+
+    /// Warm KVMem lanes before running `--run`
+    #[arg(long)]
+    pub warm: bool,
+
+    /// Start line-delimited JSON evaluation server
+    #[arg(long)]
+    pub eval_server: bool,
+
+    /// Verify KVMem endpoint, display, and local audio assets
+    #[arg(long)]
+    pub check: bool,
+
+    /// List available microphone input devices
+    #[arg(long)]
+    pub list_inputs: bool,
+
+    /// Run local VAD + ASR probe on a 16 kHz mono WAV file
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    pub test_audio: Option<String>,
+
+    /// Disable desktop HUD overlay
+    #[arg(long)]
+    pub headless: bool,
+
+    /// Explicitly enable HUD overlay during `--eval-server`
+    #[arg(long)]
+    pub hud: bool,
+
+    /// Print effective validated runtime configuration as JSON and exit
+    #[arg(long)]
+    pub dump_config: bool,
+
+    /// Internal Linux input-reaper helper process
+    #[arg(long, hide = true)]
+    pub input_reaper: bool,
+
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Initialize user settings, workspace folder, and verify local model/audio readiness
+    Init {
+        /// Skip interactive prompts and write recommended defaults
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Overwrite existing settings.json if present
+        #[arg(long)]
+        force: bool,
+        /// Optional custom path for settings.json
+        #[arg(long)]
+        settings_path: Option<PathBuf>,
+    },
+    /// Run comprehensive environment, permissions, LLM, audio, and safety diagnostics
+    Doctor {
+        /// Output machine-readable JSON diagnostics
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_legacy_flags_and_new_subcommands() {
+        let a = CliArgs::try_parse_from(["kv-dive", "--mcp", "--headless"]).unwrap();
+        assert!(a.mcp && a.headless);
+
+        let b = CliArgs::try_parse_from(["kv-dive", "--run", "open calc", "--warm"]).unwrap();
+        assert_eq!(b.run.as_deref(), Some("open calc"));
+        assert!(b.warm);
+
+        let c = CliArgs::try_parse_from(["kv-dive", "init", "--yes"]).unwrap();
+        assert!(matches!(c.command, Some(CliCommand::Init { yes: true, .. })));
+
+        let d = CliArgs::try_parse_from(["kv-dive", "doctor", "--json"]).unwrap();
+        assert!(matches!(d.command, Some(CliCommand::Doctor { json: true })));
+
+        let e = CliArgs::try_parse_from(["kv-dive", "--dump-config"]).unwrap();
+        assert!(e.dump_config);
+
+        let f = CliArgs::try_parse_from(["kv-dive", "--test-audio"]).unwrap();
+        assert_eq!(f.test_audio.as_deref(), Some(""));
+
+        let g = CliArgs::try_parse_from(["kv-dive", "--test-audio", "sample.wav"]).unwrap();
+        assert_eq!(g.test_audio.as_deref(), Some("sample.wav"));
+    }
+}

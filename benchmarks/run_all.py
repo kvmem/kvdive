@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -159,6 +160,7 @@ def main() -> int:
     ap.add_argument("--bin", default="", help="Path to kv-dive binary")
     ap.add_argument("--wav-dir", default="", help="Optional WAV directory for voice-duplex-v1")
     ap.add_argument("--self-test", action="store_true", help="Run offline --verifier-self-test across suites")
+    ap.add_argument("--reuse-existing", action="store_true", help="Reuse existing suite result JSONs if present")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"))
     args = ap.parse_args()
 
@@ -191,31 +193,59 @@ def main() -> int:
     normalized_suites: list[dict[str, Any]] = []
     suite_rc: dict[str, int] = {}
 
-    for name in suites:
-        cfg = SUITE_REGISTRY[name]
-        script = cfg["script"]
-        cmd = [sys.executable, "-u", str(script), "--label", args.label, "--bin", str(bin_path)]
-        if name == "voice-duplex-v1" and args.wav_dir:
-            cmd.extend(["--wav-dir", args.wav_dir])
-        print(f"\n==================== [{name}] ====================", flush=True)
-        t0 = time.perf_counter()
-        try:
-            proc = subprocess.run(cmd, env=env, timeout=cfg["timeout_s"])
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            print(f"[TIMEOUT] {name} exceeded {cfg['timeout_s']}s budget", flush=True)
-            rc = 124
-        suite_rc[name] = rc
-        snap = sampler.snapshot()
-        peak_vram = max(peak_vram, snap["gpu_vram_mib"])
-        peak_rss = max(peak_rss, snap["rss_mib"].get("kv-dive", 0))
+    peak_box = {"vram": peak_vram, "rss": peak_rss}
+    stop_poll = threading.Event()
 
-        out_path = RESULTS_DIR / cfg["result_pattern"].format(label=args.label)
-        if out_path.is_file():
-            raw = json.loads(out_path.read_text(encoding="utf-8"))
-            normalized_suites.append(normalize_suite_report(name, raw))
-        else:
-            print(f"[WARN] expected output JSON missing: {out_path} (rc={rc}, {time.perf_counter()-t0:.1f}s)", flush=True)
+    def _poll_resources() -> None:
+        while not stop_poll.is_set():
+            s = sampler.snapshot()
+            if s["gpu_vram_mib"] > peak_box["vram"]:
+                peak_box["vram"] = s["gpu_vram_mib"]
+            rss_cur = s["rss_mib"].get("kv-dive", 0)
+            if rss_cur > peak_box["rss"]:
+                peak_box["rss"] = rss_cur
+            stop_poll.wait(2.0)
+
+    poll_thread = threading.Thread(target=_poll_resources, daemon=True)
+    poll_thread.start()
+    try:
+        for name in suites:
+            cfg = SUITE_REGISTRY[name]
+            out_path = RESULTS_DIR / cfg["result_pattern"].format(label=args.label)
+            if args.reuse_existing and out_path.is_file():
+                print(f"\n==================== [{name}] (reused {out_path.name}) ====================", flush=True)
+                raw = json.loads(out_path.read_text(encoding="utf-8"))
+                normalized_suites.append(normalize_suite_report(name, raw))
+                suite_rc[name] = 0
+                continue
+            script = cfg["script"]
+            cmd = [sys.executable, "-u", str(script), "--label", args.label, "--bin", str(bin_path)]
+            if name == "voice-duplex-v1" and args.wav_dir:
+                cmd.extend(["--wav-dir", args.wav_dir])
+            print(f"\n==================== [{name}] ====================", flush=True)
+            t0 = time.perf_counter()
+            try:
+                proc = subprocess.run(cmd, env=env, timeout=cfg["timeout_s"])
+                rc = proc.returncode
+            except subprocess.TimeoutExpired:
+                print(f"[TIMEOUT] {name} exceeded {cfg['timeout_s']}s budget", flush=True)
+                rc = 124
+            suite_rc[name] = rc
+            snap = sampler.snapshot()
+            peak_box["vram"] = max(peak_box["vram"], snap["gpu_vram_mib"])
+            peak_box["rss"] = max(peak_box["rss"], snap["rss_mib"].get("kv-dive", 0))
+
+            if out_path.is_file():
+                raw = json.loads(out_path.read_text(encoding="utf-8"))
+                normalized_suites.append(normalize_suite_report(name, raw))
+            else:
+                print(f"[WARN] expected output JSON missing: {out_path} (rc={rc}, {time.perf_counter()-t0:.1f}s)", flush=True)
+    finally:
+        stop_poll.set()
+        poll_thread.join(timeout=3.0)
+
+    peak_vram = peak_box["vram"]
+    peak_rss = peak_box["rss"]
 
     post_snap = sampler.snapshot()
     orphans = audit_orphans()

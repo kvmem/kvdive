@@ -873,6 +873,7 @@
   };
   let selectedHistIdx = null;
   let stepsExpanded = false;
+  let workerStepsExpanded = false;
   let copyFlashTimer = null;
   let copyFlashed = false;
   let draftText = "";
@@ -964,6 +965,18 @@
     if (!w) return "";
     const extra = w.running_count > 1 ? " 等 " + w.running_count + " 项" : "";
     const sub = w.yielded_for_fg ? "正在避让前台操作…" : (w.stage || w.recent_step || "处理中…");
+    const wsteps = Array.isArray(w.recent_steps) ? w.recent_steps.filter(Boolean).slice(-8) : [];
+    const stepsToggle = wsteps.length
+      ? '<button class="pill-btn" data-act="toggle-worker-steps">' + (workerStepsExpanded ? '收起步骤' : ('步骤 (' + wsteps.length + ')')) + '</button>'
+      : '';
+    const stepsPanel = (workerStepsExpanded && wsteps.length)
+      ? '<div class="steps" style="margin:6px 12px 10px;">' + wsteps.map((line, i) =>
+          '<div class="step-row' + (i === wsteps.length - 1 ? ' current' : '') + '">' +
+            '<span class="step-icon">' + (i === wsteps.length - 1 ? '<span class="step-spinner"></span>' : ICONS.check) + '</span>' +
+            '<div class="step-main"><div class="step-summary">' + escHtml(line) + '</div></div>' +
+          '</div>'
+        ).join("") + '</div>'
+      : '';
     return (
       '<div class="worker-dock' + (w.yielded_for_fg ? ' yielding' : '') + '">' +
         '<span class="orb pulse" style="--accent:' + (w.yielded_for_fg ? 'var(--apple-orange)' : 'var(--apple-indigo)') + '"></span>' +
@@ -971,8 +984,10 @@
           '<div class="worker-dock-head">' + escHtml(humanWorkerTitle(w)) + extra + ' · ' + w.elapsed_sec + 's</div>' +
           '<div class="worker-dock-sub">' + escHtml(sub) + '</div>' +
         '</div>' +
+        stepsToggle +
         '<button class="pill-btn danger" data-act="cancel-worker">取消</button>' +
-      '</div>'
+      '</div>' +
+      stepsPanel
     );
   }
 
@@ -1211,7 +1226,7 @@
         '</div>' +
         renderWorkerDock() +
         '<form class="composer" id="composer-form">' +
-          '<input id="composer-input" type="text" autocomplete="off" placeholder="输入指令或粘贴链接，回车执行…" value="' + escHtml(draftText) + '" />' +
+          '<input id="composer-input" type="text" autocomplete="off" placeholder="' + (snap.worker ? '输入指令可直接纠偏后台任务，回车执行…' : '输入指令或粘贴链接，回车执行…') + '" value="' + escHtml(draftText) + '" />' +
           '<button class="send-btn" type="submit" title="执行"' + (draftText.trim() ? '' : ' disabled') + '>' + ICONS.send + '</button>' +
         '</form>';
     }
@@ -1432,6 +1447,9 @@
       render();
     } else if (act === "toggle-steps") {
       stepsExpanded = !stepsExpanded;
+      render();
+    } else if (act === "toggle-worker-steps") {
+      workerStepsExpanded = !workerStepsExpanded;
       render();
     } else if (act === "theme") {
       applyTheme(currentTheme === "dark" ? "light" : "dark");

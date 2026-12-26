@@ -174,18 +174,14 @@ class KvMemMetricsSampler:
         )
 
     def diff(self, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> dict[str, Any]:
-        # Match tail slice cleanly using monotonically growing list or suffix overlap
-        new_reqs: list[dict[str, Any]]
-        if not before:
-            new_reqs = list(after)
+        # KVMem `/metrics["requests"]` is a newest-first ring buffer where each request has a unique `id`.
+        # Match by unique id set when available, falling back to tuple key set.
+        before_ids = {r.get("id") for r in before if r.get("id")}
+        if before_ids:
+            new_reqs = [r for r in after if r.get("id") and r.get("id") not in before_ids]
         else:
-            last_key = self._req_key(before[-1])
-            idx = -1
-            for i in range(len(after) - 1, -1, -1):
-                if self._req_key(after[i]) == last_key:
-                    idx = i
-                    break
-            new_reqs = after[idx + 1 :] if idx >= 0 else list(after)
+            before_keys = {self._req_key(r) for r in before}
+            new_reqs = [r for r in after if self._req_key(r) not in before_keys]
 
         llm_calls = len(new_reqs)
         prompt_tok = 0
@@ -196,18 +192,37 @@ class KvMemMetricsSampler:
         kvmem_ms_vals: list[float] = []
         expert_hits: list[float] = []
         for r in new_reqs:
-            pt = int(r.get("prompt_tokens") or 0)
-            ct = int(r.get("cached_tokens") or r.get("reused_tokens") or 0)
+            pt = int(r.get("prompt_tokens") or r.get("prompt_total") or 0)
+            ct = int(
+                r.get("reused")
+                if r.get("reused") is not None
+                else (
+                    r.get("actual_cached_tokens")
+                    if r.get("actual_cached_tokens") is not None
+                    else (r.get("cached_tokens") or r.get("reused_tokens") or 0)
+                )
+            )
             prompt_tok += pt
-            cached_tok += min(pt, ct)
+            cached_tok += min(pt, ct) if pt > 0 else 0
             if pt > max_prompt:
                 max_prompt = pt
-            if r.get("error") or r.get("status") == "error" or (int(r.get("output_tokens") or 0) == 0 and not r.get("prefill_only")):
+            finish = str(r.get("finish") or "").lower()
+            status = str(r.get("status") or "").lower()
+            if r.get("error") or finish == "error" or status == "error":
                 errors += 1
-            llm_ms_total += float(r.get("total_ms") or r.get("elapsed_ms") or 0.0)
+            if r.get("total_ms") is not None:
+                llm_ms_total += float(r["total_ms"])
+            elif r.get("elapsed_ms") is not None:
+                llm_ms_total += float(r["elapsed_ms"])
+            elif r.get("prompt_ms") is not None or r.get("decode_ms") is not None:
+                llm_ms_total += float(r.get("prompt_ms") or 0.0) + float(r.get("decode_ms") or 0.0)
+            elif r.get("duration_s") is not None:
+                llm_ms_total += float(r["duration_s"]) * 1000.0
             if r.get("kvmem_ms") is not None:
                 kvmem_ms_vals.append(float(r["kvmem_ms"]))
-            if r.get("expert_hit_rate") is not None:
+            if r.get("hit_rate") is not None:
+                expert_hits.append(float(r["hit_rate"]) * 100.0)
+            elif r.get("expert_hit_rate") is not None:
                 expert_hits.append(float(r["expert_hit_rate"]) * 100.0)
             elif r.get("expert_hit_pct") is not None:
                 expert_hits.append(float(r["expert_hit_pct"]))

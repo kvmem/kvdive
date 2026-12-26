@@ -626,3 +626,204 @@ pub trait DesktopBackend: Send + Sync {
         ConfirmDecision::Confirmed
     }
 }
+
+// Narrow capability sub-traits carved out of `DesktopBackend` so focused subsystems
+// (`reanchor`, `verify`, `overlay`, `fast`) can depend on a minimal surface without
+// coupling to all 37 desktop operations or colliding with `use kv_core::types::*`.
+pub mod capabilities {
+    use super::*;
+
+#[async_trait]
+pub trait WindowControl: Send + Sync {
+    async fn list_windows(&self, foreground_only: bool, with_frame: bool)
+        -> Result<Vec<WindowInfo>>;
+    async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool>;
+    async fn list_apps(&self) -> Result<Vec<AppEntry>>;
+    async fn launch_app(&self, query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>>;
+}
+
+#[async_trait]
+pub trait InputDriver: Send + Sync {
+    async fn send_keys(
+        &self,
+        target: &WindowInfo,
+        chords: &[(String, Vec<String>)],
+    ) -> Result<bool>;
+    async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool>;
+    async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool>;
+    async fn click_window_relative(
+        &self,
+        target: &WindowInfo,
+        x_thousandths: i32,
+        y_thousandths: i32,
+    ) -> Result<bool>;
+    async fn click_window_relative_button(
+        &self,
+        target: &WindowInfo,
+        x_thousandths: i32,
+        y_thousandths: i32,
+        button: MouseButton,
+    ) -> Result<bool>;
+    async fn drag_window_relative(
+        &self,
+        target: &WindowInfo,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+    ) -> Result<bool>;
+}
+
+#[async_trait]
+pub trait CaptureBackend: Send + Sync {
+    async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String>;
+    async fn capture_window_gray(
+        &self,
+        target: &WindowInfo,
+        max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>>;
+    async fn capture_window_region(
+        &self,
+        target: &WindowInfo,
+        region_norm: [i32; 4],
+        max_edge: u32,
+    ) -> Result<String>;
+    async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture>;
+    async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture>;
+}
+
+#[async_trait]
+pub trait A11yBackend: Send + Sync {
+    async fn read_uia(
+        &self,
+        target: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+        include_text: bool,
+    ) -> Result<UiaTreeSnapshot>;
+    async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool>;
+    async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool>;
+    async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
+}
+
+#[async_trait]
+pub trait ConfirmGate: Send + Sync {
+    async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision;
+}
+
+#[async_trait]
+impl<T: DesktopBackend + ?Sized> WindowControl for T {
+    async fn list_windows(
+        &self,
+        foreground_only: bool,
+        with_frame: bool,
+    ) -> Result<Vec<WindowInfo>> {
+        DesktopBackend::list_windows(self, foreground_only, with_frame).await
+    }
+    async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
+        DesktopBackend::window_action(self, target, action).await
+    }
+    async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+        DesktopBackend::list_apps(self).await
+    }
+    async fn launch_app(&self, query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>> {
+        DesktopBackend::launch_app(self, query, alt).await
+    }
+}
+
+#[async_trait]
+impl<T: DesktopBackend + ?Sized> InputDriver for T {
+    async fn send_keys(
+        &self,
+        target: &WindowInfo,
+        chords: &[(String, Vec<String>)],
+    ) -> Result<bool> {
+        DesktopBackend::send_keys(self, target, chords).await
+    }
+    async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
+        DesktopBackend::paste_text(self, target, text).await
+    }
+    async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool> {
+        DesktopBackend::scroll_window(self, target, delta_lines).await
+    }
+    async fn click_window_relative(&self, target: &WindowInfo, x: i32, y: i32) -> Result<bool> {
+        DesktopBackend::click_window_relative(self, target, x, y).await
+    }
+    async fn click_window_relative_button(
+        &self,
+        target: &WindowInfo,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<bool> {
+        DesktopBackend::click_window_relative_button(self, target, x, y, button).await
+    }
+    async fn drag_window_relative(
+        &self,
+        target: &WindowInfo,
+        fx: i32,
+        fy: i32,
+        tx: i32,
+        ty: i32,
+    ) -> Result<bool> {
+        DesktopBackend::drag_window_relative(self, target, fx, fy, tx, ty).await
+    }
+}
+
+#[async_trait]
+impl<T: DesktopBackend + ?Sized> CaptureBackend for T {
+    async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String> {
+        DesktopBackend::capture_window(self, target, max_edge).await
+    }
+    async fn capture_window_gray(
+        &self,
+        target: &WindowInfo,
+        max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        DesktopBackend::capture_window_gray(self, target, max_edge).await
+    }
+    async fn capture_window_region(
+        &self,
+        target: &WindowInfo,
+        region_norm: [i32; 4],
+        max_edge: u32,
+    ) -> Result<String> {
+        DesktopBackend::capture_window_region(self, target, region_norm, max_edge).await
+    }
+    async fn capture_screen(&self, max_edge: u32) -> Result<ScreenCapture> {
+        DesktopBackend::capture_screen(self, max_edge).await
+    }
+    async fn crop_screen(&self, x: i32, y: i32, size: u32) -> Result<CropCapture> {
+        DesktopBackend::crop_screen(self, x, y, size).await
+    }
+}
+
+#[async_trait]
+impl<T: DesktopBackend + ?Sized> A11yBackend for T {
+    async fn read_uia(
+        &self,
+        target: &WindowInfo,
+        max_elements: usize,
+        max_depth: usize,
+        include_text: bool,
+    ) -> Result<UiaTreeSnapshot> {
+        DesktopBackend::read_uia(self, target, max_elements, max_depth, include_text).await
+    }
+    async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool> {
+        DesktopBackend::invoke_uia(self, target, key, select_only).await
+    }
+    async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool> {
+        DesktopBackend::set_value_uia(self, target, key, text).await
+    }
+    async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
+        DesktopBackend::click_uia(self, target, key).await
+    }
+}
+
+#[async_trait]
+impl<T: DesktopBackend + ?Sized> ConfirmGate for T {
+    async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
+        DesktopBackend::request_confirmation(self, req).await
+    }
+}
+}

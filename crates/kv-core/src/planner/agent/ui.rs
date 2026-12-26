@@ -1,4 +1,4 @@
-use super::exec::is_file_write_locked;
+use super::guardrails::is_file_write_locked;
 use crate::types::{DesktopBackend, UiaTreeSnapshot, WindowInfo};
 use regex::Regex;
 use serde_json::{json, Value};

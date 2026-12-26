@@ -33,7 +33,7 @@ fn blend_px(img: &mut RgbImage, x: i32, y: i32, color: [u8; 3], alpha: f32) {
     p[2] = (p[2] as f32 * inv + color[2] as f32 * alpha).round() as u8;
 }
 
-fn fill_rect_alpha(
+pub(super) fn fill_rect_alpha(
     img: &mut RgbImage,
     x0: i32,
     y0: i32,
@@ -49,7 +49,7 @@ fn fill_rect_alpha(
     }
 }
 
-fn draw_text_pill(
+pub(super) fn draw_text_pill(
     img: &mut RgbImage,
     x: i32,
     y: i32,
@@ -260,19 +260,37 @@ pub(super) fn annotate_zoom_crop(
 
 pub(super) type ProcessedScreenshot = (String, Option<(u32, u32, Vec<u8>)>, bool);
 
-/// Single-pass screenshot processor: decodes `raw_data_url` ONCE into `RgbImage`, extracts
-/// the unannotated grayscale `LastVisualFrame` buffer, draws the 0..1000 border rulers and
-/// optional red last-pointer crosshair in-place, and encodes JPEG ONCE (eliminating 2 extra
-/// JPEG decodes + 1 re-encode per screenshot).
-pub(super) fn process_window_screenshot_once(
+pub(super) type ProcessedScreenshotWithSom = (
+    String,
+    Option<(u32, u32, Vec<u8>)>,
+    bool,
+    Vec<super::visual_som::SomCandidate>,
+);
+
+/// Single-pass screenshot processor with optional on-demand pure-CPU Set-of-Mark overlay.
+/// Extracts the unannotated grayscale buffer BEFORE drawing rulers/crosshair/SoM badges so
+/// `reanchor_point` and frame-diff logic always operate on pristine pixels.
+pub(super) fn process_window_screenshot_with_som(
     raw_data_url: &str,
     last_ptr: Option<(i32, i32)>,
     reanchor_w: u32,
-) -> ProcessedScreenshot {
+    enable_som: bool,
+) -> ProcessedScreenshotWithSom {
     let Some(mut img) = decode_rgb(raw_data_url) else {
-        return (raw_data_url.to_string(), None, false);
+        return (raw_data_url.to_string(), None, false, Vec::new());
     };
     let gray = super::reanchor::rgb_to_gray_downscaled(&img, reanchor_w);
+    let som_candidates = if enable_som {
+        if let Some((gw, gh, ref gbuf)) = gray {
+            let cands = super::visual_som::propose_som_candidates(gw, gh, gbuf, 24);
+            super::visual_som::annotate_som_on_rgb(&mut img, &cands);
+            cands
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let (w, h) = img.dimensions();
     if w >= 240 && h >= 160 {
         crate::grounding::overlay::draw_window_ruler_0_to_1000_in_place(&mut img);
@@ -288,7 +306,21 @@ pub(super) fn process_window_screenshot_once(
         }
     }
     let encoded = encode_jpeg_url(&img, 86).unwrap_or_else(|| raw_data_url.to_string());
-    (encoded, gray, ptr_marked)
+    (encoded, gray, ptr_marked, som_candidates)
+}
+
+/// Single-pass screenshot processor: decodes `raw_data_url` ONCE into `RgbImage`, extracts
+/// the unannotated grayscale `LastVisualFrame` buffer, draws the 0..1000 border rulers and
+/// optional red last-pointer crosshair in-place, and encodes JPEG ONCE (eliminating 2 extra
+/// JPEG decodes + 1 re-encode per screenshot).
+pub(super) fn process_window_screenshot_once(
+    raw_data_url: &str,
+    last_ptr: Option<(i32, i32)>,
+    reanchor_w: u32,
+) -> ProcessedScreenshot {
+    let (encoded, gray, marked, _) =
+        process_window_screenshot_with_som(raw_data_url, last_ptr, reanchor_w, false);
+    (encoded, gray, marked)
 }
 
 /// Overlay a compact red crosshair at the most recent `click_point` / `hover` position on a

@@ -42,6 +42,7 @@ Efficiency rules:
 - Network / page-load diagnostics: if a browser page shows a load or connection error, retry reload at most once instead of looping `Ctrl+R`; inspect the error text or use read-only `run_command` checks (listening ports, system proxy/network settings, config files, `curl`) to pinpoint the root cause. When troubleshooting system, proxy, or background-service issues, combine read-only `run_command` inspection with visible GUI cues rather than clicking blindly on accessibility-empty windows.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached full-window screenshot directly without repeating a full-window screenshot (you SHOULD still call `screenshot(region=[x1, y1, x2, y2])` whenever checking or fixing fine alignment between sibling items, or `inspect_dom` for exact HTML button/slider geometry).
 - Session memory: when `[Session memory]` is provided in the user message, it lists real desktop objects observed across all tiers (files with exact disk paths, folders, URLs, open/closed status) and factual recent turns. Resolve references to previously opened, closed, or mentioned items from `[Session memory]` (preferring `open_file(path)` directly when an exact local file path is known rather than guessing unlabeled start-screen tiles), and always check that `active_title` / `active_doc_path` in the tool receipt actually matches the intended target before claiming completion.
+- Obstructing popups & dense 0-UIA visual recovery: if an unexpected floating dialog, browser translation bubble, cookie banner, or notification overlay covers the target control or intercepts clicks (`visual_changed=false`), dismiss that overlay FIRST (click its `×` / `Not Now` / `Close` button or press `Escape`) before clicking the underlying control. On dense 0-UIA visual surfaces or after a missed click, you may call `screenshot(annotate_candidates=true)` or read auto-overlaid `#1..#24` Set-of-Mark candidate badges and pass `candidate_id` (or exact center `x, y`) to `click_point`.
 - Stop immediately once the user's request is verified complete."#;
 
 pub fn agent_tools_schema(
@@ -229,6 +230,7 @@ pub fn agent_tools_schema(
                         "target": {"type": "string", "description": "Short visual description of the target control/icon/canvas region (e.g. 'Overlay eye icon' or '5th square button in 12px row')"},
                         "refine": {"type": "boolean", "description": "Required: set false for large clear buttons/tabs/cards/tiles/sliders (>= 40px, fast 1-pass click); set true for tiny/dense icons (<= 32px), small eye/close/checkbox icons, dense rows, or after a missed click"},
                         "button": {"type": "string", "enum": ["left", "right", "double", "hover"], "description": "Mouse pointer action (default 'left'; use 'right' for context menus, 'double' to double-click, 'hover' to move without clicking)"},
+                        "candidate_id": {"type": "integer", "description": "Optional 1-based Set-of-Mark badge ID (#1..#24) from the latest annotated screenshot; automatically resolves to that badge's exact 0..1000 center"},
                         "text": {"type": "string", "description": "Optional literal text to type immediately after clicking (combines click + type into one step)"},
                         "press_enter": {"type": "boolean", "description": "When `text` is set, also press Enter immediately after typing (default false)"}
                     },
@@ -269,6 +271,7 @@ pub fn agent_tools_schema(
                     "properties": {
                         "window_id": {"type": "string"},
                         "full_screen": {"type": "boolean"},
+                        "annotate_candidates": {"type": "boolean", "description": "When true on dense 0-UIA visual surfaces, overlays numbered Set-of-Mark badges (#1..#24) and returns their exact 0..1000 centers"},
                         "region": {
                             "type": "array",
                             "items": {"type": "integer"},

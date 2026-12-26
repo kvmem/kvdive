@@ -8,6 +8,8 @@ pub mod capture_linux;
 #[cfg(target_os = "linux")]
 pub mod input_linux;
 #[cfg(target_os = "linux")]
+pub mod instance_lock;
+#[cfg(target_os = "linux")]
 pub mod safety_linux;
 #[cfg(target_os = "linux")]
 mod shell_linux;
@@ -15,6 +17,8 @@ mod shell_linux;
 pub mod windows_linux;
 
 pub use hud_linux::{HudHandle, HudSignal};
+#[cfg(target_os = "linux")]
+pub use instance_lock::InstanceLock;
 
 /// Compute aspect-preserving target dimensions capped at `max_edge` (0 = native).
 pub fn scaled_dimensions(sw: u32, sh: u32, max_edge: u32) -> (u32, u32) {

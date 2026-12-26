@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 static CANCEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^(?:停|停下|停止|停一下|别动|别做了|算了|算了吧|取消|不用了|不要了|算了[，,\s]*不用了|先停一下|stop|cancel|never\s*mind|abort)[。，！!.\s]*$").unwrap()
+    Regex::new(r"(?i)^(?:(?:停|停下|停止|停一下|先停一下|别动|别动了|别做了|算了|算了吧|取消|不用了|不要了|stop|cancel|never\s*mind|abort)[，,\s、]*){1,3}[。，！!.\s]*$").unwrap()
 });
 static BACKCHANNEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:嗯|嗯嗯|哦|哦哦|好|好的|好吧|行|行吧|可以|对|对的|明白|知道了|ok|okay|yes|yeah|uh\s*huh)[。，！!.\s]*$")
@@ -215,6 +215,8 @@ mod tests {
     #[test]
     fn classifies_cancel_backchannel_steer_and_followup() {
         assert!(is_fast_cancel_text("停下"));
+        assert!(is_fast_cancel_text("停别动了。"));
+        assert!(is_fast_cancel_text("停，别动了！"));
         assert!(is_fast_cancel_text("算了，不用了。"));
         assert!(!is_fast_cancel_text("把记事本打开"));
         assert!(is_backchannel_text("好的。"));

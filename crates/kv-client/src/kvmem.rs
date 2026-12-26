@@ -57,6 +57,12 @@ pub struct ServerCapabilities {
     pub vision_preencode: bool,
     #[serde(default)]
     pub vision_available: Option<bool>,
+    #[serde(default)]
+    pub max_context: u64,
+    #[serde(default)]
+    pub kvmem_budget: u64,
+    #[serde(default)]
+    pub kvmem_sparse_paging: bool,
 }
 
 impl ServerCapabilities {
@@ -67,6 +73,15 @@ impl ServerCapabilities {
     /// True unless the server explicitly reported `"images": false` on `/health`.
     pub fn vision_supported(&self) -> bool {
         self.vision_available != Some(false)
+    }
+
+    /// Effective logical context length reported by KVMem (falls back to 32768 when unknown).
+    pub fn effective_max_context(&self) -> u64 {
+        if self.max_context >= 4096 {
+            self.max_context
+        } else {
+            32_768
+        }
     }
 }
 
@@ -248,9 +263,19 @@ impl KvMemClient {
                                 "server_interrupt" => caps.server_interrupt = true,
                                 "pin_registry" => caps.pin_registry = true,
                                 "vision_preencode" => caps.vision_preencode = true,
+                                "sparse_context_paging" => caps.kvmem_sparse_paging = true,
                                 _ => {}
                             }
                         }
+                    }
+                    if let Some(mc) = v["max_context"].as_u64() {
+                        caps.max_context = mc;
+                    }
+                    if let Some(kb) = v["kvmem_budget"].as_u64() {
+                        caps.kvmem_budget = kb;
+                    }
+                    if let Some(sp) = v["kvmem_sparse_paging"].as_bool() {
+                        caps.kvmem_sparse_paging = sp;
                     }
                 }
             }
@@ -1343,6 +1368,19 @@ fn apply_metrics_capabilities(v: &Value, caps: &mut ServerCapabilities) {
             caps.probed = true;
         }
     }
+    if caps.max_context == 0 {
+        if let Some(mc) = eng.get("max_context").and_then(|x| x.as_u64()) {
+            caps.max_context = mc;
+        }
+    }
+    if caps.kvmem_budget == 0 {
+        if let Some(kb) = eng.get("kvmem_budget").and_then(|x| x.as_u64()) {
+            caps.kvmem_budget = kb;
+        }
+    }
+    if !caps.kvmem_sparse_paging && caps.max_context > caps.kvmem_budget && caps.kvmem_budget > 0 {
+        caps.kvmem_sparse_paging = true;
+    }
 }
 
 pub fn strip_json_fence(raw: &str) -> &str {
@@ -1428,11 +1466,16 @@ mod tests {
             "engine": {
                 "images": true,
                 "duplex_protocol": 1,
-                "vision_preencode": 1
+                "vision_preencode": 1,
+                "max_context": 65536,
+                "kvmem_budget": 28672
             }
         });
         let mut caps = ServerCapabilities::default();
         apply_metrics_capabilities(&metrics, &mut caps);
+        assert_eq!(caps.effective_max_context(), 65536);
+        assert_eq!(caps.kvmem_budget, 28672);
+        assert!(caps.kvmem_sparse_paging);
         assert!(caps.has_codesign());
         assert_eq!(caps.codesign_version, 1);
         assert!(caps.priority_preempt);

@@ -1,7 +1,7 @@
 //! Native file, directory, viewer-opener, read-only URL fetcher, and office
 //! toolchain discovery helpers for the desktop agent.
 
-use super::exec::{has_gui_lock_file, is_file_write_locked};
+use super::guardrails::{has_gui_lock_file, is_file_write_locked};
 use crate::planner::worker::{expand_path, open_in_default_viewer};
 use crate::types::DesktopBackend;
 use base64::Engine;

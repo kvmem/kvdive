@@ -1,5 +1,7 @@
 pub mod folder;
 pub mod hud_render;
+#[allow(dead_code)]
+pub(crate) mod hud_state;
 
 #[cfg(windows)]
 mod apps_win;

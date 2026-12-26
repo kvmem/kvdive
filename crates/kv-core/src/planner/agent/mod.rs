@@ -1,12 +1,16 @@
 mod exec;
+mod guardrails;
 mod reanchor;
 mod schema;
 mod tools_io;
 mod ui;
 mod visual_annotate;
+mod visual_som;
 
-pub use exec::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
-pub(crate) use exec::assemble_send_keys_chords;
+pub use visual_som::{format_som_table, propose_som_candidates, SomCandidate};
+
+pub use guardrails::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
+pub(crate) use guardrails::assemble_send_keys_chords;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
@@ -27,7 +31,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{has_substantive_controls_in_snap, snapshot_control_map};
-use visual_annotate::process_window_screenshot_once;
+use visual_annotate::{process_window_screenshot_once, process_window_screenshot_with_som};
 
 static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:已为你|已为您|已经帮你|已帮你|已打开|已选择|已点击|已关闭|已输入|已保存|已切换|已搜索|已滚动|already\s+(?:opened|clicked|selected|closed)|i\s+have\s+(?:opened|clicked|selected|closed))").unwrap()
@@ -506,6 +510,7 @@ impl AgentSession {
         let mut last_visual: Option<LastVisualFrame> = None;
         let mut last_pointer: Option<(String, i32, i32, Instant)> = None;
         let mut just_zoomed_win: Option<(String, Instant)> = None;
+        let mut last_som_candidates: Vec<SomCandidate> = Vec::new();
 
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
@@ -650,6 +655,18 @@ impl AgentSession {
         let mut final_reply = String::new();
         const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
+        let caps = kv.capabilities().await;
+        let max_ctx = caps.effective_max_context();
+        let compact_budget_chars: usize = if max_ctx >= 60_000 {
+            165_000
+        } else if max_ctx >= 48_000 {
+            120_000
+        } else {
+            78_000
+        };
+        let shrink_max_tok_chars: usize = compact_budget_chars.saturating_sub(6_000);
+        let default_vision_window_max: usize = if max_ctx >= 60_000 { 56 } else { 28 };
+
         'agent_loop: for _iter in 0..28 {
             if cancel.is_cancelled() {
                 self.repair_interrupted_history();
@@ -660,18 +677,18 @@ impl AgentSession {
                 };
             }
             // Estimate budget using text size + fixed token-equivalent per 1024px image (~600
-            // vision tokens = 1,800 chars) instead of raw base64 length, and compact only in
-            // one-shot epochs near the 32K context ceiling so multi-image turns keep high KVMem
-            // prefix cache hits.
+            // vision tokens = 1,800 chars) instead of raw base64 length, and scale compaction
+            // threshold dynamically with KVMem's advertised logical context (e.g. 64K sparse
+            // paging keeps 50+ multi-image steps append-only without breaking prefix reuse).
             let est_chars = estimate_history_budget_chars(&self.history);
-            if est_chars > 78_000 && self.history.len() >= self.compacted_up_to + 6 {
+            if est_chars > compact_budget_chars && self.history.len() >= self.compacted_up_to + 6 {
                 let cutoff = self.history.len().saturating_sub(6);
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
             }
             let max_toks = if !cfg.shell_actions {
                 1024
-            } else if est_chars > 72_000 {
+            } else if est_chars > shrink_max_tok_chars {
                 2048
             } else {
                 4096
@@ -1310,12 +1327,29 @@ impl AgentSession {
                                         });
                                     let escalate_refine_now =
                                         visual_noop_streak >= 1 || missing_crop_streak >= 1;
+                                    // Resolve optional Set-of-Mark `candidate_id` to exact 0..1000 center.
+                                    let mut resolved_args = args.clone();
+                                    if tc.name == "click_point" {
+                                        if let Some(cid) = resolved_args
+                                            .get("candidate_id")
+                                            .and_then(|v| v.as_u64())
+                                            .map(|n| n as usize)
+                                        {
+                                            if let Some(cand) =
+                                                last_som_candidates.iter().find(|c| c.id == cid)
+                                            {
+                                                resolved_args["x"] = json!(cand.cx);
+                                                resolved_args["y"] = json!(cand.cy);
+                                                resolved_args["refine"] = json!(false);
+                                            }
+                                        }
+                                    }
                                     execute_agent_tool(
                                         backend,
                                         kv,
                                         cfg,
                                         &tc.name,
-                                        &args,
+                                        &resolved_args,
                                         prompt,
                                         default_cwd.as_deref(),
                                         &open_doc_paths,
@@ -1608,11 +1642,22 @@ impl AgentSession {
                                             *pw == wid && ts.elapsed() <= Duration::from_secs(15)
                                         })
                                         .map(|(_, lx, ly, _)| (*lx, *ly));
-                                    let (decorated, gray_opt, ptr_marked) =
-                                        process_window_screenshot_once(
+                                    let want_som = serde_json::from_str::<Value>(&tc.arguments)
+                                        .ok()
+                                        .and_then(|a| {
+                                            a.get("annotate_candidates")
+                                                .and_then(|v| v.as_bool())
+                                        })
+                                        .unwrap_or(false)
+                                        || (visual_only_window
+                                            && (visual_noop_streak >= 1
+                                                || nearby_noop_streak >= 1));
+                                    let (decorated, gray_opt, ptr_marked, som_cands) =
+                                        process_window_screenshot_with_som(
                                             &raw_img,
                                             ptr_xy,
                                             REANCHOR_WORK_WIDTH,
+                                            want_som,
                                         );
                                     if let Some((w, h, gray)) = gray_opt {
                                         last_visual = Some(LastVisualFrame {
@@ -1630,11 +1675,28 @@ impl AgentSession {
                                             out_text = parsed.to_string();
                                         }
                                     }
+                                    last_som_candidates = som_cands;
                                     last_region = None;
-                                    img_caption = format!(
-                                        "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
-                                        screenshot_seq
-                                    );
+                                    let som_line = format_som_table(&last_som_candidates);
+                                    img_caption = if som_line.is_empty() {
+                                        format!(
+                                            "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            screenshot_seq
+                                        )
+                                    } else {
+                                        format!(
+                                            "[LIVE SCREENSHOT #{} — current window state with numbered Set-of-Mark badges (#1..#24)]\n{}",
+                                            screenshot_seq, som_line
+                                        )
+                                    };
+                                    if !is_last_in_batch && !cancel.is_cancelled() {
+                                        let kv_bg = kv.clone();
+                                        let img_bg = decorated.clone();
+                                        let cancel_bg = cancel.clone();
+                                        tokio::spawn(async move {
+                                            let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
+                                        });
+                                    }
                                     img_opt = Some(decorated);
                                 } else {
                                     last_region = None;
@@ -1677,6 +1739,7 @@ impl AgentSession {
                                 last_visual = None;
                                 last_pointer = None;
                                 just_zoomed_win = None;
+                                last_som_candidates.clear();
                                 visual_only_window = false;
                             } else if let (Some(wid), Some(arr)) = (
                                 v.get("window_id").and_then(|x| x.as_str()),
@@ -1776,12 +1839,18 @@ impl AgentSession {
                                             } else {
                                                 None
                                             };
-                                            let (decorated, gray_opt, ptr_marked) =
-                                                process_window_screenshot_once(
+                                            let auto_som = visual_noop_streak >= 1
+                                                || nearby_noop_streak >= 1;
+                                            let (decorated, gray_opt, ptr_marked, som_cands) =
+                                                process_window_screenshot_with_som(
                                                     &raw_img,
                                                     ptr_xy,
                                                     REANCHOR_WORK_WIDTH,
+                                                    auto_som,
                                                 );
+                                            if auto_som {
+                                                last_som_candidates = som_cands;
+                                            }
                                             if let Some((w, h, gray)) = gray_opt {
                                                 if tc.name == "send_keys" {
                                                     let vis_changed = last_visual
@@ -1811,10 +1880,22 @@ impl AgentSession {
                                                 }
                                             }
                                             out_text = v.to_string();
-                                            img_caption = format!(
-                                                "[LIVE SCREENSHOT #{} — UPDATED post-action view; inspect ONLY this latest image and proceed directly without calling screenshot() again]",
-                                                screenshot_seq
-                                            );
+                                            let som_line = if auto_som {
+                                                format_som_table(&last_som_candidates)
+                                            } else {
+                                                String::new()
+                                            };
+                                            img_caption = if som_line.is_empty() {
+                                                format!(
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; inspect ONLY this latest image and proceed directly without calling screenshot() again]",
+                                                    screenshot_seq
+                                                )
+                                            } else {
+                                                format!(
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first]\n{}",
+                                                    screenshot_seq, som_line
+                                                )
+                                            };
                                             img_opt = Some(decorated);
                                         }
                                     }
@@ -2071,7 +2152,7 @@ impl AgentSession {
                     let max_window = std::env::var("DIVE_VISION_WINDOW_MAX")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(28);
+                        .unwrap_or(default_vision_window_max);
                     let current_live = count_live_screenshots(&self.history);
                     if max_window == 0 {
                         let keep_prior = if action_since_last_shot { 0 } else { 1 };
@@ -2095,7 +2176,7 @@ impl AgentSession {
                 visual_noop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
-                    "content": "SYSTEM CHECK: Your last 2 identical visual clicks/drags produced `visual_changed=false` (likely landing on empty space). Do NOT repeat the same coordinates again — re-read X from the top 100..900 ruler and Y from the left 100..900 ruler, pass `target` for 1:1 refinement, or adjust your approach."
+                    "content": "SYSTEM CHECK: Your last 2 identical visual clicks/drags produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target — if so, close it (`×` / `Not Now` / `Escape`) before retrying! Otherwise use the numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`) or re-read X/Y from the 4-edge rulers."
                 }));
             } else if nearby_noop_streak == 2 && !nearby_noop_nudged && repeat_count == 0 {
                 nearby_noop_nudged = true;
@@ -2105,7 +2186,7 @@ impl AgentSession {
                 self.history.push(json!({
                     "role": "user",
                     "content": format!(
-                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false` (that cell/region is likely already open, blocked, or non-clickable). Do NOT nudge coordinates nearby again — choose a completely different target cell/element or switch strategy.",
+                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or pick a distinct Set-of-Mark `#id` / different target cell instead of nudging nearby again.",
                         nx, ny
                     )
                 }));
@@ -2929,7 +3010,7 @@ fn is_browser_reload_send_keys(args: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::exec::is_transient_nav_title;
+    use super::guardrails::is_transient_nav_title;
     use super::*;
     use crate::types::{UiaElement, UiaTreeSnapshot};
 
