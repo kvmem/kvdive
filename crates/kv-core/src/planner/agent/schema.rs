@@ -481,7 +481,8 @@ pub fn agent_tools_schema(
                     "properties": {
                         "task": {"type": "string", "description": "Complete self-contained task specification including exact input paths, URLs or live screen data, desired output filenames, formulas/format requirements, and constraints."},
                         "workdir": {"type": "string", "description": "Optional target working directory path (e.g. directory named by the user); defaults to configured workspace."},
-                        "open_output": {"type": "boolean", "description": "Automatically open the highest-priority newly created viewable deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) in the default desktop app (default false; set true only if the user asked to open/view it)."}
+                        "open_output": {"type": "boolean", "description": "Automatically open the highest-priority newly created viewable deliverable (.html/.pdf/.pptx/.docx/.xlsx/.png) in the default desktop app (default false; set true only if the user asked to open/view it)."},
+                        "replace_job_id": {"type": "string", "description": "Optional existing background job_id (e.g. 'bg-3') to cancel immediately BEFORE starting this new job. ALWAYS set replace_job_id when the user corrects, clarifies, or supersedes a running/queued job (e.g. fixing a misheard name/topic) so the obsolete job stops wasting GPU."}
                     },
                     "required": ["task"]
                 }

@@ -16,6 +16,146 @@ pub mod windows_linux;
 
 pub use hud_linux::{HudHandle, HudSignal};
 
+/// Compute aspect-preserving target dimensions capped at `max_edge` (0 = native).
+pub fn scaled_dimensions(sw: u32, sh: u32, max_edge: u32) -> (u32, u32) {
+    let max_dim = sw.max(sh);
+    if max_edge > 0 && max_dim > max_edge {
+        let scale = max_edge as f64 / max_dim as f64;
+        let nw = ((sw as f64 * scale).round() as u32).max(1);
+        let nh = ((sh as f64 * scale).round() as u32).max(1);
+        (nw, nh)
+    } else {
+        (sw, sh)
+    }
+}
+
+/// Convert raw X11 ZPixmap pixels (32bpp BGRX or 24bpp BGR) directly into a box-filtered
+/// BT.601 8-bit grayscale buffer sized to `max_edge` with zero RGB/JPEG allocation.
+pub fn unpack_x11_pixels_to_gray_downscaled(
+    data: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+    masks: (u32, u32, u32),
+) -> Option<(u32, u32, Vec<u8>)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let bpp = if data.len() >= sw.checked_mul(sh)?.checked_mul(4)? {
+        4usize
+    } else if data.len() >= sw.checked_mul(sh)?.checked_mul(3)? {
+        3usize
+    } else {
+        return None;
+    };
+    let (dst_w, dst_h) = scaled_dimensions(src_w, src_h, max_edge);
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let (rm, gm, bm) = masks;
+    let std_bgrx = bpp == 4 && rm == 0x00ff_0000 && gm == 0x0000_ff00 && bm == 0x0000_00ff;
+    let (rs, gs, bs) = (
+        if rm == 0 { 0 } else { rm.trailing_zeros() },
+        if gm == 0 { 0 } else { gm.trailing_zeros() },
+        if bm == 0 { 0 } else { bm.trailing_zeros() },
+    );
+    let mut out = vec![0u8; dw * dh];
+
+    if dw == sw && dh == sh {
+        if std_bgrx {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 4;
+                *dst = ((data[off + 2] as u32 * 299
+                    + data[off + 1] as u32 * 587
+                    + data[off] as u32 * 114
+                    + 500)
+                    / 1000) as u8;
+            }
+        } else if bpp == 4 {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 4;
+                let v = u32::from_le_bytes([
+                    data[off],
+                    data[off + 1],
+                    data[off + 2],
+                    data[off + 3],
+                ]);
+                let r = (v & rm) >> rs;
+                let g = (v & gm) >> gs;
+                let b = (v & bm) >> bs;
+                *dst = ((r * 299 + g * 587 + b * 114 + 500) / 1000) as u8;
+            }
+        } else {
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 3;
+                *dst = ((data[off + 2] as u32 * 299
+                    + data[off + 1] as u32 * 587
+                    + data[off] as u32 * 114
+                    + 500)
+                    / 1000) as u8;
+            }
+        }
+        return Some((dst_w, dst_h, out));
+    }
+
+    let stride = sw * bpp;
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        let row_out = &mut out[dy * dw..(dy + 1) * dw];
+        for (dx, dst) in row_out.iter_mut().enumerate() {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let mut sum: u64 = 0;
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            if std_bgrx {
+                for sy in y0..y1 {
+                    let row_off = sy * stride;
+                    for sx in x0..x1 {
+                        let off = row_off + sx * 4;
+                        let b = data[off] as u64;
+                        let g = data[off + 1] as u64;
+                        let r = data[off + 2] as u64;
+                        sum += r * 299 + g * 587 + b * 114;
+                    }
+                }
+            } else if bpp == 4 {
+                for sy in y0..y1 {
+                    let row_off = sy * stride;
+                    for sx in x0..x1 {
+                        let off = row_off + sx * 4;
+                        let v = u32::from_le_bytes([
+                            data[off],
+                            data[off + 1],
+                            data[off + 2],
+                            data[off + 3],
+                        ]);
+                        let r = ((v & rm) >> rs) as u64;
+                        let g = ((v & gm) >> gs) as u64;
+                        let b = ((v & bm) >> bs) as u64;
+                        sum += r * 299 + g * 587 + b * 114;
+                    }
+                }
+            } else {
+                for sy in y0..y1 {
+                    let row_off = sy * stride;
+                    for sx in x0..x1 {
+                        let off = row_off + sx * 3;
+                        let b = data[off] as u64;
+                        let g = data[off + 1] as u64;
+                        let r = data[off + 2] as u64;
+                        sum += r * 299 + g * 587 + b * 114;
+                    }
+                }
+            }
+            let denom = count * 1000;
+            *dst = ((sum + denom / 2) / denom).min(255) as u8;
+        }
+    }
+    Some((dst_w, dst_h, out))
+}
+
 #[cfg(not(target_os = "linux"))]
 mod stub {
     use super::HudHandle;
@@ -276,6 +416,19 @@ mod linux_impl {
                 .await?
         }
 
+        async fn capture_window_gray(
+            &self,
+            target: &WindowInfo,
+            max_edge: u32,
+        ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || {
+                capture_linux::capture_window_gray_sync(&t, max_edge)
+            })
+            .await?
+            .map(Some)
+        }
+
         async fn capture_window_region(
             &self,
             target: &WindowInfo,
@@ -365,3 +518,47 @@ pub use safety_linux::{
     cancel_and_release_inputs_now, clear_input_cancel, query_active_x11_inputs,
     release_all_inputs_on_fresh_x11, run_input_reaper_stdin_loop, InputReaperGuard, ReleaseReport,
 };
+
+#[cfg(test)]
+mod luma_tests {
+    use super::{scaled_dimensions, unpack_x11_pixels_to_gray_downscaled};
+
+    const STD_MASKS: (u32, u32, u32) = (0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+
+    #[test]
+    fn scaled_dimensions_preserves_aspect_ratio() {
+        assert_eq!(scaled_dimensions(1920, 1080, 480), (480, 270));
+        assert_eq!(scaled_dimensions(3200, 2000, 1024), (1024, 640));
+        assert_eq!(scaled_dimensions(800, 600, 1024), (800, 600));
+        assert_eq!(scaled_dimensions(1280, 720, 0), (1280, 720));
+    }
+
+    #[test]
+    fn unpack_x11_bgrx_native_matches_bt601_weights() {
+        // 4x1 BGRX: red, green, blue, white
+        let bgrx = [
+            0u8, 0, 255, 255, // red -> 76
+            0, 255, 0, 255, // green -> 150
+            255, 0, 0, 255, // blue -> 29
+            255, 255, 255, 255, // white -> 255
+        ];
+        let (w, h, gray) = unpack_x11_pixels_to_gray_downscaled(&bgrx, 4, 1, 0, STD_MASKS).unwrap();
+        assert_eq!((w, h), (4, 1));
+        assert_eq!(gray, vec![76, 150, 29, 255]);
+    }
+
+    #[test]
+    fn unpack_x11_bgrx_box_downscale_averages_blocks_cleanly() {
+        // 4x2 image: left 2x2 is pure white (255), right 2x2 is pure black (0) -> 2x1 [255, 0]
+        let mut bgrx = Vec::with_capacity(4 * 2 * 4);
+        for _y in 0..2 {
+            for x in 0..4 {
+                let v = if x < 2 { 255u8 } else { 0u8 };
+                bgrx.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (w, h, gray) = unpack_x11_pixels_to_gray_downscaled(&bgrx, 4, 2, 2, STD_MASKS).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(gray, vec![255, 0]);
+    }
+}
