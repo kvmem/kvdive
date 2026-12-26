@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Native Windows Win32/COM, UI Automation, GDI capture, SendInput, and WebView2/GDI HUD backend for KV-Dive"
 
 [dependencies]

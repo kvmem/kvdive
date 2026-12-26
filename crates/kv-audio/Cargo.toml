@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Cross-platform microphone capture, Silero VAD, local ASR lifecycle, and subtle UI audio chimes for KV-Dive"
 
 [dependencies]

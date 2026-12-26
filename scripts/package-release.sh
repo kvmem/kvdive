@@ -22,7 +22,7 @@ VERSION="$(awk '
   /^\[workspace\.package\]/ { in_ws=1; next }
   /^\[/ { in_ws=0 }
   in_ws && /^version[[:space:]]*=/ {
-    gsub(/.*"/, "", $0); sub(/".*/, "", $0); print $0; exit
+    sub(/^[^"]*"/, "", $0); sub(/".*/, "", $0); print $0; exit
   }
 ' "$REPO/Cargo.toml")"
 

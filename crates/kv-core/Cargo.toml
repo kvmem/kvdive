@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "OS-agnostic desktop agent runtime, multi-tier planner, visual grounding, HUD hub, and stdio MCP server"
 
 [dependencies]

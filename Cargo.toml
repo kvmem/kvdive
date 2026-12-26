@@ -14,7 +14,6 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/kvmem/kvdive"
-homepage = "https://github.com/kvmem/kvdive"
 keywords = ["desktop-agent", "voice-assistant", "computer-use", "mcp", "kvmem"]
 categories = ["command-line-utilities", "accessibility", "multimedia::audio"]
 description = "Native Rust local voice-driven desktop agent for Windows and Linux powered by KVMem"
