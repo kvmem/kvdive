@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hygiene:
+    name: Hygiene, License & Protocol Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify MIT license & workspace version consistency
+        run: |
+          test -f LICENSE
+          grep -q "MIT License" LICENSE
+          python3 - <<'PY'
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True
+          ))
+          pkgs = meta["packages"]
+          assert len(pkgs) == 6, f"Expected 6 workspace crates, got {len(pkgs)}"
+          versions = {p["version"] for p in pkgs}
+          assert len(versions) == 1, f"Inconsistent crate versions: {versions}"
+          for p in pkgs:
+              assert p.get("license") == "MIT", f"{p['name']} license is {p.get('license')}, expected MIT"
+          print(f"OK: {len(pkgs)} crates at v{next(iter(versions))}, all MIT")
+          PY
+      - name: Check zero tracked binary/media/log artifacts
+        run: |
+          BAD="$(git ls-files | grep -iE '\.(png|jpe?g|webp|wav|mp3|onnx|gguf|exe|dll|so|dylib|log|err)$' || true)"
+          if [[ -n "$BAD" ]]; then
+            echo "ERROR: disallowed tracked artifacts found:"
+            echo "$BAD"
+            exit 1
+          fi
+      - name: Run KVMem co-design protocol unit tests
+        run: python3 integrations/kvmem/test_codesign.py
+      - name: Run visual-long-v1 verifier self-tests
+        run: python3 benchmarks/suites/visual-long-v1/run.py --verifier-self-test
+
+  linux:
+    name: Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+      - name: Build release binary & smoke CLI
+        run: |
+          cargo build --release --locked --bin kv-dive
+          ./target/release/kv-dive --version
+          ./target/release/kv-dive --help
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace tests (headless-safe)
+        run: cargo test --workspace --locked -- --skip windows_native_tests
+      - name: Build release binary & smoke CLI
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin kv-dive
+          .\target\release\kv-dive.exe --version
+          .\target\release\kv-dive.exe --help
