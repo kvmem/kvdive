@@ -6,11 +6,11 @@ KV-Dive is organized around strict unidirectional boundaries so that OS automati
 
 ```mermaid
 graph TD
-    CLI["kv-dive<br/>CLI · Voice Daemon · Chat · MCP"] --> CORE["kv-core<br/>Runtime · Planner · Grounding · HudHub · MCP"]
+    CLI["kv-dive<br/>clap CLI · init/doctor · Voice · Chat · MCP"] --> CORE["kv-core<br/>Runtime/Trace/Config · Planner/SoM/Guardrails · Grounding · HudHub · MCP"]
     CLI --> AUDIO["kv-audio<br/>cpal / parec · Silero VAD · ASR · Chimes"]
     CLI --> WIN["kv-win<br/>Win32 · COM · UIA · Scaled GDI · WebView2/GDI HUD"]
-    CLI --> LINUX["kv-linux<br/>Pure-Rust X11/XTest · MIT-SHM/XComposite · AT-SPI2 · WebKit2/X11 HUD"]
-    CLI --> CLIENT["kv-client<br/>OpenAI API + KVMem Duplex v1"]
+    CLI --> LINUX["kv-linux<br/>Pure-Rust X11/XTest · MIT-SHM · AT-SPI2 · InstanceLock · WebKit2 HUD"]
+    CLI --> CLIENT["kv-client<br/>OpenAI API + KVMem Duplex v2 (64K Sparse Paging)"]
     CORE --> CLIENT
     WIN --> CORE
     LINUX --> CORE
@@ -20,12 +20,12 @@ graph TD
 
 | Crate | Key Modules & Responsibility | OS-Specific? |
 |---|---|---|
-| `crates/kv-client` | `kvmem.rs`: OpenAI-compatible HTTP/SSE client, multi-lane KV prefix-cache tracking, eviction self-healing, and KVMem full-duplex protocol extensions (`kv_priority`, `prefill_only`, `vision_preencode`, pinned lanes, `/v1/kv/interrupt`). Falls back seamlessly to standard OpenAI-compatible endpoints. | No |
-| `crates/kv-core` | `runtime/` (`engine`, `intent`, cross-turn `memory::SessionMemory`), `planner/` (`fast`, `loop_engine`, `agent` with `reanchor` / `visual_annotate` / `tools_io`, `verify`, async `worker` + foreground-yielding `worker_proxy`), `grounding/` (`surface`, `overlay`, `resolve`, read-only CDP `dom`), `hud_hub` (CSPRNG-authenticated loopback HUD hub + embedded glass HTML UI), `mcp` (16-tool stdio JSON-RPC 2.0 server), `shell_guard`, `folder`, `prefs`, and `types`. | No |
-| `crates/kv-win` | Windows `DesktopBackend` & HUD: dedicated per-monitor-v2 DPI-aware MTA `IUIAutomation` thread (`uia_win`), `IShellWindows` (`windows_win`, `folder`), scaled GDI capture + direct grayscale diffing (`capture_win`), `SendInput` (`input_win`), Edge WebView2 frosted-glass HUD (`hud_webview`) with native GDI fallback & tray (`hud_win`, `hud_render`), and Windows-native OOXML/WinRT PDF helpers (`shell_win`). | Yes (`cfg(windows)`) |
-| `crates/kv-linux` | Linux X11 `DesktopBackend` & HUD using pure-Rust `x11rb` + `XTest` (zero C `-dev` headers): EWMH & bare-X11 window management (`windows_linux`), MIT-SHM RGB + direct BT.601 grayscale capture with `XComposite` self-exclusion (`capture_linux`), pure-Rust X11 `CLIPBOARD` UTF-8 paste & mouse/keyboard injection (`input_linux`), SIGKILL-safe `InputReaperGuard` (`safety_linux`), persistent AT-SPI2 bridge (`a11y_linux`), XDG `.desktop` launcher (`apps_linux`), and GTK3/WebKit2 glass HUD with stdin-pipe URL isolation & pure-Rust X11 fallback (`hud_linux`). | Yes (`cfg(target_os = "linux")`) |
+| `crates/kv-client` | `kvmem.rs`: OpenAI-compatible HTTP/SSE client, multi-lane KV prefix-cache tracking, eviction self-healing, and KVMem full-duplex v2 protocol extensions (`kv_priority`, `prefill_only`, `vision_preencode`, pinned lanes, `/v1/kv/interrupt`, and `max_context`/`kvmem_sparse_paging` capability negotiation). Falls back seamlessly to standard OpenAI-compatible endpoints. | No |
+| `crates/kv-core` | `runtime/` (`engine`, `intent`, cross-turn `memory::SessionMemory`, privacy-safe per-turn JSONL `trace`), `planner/` (`fast`, `loop_engine`, `agent` split cleanly across `mod`, `exec`, `guardrails`, `reanchor`, `visual_annotate`, `visual_som`, `tools_io`, `ui`, `schema`, `verify`, async `worker` + `worker_proxy`), `grounding/` (`surface`, `overlay`, `resolve`, read-only CDP `dom`), `config` (`RuntimeConfigSnapshot` validation & `--dump-config`), `hud_hub`, `mcp` (16-tool stdio JSON-RPC 2.0 server), `shell_guard`, `folder`, `prefs`, and `types` (including narrow `types::capabilities` sub-traits). | No |
+| `crates/kv-win` | Windows `DesktopBackend` & HUD: dedicated per-monitor-v2 DPI-aware MTA `IUIAutomation` thread (`uia_win`), `IShellWindows` (`windows_win`, `folder`), scaled GDI capture + direct grayscale diffing (`capture_win`), `SendInput` (`input_win`), Edge WebView2 frosted-glass HUD (`hud_webview`) with native GDI fallback, cross-platform testable state projection (`hud_state`), tray (`hud_win`, `hud_render`), and Windows-native OOXML/WinRT PDF helpers (`shell_win`). | Yes (`cfg(windows)`) |
+| `crates/kv-linux` | Linux X11 `DesktopBackend` & HUD using pure-Rust `x11rb` + `XTest` (zero C `-dev` headers): EWMH & bare-X11 window management (`windows_linux`), MIT-SHM RGB + direct BT.601 grayscale capture with `XComposite` self-exclusion (`capture_linux`), pure-Rust X11 `CLIPBOARD` UTF-8 paste & mouse/keyboard injection (`input_linux`), SIGKILL-safe `InputReaperGuard` (`safety_linux`), advisory `flock` single-instance guard (`instance_lock`), persistent AT-SPI2 bridge (`a11y_linux`), XDG `.desktop` launcher (`apps_linux`), and GTK3/WebKit2 glass HUD with stdin-pipe URL isolation & pure-Rust X11 fallback (`hud_linux`). | Yes (`cfg(target_os = "linux")`) |
 | `crates/kv-audio` | 16 kHz microphone capture (`cpal` on Windows/macOS; `parec`/`arecord` pipe on Linux with zero `alsa-dev` requirement), dual-threshold Silero VAD via dynamic `sherpa-onnx` C-API loading (`vad`), in-process `SenseVoice-Small` INT8 ONNX or `llama-server` `Qwen3-ASR` lifecycle (`asr`), and subtle synthesized UI sound cues (`chime`). | Cross-platform |
-| `crates/kv-dive` | Single native executable (`--mic`, `--chat`, `--mcp`, `--run`, `--eval-server`, `--check`, `--list-inputs`, `--test-audio`, `--headless`, `--version`, `--help`). | Thin wrapper |
+| `crates/kv-dive` | Single native executable structured with `clap` (`cli/{mod,setup,eval,modes}`): `init`, `doctor [--json]`, `--dump-config`, `--mic`, `--chat`, `--mcp`, `--run`, `--eval-server`, `--check`, `--list-inputs`, `--test-audio`, `--headless`, `--version`, `--help`. | Thin wrapper |
 
 ## Three-Tier Execution Pipeline
 

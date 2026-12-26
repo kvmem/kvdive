@@ -1650,8 +1650,8 @@ impl AgentSession {
                                         })
                                         .unwrap_or(false)
                                         || (visual_only_window
-                                            && (visual_noop_streak >= 1
-                                                || nearby_noop_streak >= 1));
+                                            && (visual_noop_streak >= 2
+                                                || nearby_noop_streak >= 2));
                                     let (decorated, gray_opt, ptr_marked, som_cands) =
                                         process_window_screenshot_with_som(
                                             &raw_img,
@@ -1839,8 +1839,8 @@ impl AgentSession {
                                             } else {
                                                 None
                                             };
-                                            let auto_som = visual_noop_streak >= 1
-                                                || nearby_noop_streak >= 1;
+                                            let auto_som = visual_noop_streak >= 2
+                                                || nearby_noop_streak >= 2;
                                             let (decorated, gray_opt, ptr_marked, som_cands) =
                                                 process_window_screenshot_with_som(
                                                     &raw_img,
@@ -1850,6 +1850,8 @@ impl AgentSession {
                                                 );
                                             if auto_som {
                                                 last_som_candidates = som_cands;
+                                            } else {
+                                                last_som_candidates.clear();
                                             }
                                             if let Some((w, h, gray)) = gray_opt {
                                                 if tc.name == "send_keys" {

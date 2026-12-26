@@ -6,16 +6,13 @@ It compiles into a single self-contained native binary (`kv-dive.exe` on Windows
 
 ---
 
-## Highlights (`v0.1.0`)
+## Highlights (`v0.2.0-rc.1`)
 
-- **Single native binary, zero hot-path bloat**: No PowerShell or Node.js runtime on the execution hot path; zero hardcoded app or website names.
-- **Dual-platform desktop control**:
-  - **Windows 10/11 (x64)**: MTA `IUIAutomation`, `IShellWindows`, scaled GDI capture + direct grayscale diffing, `SendInput`, Edge WebView2 glass HUD (with automatic GDI fallback), and system tray integration.
-  - **Linux X11 (x64)**: Pure-Rust `x11rb` + `XTest`, MIT-SHM direct RGB & BT.601 grayscale capture, `XComposite` self-window exclusion, SIGKILL-safe `InputReaperGuard`, AT-SPI2 bridge, XDG `.desktop` launching, and GTK3/WebKit2 glass HUD with stdin-pipe token isolation (and pure-Rust X11 fallback).
-- **Full-duplex voice & KVMem co-design**: Starts speculative screen prefill on `SpeechStart`, supports mid-flight barge-in stop (`< 1 ms`) and steering, and degrades gracefully to any standard OpenAI-compatible multimodal endpoint when co-design extensions are absent.
-- **16-tool stdio MCP server (`--mcp`)**: Exposes KV-Dive's fast desktop primitives and autonomous `desktop_do` loop directly to external agents (such as Codex or Claude Code).
-- **Cross-turn `SessionMemory` & async slow-brain delegation**: Remembers recently opened files, active windows, and task artifacts across voice turns; optionally delegates heavy coding/document jobs to an external CLI worker behind a foreground-yielding loopback proxy (`worker_proxy`).
-- **Polished floating HUD**: Light/dark frosted-glass capsule, `Alt+Space` centered Spotlight command bar, clickable artifact chips, subtle audio chimes (`DIVE_SOUND`), and live background-worker progress dock.
+- **Out-of-the-box CLI onboarding & diagnostics**: Structured `clap` CLI with `kv-dive init` first-run setup wizard, `kv-dive doctor [--json]` 7-point environment/model/audio/permission health check, `--dump-config` validated config inspection, Linux `flock` single-instance protection, and privacy-safe per-turn JSONL tracing (`DIVE_TRACE`).
+- **Unified 4-Dimensional Computer Use Evaluation System**: `benchmarks/run_all.py` + `benchmarks/common/` covering 13 reproducible suites (including `realworld-os-v1`, real-audio `voice-duplex-v1`, and `safety-redteam-v1`) with `dev`/`heldout` splits, Wilson 95% CI, exact McNemar paired tests, KVMem `/metrics` attribution, and orphan auditing.
+- **KVMem Full-Duplex Co-Design v2 & 64K Sparse Context Paging**: Negotiates `max_context` / `kvmem_budget` / `kvmem_sparse_paging` via `/v1/kv/capabilities` so 50+ step multi-image visual sessions stay append-only past 32K without full-prefix recomputation; speculative `SpeechStart` zero-decode prefill, `vision_preencode` overlap, and `< 1 ms` server-side `/v1/kv/interrupt` cancellation.
+- **Stronger zero-UIA visual grounding & input resilience**: Pure-CPU on-demand Set-of-Mark (`#1..#24` candidate badges + `candidate_id`), adaptive `paste_text` visual-diff fallback to literal key chords for `<canvas>` / custom inputs, obstructing popup recovery, and defense-in-depth executable extension-tampering guardrails.
+- **Dual-platform native Rust binary & frosted-glass HUD**: Single executable (`kv-dive.exe` / `kv-dive`), zero hardcoded app/site names, 16-tool stdio MCP server (`--mcp`), cross-turn `SessionMemory`, and collapsible live slow-brain tool step stream in the HUD.
 
 ---
 
@@ -83,43 +80,29 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links 
 cargo build --release
 ```
 
-### 2. Configure Permissions
-
-Copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) to `%LOCALAPPDATA%\KV-Dive.settings.json` (Windows) or `~/.config/kv-dive/settings.json` (Linux, or set `KVDIVE_SETTINGS`) and review permissions before enabling desktop control:
-
-```json
-{
-  "allowDesktopApps": true,
-  "allowSystemInput": true,
-  "inputDevice": "",
-  "defaultApps": {
-    "browser": {
-      "name": "Google Chrome",
-      "id": "chrome"
-    }
-  }
-}
-```
-
-### 3. Verify Environment & Audio Inputs
+### 2. Initialize & Diagnose Environment
 
 ```bash
-./target/release/kv-dive --version
-./target/release/kv-dive --check
-./target/release/kv-dive --list-inputs
+./target/release/kv-dive init            # Interactive first-run setup (creates settings.json & workspace)
+./target/release/kv-dive doctor          # 7-point check: display, permissions, LLM/vision, VAD/ASR, trace, worker, config
+./target/release/kv-dive --dump-config   # Print validated effective RuntimeConfig as JSON
+./target/release/kv-dive --list-inputs   # List available microphone input devices
 ```
 
-### 4. Run KV-Dive
+Or copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) manually to `%LOCALAPPDATA%\KV-Dive.settings.json` (Windows) or `~/.config/kv-dive/settings.json` (Linux, or set `KVDIVE_SETTINGS`).
+
+### 3. Run KV-Dive
 
 | Mode | Command | Description |
 |---|---|---|
-| **Voice assistant** | `kv-dive --mic` | Full-duplex local microphone mode with Silero VAD, local ASR, and floating HUD |
+| **Setup & health check** | `kv-dive init` / `kv-dive doctor [--json]` | First-run settings generator and full 7-point environment diagnostic |
+| **Voice assistant** | `kv-dive --mic` | Full-duplex local microphone mode with Silero VAD, local ASR, Linux `flock` single-instance lock, and floating HUD |
 | **Interactive chat** | `kv-dive --chat` | Non-blocking terminal & HUD chat (type `停`/`stop` to barge in, type a new command to steer, or `:prewarm` for speculative screen prefill) |
 | **MCP server** | `kv-dive --mcp` | Stdio JSON-RPC 2.0 server exposing 16 desktop automation tools to external agents |
 | **Single command** | `kv-dive --run "open calculator" --warm` | Execute one natural-language desktop command and print JSON outcome |
 | **Eval server** | `kv-dive --eval-server` | Line-delimited JSON protocol used by benchmark suites |
 
-On Windows, you can also launch `KV-Dive.cmd` (supports `--mic`, `--chat`, `--mcp`, `--run`, `--check`, `--list-inputs`, `--test-audio`, `--eval-server`, `--version`, and `--help` from either the unpacked release archive or a source checkout).
+On Windows, you can also launch `KV-Dive.cmd` (supports `init`, `doctor`, `--dump-config`, `--mic`, `--chat`, `--mcp`, `--run`, `--check`, `--list-inputs`, `--test-audio`, `--eval-server`, `--version`, and `--help`).
 
 ### Using KV-Dive as an MCP Server
 
@@ -186,6 +169,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_ADAPTIVE_THINK_BUDGET` | `1` | Dynamically tighten reasoning budget on low-complexity visual follow-up steps (`0` disables) |
 | `DIVE_X11_NO_SHM` | `0` | Disable Linux X11 MIT-SHM fast capture and fall back to standard `GetImage` (`1` disables SHM) |
 | `DIVE_NO_REAPER` | `0` | Disable Linux `InputReaperGuard` helper process (`1` disables; not recommended for daily use) |
+| `DIVE_NO_LOCK` | `0` | Disable Linux advisory `flock` single-instance guard in `--mic` mode (`1` disables) |
+| `DIVE_TRACE` | `1` | Record lightweight privacy-safe per-turn JSONL trace (`0` disables; raw text omitted unless `DIVE_TRACE_TEXT=1`) |
+| `DIVE_TRACE_PATH` | `~/.local/share/kv-dive/traces/turns.jsonl` | Override path for per-turn JSONL trace file (auto-rotates at 10 MiB) |
 | `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / office / coding tasks (also `"worker"` in `settings.json`) |
 | `KVDIVE_WORKER_ARGS` | `[]` | JSON array of extra CLI arguments for `KVDIVE_WORKER_CMD` |
 | `KVDIVE_WORKER_WORKDIR` | `~/KV-Dive-Workspace` | Isolated workspace directory for delegated worker artifacts |

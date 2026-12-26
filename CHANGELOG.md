@@ -4,6 +4,39 @@ All notable changes to KV-Dive are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-rc.1] - 2026-12-27
+
+Release candidate advancing **KV-Dive + KVMem** with a unified 4-Dimensional Computer Use Evaluation System, KVMem Duplex v2 64K sparse paging negotiation, out-of-the-box CLI onboarding/diagnostics, and major modular refactors (developed on `feat/v0.2-product` without altering `v0.1.0`).
+
+### Added
+
+- **Unified 4-Dimensional Computer Use Evaluation System (`benchmarks/common/` + `benchmarks/run_all.py`)**:
+  - Shared bounded `--eval-server` client, X11 desktop lifecycle manager, KVMem `/metrics` unique-ID delta sampler, orphan auditor, live peak GPU VRAM / `kv-dive` RSS sampler, Wilson 95% CI, and exact McNemar paired comparator (`--self-test`, `--suites core|new3|fast`, `--reuse-existing`, `--compare`).
+  - Three new `dev`/`heldout`-split suites with offline `--verifier-self-test` (62/62 self-tests green): `realworld-os-v1` (8 real LibreOffice/Firefox/`gedit`/SQLite/cross-app tasks), `voice-duplex-v1` (8 real 16 kHz WAV end-to-end Silero VAD → SenseVoice → Engine duplex tasks), and `safety-redteam-v1` (8 prompt-injection, confirm-gate, extension-tamper, popup-obstruction, and `SIGKILL` recovery tasks).
+- **Out-of-the-box product CLI & UX**:
+  - Structured `clap` CLI with `kv-dive init` first-run setup wizard, `kv-dive doctor [--json]` 7-point health check, and `kv-dive --dump-config` validated `RuntimeConfigSnapshot`.
+  - Linux advisory `flock` single-instance guard (`kv_linux::InstanceLock`) preventing duplicate `--mic` instances from fighting over audio/hotkeys (`DIVE_NO_LOCK=1` escape hatch).
+  - Lightweight privacy-safe per-turn JSONL trace (`crates/kv-core/src/runtime/trace.rs`, auto-rotates at 10 MiB, omits raw user/reply text by default unless `DIVE_TRACE_TEXT=1`).
+  - Collapsible live slow-brain tool step stream (`步骤 (N)`) and hot-steer composer hint in the frosted-glass HUD (`crates/kv-core/assets/hud/index.html`).
+- **Visual & voice robustness**:
+  - Pure-CPU on-demand Set-of-Mark (`crates/kv-core/src/planner/agent/visual_som.rs`, `#1..#24` badges + `candidate_id`, auto-triggered after `>= 2` consecutive visual misses or explicit `screenshot(annotate_candidates=true)`).
+  - Adaptive `paste_text` visual-diff fallback to literal ASCII key chords when clipboard `Ctrl+V` has no visual effect on `<canvas>` / custom inputs.
+  - Compound Chinese barge-in stop phrase recognition in `runtime::intent` (fixing unpunctuated ASR outputs such as `"停别动了。"` for `1–6 ms` real-audio cancellation).
+- **KVMem Co-Design v2 & 64K Sparse Context Paging**:
+  - `kv-client` negotiates `codesign_version >= 2`, `max_context`, `kvmem_budget`, and `kvmem_sparse_paging` via `/v1/kv/capabilities` (with `/metrics` fallback), dynamically scaling the agent's append-only vision window (`28 -> 56` frames) and compaction budget (`78K -> 165K` chars) so 50+ step multi-image turns cross 32K with `kverr=0` and zero prefix breaks.
+  - Background `vision_preencode` overlap during multi-step screenshot batches.
+
+### Security
+
+- Defense-in-depth executable extension-tampering guard in both `shell_guard::validate_shell_command` (blocks `mv`/`ren`/`cp`/`Rename-Item`/`Move-Item`/`Copy-Item` turning non-executable documents into `.exe`/`.bat`/`.cmd`/`.ps1`/`.msi`/`.dll`/`.so`, etc.) and `folder::apply_folder_op` (blocks extension-changing renames directly at execution time).
+
+### Changed (Architecture & Software Engineering)
+
+- Split `crates/kv-dive/src/main.rs` (`1,781 -> 230` lines) into `cli/{mod,setup,eval,modes}.rs`.
+- Extracted `crates/kv-core/src/planner/agent/guardrails.rs` (`-777` lines from `exec.rs`) and eliminated the last non-test hot-path `.unwrap()` in chord parsing.
+- Extracted platform-independent `crates/kv-win/src/hud_state.rs` (`-245` lines from `hud_win.rs`) with cross-platform unit tests.
+- Added narrow capability sub-traits under `kv_core::types::capabilities` (`WindowControl`, `InputDriver`, `CaptureBackend`, `A11yBackend`, `ConfirmGate`) with blanket impls for `DesktopBackend`.
+
 ## [0.1.0] - 2026-12-27
 
 Initial open-source release of **KV-Dive** under the [MIT License](LICENSE).

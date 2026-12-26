@@ -1,6 +1,6 @@
-# KV-Dive × KVMem Full-Duplex Co-Design Protocol (v1)
+# KV-Dive × KVMem Full-Duplex Co-Design Protocol (v2)
 
-This specification defines the thin serving-layer co-design protocol between **KV-Dive** (`crates/kv-client` + `crates/kv-core`) and **KVMem** (`integrations/kvmem/codesign.py` + `apply_to_polystrata.py`). Every extension is **100% backwards-compatible**: standard OpenAI-compatible servers and stock KVMem ignore unknown fields, return HTTP 404 on `/v1/kv/*`, and degrade gracefully with zero configuration changes.
+This specification defines the serving-layer co-design protocol between **KV-Dive** (`crates/kv-client` + `crates/kv-core`) and **KVMem** (formalized natively in `kvmem/backends/polystrata/terminal/serve/codesign.py` with contract tests, plus the backwards-compatible `integrations/kvmem/` patcher for stock external installs). Every extension is **100% backwards-compatible**: standard OpenAI-compatible servers and stock KVMem ignore unknown fields, return HTTP 404 on `/v1/kv/*`, and degrade gracefully with zero configuration changes.
 
 ---
 
@@ -12,17 +12,23 @@ Response (`200 OK`):
 
 ```json
 {
-  "codesign_version": 1,
+  "codesign_version": 2,
   "features": [
     "priority_preempt",
+    "priority_queue",
+    "tenant_isolation",
     "prefill_only",
     "server_interrupt",
     "pin_registry",
     "duplex_telemetry",
-    "vision_preencode"
+    "vision_preencode",
+    "sparse_context_paging"
   ],
+  "max_context": 65536,
+  "kvmem_budget": 28672,
+  "kvmem_sparse_paging": true,
   "pinned_slots": ["dive-fast", "dive-compact", "dive-compact-live", "dive-agent", "dive-agent-live"],
-  "active": {"interactive": 0, "background": 0},
+  "active": {"fast": 0, "external": 0, "background": 0, "interactive": 0},
   "stats": {
     "bg_prefills": 8,
     "bg_skipped_busy": 0,
@@ -31,13 +37,18 @@ Response (`200 OK`):
     "interrupts": 4,
     "interrupt_cancelled_reqs": 3,
     "pinned_hits": 36,
-    "pinned_evictions": 3
+    "pinned_evictions": 0,
+    "priority_fastlane_jumps": 2
   },
   "slots": {
     "dive-fast": {"prompt_tokens": 1346, "cached_tokens": 1295, "hits": 19, "evictions": 0}
   }
 }
 ```
+
+### v2 Long-Horizon Sparse Context Negotiation (`max_context` / `kvmem_sparse_paging`)
+
+When KVMem runs with logical context exceeding the active GPU KV budget (`--context 65536 --budget 28672 --reserve 2048 --host-mib 4096`), `/v1/kv/capabilities` advertises `codesign_version: 2`, `max_context: 65536`, `kvmem_budget: 28672`, and `kvmem_sparse_paging: true`. `kv-core`'s agent loop reads `caps.effective_max_context()` and scales its append-only visual window (`28 -> 56` frames) and history compaction threshold (`78K -> 165K` budget chars) accordingly, allowing 50+ step multi-image workflows to cross 32K without client-side history pruning breaking KV prefix reuse.
 
 ---
 
