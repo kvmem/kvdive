@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-KV-Dive itself is licensed under the Apache License 2.0 (see [LICENSE](LICENSE)).
+KV-Dive is licensed under the [MIT License](LICENSE). Third-party components retain their respective licenses.
 
 ## Runtime Assets (Not Bundled in Git)
 

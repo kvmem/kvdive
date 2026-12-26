@@ -217,4 +217,4 @@ Measured on the 17-task real desktop benchmark (`Qwen4-35B-A3B` via KVMem, `--pa
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+KV-Dive is available under the [MIT License](LICENSE). See [Third-Party Notices](THIRD_PARTY_NOTICES.md) for dependencies and external runtime assets.
