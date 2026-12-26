@@ -198,17 +198,33 @@ pub fn extract_artifact_paths(text: &str, explicit: &[String]) -> Vec<String> {
 
 fn generate_token() -> String {
     use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(seq);
+    let r1 = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(nanos);
+    let r2 = h2.finish();
+
     let mut hasher = Sha256::new();
+    hasher.update(r1.to_le_bytes());
+    hasher.update(r2.to_le_bytes());
     hasher.update(nanos.to_le_bytes());
     hasher.update(pid.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
     hasher.update(b"kv-dive-hud-hub-v1");
     let digest = hasher.finalize();
-    digest[..12].iter().map(|b| format!("{:02x}", b)).collect()
+    digest[..16].iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 impl HudHub {

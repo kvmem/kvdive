@@ -486,6 +486,34 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     encode_jpeg_data_url(&img, max_edge, 85)
 }
 
+/// Try capturing a downscaled grayscale sub-rectangle directly from the window's XComposite
+/// offscreen pixmap via X11 MIT-SHM, automatically excluding overlapping HUD overlays.
+fn grab_window_composite_gray_scaled(
+    conn: &RustConnection,
+    screen_num: usize,
+    win: Window,
+    rect: [i32; 4],
+    max_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let [rel_x, rel_y, w, h] = rect;
+    if rel_x < 0 || rel_y < 0 || w <= 0 || h <= 0 {
+        return None;
+    }
+    let pixmap = conn.generate_id().ok()?;
+    if conn.composite_name_window_pixmap(win, pixmap).is_err() {
+        return None;
+    }
+    let res = (|| -> Option<(u32, u32, Vec<u8>)> {
+        let geom = conn.get_geometry(pixmap).ok()?.reply().ok()?;
+        if (geom.width as i32) < rel_x + w || (geom.height as i32) < rel_y + h {
+            return None;
+        }
+        grab_region_gray_scaled(conn, screen_num, pixmap, rect, max_edge).ok()
+    })();
+    let _ = conn.free_pixmap(pixmap);
+    res
+}
+
 /// Capture `target` directly as a downscaled 8-bit BT.601 grayscale buffer via X11 MIT-SHM,
 /// skipping RGB allocation, JPEG encoding, base64, JPEG decoding, and redundant focus requests.
 pub fn capture_window_gray_sync(
@@ -500,6 +528,15 @@ pub fn capture_window_gray_sync(
         let t = r.top.max(0);
         let rr = r.right.min(sw);
         let bb = r.bottom.min(sh);
+        if let Some(comp_gray) = grab_window_composite_gray_scaled(
+            conn,
+            screen_num,
+            win,
+            [l - r.left, t - r.top, rr - l, bb - t],
+            max_edge,
+        ) {
+            return Ok(comp_gray);
+        }
         grab_region_gray_scaled(conn, screen_num, root, [l, t, rr - l, bb - t], max_edge)
     })?;
     if dw < 32 || dh < 32 {

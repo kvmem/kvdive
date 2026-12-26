@@ -387,7 +387,7 @@ impl WebViewHudHost {
         let ctrl_env = controller.clone();
 
         let opts = CoreWebView2EnvironmentOptions::default();
-        // Software-composited Chromium: +0 MiB GPU VRAM, ~87 MB private RAM on QuteWin
+        // Software-composited Chromium: +0 MiB GPU VRAM, ~87 MB private RAM on Windows 11
         let extra_args = std::env::var("DIVE_HUD_GPU")
             .ok()
             .filter(|v| v == "1")

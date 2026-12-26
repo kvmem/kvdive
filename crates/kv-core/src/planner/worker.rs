@@ -576,6 +576,34 @@ pub fn open_worker_workspace(cfg: Option<&WorkerConfig>) -> bool {
 
 /// Safely open a generated artifact file (absolute or relative to the slow-brain workspace)
 /// in the system default application. Refuses path traversal (`..`).
+fn is_blocked_open_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "ps1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "scr"
+            | "pif"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "appimage"
+            | "run"
+    )
+}
+
 pub fn open_workspace_file(cfg: Option<&WorkerConfig>, raw_path: &str) -> bool {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -598,13 +626,16 @@ pub fn open_workspace_file(cfg: Option<&WorkerConfig>, raw_path: &str) -> bool {
         }
         workdir.join(&expanded)
     };
+    if is_blocked_open_extension(&candidate) {
+        return false;
+    }
     if candidate.is_file() {
         return open_in_default_viewer(&candidate);
     }
     // Also check workdir/output/<filename> when a short path was referenced
     if !is_abs {
         let alt = workdir.join("output").join(&expanded);
-        if alt.is_file() {
+        if !is_blocked_open_extension(&alt) && alt.is_file() {
             return open_in_default_viewer(&alt);
         }
     }
@@ -2044,5 +2075,29 @@ mod tests {
             extract_worker_summary(&lines, &[]),
             "Final verified summary"
         );
+    }
+
+    #[test]
+    fn open_workspace_file_blocks_executables_and_parent_traversal() {
+        let dir = std::env::temp_dir().join(format!("kv-open-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("danger.sh");
+        let exe = dir.join("payload.exe");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+        let cfg = WorkerConfig {
+            cmd: "sh".into(),
+            args: vec![],
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+            show_terminal: false,
+            proxy_port: None,
+        };
+        assert!(!open_workspace_file(Some(&cfg), "danger.sh"));
+        assert!(!open_workspace_file(Some(&cfg), "payload.exe"));
+        assert!(!open_workspace_file(Some(&cfg), script.to_str().unwrap()));
+        assert!(!open_workspace_file(Some(&cfg), "../outside.md"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
