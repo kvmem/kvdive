@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -37,11 +37,36 @@ struct CachedRegion {
 
 static LAST_CAPTURED_REGION: OnceLock<Mutex<Option<CachedRegion>>> = OnceLock::new();
 
-fn capture_region_rgb(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<RgbImage> {
-    if sw <= 0 || sh <= 0 {
-        return Err(anyhow!("Invalid capture size {}x{}", sw, sh));
+fn scaled_dimensions(sw: i32, sh: i32, max_edge: u32) -> (i32, i32) {
+    let max_dim = sw.max(sh);
+    if max_edge > 0 && max_dim > max_edge as i32 {
+        let scale = max_edge as f64 / max_dim as f64;
+        let nw = ((sw as f64 * scale).round() as i32).max(1);
+        let nh = ((sh as f64 * scale).round() as i32).max(1);
+        (nw, nh)
+    } else {
+        (sw, sh)
     }
-    let bgra = unsafe {
+}
+
+fn capture_region_bgra_scaled(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Result<Vec<u8>> {
+    if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return Err(anyhow!(
+            "Invalid capture size {}x{} -> {}x{}",
+            sw,
+            sh,
+            dst_w,
+            dst_h
+        ));
+    }
+    unsafe {
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Result<Vec<u8>> {
             let scr = GetDC(HWND::default());
@@ -49,17 +74,23 @@ fn capture_region_rgb(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<RgbImage> {
                 return Err(anyhow!("GetDC failed"));
             }
             let mem = CreateCompatibleDC(scr);
-            let bmp = CreateCompatibleBitmap(scr, sw, sh);
+            let bmp = CreateCompatibleBitmap(scr, dst_w, dst_h);
             let old = SelectObject(mem, bmp);
-            let ok = BitBlt(mem, 0, 0, sw, sh, scr, sx, sy, SRCCOPY).is_ok();
-            let mut buf = vec![0u8; (sw as usize) * (sh as usize) * 4];
+            let ok = if dst_w == sw && dst_h == sh {
+                BitBlt(mem, 0, 0, dst_w, dst_h, scr, sx, sy, SRCCOPY).is_ok()
+            } else {
+                SetStretchBltMode(mem, HALFTONE);
+                let _ = SetBrushOrgEx(mem, 0, 0, None);
+                StretchBlt(mem, 0, 0, dst_w, dst_h, scr, sx, sy, sw, sh, SRCCOPY).as_bool()
+            };
+            let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
             let mut got = 0;
             if ok {
                 let mut bi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: sw,
-                        biHeight: -sh,
+                        biWidth: dst_w,
+                        biHeight: -dst_h,
                         biPlanes: 1,
                         biBitCount: 32,
                         biCompression: BI_RGB.0,
@@ -71,7 +102,7 @@ fn capture_region_rgb(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<RgbImage> {
                     mem,
                     bmp,
                     0,
-                    sh as u32,
+                    dst_h as u32,
                     Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
                     &mut bi,
                     DIB_RGB_COLORS,
@@ -82,41 +113,67 @@ fn capture_region_rgb(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<RgbImage> {
             let _ = DeleteDC(mem);
             ReleaseDC(HWND::default(), scr);
             if !ok || got == 0 {
-                return Err(anyhow!("BitBlt/GetDIBits failed"));
+                return Err(anyhow!("BitBlt/StretchBlt/GetDIBits failed"));
             }
             Ok(buf)
         })();
         if !prev.is_invalid() {
             let _ = SetThreadDpiAwarenessContext(prev);
         }
-        res?
-    };
+        res
+    }
+}
 
-    let mut rgb = Vec::with_capacity((sw as usize) * (sh as usize) * 3);
+fn bgra_to_bt601_luma(bgra: &[u8]) -> Vec<u8> {
+    let mut luma = Vec::with_capacity(bgra.len() / 4);
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    for px in bgra.chunks_exact(4) {
+        luma.push(((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114 + 500) / 1000)
+            as u8);
+    }
+    luma
+}
+
+fn capture_region_rgb_scaled(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Result<RgbImage> {
+    let bgra = capture_region_bgra_scaled(sx, sy, sw, sh, dst_w, dst_h)?;
+    let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
     #[allow(clippy::chunks_exact_to_as_chunks)]
     for px in bgra.chunks_exact(4) {
         rgb.push(px[2]);
         rgb.push(px[1]);
         rgb.push(px[0]);
     }
-    RgbImage::from_raw(sw as u32, sh as u32, rgb)
+    RgbImage::from_raw(dst_w as u32, dst_h as u32, rgb)
         .ok_or_else(|| anyhow!("Failed to construct RgbImage"))
 }
 
-fn encode_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) -> Result<String> {
+fn capture_region_rgb(sx: i32, sy: i32, sw: i32, sh: i32) -> Result<RgbImage> {
+    capture_region_rgb_scaled(sx, sy, sw, sh, sw, sh)
+}
+
+fn encode_jpeg_data_url(img: &RgbImage, max_edge: u32, quality: u8) -> Result<String> {
     let (w, h) = img.dimensions();
-    let final_img = if max_edge > 0 && w.max(h) > max_edge {
+    let resized;
+    let final_img: &RgbImage = if max_edge > 0 && w.max(h) > max_edge {
         let scale = max_edge as f64 / w.max(h) as f64;
         let nw = ((w as f64 * scale).round() as u32).max(1);
         let nh = ((h as f64 * scale).round() as u32).max(1);
-        image::imageops::resize(&img, nw, nh, FilterType::Triangle)
+        resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
+        &resized
     } else {
         img
     };
 
     let mut buf = Vec::with_capacity(64 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
-    enc.encode_image(&final_img)?;
+    enc.encode_image(final_img)?;
     Ok(format!(
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&buf)
@@ -291,9 +348,37 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     let bottom = r.bottom.min(sh);
     let w = right - left;
     let h = bottom - top;
-    let img = capture_region_rgb(left, top, w, h)?;
-    store_cached_region(left, top, w, h, img.clone());
-    encode_jpeg_data_url(img, max_edge, 85)
+    let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
+    let img = capture_region_rgb_scaled(left, top, w, h, dst_w, dst_h)?;
+    let data_url = encode_jpeg_data_url(&img, 0, 85)?;
+    if dst_w == w && dst_h == h {
+        store_cached_region(left, top, w, h, img);
+    }
+    Ok(data_url)
+}
+
+/// Capture `target` directly as a downscaled 8-bit BT.601 grayscale buffer via Win32 GDI
+/// `StretchBlt(HALFTONE)`, skipping RGB allocation, JPEG encoding, base64, and JPEG decoding.
+pub fn capture_window_gray_sync(target: &WindowInfo, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
+    let r = window_rect_dpi(hwnd).ok_or_else(|| anyhow!("GetWindowRect failed"))?;
+    let (sw, sh) = screen_dimensions();
+    let left = r.left.max(0);
+    let top = r.top.max(0);
+    let right = r.right.min(sw);
+    let bottom = r.bottom.min(sh);
+    let w = right - left;
+    let h = bottom - top;
+    let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
+    if dst_w < 32 || dst_h < 32 {
+        return Err(anyhow!(
+            "Window too small for grayscale capture: {}x{}",
+            dst_w,
+            dst_h
+        ));
+    }
+    let bgra = capture_region_bgra_scaled(left, top, w, h, dst_w, dst_h)?;
+    Ok((dst_w as u32, dst_h as u32, bgra_to_bt601_luma(&bgra)))
 }
 
 /// Capture a normalized `[x1, y1, x2, y2]` (`0..1000`) sub-region of `target` directly at
@@ -349,7 +434,7 @@ pub fn capture_window_region_sync(
         Some(sub) => sub,
         None => capture_region_rgb(cl, ct, cw, ch)?,
     };
-    encode_jpeg_data_url(img, max_edge, 90)
+    encode_jpeg_data_url(&img, max_edge, 90)
 }
 
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
@@ -357,9 +442,12 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
     if sw < 64 || sh < 64 {
         return Err(anyhow!("Screen metrics unavailable"));
     }
-    let img = capture_region_rgb(0, 0, sw, sh)?;
-    store_cached_region(0, 0, sw, sh, img.clone());
-    let image_data_url = encode_jpeg_data_url(img, max_edge, 85)?;
+    let (dst_w, dst_h) = scaled_dimensions(sw, sh, max_edge);
+    let img = capture_region_rgb_scaled(0, 0, sw, sh, dst_w, dst_h)?;
+    let image_data_url = encode_jpeg_data_url(&img, 0, 85)?;
+    if dst_w == sw && dst_h == sh {
+        store_cached_region(0, 0, sw, sh, img);
+    }
     let protected = protected_rects();
     let overlays = topmost_overlays(sw, sh);
     Ok(ScreenCapture {
@@ -409,9 +497,34 @@ pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
         Some(sub) => sub,
         None => capture_region_rgb(cl, ct, cw, ch)?,
     };
-    let image_data_url = encode_jpeg_data_url(img, 0, 92)?;
+    let image_data_url = encode_jpeg_data_url(&img, 0, 92)?;
     Ok(CropCapture {
         crop_bounds: [cl, ct, cl + cw, ct + ch],
         image_data_url,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bgra_to_bt601_luma, scaled_dimensions};
+
+    #[test]
+    fn scaled_dimensions_preserves_aspect_and_bounds() {
+        assert_eq!(scaled_dimensions(3200, 2000, 1024), (1024, 640));
+        assert_eq!(scaled_dimensions(3200, 2000, 480), (480, 300));
+        assert_eq!(scaled_dimensions(800, 600, 1024), (800, 600));
+        assert_eq!(scaled_dimensions(1920, 1080, 0), (1920, 1080));
+    }
+
+    #[test]
+    fn bgra_to_bt601_luma_matches_standard_weights() {
+        // Pure red (B=0, G=0, R=255), pure green, pure blue, pure white
+        let bgra = [
+            0u8, 0, 255, 255, // red -> round(255 * 0.299) = 76
+            0, 255, 0, 255, // green -> round(255 * 0.587) = 150
+            255, 0, 0, 255, // blue -> round(255 * 0.114) = 29
+            255, 255, 255, 255, // white -> 255
+        ];
+        assert_eq!(bgra_to_bt601_luma(&bgra), vec![76, 150, 29, 255]);
+    }
 }

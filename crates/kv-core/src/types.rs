@@ -533,6 +533,16 @@ pub trait DesktopBackend: Send + Sync {
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
 
     async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String>;
+    /// Optional fast path to capture a window directly as a downscaled 8-bit grayscale buffer
+    /// `(width, height, luma_bytes)` without JPEG encoding/decoding. Backends that return
+    /// `Ok(None)` fall back transparently to `capture_window` + JPEG decoding.
+    async fn capture_window_gray(
+        &self,
+        _target: &WindowInfo,
+        _max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        Ok(None)
+    }
     /// Capture a normalized `[x1, y1, x2, y2]` (`0..1000`) sub-rectangle of `target` at native
     /// resolution (capped only by `max_edge`), for fine layout inspection and sibling alignment.
     /// Defaults to cropping `capture_window(target, 0)` when a backend does not override it.
