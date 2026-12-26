@@ -9,12 +9,12 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +105,7 @@ struct RunningJob {
     task_preview: String,
     workdir: String,
     started_at: Instant,
+    queued: Arc<AtomicBool>,
     cancel: CancellationToken,
     progress: Arc<WorkerLiveProgress>,
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -117,8 +118,13 @@ struct CompletedJobEntry {
 
 /// Manages non-blocking background slow-brain worker jobs so KV-Dive's fast
 /// voice/GUI brain returns in ~1s while heavy office/coding pipelines run asynchronously.
+///
+/// Serializes slow-brain executions through `exec_gate` (default concurrency = 1,
+/// configurable via `DIVE_WORKER_CONCURRENCY`) so multiple background workers never
+/// contend for a single local GPU or thrash KVMem prefix caches.
 pub struct BackgroundWorkerManager {
     next_id: AtomicU64,
+    exec_gate: Arc<Semaphore>,
     running: Mutex<HashMap<String, RunningJob>>,
     recent: Mutex<VecDeque<CompletedJobEntry>>,
     completion_sink: Mutex<Option<WorkerCompletionSink>>,
@@ -133,8 +139,18 @@ impl Default for BackgroundWorkerManager {
 
 impl BackgroundWorkerManager {
     pub fn new() -> Self {
+        let concurrency = std::env::var("DIVE_WORKER_CONCURRENCY")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 4);
+        Self::with_concurrency(concurrency)
+    }
+
+    pub fn with_concurrency(max_concurrent: usize) -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            exec_gate: Arc::new(Semaphore::new(max_concurrent.clamp(1, 4))),
             running: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             completion_sink: Mutex::new(None),
@@ -186,9 +202,18 @@ impl BackgroundWorkerManager {
             .into_owned();
         let cancel = CancellationToken::new();
         let cancel_run = cancel.clone();
+        let will_queue = self.exec_gate.available_permits() == 0;
+        let queued = Arc::new(AtomicBool::new(will_queue));
+        let queued_run = Arc::clone(&queued);
         let progress = Arc::new(WorkerLiveProgress::new());
+        if will_queue {
+            progress.set_stage("排队等待前一个后台任务完成（单卡串行防抢占）…".into());
+        } else {
+            progress.set_stage("已启动，正在初始化…".into());
+        }
         let progress_run = Arc::clone(&progress);
         let mgr = Arc::clone(self);
+        let gate_bg = Arc::clone(&self.exec_gate);
         let job_id_bg = job_id.clone();
         let preview_bg = preview.clone();
         let dir_bg = resolved_dir.clone();
@@ -202,6 +227,7 @@ impl BackgroundWorkerManager {
                     task_preview: preview.clone(),
                     workdir: resolved_dir.clone(),
                     started_at: Instant::now(),
+                    queued: Arc::clone(&queued),
                     cancel,
                     progress,
                     handle: None,
@@ -211,19 +237,55 @@ impl BackgroundWorkerManager {
 
         let proxy_url_bg = self.proxy_base_url.lock().await.clone();
         let handle = tokio::spawn(async move {
-            let outcome = run_worker_detailed(
-                &cfg,
-                &task,
-                workdir_override.as_deref(),
-                open_output,
-                &kv,
-                cancel_run,
-                None,
-                Some(progress_run.clone()),
-                Some(job_id_bg.as_str()),
-                proxy_url_bg.as_deref(),
-            )
-            .await;
+            let permit_opt = if let Ok(p) = Arc::clone(&gate_bg).try_acquire_owned() {
+                queued_run.store(false, Ordering::Relaxed);
+                Some(p)
+            } else {
+                queued_run.store(true, Ordering::Relaxed);
+                progress_run
+                    .set_stage("排队等待前一个后台任务完成（单卡串行防抢占）…".into());
+                tokio::select! {
+                    _ = cancel_run.cancelled() => None,
+                    acquired = Arc::clone(&gate_bg).acquire_owned() => {
+                        match acquired {
+                            Ok(p) => {
+                                queued_run.store(false, Ordering::Relaxed);
+                                progress_run.set_stage("排队结束，开始执行…".into());
+                                Some(p)
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                }
+            };
+
+            let outcome = if let Some(_permit) = permit_opt {
+                run_worker_detailed(
+                    &cfg,
+                    &task,
+                    workdir_override.as_deref(),
+                    open_output,
+                    &kv,
+                    cancel_run,
+                    None,
+                    Some(progress_run.clone()),
+                    Some(job_id_bg.as_str()),
+                    proxy_url_bg.as_deref(),
+                )
+                .await
+            } else {
+                WorkerOutcome {
+                    ok: false,
+                    exit_code: None,
+                    cancelled: true,
+                    timed_out: false,
+                    elapsed_ms: 0,
+                    workdir: dir_bg.clone(),
+                    summary: "后台任务在排队阶段已取消。".into(),
+                    created_files: vec![],
+                    opened_file: None,
+                }
+            };
             let status = if outcome.cancelled {
                 "cancelled"
             } else if outcome.timed_out {
@@ -286,12 +348,17 @@ impl BackgroundWorkerManager {
             job_id,
             task_preview: preview,
             workdir: resolved_dir,
-            status: "running".into(),
+            status: if will_queue { "queued" } else { "running" }.into(),
             elapsed_ms: 0,
             created_files: vec![],
             opened_file: None,
             summary: String::new(),
-            live_stage: "已启动，正在初始化…".into(),
+            live_stage: if will_queue {
+                "排队等待前一个后台任务完成（单卡串行防抢占）…"
+            } else {
+                "已启动，正在初始化…"
+            }
+            .into(),
             recent_steps: vec![],
         }
     }
@@ -304,11 +371,16 @@ impl BackgroundWorkerManager {
             running_vec.sort_by_key(|a| a.started_at);
             for j in running_vec {
                 let (live_stage, recent_steps) = j.progress.snapshot();
+                let status = if j.queued.load(Ordering::Relaxed) {
+                    "queued"
+                } else {
+                    "running"
+                };
                 out.push(BackgroundJobInfo {
                     job_id: j.job_id.clone(),
                     task_preview: j.task_preview.clone(),
                     workdir: j.workdir.clone(),
-                    status: "running".into(),
+                    status: status.into(),
                     elapsed_ms: j.started_at.elapsed().as_millis() as u64,
                     created_files: vec![],
                     opened_file: None,
@@ -333,16 +405,24 @@ impl BackgroundWorkerManager {
         let mut parts = Vec::new();
         {
             let map = self.running.lock().await;
-            for j in map.values() {
+            let mut running_vec: Vec<&RunningJob> = map.values().collect();
+            running_vec.sort_by_key(|a| a.started_at);
+            for j in running_vec {
                 let (stage, _) = j.progress.snapshot();
                 let stage_tag = if stage.is_empty() {
                     String::new()
                 } else {
                     format!(" | stage: {}", stage)
                 };
+                let state = if j.queued.load(Ordering::Relaxed) {
+                    "queued"
+                } else {
+                    "running"
+                };
                 parts.push(format!(
-                    "[{} running {}s in {}{}: \"{}\"]",
+                    "[{} {} {}s in {}{}: \"{}\"]",
                     j.job_id,
+                    state,
                     j.started_at.elapsed().as_secs(),
                     j.workdir,
                     stage_tag,
@@ -1816,6 +1896,59 @@ mod tests {
             .iter()
             .any(|j| j.job_id == j1.job_id && j.status == "completed"));
         assert!(dir.join("kept.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_worker_manager_serializes_single_gpu_queue_and_cancels_queued_fast() {
+        let dir = std::env::temp_dir().join(format!("kv-bg-queue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cmd, args1, args2) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Milliseconds 350; Set-Content -Path first.txt -Value ok".into()],
+                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep 20; Set-Content -Path second.txt -Value bad".into()],
+            )
+        } else {
+            (
+                "sh".to_string(),
+                vec!["-c".into(), "sleep 0.35 && echo ok > first.txt".into()],
+                vec!["-c".into(), "sleep 20 && echo bad > second.txt".into()],
+            )
+        };
+        let cfg1 = WorkerConfig {
+            cmd: cmd.clone(),
+            args: args1,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+            show_terminal: false,
+            proxy_port: None,
+        };
+        let cfg2 = WorkerConfig {
+            cmd,
+            args: args2,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+            show_terminal: false,
+            proxy_port: None,
+        };
+        let mgr = Arc::new(BackgroundWorkerManager::with_concurrency(1));
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let j1 = mgr.spawn_job(cfg1, "first job".into(), None, false, kv.clone()).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let j2 = mgr.spawn_job(cfg2, "queued obsolete job".into(), None, false, kv.clone()).await;
+        assert_eq!(j1.status, "running");
+        assert_eq!(j2.status, "queued");
+        let t0 = Instant::now();
+        let cancelled = mgr.cancel_job(Some(&j2.job_id), &kv).await;
+        assert_eq!(cancelled, vec![j2.job_id.clone()]);
+        assert!(t0.elapsed() < Duration::from_millis(300), "cancelling queued job must return fast");
+        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        assert!(jobs.iter().any(|j| j.job_id == j1.job_id && j.status == "completed"));
+        assert!(dir.join("first.txt").is_file());
+        assert!(!dir.join("second.txt").exists(), "cancelled queued job must never execute");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
