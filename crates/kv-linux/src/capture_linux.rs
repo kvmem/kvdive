@@ -272,12 +272,10 @@ fn grab_region_gray_scaled_shm(
     conn: &RustConnection,
     screen_num: usize,
     root: Window,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: [i32; 4],
     max_edge: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    let [x, y, w, h] = rect;
     let needed = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let cell = SHM_BUF.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().ok()?;
@@ -310,16 +308,14 @@ fn grab_region_gray_scaled(
     conn: &RustConnection,
     screen_num: usize,
     root: Window,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: [i32; 4],
     max_edge: u32,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    let [x, y, w, h] = rect;
     if w <= 0 || h <= 0 {
         return Err(anyhow!("Invalid X11 capture region {}x{}", w, h));
     }
-    if let Some(gray) = grab_region_gray_scaled_shm(conn, screen_num, root, x, y, w, h, max_edge) {
+    if let Some(gray) = grab_region_gray_scaled_shm(conn, screen_num, root, rect, max_edge) {
         return Ok(gray);
     }
     let reply = conn
@@ -468,7 +464,7 @@ pub fn capture_window_gray_sync(
         let t = r.top.max(0);
         let rr = r.right.min(sw);
         let bb = r.bottom.min(sh);
-        grab_region_gray_scaled(conn, screen_num, root, l, t, rr - l, bb - t, max_edge)
+        grab_region_gray_scaled(conn, screen_num, root, [l, t, rr - l, bb - t], max_edge)
     })?;
     if dw < 32 || dh < 32 {
         return Err(anyhow!(
