@@ -594,12 +594,65 @@ pub(crate) fn is_tiny_or_ordinal_target(target: &str) -> bool {
         "eye icon",
         "tiny ",
         "small icon",
+        "small checkbox",
+        "tiny checkbox",
+        "resize handle",
         "close icon",
+        "close button",
         "x icon",
         "眼睛图标",
         "小图标",
+        "小复选框",
     ];
     TINY_ORDINAL_HINTS.iter().any(|p| lower.contains(p))
+}
+
+/// Decide whether a `click_point` / `drag_point` call should perform a secondary 1:1 native
+/// crop VLM refinement pass.
+///
+/// - Relative/blank placement spots and slider knobs/tracks ALWAYS skip 1:1 crop refinement
+///   because they depend on global ruler/track context rather than local crop centering.
+/// - Already-zoomed calls (`just_zoomed`) skip redundant refinement.
+/// - Explicit `refine=true` refines concrete non-relative targets.
+/// - Explicit `refine=false` executes directly in 1 pass for speed, EXCEPT tiny/dense/ordinal
+///   icons (hard accuracy guardrail). Never force-override `refine=false` on retries because
+///   moving targets and grid tiles can trap crop refinement in `target_missing_in_crop` loops.
+/// - Omitted `refine` preserves legacy behavior (refine concrete non-relative targets unless zoomed).
+pub(crate) fn should_refine_target(
+    explicit_refine: Option<bool>,
+    target_desc: &str,
+    just_zoomed: bool,
+) -> bool {
+    if just_zoomed || is_relative_or_blank_target(target_desc) {
+        return false;
+    }
+    match explicit_refine {
+        Some(true) => true,
+        Some(false) => is_tiny_or_ordinal_target(target_desc),
+        None => true,
+    }
+}
+
+/// Fast grayscale window capture used for visual servoing (`reanchor_point`), ROI settle diff,
+/// drag motion verification, and scroll-edge detection. Uses `DesktopBackend::capture_window_gray`
+/// when implemented (zero JPEG encode/decode roundtrip) and falls back cleanly otherwise.
+async fn capture_window_gray_fast(
+    backend: &dyn DesktopBackend,
+    target: &WindowInfo,
+    max_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    match backend.capture_window_gray(target, max_edge).await {
+        Ok(Some((w, h, gray)))
+            if w >= 32 && h >= 32 && gray.len() == (w as usize) * (h as usize) =>
+        {
+            Some((w, h, gray))
+        }
+        Ok(Some(_)) | Err(_) => None,
+        Ok(None) => {
+            let live_url = backend.capture_window(target, max_edge).await.ok()?;
+            decode_data_url_to_gray(&live_url, max_edge)
+        }
+    }
 }
 
 fn parse_window_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
@@ -1622,13 +1675,11 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed = ok;
             if ok {
                 if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
-                    if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await {
-                        if let Some((cw, ch, cgray)) =
-                            decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
-                        {
-                            let mad = frame_visual_diff_mad(ref_frame, &cgray, cw, ch);
-                            visual_changed = mad >= 1.5;
-                        }
+                    if let Some((cw, ch, cgray)) =
+                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    {
+                        let mad = frame_visual_diff_mad(ref_frame, &cgray, cw, ch);
+                        visual_changed = mad >= 1.5;
                     }
                 }
             }
@@ -1844,11 +1895,11 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = match args.get("refine").and_then(|v| v.as_bool()) {
-                Some(true) => true,
-                Some(false) => !just_zoomed && is_tiny_or_ordinal_target(target_desc),
-                None => !just_zoomed && !is_relative_or_blank_target(target_desc),
-            };
+            let want_refine = should_refine_target(
+                args.get("refine").and_then(|v| v.as_bool()),
+                target_desc,
+                just_zoomed,
+            );
             let mut click_x = (x as i32).clamp(1, 999);
             let mut click_y = (y as i32).clamp(1, 999);
             let mut refined_json: Option<Value> = None;
@@ -1865,42 +1916,39 @@ pub(super) async fn execute_agent_tool(
                     f.window_id == w.id && f.captured_at.elapsed() <= Duration::from_secs(10)
                 }) {
                     let rt0 = std::time::Instant::now();
-                    if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await {
-                        if let Some((cw, ch, cgray)) =
-                            decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
-                        {
-                            if let Some(aligned) = resize_gray_if_needed(
-                                cgray,
-                                cw,
-                                ch,
-                                ref_frame.width,
-                                ref_frame.height,
-                            ) {
-                                if let Some(m) =
-                                    reanchor_point(ref_frame, &aligned, click_x, click_y)
-                                {
-                                    let elapsed_ms = rt0.elapsed().as_millis() as u64;
-                                    tracing::info!(
-                                        "click_point re-anchored ({},{}) -> ({},{}) zncc={:.3} mad={:.1}->{:.1} disp={:.1}px ({}ms)",
-                                        click_x,
-                                        click_y,
-                                        m.x,
-                                        m.y,
-                                        m.zncc,
-                                        m.same_pos_mad,
-                                        m.mad,
-                                        m.disp_px,
-                                        elapsed_ms
-                                    );
-                                    reanchored_json = Some(json!({
-                                        "from": [click_x, click_y],
-                                        "to": [m.x, m.y],
-                                        "zncc": (m.zncc * 1000.0).round() / 1000.0,
-                                        "elapsed_ms": elapsed_ms,
-                                    }));
-                                    click_x = m.x;
-                                    click_y = m.y;
-                                }
+                    if let Some((cw, ch, cgray)) =
+                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    {
+                        if let Some(aligned) = resize_gray_if_needed(
+                            cgray,
+                            cw,
+                            ch,
+                            ref_frame.width,
+                            ref_frame.height,
+                        ) {
+                            if let Some(m) = reanchor_point(ref_frame, &aligned, click_x, click_y)
+                            {
+                                let elapsed_ms = rt0.elapsed().as_millis() as u64;
+                                tracing::info!(
+                                    "click_point re-anchored ({},{}) -> ({},{}) zncc={:.3} mad={:.1}->{:.1} disp={:.1}px ({}ms)",
+                                    click_x,
+                                    click_y,
+                                    m.x,
+                                    m.y,
+                                    m.zncc,
+                                    m.same_pos_mad,
+                                    m.mad,
+                                    m.disp_px,
+                                    elapsed_ms
+                                );
+                                reanchored_json = Some(json!({
+                                    "from": [click_x, click_y],
+                                    "to": [m.x, m.y],
+                                    "zncc": (m.zncc * 1000.0).round() / 1000.0,
+                                    "elapsed_ms": elapsed_ms,
+                                }));
+                                click_x = m.x;
+                                click_y = m.y;
                             }
                         }
                     }
@@ -2145,18 +2193,14 @@ pub(super) async fn execute_agent_tool(
                             assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
                         if !v_changed && iter_idx <= 1 {
                             if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
-                                if let Ok(live_url) =
-                                    backend.capture_window(&w, REANCHOR_WORK_WIDTH).await
+                                if let Some((cw, ch, cgray)) =
+                                    capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
                                 {
-                                    if let Some((cw, ch, cgray)) =
-                                        decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
-                                    {
-                                        let roi_mad = roi_visual_diff_mad(
-                                            ref_frame, &cgray, cw, ch, click_x, click_y,
-                                        );
-                                        if roi_mad >= 3.5 {
-                                            v_changed = true;
-                                        }
+                                    let roi_mad = roi_visual_diff_mad(
+                                        ref_frame, &cgray, cw, ch, click_x, click_y,
+                                    );
+                                    if roi_mad >= 3.5 {
+                                        v_changed = true;
                                     }
                                 }
                             }
@@ -2272,11 +2316,11 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = match args.get("refine").and_then(|v| v.as_bool()) {
-                Some(true) => true,
-                Some(false) => !just_zoomed && is_tiny_or_ordinal_target(target_desc),
-                None => !just_zoomed && !is_relative_or_blank_target(target_desc),
-            };
+            let want_refine = should_refine_target(
+                args.get("refine").and_then(|v| v.as_bool()),
+                target_desc,
+                just_zoomed,
+            );
             let orig_fx = (fx as i32).clamp(1, 999);
             let orig_fy = (fy as i32).clamp(1, 999);
             let orig_tx = (tx as i32).clamp(1, 999);
@@ -2522,11 +2566,7 @@ pub(super) async fn execute_agent_tool(
             }
 
             let before_drag_gray = if cfg.verify_enabled {
-                backend
-                    .capture_window(&w, REANCHOR_WORK_WIDTH)
-                    .await
-                    .ok()
-                    .and_then(|url| decode_data_url_to_gray(&url, REANCHOR_WORK_WIDTH))
+                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
             } else {
                 None
             };
@@ -2579,22 +2619,17 @@ pub(super) async fn execute_agent_tool(
                         }
                     }
                     if let Some((bw, bh, ref bgray)) = before_drag_gray {
-                        if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await
+                        if let Some((aw, ah, agray)) =
+                            capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
                         {
-                            if let Some((aw, ah, agray)) =
-                                decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
-                            {
-                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
-                                {
-                                    let (hi_changed, px) =
-                                        super::reanchor::detect_drag_visual_change(
-                                            bw, bh, bgray, &aligned,
-                                        );
-                                    drag_visual_px = px;
-                                    if hi_changed {
-                                        visual_changed = true;
-                                        break;
-                                    }
+                            if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
+                                let (hi_changed, px) = super::reanchor::detect_drag_visual_change(
+                                    bw, bh, bgray, &aligned,
+                                );
+                                drag_visual_px = px;
+                                if hi_changed {
+                                    visual_changed = true;
+                                    break;
                                 }
                             }
                         }
@@ -3344,7 +3379,30 @@ mod tests {
         assert!(!is_relative_or_blank_target("Apply Brush"));
         assert!(is_tiny_or_ordinal_target("5th circle icon in 16px row"));
         assert!(is_tiny_or_ordinal_target("Overlay eye icon"));
+        assert!(is_tiny_or_ordinal_target("top-right close button"));
         assert!(!is_tiny_or_ordinal_target("Apply Brush"));
         assert!(!is_tiny_or_ordinal_target("Export Now"));
+
+        // Explicit refine=false runs 1-pass for clear large buttons/moving targets, while
+        // still protecting tiny/ordinal icons and always skipping sliders/blank spots.
+        assert!(!should_refine_target(Some(false), "Export Now", false));
+        assert!(!should_refine_target(Some(false), "API card", false));
+        assert!(!should_refine_target(Some(false), "falling sun", false));
+        assert!(should_refine_target(Some(false), "Overlay eye icon", false));
+        assert!(!should_refine_target(
+            Some(false),
+            "Brightness slider knob",
+            false
+        ));
+        assert!(!should_refine_target(
+            Some(true),
+            "Brightness slider knob",
+            false
+        ));
+        assert!(!should_refine_target(Some(false), "Overlay eye icon", true));
+        assert!(!should_refine_target(Some(true), "Export Now", true));
+        assert!(should_refine_target(Some(true), "Export Now", false));
+        assert!(should_refine_target(None, "Export Now", false));
+        assert!(!should_refine_target(None, "empty canvas area", false));
     }
 }

@@ -35,7 +35,12 @@ pub(super) fn rgb_to_gray_downscaled(
     if w < 32 || h < 32 {
         return None;
     }
-    let luma = image::DynamicImage::ImageRgb8(rgb.clone()).to_luma8();
+    let mut luma_buf = Vec::with_capacity((w as usize) * (h as usize));
+    for px in rgb.pixels() {
+        let [r, g, b] = px.0;
+        luma_buf.push(((r as u32 * 299 + g as u32 * 587 + b as u32 * 114 + 500) / 1000) as u8);
+    }
+    let luma = image::GrayImage::from_raw(w, h, luma_buf)?;
     if max_width > 0 && w > max_width {
         let nw = max_width;
         let nh = ((h as f64) * (nw as f64 / w as f64)).round().max(32.0) as u32;
