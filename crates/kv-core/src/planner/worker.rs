@@ -1974,8 +1974,17 @@ mod tests {
         let (cmd, args1, args2) = if cfg!(windows) {
             (
                 "powershell".to_string(),
-                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Milliseconds 350; Set-Content -Path first.txt -Value ok".into()],
-                vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep 20; Set-Content -Path second.txt -Value bad".into()],
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Milliseconds 350; Set-Content -Path first.txt -Value ok; # {prompt}"
+                        .into(),
+                ],
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep 20; Set-Content -Path second.txt -Value bad; # {prompt}".into(),
+                ],
             )
         } else {
             (
