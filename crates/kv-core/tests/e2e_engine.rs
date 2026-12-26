@@ -29,6 +29,7 @@ enum MockReply {
         delay_ms: u64,
         content: String,
     },
+    SseError(String),
 }
 
 async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<RecordedRequest>>>) {
@@ -113,6 +114,18 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
                     .unwrap_or(MockReply::Content(r#"{"op":"cancel"}"#.into()));
 
                 match reply {
+                    MockReply::SseError(msg) => {
+                        let ev = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({"error": {"message": msg}})
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            ev.len(),
+                            ev
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
                     MockReply::DelayedStream { delay_ms, content } => {
                         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
                         let _ = sock.write_all(hdr.as_bytes()).await;
@@ -4606,4 +4619,234 @@ async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_
 
     let _ = std::fs::remove_file(&deck);
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[tokio::test]
+async fn e2e_send_keys_visual_mode_maps_bare_arrows_and_attaches_auto_screenshot() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, shade, 220]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "send_keys".into(),
+            json!({"text": "ArrowLeft"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "send_keys".into(),
+            json!({"text": "Down"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "left"}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc5".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "left"}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc6".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "left"}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc7".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "down"}]}),
+        )]),
+        MockReply::Content("已完成方向键移动。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Board — Window")],
+        capture_frames: vec![
+            make_png(80),
+            make_png(110),
+            make_png(140),
+            make_png(170),
+            make_png(200),
+            make_png(225),
+            make_png(250),
+        ]
+        .into(),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("用方向键玩这局游戏").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "screenshot",
+            "send_keys",
+            "send_keys",
+            "send_keys",
+            "send_keys",
+            "send_keys",
+            "send_keys"
+        ]
+    );
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        actions.iter().any(|a| a.contains("keys:100:left")),
+        "expected bare ArrowLeft to dispatch real left key, got: {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a.contains("keys:100:down")),
+        "expected bare Down in visual mode to dispatch real down key, got: {:?}",
+        actions
+    );
+
+    let reqs = rec.lock().unwrap();
+    let msgs_after_key = reqs[3].body["messages"].as_array().unwrap();
+    let key_receipt = msgs_after_key
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        key_receipt.contains("\"auto_screenshot\":true"),
+        "expected auto_screenshot on pure-visual send_keys, got: {}",
+        key_receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_sse_engine_error_prunes_stale_screenshots_and_recovers() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 140, 200]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 400, "y": 400, "refine": false}),
+        )]),
+        // Simulate KVMem InvalidPlan / mandatory_trim SSE error on multi-image prompt
+        MockReply::SseError("mandatory blocks must appear exactly once in selection".into()),
+        // After pruning older screenshots down to 1, retry succeeds cleanly!
+        MockReply::Content("已自动压缩旧截图并完成任务。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Board — Window")],
+        capture_frames: vec![make_png(100), make_png(140), make_png(180), make_png(210)].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("点击画布目标并回报结果").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(
+        out.reply.contains("完成任务"),
+        "expected clean recovery after SSE engine error, got: {:?}",
+        out.reply
+    );
+
+    // Verify retry request kept only 1 live screenshot after pruning older ones
+    let reqs = rec.lock().unwrap();
+    let retry_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let img_count = retry_msgs
+        .iter()
+        .filter(|m| {
+            m.get("content")
+                .and_then(|c| c.as_array())
+                .is_some_and(|arr| arr.iter().any(|p| p["type"] == "image_url"))
+        })
+        .count();
+    assert_eq!(
+        img_count, 1,
+        "expected retry request to prune live screenshots down to 1, got {}",
+        img_count
+    );
+}
+
+#[tokio::test]
+async fn e2e_nearby_noop_click_drift_nudges_and_stops() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 340, "y": 745, "button": "right", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 340, "y": 730, "button": "right", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 340, "y": 720, "button": "right", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "click_point".into(),
+            json!({"x": 340, "y": 710, "button": "right", "refine": false}),
+        )]),
+        MockReply::Content("该格已经打开无法插旗，停止微调。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Mines Board — Window")],
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("右键给该格插旗").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps.len(),
+        5,
+        "expected screenshot + 4 nearby noop clicks before stop, got {:?}",
+        out.steps
+    );
+    let reqs = rec.lock().unwrap();
+    let saw_nudge = reqs.iter().any(|r| {
+        r.body["messages"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("clicks near (340, 745)"))
+            })
+        })
+    });
+    assert!(saw_nudge, "expected nearby noop drift SYSTEM CHECK nudge");
 }
