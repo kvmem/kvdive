@@ -1,6 +1,6 @@
 use super::reanchor::{
-    decode_data_url_to_gray, reanchor_point, resize_gray_if_needed, LastVisualFrame,
-    REANCHOR_WORK_WIDTH,
+    decode_data_url_to_gray, frame_visual_diff_mad, reanchor_point, resize_gray_if_needed,
+    roi_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH,
 };
 use super::tools_io::{
     tool_edit_file, tool_fetch_url, tool_list_dir, tool_open_file, tool_preview_doc,
@@ -415,10 +415,19 @@ pub(crate) fn is_relative_or_blank_target(target: &str) -> bool {
         "whitespace",
         "canvas area",
         "open area",
+        "slider",
+        "track",
+        "knob",
+        "thumb",
+        "progress bar",
+        "scale ",
         "空白",
         "空处",
         "空区域",
         "空位",
+        "滑块",
+        "进度条",
+        "刻度",
     ];
     if BLANK_HINTS.iter().any(|p| lower.contains(p)) {
         return true;
@@ -459,6 +468,41 @@ pub(crate) fn is_relative_or_blank_target(target: &str) -> bool {
         "对齐位置",
     ];
     ZH_RELATIVE_SUFFIXES.iter().any(|p| lower.ends_with(p))
+}
+
+/// Detect explicitly tiny, dense, or ordinal-indexed UI targets (e.g. 12-24px toolbar rows,
+/// "5th circle icon from the left in the left cluster", tiny eye/close icons) that ALWAYS
+/// benefit from 1:1 native-resolution crop refinement unless the agent already zoomed in.
+pub(crate) fn is_tiny_or_ordinal_target(target: &str) -> bool {
+    let lower = target.trim().to_lowercase();
+    if lower.is_empty() || is_relative_or_blank_target(&lower) {
+        return false;
+    }
+    const TINY_ORDINAL_HINTS: &[&str] = &[
+        "12px",
+        "16px",
+        "20px",
+        "24px",
+        "1st ",
+        "2nd ",
+        "3rd ",
+        "4th ",
+        "5th ",
+        "6th ",
+        "7th ",
+        "8th ",
+        "9th ",
+        "10th ",
+        "cluster",
+        "eye icon",
+        "tiny ",
+        "small icon",
+        "close icon",
+        "x icon",
+        "眼睛图标",
+        "小图标",
+    ];
+    TINY_ORDINAL_HINTS.iter().any(|p| lower.contains(p))
 }
 
 fn parse_window_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
@@ -518,6 +562,8 @@ pub(super) async fn execute_agent_tool(
     last_visual: Option<&LastVisualFrame>,
     last_pointer: Option<(&str, i32, i32)>,
     require_fresh_screenshot: bool,
+    just_zoomed: bool,
+    escalate_refine: bool,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -1455,15 +1501,42 @@ pub(super) async fn execute_agent_tool(
             let lines = args
                 .get("lines")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(10)
-                .clamp(1, 20) as i32;
+                .unwrap_or(4)
+                .clamp(1, 15) as i32;
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
             let delta = if dir == "up" { lines } else { -lines };
             let ok = backend.scroll_window(&w, delta).await.unwrap_or(false);
-            tokio::time::sleep(Duration::from_millis(110)).await;
-            (json!({"ok": ok}).to_string(), None, !ok)
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let mut visual_changed = ok;
+            if ok {
+                if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
+                    if let Ok(live_url) = backend.capture_window(&w, REANCHOR_WORK_WIDTH).await {
+                        if let Some((cw, ch, cgray)) =
+                            decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
+                        {
+                            let mad = frame_visual_diff_mad(ref_frame, &cgray, cw, ch);
+                            visual_changed = mad >= 1.5;
+                        }
+                    }
+                }
+            }
+            let at_edge = ok && !visual_changed;
+            let mut receipt = json!({
+                "ok": ok,
+                "window_id": w.id,
+                "direction": dir,
+                "lines": lines,
+                "visual_changed": visual_changed,
+                "at_scroll_edge": at_edge,
+            });
+            if at_edge {
+                receipt["hint"] = json!(
+                    "Viewport did not change after scrolling — you have reached the scroll boundary; scroll in the opposite direction if your target was passed."
+                );
+            }
+            (receipt.to_string(), None, !ok)
         }
         "screenshot" => {
             let full = args
@@ -1661,10 +1734,11 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = args
-                .get("refine")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| !is_relative_or_blank_target(target_desc));
+            let want_refine = match args.get("refine").and_then(|v| v.as_bool()) {
+                Some(true) => true,
+                Some(false) => !just_zoomed && is_tiny_or_ordinal_target(target_desc),
+                None => !just_zoomed && !is_relative_or_blank_target(target_desc),
+            };
             let mut click_x = (x as i32).clamp(1, 999);
             let mut click_y = (y as i32).clamp(1, 999);
             let mut refined_json: Option<Value> = None;
@@ -1897,6 +1971,16 @@ pub(super) async fn execute_agent_tool(
                 .click_window_relative_button(&w, click_x, click_y, button)
                 .await
                 .unwrap_or(false);
+            let compound_text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let compound_enter = args
+                .get("press_enter")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut typed_ok = false;
             if ok {
                 if let Some((hx, hy)) = screen_pt {
                     backend.emit_halo(&HaloTarget {
@@ -1916,18 +2000,28 @@ pub(super) async fn execute_agent_tool(
                         style: HaloStyle::Click,
                     });
                 }
+                if let Some(ref txt) = compound_text {
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                    let mut chords: Vec<(String, Vec<String>)> =
+                        vec![(format!("\0lit:{}", txt), vec![])];
+                    if compound_enter {
+                        chords.push(("enter".into(), vec![]));
+                    }
+                    typed_ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
+                }
             }
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
-            let mut visual_changed = false;
+            let mut visual_changed = typed_ok;
             if ok {
-                // Adaptive early-exit settle: hover needs a bit longer for cascading submenus to appear.
+                // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 45ms
+                // instead of sleeping 500ms on small icon/toggle/canvas updates.
                 let waits: &[u64] = if button == MouseButton::Hover {
-                    &[140u64, 140]
+                    &[120u64, 120]
                 } else {
-                    &[80u64, 100, 140, 180]
+                    &[45u64, 75, 110]
                 };
-                for &delay_ms in waits {
+                for (iter_idx, &delay_ms) in waits.iter().enumerate() {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)
@@ -1937,8 +2031,26 @@ pub(super) async fn execute_agent_tool(
                     {
                         after_title = cur.title.clone();
                         let t_changed = after_title != before_win.title;
-                        let v_changed =
+                        let mut v_changed =
                             assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                        if !v_changed && iter_idx <= 1 {
+                            if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
+                                if let Ok(live_url) =
+                                    backend.capture_window(&w, REANCHOR_WORK_WIDTH).await
+                                {
+                                    if let Some((cw, ch, cgray)) =
+                                        decode_data_url_to_gray(&live_url, REANCHOR_WORK_WIDTH)
+                                    {
+                                        let roi_mad = roi_visual_diff_mad(
+                                            ref_frame, &cgray, cw, ch, click_x, click_y,
+                                        );
+                                        if roi_mad >= 3.5 {
+                                            v_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         visual_changed = visual_changed || v_changed;
                         after_win = Some(cur);
                         if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
@@ -2003,6 +2115,11 @@ pub(super) async fn execute_agent_tool(
             if let Some(re) = reanchored_json {
                 receipt["reanchored"] = re;
             }
+            if let Some(txt) = compound_text {
+                receipt["typed_text"] = json!(txt);
+                receipt["typed_ok"] = json!(typed_ok);
+                receipt["press_enter"] = json!(compound_enter);
+            }
             (receipt.to_string(), None, !ok)
         }
         "drag_point" => {
@@ -2045,7 +2162,11 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = args.get("refine").and_then(|v| v.as_bool()).unwrap_or(true);
+            let want_refine = match args.get("refine").and_then(|v| v.as_bool()) {
+                Some(true) => true,
+                Some(false) => !just_zoomed && is_tiny_or_ordinal_target(target_desc),
+                None => !just_zoomed && !is_relative_or_blank_target(target_desc),
+            };
             let orig_fx = (fx as i32).clamp(1, 999);
             let orig_fy = (fy as i32).clamp(1, 999);
             let orig_tx = (tx as i32).clamp(1, 999);
@@ -2244,18 +2365,25 @@ pub(super) async fn execute_agent_tool(
                                 }
                             }
                             None => {
-                                return (
-                                    json!({
-                                        "ok": false,
-                                        "target_missing_in_crop": true,
-                                        "coarse": [orig_fx, orig_fy],
-                                        "target": target_desc,
-                                        "hint": "Draggable target was NOT visible near (from_x, from_y) in the 1:1 zoomed crop. Re-read X from the top 100..900 ruler and Y from the left 100..900 ruler of the screenshot and retry drag_point."
-                                    })
-                                    .to_string(),
-                                    None,
-                                    true,
-                                );
+                                if escalate_refine {
+                                    tracing::info!(
+                                        "drag_point 1:1 refine returned blocked on retry; proceeding with direct ruler coords ({},{})->({},{})",
+                                        orig_fx, orig_fy, orig_tx, orig_ty
+                                    );
+                                } else {
+                                    return (
+                                        json!({
+                                            "ok": false,
+                                            "target_missing_in_crop": true,
+                                            "coarse": [orig_fx, orig_fy],
+                                            "target": target_desc,
+                                            "hint": "Draggable target was NOT visible near (from_x, from_y) in the 1:1 zoomed crop. Re-read X from the top 100..900 ruler and Y from the left 100..900 ruler of the screenshot and retry drag_point."
+                                        })
+                                        .to_string(),
+                                        None,
+                                        true,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2322,7 +2450,7 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed = false;
             let mut drag_visual_px = 0usize;
             if ok {
-                for delay_ms in [150u64, 140, 160] {
+                for delay_ms in [70u64, 90, 110] {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)
@@ -3053,5 +3181,18 @@ mod tests {
         );
         assert_eq!(parse_braced_special_keys(r#"{"down":1}"#), None);
         assert_eq!(parse_braced_special_keys("hello {down}"), None);
+    }
+
+    #[test]
+    fn slider_and_blank_targets_skip_crop_refinement() {
+        assert!(is_relative_or_blank_target("Brightness slider knob"));
+        assert!(is_relative_or_blank_target("Contrast slider track"));
+        assert!(is_relative_or_blank_target("empty canvas area"));
+        assert!(!is_relative_or_blank_target("Overlay eye icon"));
+        assert!(!is_relative_or_blank_target("Apply Brush"));
+        assert!(is_tiny_or_ordinal_target("5th circle icon in 16px row"));
+        assert!(is_tiny_or_ordinal_target("Overlay eye icon"));
+        assert!(!is_tiny_or_ordinal_target("Apply Brush"));
+        assert!(!is_tiny_or_ordinal_target("Export Now"));
     }
 }

@@ -11,7 +11,7 @@ pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
 
-use crate::grounding::overlay::{annotate_region_ruler_0_to_1000, annotate_window_ruler_0_to_1000};
+use crate::grounding::overlay::annotate_region_ruler_0_to_1000;
 use crate::planner::loop_engine::PrewarmedScreen;
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
@@ -19,7 +19,7 @@ use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
 use exec::execute_agent_tool;
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, AGENT_SEED_USER};
-use reanchor::{decode_data_url_to_gray, LastVisualFrame, REANCHOR_WORK_WIDTH};
+use reanchor::{LastVisualFrame, REANCHOR_WORK_WIDTH};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -27,7 +27,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{has_substantive_controls_in_snap, snapshot_control_map};
-use visual_annotate::annotate_last_pointer_on_screenshot;
+use visual_annotate::process_window_screenshot_once;
 
 static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:已为你|已为您|已经帮你|已帮你|已打开|已选择|已点击|已关闭|已输入|已保存|已切换|已搜索|已滚动|already\s+(?:opened|clicked|selected|closed)|i\s+have\s+(?:opened|clicked|selected|closed))").unwrap()
@@ -320,6 +320,7 @@ impl AgentSession {
             None
         };
 
+        let mut visual_only_window = false;
         let ctx_line = if let Some(ref anchor) = agent_anchor {
             anchor.context_msg.clone()
         } else if let Some(cached_ctx) = prewarm.as_ref().and_then(|p| p.agent_context.clone()) {
@@ -330,8 +331,38 @@ impl AgentSession {
                     telemetry.observe("读取前台窗口控件…");
                     if let Ok(snap) = backend.read_uia(f, 360, 28, false).await {
                         let has_ctrls = has_substantive_controls_in_snap(&snap);
-                        if !cfg.compact_enabled
-                            && !has_ctrls
+                        let has_doc_container = snap
+                            .elements
+                            .iter()
+                            .any(|e| e.kind == "Document" || e.inside_doc);
+                        let doc_interactive_cnt = snap
+                            .elements
+                            .iter()
+                            .filter(|e| {
+                                e.enabled
+                                    && !e.password
+                                    && e.inside_doc
+                                    && (e.invoke_pattern
+                                        || e.select_pattern
+                                        || e.value_writable
+                                        || matches!(
+                                            e.kind.as_str(),
+                                            "Button"
+                                                | "Hyperlink"
+                                                | "Edit"
+                                                | "Slider"
+                                                | "MenuItem"
+                                                | "CheckBox"
+                                                | "RadioButton"
+                                        ))
+                            })
+                            .count();
+                        // Attach Turn-1 live screenshot automatically for document/canvas viewports
+                        // with zero interactive DOM controls (pure-<canvas> web apps), or when
+                        // compact planner is disabled and the window has no substantive controls.
+                        let is_doc_canvas_viewport = has_doc_container && doc_interactive_cnt == 0;
+                        visual_only_window = is_doc_canvas_viewport;
+                        if (is_doc_canvas_viewport || (!cfg.compact_enabled && !has_ctrls))
                             && turn1_image.is_none()
                             && self.history.is_empty()
                             && include_vision
@@ -349,27 +380,31 @@ impl AgentSession {
             }
             let include_snap = initial_snap.as_ref().filter(|s| {
                 focused.map(|w| w.folder.is_none()).unwrap_or(false)
+                    && !visual_only_window
                     && has_substantive_controls_in_snap(s)
             });
-            format_agent_prewarm_context(focused, others, include_snap)
+            let mut base_ctx = format_agent_prewarm_context(focused, others, include_snap);
+            if include_vision
+                && turn1_image.is_none()
+                && initial_snap
+                    .as_ref()
+                    .is_some_and(|s| !has_substantive_controls_in_snap(s))
+                && focused.map(|w| w.folder.is_none()).unwrap_or(false)
+            {
+                base_ctx.push_str(
+                    "\n[Window UIA: 0 interactive controls exposed — pure visual/canvas surface; call screenshot(full_screen=false) directly without calling inspect_window or inspect_dom]",
+                );
+            }
+            base_ctx
         };
         let mut last_ctrl_map = initial_snap
             .as_ref()
             .map(snapshot_control_map)
             .unwrap_or_default();
         let mut last_active_win_id = focused.map(|w| w.id.clone()).unwrap_or_default();
-        let mut last_visual: Option<LastVisualFrame> = turn1_image.as_deref().and_then(|url| {
-            let wid = focused.map(|w| w.id.clone()).filter(|s| !s.is_empty())?;
-            let (w, h, gray) = decode_data_url_to_gray(url, REANCHOR_WORK_WIDTH)?;
-            Some(LastVisualFrame {
-                window_id: wid,
-                width: w,
-                height: h,
-                gray,
-                captured_at: Instant::now(),
-            })
-        });
+        let mut last_visual: Option<LastVisualFrame> = None;
         let mut last_pointer: Option<(String, i32, i32, Instant)> = None;
+        let mut just_zoomed_win: Option<(String, Instant)> = None;
 
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
@@ -389,7 +424,7 @@ impl AgentSession {
         }
         task_parts.push(prompt.to_string());
         if turn1_image.is_some() {
-            task_parts.push("[Live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along the top (X) and left (Y) borders; read 0..1000 coordinates directly from those rulers without re-calling screenshot unless the screen changes, and pass `target` in click_point/drag_point.]".to_string());
+            task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
         }
         let task_msg = task_parts.join("\n");
 
@@ -398,7 +433,20 @@ impl AgentSession {
         let had_prior_tool_obs =
             self.history.iter().any(|m| m["role"] == "tool") || turn1_image.is_some();
         let task_content: Value = if let Some(img_url) = turn1_image {
-            let ruled_url = annotate_window_ruler_0_to_1000(&img_url);
+            let (ruled_url, gray_opt, _) =
+                process_window_screenshot_once(&img_url, None, REANCHOR_WORK_WIDTH);
+            if let (Some(wid), Some((w, h, gray))) = (
+                focused.map(|w| w.id.clone()).filter(|s| !s.is_empty()),
+                gray_opt,
+            ) {
+                last_visual = Some(LastVisualFrame {
+                    window_id: wid,
+                    width: w,
+                    height: h,
+                    gray,
+                    captured_at: Instant::now(),
+                });
+            }
             json!([
                 {"type": "text", "text": task_msg},
                 {"type": "image_url", "image_url": {"url": ruled_url}}
@@ -462,7 +510,7 @@ impl AgentSession {
         let mut last_region: Option<[i32; 4]> = None;
         let mut action_since_last_shot = false;
         let mut moved_this_turn = false;
-        let mut screenshot_seq = 0usize;
+        let mut screenshot_seq = if took_screenshot_this_turn { 1usize } else { 0usize };
         let mut last_tool_name = String::new();
         let mut last_out = String::new();
         let mut repeat_count = 0usize;
@@ -745,6 +793,8 @@ impl AgentSession {
                                     visual_ref,
                                     ptr_ref,
                                     need_fresh_shot,
+                                    false,
+                                    false,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -879,9 +929,13 @@ impl AgentSession {
                                         .filter(|s| !s.is_empty())
                                         .map(|s| s.to_string())
                                     {
-                                        if let Some((w, h, gray)) =
-                                            decode_data_url_to_gray(&model_img, REANCHOR_WORK_WIDTH)
-                                        {
+                                        let (decorated, gray_opt, _) =
+                                            process_window_screenshot_once(
+                                                &model_img,
+                                                None,
+                                                REANCHOR_WORK_WIDTH,
+                                            );
+                                        if let Some((w, h, gray)) = gray_opt {
                                             last_visual = Some(LastVisualFrame {
                                                 window_id: wid,
                                                 width: w,
@@ -890,7 +944,7 @@ impl AgentSession {
                                                 captured_at: Instant::now(),
                                             });
                                         }
-                                        model_img = annotate_window_ruler_0_to_1000(&model_img);
+                                        model_img = decorated;
                                         last_region = None;
                                         img_caption = format!(
                                             "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
@@ -1063,6 +1117,19 @@ impl AgentSession {
                                             ts.elapsed() <= Duration::from_secs(15)
                                         })
                                         .map(|(w, x, y, _)| (w.as_str(), *x, *y));
+                                    let target_wid_hint = args
+                                        .get("window_id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(last_active_win_id.as_str());
+                                    let just_zoomed_now = just_zoomed_win
+                                        .as_ref()
+                                        .is_some_and(|(zw, ts)| {
+                                            (zw == target_wid_hint || target_wid_hint.is_empty())
+                                                && ts.elapsed() <= Duration::from_secs(20)
+                                        });
+                                    let escalate_refine_now =
+                                        visual_noop_streak >= 1 || missing_crop_streak >= 1;
                                     execute_agent_tool(
                                         backend,
                                         kv,
@@ -1077,6 +1144,8 @@ impl AgentSession {
                                         ptr_ref,
                                         (had_prior_turn_history || handoff.is_some())
                                             && !took_screenshot_this_turn,
+                                        just_zoomed_now,
+                                        escalate_refine_now,
                                         workers,
                                         async_worker_enabled,
                                         telemetry,
@@ -1239,9 +1308,13 @@ impl AgentSession {
                     }
                     let drag_switched_win = tc.name == "drag_point"
                         && out_text.contains("\"active_window_changed\":true");
+                    let pure_visual_action_same_win = visual_only_window
+                        && matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
+                        && !out_text.contains("\"active_window_changed\":true");
                     if !is_err
                         && is_last_in_batch
                         && !skip_ui_diff
+                        && !pure_visual_action_same_win
                         && (drag_switched_win
                             || matches!(
                                 tc.name.as_str(),
@@ -1284,6 +1357,13 @@ impl AgentSession {
                                     });
                                 if let Some(reg) = region_opt {
                                     last_region = Some(reg);
+                                    if let Some(wid) = parsed
+                                        .get("window_id")
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        just_zoomed_win = Some((wid.to_string(), Instant::now()));
+                                    }
                                     let decorated = annotate_region_ruler_0_to_1000(&raw_img, reg);
                                     img_caption = format!(
                                         "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
@@ -1296,10 +1376,20 @@ impl AgentSession {
                                     .filter(|s| !s.is_empty())
                                     .map(|s| s.to_string())
                                 {
-                                    // Always cache UNANNOTATED reference pixels for moving-target re-anchoring.
-                                    if let Some((w, h, gray)) =
-                                        decode_data_url_to_gray(&raw_img, REANCHOR_WORK_WIDTH)
-                                    {
+                                    just_zoomed_win = None;
+                                    let ptr_xy = last_pointer
+                                        .as_ref()
+                                        .filter(|(pw, _, _, ts)| {
+                                            *pw == wid && ts.elapsed() <= Duration::from_secs(15)
+                                        })
+                                        .map(|(_, lx, ly, _)| (*lx, *ly));
+                                    let (decorated, gray_opt, ptr_marked) =
+                                        process_window_screenshot_once(
+                                            &raw_img,
+                                            ptr_xy,
+                                            REANCHOR_WORK_WIDTH,
+                                        );
+                                    if let Some((w, h, gray)) = gray_opt {
                                         last_visual = Some(LastVisualFrame {
                                             window_id: wid.clone(),
                                             width: w,
@@ -1308,18 +1398,8 @@ impl AgentSession {
                                             captured_at: Instant::now(),
                                         });
                                     }
-                                    let mut decorated = annotate_window_ruler_0_to_1000(&raw_img);
-                                    // Mark the most recent click/hover crosshair on the VLM-facing screenshot
-                                    // so the model sees exactly where its previous pointer action landed.
-                                    if let Some((_, lx, ly, _)) =
-                                        last_pointer.as_ref().filter(|(pw, _, _, ts)| {
-                                            *pw == wid && ts.elapsed() <= Duration::from_secs(15)
-                                        })
-                                    {
-                                        if let Some(marked) = annotate_last_pointer_on_screenshot(
-                                            &decorated, *lx, *ly,
-                                        ) {
-                                            decorated = marked;
+                                    if ptr_marked {
+                                        if let Some((lx, ly)) = ptr_xy {
                                             parsed["last_pointer_marked"] =
                                                 json!({"x": lx, "y": ly});
                                             out_text = parsed.to_string();
@@ -1342,8 +1422,19 @@ impl AgentSession {
                     } else if tc.name == "zoom_region" && !is_err {
                         took_screenshot_this_turn = true;
                         last_missing_crop_pt = None;
-                    } else if matches!(tc.name.as_str(), "click_point" | "drag_point") && !is_err {
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
+                            if let Some(wid) = v
+                                .get("window_id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                just_zoomed_win = Some((wid.to_string(), Instant::now()));
+                            }
+                        }
+                    } else if matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
+                        && !is_err
+                    {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(&out_text) {
                             let clicked_wid =
                                 v.get("window_id").and_then(|x| x.as_str()).unwrap_or("");
                             let active_wid = v
@@ -1358,6 +1449,8 @@ impl AgentSession {
                             if switched_away {
                                 last_visual = None;
                                 last_pointer = None;
+                                just_zoomed_win = None;
+                                visual_only_window = false;
                             } else if let (Some(wid), Some(arr)) = (
                                 v.get("window_id").and_then(|x| x.as_str()),
                                 v.get("clicked").and_then(|x| x.as_array()),
@@ -1372,6 +1465,92 @@ impl AgentSession {
                                         cy as i32,
                                         Instant::now(),
                                     ));
+                                }
+                            }
+                            // Auto-attach a fresh post-action screenshot on visual actions once
+                            // in visual mode (even if window-frame info-bars emitted `ui_added`,
+                            // since top banners can shift canvas coordinates!), saving an extra
+                            // `screenshot()` LLM roundtrip on every visual step.
+                            let cancelled_gate = v
+                                .get("cancelled_by_user")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            let is_hover = v
+                                .get("button")
+                                .and_then(|x| x.as_str())
+                                .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
+                            if is_last_in_batch
+                                && include_vision
+                                && img_opt.is_none()
+                                && pending_images.is_empty()
+                                && took_screenshot_this_turn
+                                && !cancelled_gate
+                                && !is_hover
+                                && (visual_only_window || last_visual.is_some())
+                            {
+                                let target_wid = if !active_wid.is_empty() {
+                                    Some(active_wid)
+                                } else if !clicked_wid.is_empty() {
+                                    Some(clicked_wid)
+                                } else {
+                                    None
+                                };
+                                if let Some(aw) = resolve_window_arg(backend, target_wid).await {
+                                    // Tiered visual resolution: keep explicit screenshots at full
+                                    // `visual_max_edge` (1280) for tiny-icon/text detail, while rapid
+                                    // post-action follow-up frames default to 1024 (~576 tokens, 55ms ViT).
+                                    let followup_edge = std::env::var("DIVE_VISUAL_FOLLOWUP_EDGE")
+                                        .ok()
+                                        .and_then(|v| v.parse::<u32>().ok())
+                                        .unwrap_or_else(|| cfg.visual_max_edge.min(1024));
+                                    if let Ok(raw_img) =
+                                        backend.capture_window(&aw, followup_edge).await
+                                    {
+                                        if !raw_img.is_empty() {
+                                            screenshot_seq += 1;
+                                            just_zoomed_win = None;
+                                            let ptr_xy = if tc.name == "click_point" {
+                                                last_pointer
+                                                    .as_ref()
+                                                    .filter(|(pw, _, _, ts)| {
+                                                        *pw == aw.id
+                                                            && ts.elapsed()
+                                                                <= Duration::from_secs(15)
+                                                    })
+                                                    .map(|(_, lx, ly, _)| (*lx, *ly))
+                                            } else {
+                                                None
+                                            };
+                                            let (decorated, gray_opt, ptr_marked) =
+                                                process_window_screenshot_once(
+                                                    &raw_img,
+                                                    ptr_xy,
+                                                    REANCHOR_WORK_WIDTH,
+                                                );
+                                            if let Some((w, h, gray)) = gray_opt {
+                                                last_visual = Some(LastVisualFrame {
+                                                    window_id: aw.id.clone(),
+                                                    width: w,
+                                                    height: h,
+                                                    gray,
+                                                    captured_at: Instant::now(),
+                                                });
+                                            }
+                                            v["auto_screenshot"] = json!(true);
+                                            if ptr_marked {
+                                                if let Some((lx, ly)) = ptr_xy {
+                                                    v["last_pointer_marked"] =
+                                                        json!({"x": lx, "y": ly});
+                                                }
+                                            }
+                                            out_text = v.to_string();
+                                            img_caption = format!(
+                                                "[LIVE SCREENSHOT #{} — UPDATED post-action view; inspect ONLY this latest image and proceed directly without calling screenshot() again]",
+                                                screenshot_seq
+                                            );
+                                            img_opt = Some(decorated);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1524,8 +1703,21 @@ impl AgentSession {
                     .iter()
                     .any(|(_, cap)| cap.starts_with("[LIVE "));
                 if has_live_screenshot {
-                    let keep_prior = if action_since_last_shot { 0 } else { 1 };
-                    prune_stale_screenshots(&mut self.history, keep_prior);
+                    // KV-cache-preserving append-only vision window: mutating an earlier image
+                    // invalidates KVMem prefix reuse (`own/continuation`) and forces thousands of
+                    // tokens to re-prefill. Keep live screenshots append-only up to `max_window`
+                    // (default 14) and batch-compact only when the high-water mark is exceeded.
+                    let max_window = std::env::var("DIVE_VISION_WINDOW_MAX")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(14);
+                    let current_live = count_live_screenshots(&self.history);
+                    if max_window == 0 {
+                        let keep_prior = if action_since_last_shot { 0 } else { 1 };
+                        prune_stale_screenshots(&mut self.history, keep_prior);
+                    } else if current_live >= max_window {
+                        prune_stale_screenshots(&mut self.history, 2.min(max_window));
+                    }
                     action_since_last_shot = false;
                 }
                 let mut parts: Vec<Value> = Vec::with_capacity(pending_images.len() * 2);
@@ -1896,34 +2088,40 @@ fn remap_out_of_region_local_coords(args: &mut Value, reg: [i32; 4]) {
     }
 }
 
-fn prune_stale_screenshots(history: &mut [Value], keep_latest: usize) {
-    let mut shot_indices: Vec<usize> = Vec::new();
-    for (idx, m) in history.iter().enumerate() {
-        if m["role"] != "user" {
-            continue;
-        }
-        let Some(arr) = m["content"].as_array() else {
-            continue;
-        };
-        if !arr.iter().any(|p| p["type"] == "image_url") {
-            continue;
-        }
-        let is_live_shot = arr.iter().any(|p| {
-            p["type"] == "text"
-                && p["text"]
-                    .as_str()
-                    .map(|t| {
-                        t.contains("[LIVE SCREENSHOT")
-                            || t.contains("[LIVE HD REGION ZOOM")
-                            || t.contains("Here is the captured screenshot")
-                            || t.contains("live screenshot")
-                    })
-                    .unwrap_or(false)
-        });
-        if is_live_shot {
-            shot_indices.push(idx);
-        }
+fn is_live_screenshot_msg(m: &Value) -> bool {
+    if m["role"] != "user" {
+        return false;
     }
+    let Some(arr) = m["content"].as_array() else {
+        return false;
+    };
+    if !arr.iter().any(|p| p["type"] == "image_url") {
+        return false;
+    }
+    arr.iter().any(|p| {
+        p["type"] == "text"
+            && p["text"]
+                .as_str()
+                .map(|t| {
+                    t.contains("[LIVE SCREENSHOT")
+                        || t.contains("[LIVE HD REGION ZOOM")
+                        || t.contains("Here is the captured screenshot")
+                        || t.contains("live screenshot")
+                })
+                .unwrap_or(false)
+    })
+}
+
+fn count_live_screenshots(history: &[Value]) -> usize {
+    history.iter().filter(|m| is_live_screenshot_msg(m)).count()
+}
+
+fn prune_stale_screenshots(history: &mut [Value], keep_latest: usize) {
+    let shot_indices: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| is_live_screenshot_msg(m).then_some(idx))
+        .collect();
     let drop_n = shot_indices.len().saturating_sub(keep_latest);
     for &idx in &shot_indices[..drop_n] {
         let kept_text: Vec<String> = history[idx]["content"]

@@ -25,6 +25,121 @@ pub(super) struct ReanchorMatch {
 
 pub(super) const REANCHOR_WORK_WIDTH: u32 = 480;
 
+/// Convert an already-decoded `RgbImage` into a compact grayscale working buffer
+/// without paying a second base64/JPEG decode roundtrip.
+pub(super) fn rgb_to_gray_downscaled(
+    rgb: &image::RgbImage,
+    max_width: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = rgb.dimensions();
+    if w < 32 || h < 32 {
+        return None;
+    }
+    let luma = image::DynamicImage::ImageRgb8(rgb.clone()).to_luma8();
+    if max_width > 0 && w > max_width {
+        let nw = max_width;
+        let nh = ((h as f64) * (nw as f64 / w as f64)).round().max(32.0) as u32;
+        let resized = image::imageops::resize(&luma, nw, nh, FilterType::Triangle);
+        Some((nw, nh, resized.into_raw()))
+    } else {
+        Some((w, h, luma.into_raw()))
+    }
+}
+
+/// Fast local-ROI mean absolute luminance diff around `(norm_x, norm_y)` (0..1000) so
+/// `click_point` detects small 20-36px icon/toggle/cursor updates in <1ms without
+/// waiting 500ms for a whole-window coarse hash change.
+pub(super) fn roi_visual_diff_mad(
+    prev: &LastVisualFrame,
+    cur_gray: &[u8],
+    cw: u32,
+    ch: u32,
+    norm_x: i32,
+    norm_y: i32,
+) -> f32 {
+    if prev.width < 32 || prev.height < 32 || cw < 32 || ch < 32 {
+        return 0.0;
+    }
+    let aligned_owned;
+    let cur: &[u8] = if cw == prev.width && ch == prev.height {
+        cur_gray
+    } else if let Some(v) = resize_gray_if_needed(cur_gray.to_vec(), cw, ch, prev.width, prev.height)
+    {
+        aligned_owned = v;
+        &aligned_owned
+    } else {
+        return 0.0;
+    };
+    let w = prev.width as usize;
+    let h = prev.height as usize;
+    if prev.gray.len() != w * h || cur.len() != w * h {
+        return 0.0;
+    }
+    let cx = ((norm_x.clamp(0, 1000) as f64 / 1000.0) * (w - 1) as f64).round() as i32;
+    let cy = ((norm_y.clamp(0, 1000) as f64 / 1000.0) * (h - 1) as f64).round() as i32;
+    let rx = ((w as f32) * 0.075).round().clamp(16.0, 40.0) as i32;
+    let ry = ((h as f32) * 0.095).round().clamp(16.0, 40.0) as i32;
+    let x0 = (cx - rx).max(0) as usize;
+    let x1 = (cx + rx).min(w as i32 - 1) as usize;
+    let y0 = (cy - ry).max(0) as usize;
+    let y1 = (cy + ry).min(h as i32 - 1) as usize;
+    let mut sum = 0u64;
+    let mut cnt = 0u64;
+    for y in y0..=y1 {
+        let row = y * w;
+        for x in x0..=x1 {
+            sum += (prev.gray[row + x] as i32 - cur[row + x] as i32).unsigned_abs() as u64;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        sum as f32 / cnt as f32
+    }
+}
+
+/// Fast whole-frame mean absolute luminance diff (subsampled by 2px) for scroll-edge detection.
+pub(super) fn frame_visual_diff_mad(
+    prev: &LastVisualFrame,
+    cur_gray: &[u8],
+    cw: u32,
+    ch: u32,
+) -> f32 {
+    if prev.width < 32 || prev.height < 32 || cw < 32 || ch < 32 {
+        return 0.0;
+    }
+    let aligned_owned;
+    let cur: &[u8] = if cw == prev.width && ch == prev.height {
+        cur_gray
+    } else if let Some(v) = resize_gray_if_needed(cur_gray.to_vec(), cw, ch, prev.width, prev.height)
+    {
+        aligned_owned = v;
+        &aligned_owned
+    } else {
+        return 0.0;
+    };
+    let w = prev.width as usize;
+    let h = prev.height as usize;
+    if prev.gray.len() != w * h || cur.len() != w * h {
+        return 0.0;
+    }
+    let mut sum = 0u64;
+    let mut cnt = 0u64;
+    for y in (0..h).step_by(2) {
+        let row = y * w;
+        for x in (0..w).step_by(2) {
+            sum += (prev.gray[row + x] as i32 - cur[row + x] as i32).unsigned_abs() as u64;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        sum as f32 / cnt as f32
+    }
+}
+
 /// Decode a `data:image/...;base64,...` data URL into a compact grayscale working buffer.
 pub(super) fn decode_data_url_to_gray(
     data_url: &str,
@@ -572,5 +687,32 @@ mod tests {
         let (changed, px) = detect_drag_visual_change(w, h, &before, &after);
         assert!(changed, "moved text label should be detected (px={})", px);
         assert!(px >= 100);
+    }
+
+    #[test]
+    fn roi_and_frame_visual_diff_mad_detect_local_toggle_and_scroll_motion() {
+        let (w, h) = (480u32, 270u32);
+        let base = vec![200u8; (w * h) as usize];
+        let prev = LastVisualFrame {
+            window_id: "w1".into(),
+            width: w,
+            height: h,
+            gray: base.clone(),
+            captured_at: Instant::now(),
+        };
+        assert_eq!(roi_visual_diff_mad(&prev, &base, w, h, 500, 500), 0.0);
+        assert_eq!(frame_visual_diff_mad(&prev, &base, w, h), 0.0);
+
+        // Local 24x24 icon toggle near (500, 500) -> high ROI MAD, tiny frame MAD
+        let mut toggled = base.clone();
+        for y in 125..149 {
+            for x in 228..252 {
+                toggled[y * (w as usize) + x] = 40;
+            }
+        }
+        let roi_mad = roi_visual_diff_mad(&prev, &toggled, w, h, 500, 500);
+        assert!(roi_mad >= 15.0, "expected local ROI diff >= 15, got {}", roi_mad);
+        // Far away ROI unaffected
+        assert_eq!(roi_visual_diff_mad(&prev, &toggled, w, h, 100, 100), 0.0);
     }
 }

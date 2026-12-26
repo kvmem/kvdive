@@ -203,13 +203,13 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "scroll",
-                "description": "Scroll a window up or down.",
+                "description": "Scroll a window up or down (default 4 wheel ticks ≈ 1 viewport page; on pure-visual pages a fresh post-scroll screenshot is automatically attached so do not call screenshot right after unless needed).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
                         "direction": {"type": "string", "enum": ["down", "up"]},
-                        "lines": {"type": "integer"}
+                        "lines": {"type": "integer", "description": "Wheel ticks to scroll (1..15, default 4)"}
                     },
                     "required": ["direction"]
                 }
@@ -219,16 +219,18 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "click_point",
-                "description": "Click or hover at a visual point (x, y in NORMALIZED 0..1000 thousandths of THAT window's full width and height — y=500 is vertical center regardless of aspect ratio; NEVER use raw JPEG pixel coordinates! Always take screenshot(full_screen=false, window_id=...) in THIS turn first unless exact @(x,y) coordinates were already listed in THIS turn's [Visible controls]; NEVER reuse full_screen=true or earlier-turn coordinates). Whenever clicking a labeled tab, button, menu item, or icon, ALWAYS pass `target` with its exact short visible label so automatic 1:1 native zoom refinement corrects coarse coordinate offset and avoids missing adjacent rows. Supports left, right (context menu), double, and hover.",
+                "description": "Click or hover at a visual point (x, y in NORMALIZED 0..1000 thousandths of THAT window's full width and height — y=500 is vertical center; NEVER use raw JPEG pixel coords). On pure-visual windows a fresh post-action screenshot is automatically attached (`auto_screenshot: true`), so proceed directly to your next action without calling screenshot() again. Optionally pass `text` (and `press_enter=true`) to click an input/canvas box, type text, and submit in ONE call! Set `refine=false` for large/clear buttons, tabs, cards, badges, or slider tracks (>= 40px) whose center is already clear from the 4-edge 0..1000 rulers (much faster); keep `refine=true` with `target` for small/dense icons (<= 32px), checkboxes, dense rows, or after a missed click.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
                         "x": {"type": "integer", "description": "Horizontal position in 0..1000 thousandths of the window width (500 = horizontal center)"},
                         "y": {"type": "integer", "description": "Vertical position in 0..1000 thousandths of the window height (500 = vertical center)"},
-                        "target": {"type": "string", "description": "Short visual description of the target control/icon/canvas region (e.g. 'third orange box below paper airplane' or '5th square button in 12px row') to enable 1:1 zoomed visual refinement and target highlight"},
-                        "refine": {"type": "boolean", "description": "Whether to run 1:1 native-resolution zoomed crop refinement around (x, y) before clicking (default true when target is given or on visual canvas targets)"},
-                        "button": {"type": "string", "enum": ["left", "right", "double", "hover"], "description": "Mouse pointer action (default 'left'; use 'right' for context menus, 'double' to double-click, 'hover' to move without clicking and expand cascading submenus)"}
+                        "target": {"type": "string", "description": "Short visual description of the target control/icon/canvas region (e.g. 'Overlay eye icon' or '5th square button in 12px row')"},
+                        "refine": {"type": "boolean", "description": "Set false for large clear buttons/tabs/cards/sliders (fast 1-pass click); set true (or omit with target) for tiny/dense icons needing 1:1 zoomed crop refinement"},
+                        "button": {"type": "string", "enum": ["left", "right", "double", "hover"], "description": "Mouse pointer action (default 'left'; use 'right' for context menus, 'double' to double-click, 'hover' to move without clicking)"},
+                        "text": {"type": "string", "description": "Optional literal text to type immediately after clicking (combines click + type into one step)"},
+                        "press_enter": {"type": "boolean", "description": "When `text` is set, also press Enter immediately after typing (default false)"}
                     },
                     "required": ["x", "y"]
                 }
@@ -238,18 +240,18 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "drag_point",
-                "description": "Press left mouse button at (from_x, from_y), drag smoothly to (to_x, to_y), and release (all coordinates in NORMALIZED 0..1000 thousandths relative to THAT window — read X off the top/bottom rulers and Y off the left/right rulers of the LATEST screenshot). Always fill `target` (the SPECIFIC draggable element/text/card/handle — NOT its outer container box) and a short 1-line `move_plan` comparing current vs destination coordinates BEFORE writing from_x/from_y/to_x/to_y! Remember: DOWN = LARGER to_y, UP = SMALLER to_y, LEFT = SMALLER to_x, RIGHT = LARGER to_x.",
+                "description": "Press left mouse button at (from_x, from_y), drag smoothly to (to_x, to_y), and release (all coordinates in NORMALIZED 0..1000 thousandths relative to THAT window — read X off the top/bottom rulers and Y off the left/right rulers of the LATEST screenshot). On pure-visual windows a fresh post-drag screenshot is automatically attached (`auto_screenshot: true`). Always fill `target` and a short 1-line `move_plan` comparing current vs destination coordinates BEFORE writing from_x/from_y/to_x/to_y! Set `refine=false` for large draggable cards or slider knobs whose coordinates are already clear off the 4-edge rulers (much faster); keep `refine=true` for tiny handles. Remember: DOWN = LARGER to_y, UP = SMALLER to_y, LEFT = SMALLER to_x, RIGHT = LARGER to_x.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string"},
-                        "target": {"type": "string", "description": "Short visual description of the SPECIFIC draggable object/text label/handle at (from_x, from_y) — e.g. 'Deploy text label' (NOT the outer box) or 'Release plan title' or 'Sidebar Width slider handle'"},
-                        "move_plan": {"type": "string", "description": "One-line coordinate diff computed BEFORE numbers, e.g. 'item at y=574, sibling baseline at y=614 -> drag DOWN +40 to y=614' or 'title center x=560 -> drag LEFT -60 to x=500'"},
+                        "target": {"type": "string", "description": "Short visual description of the SPECIFIC draggable object/text label/handle at (from_x, from_y) — e.g. 'API card' or 'Brightness slider knob'"},
+                        "move_plan": {"type": "string", "description": "One-line coordinate diff computed BEFORE numbers, e.g. 'API card at (120,250) -> Done column at (800,320)'"},
                         "from_x": {"type": "integer", "description": "Drag start X in 0..1000 read from top/bottom rulers"},
                         "from_y": {"type": "integer", "description": "Drag start Y in 0..1000 read from left/right rulers"},
                         "to_x": {"type": "integer", "description": "Drag end X in 0..1000 (LEFT = smaller, RIGHT = larger)"},
                         "to_y": {"type": "integer", "description": "Drag end Y in 0..1000 (UP = smaller, DOWN = larger)"},
-                        "refine": {"type": "boolean", "description": "Whether to run 1:1 zoomed crop refinement around (from_x, from_y) before pressing mouse-down (default true when target is given)"}
+                        "refine": {"type": "boolean", "description": "Set false for large cards or sliders (fast 1-pass drag); set true for tiny handles needing 1:1 start-point crop refinement"}
                     },
                     "required": ["target", "move_plan", "from_x", "from_y", "to_x", "to_y"]
                 }
