@@ -243,10 +243,12 @@ def walk_tree(root, max_elements, max_depth, include_text):
             if not dup_text and (is_interactive or bool(name)):
                 act = safe(acc.get_action_iface)
                 n_act = (safe(act.get_n_actions, 0) or 0) if act else 0
+            is_doc = (kind == "Document" and not in_doc)
             keep_prelim = (
                 not dup_text
                 and (
                     is_interactive
+                    or is_doc
                     or (n_act > 0 and bool(name))
                     or (is_text and bool(name))
                 )

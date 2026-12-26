@@ -4850,3 +4850,197 @@ async fn e2e_nearby_noop_click_drift_nudges_and_stops() {
     });
     assert!(saw_nudge, "expected nearby noop drift SYSTEM CHECK nudge");
 }
+
+#[tokio::test]
+async fn e2e_lazy_chrome_only_viewport_auto_attaches_turn1_screenshot() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 150, 190]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "left"}]}),
+        )]),
+        MockReply::Content("已直接完成首步操作。".into()),
+    ])
+    .await;
+
+    // Single-tab browser frame whose lazy accessibility tree exposes only top toolbar controls
+    // inside the top 18% of a 1280x720 window (zero interactive controls in the lower 82% viewport).
+    let mut win = browser_win("Canvas Game — Window");
+    win.bounds = Some("0,0,1280,720".into());
+    let toolbar_els = vec![
+        UiaElement {
+            key: "0/0".into(),
+            kind: "TabItem".into(),
+            name: "Canvas Game".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: false,
+            select_pattern: true,
+            selected: true,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([10, 8, 180, 38]),
+        },
+        UiaElement {
+            key: "1/0".into(),
+            kind: "ComboBox".into(),
+            name: "Address Bar".into(),
+            value: Some("http://127.0.0.1/game".into()),
+            focused: false,
+            enabled: true,
+            value_writable: true,
+            invoke_pattern: false,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([100, 48, 900, 78]),
+        },
+        UiaElement {
+            key: "1/1".into(),
+            kind: "Button".into(),
+            name: "Reload".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([40, 48, 80, 78]),
+        },
+    ];
+    let snap = UiaTreeSnapshot {
+        window_id: win.id.clone(),
+        title: win.title.clone(),
+        bounds: "0,0,1280,720".into(),
+        elements: toolbar_els,
+        truncated: false,
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        capture_frames: vec![make_png(90), make_png(175)].into(),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("向左移动方块").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys"]);
+
+    let reqs = rec.lock().unwrap();
+    // Agent Turn-1 request (reqs[1]) must already carry the live screenshot image_url
+    let turn1_msgs = reqs[1].body["messages"].as_array().unwrap();
+    let has_turn1_img = turn1_msgs.iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|arr| arr.iter().any(|p| p["type"] == "image_url"))
+    });
+    assert!(
+        has_turn1_img,
+        "expected Turn-1 live screenshot on lazy chrome-only single-tab viewport"
+    );
+    // And send_keys receipt must carry auto_screenshot=true without any prior screenshot() call
+    let post_msgs = reqs[2].body["messages"].as_array().unwrap();
+    let receipt = post_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        receipt.contains("\"auto_screenshot\":true"),
+        "expected auto_screenshot on Step-1 send_keys, got: {}",
+        receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_total_no_change_streak_stops_distant_noop_loop() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // 6 consecutive clicks at distant coordinates on a frozen/ended canvas (all unchanged)
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 200, "y": 300, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 400, "y": 300, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 600, "y": 300, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "click_point".into(),
+            json!({"x": 200, "y": 500, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc5".into(),
+            "click_point".into(),
+            json!({"x": 400, "y": 500, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc6".into(),
+            "click_point".into(),
+            json!({"x": 600, "y": 500, "refine": false}),
+        )]),
+        MockReply::Content("画面已无响应（游戏可能已结束），停止继续点击。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Frozen Canvas — Window")],
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("继续点击方块").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps.len(),
+        7,
+        "expected screenshot + 6 distant noop clicks before clean stop, got {:?}",
+        out.steps
+    );
+    let reqs = rec.lock().unwrap();
+    let saw_nudge = reqs.iter().any(|r| {
+        r.body["messages"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("3 consecutive GUI actions produced zero"))
+            })
+        })
+    });
+    assert!(saw_nudge, "expected 3-consecutive-noop SYSTEM CHECK nudge");
+}

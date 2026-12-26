@@ -1404,6 +1404,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         mcp_cfg.folder_actions = env_not_zero("DIVE_FILES");
         mcp_cfg.overlay_actions = env_not_zero("DIVE_OVERLAY");
         mcp_cfg.shell_actions = env_not_zero("DIVE_SHELL");
+        let mcp_worker_on = std::env::var("DIVE_WORKER").as_deref() == Ok("1");
+        let mcp_worker_off = std::env::var("DIVE_WORKER").as_deref() == Ok("0");
+        if mcp_worker_off || (!mcp_cfg.shell_actions && !mcp_worker_on) {
+            mcp_cfg.worker = None;
+        }
         mcp_cfg.confirm_destructive = std::env::var("DIVE_CONFIRM_GATE")
             .map(|v| v == "1")
             .unwrap_or(false);
@@ -1427,6 +1432,11 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         eval_cfg.folder_actions = env_not_zero("DIVE_FILES");
         eval_cfg.overlay_actions = env_not_zero("DIVE_OVERLAY");
         eval_cfg.shell_actions = env_not_zero("DIVE_SHELL");
+        let eval_worker_on = std::env::var("DIVE_WORKER").as_deref() == Ok("1");
+        let eval_worker_off = std::env::var("DIVE_WORKER").as_deref() == Ok("0");
+        if eval_worker_off || (!eval_cfg.shell_actions && !eval_worker_on) {
+            eval_cfg.worker = None;
+        }
         eval_cfg.confirm_destructive = std::env::var("DIVE_CONFIRM_GATE")
             .map(|v| v == "1")
             .unwrap_or(false);

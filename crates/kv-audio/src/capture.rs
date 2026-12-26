@@ -197,7 +197,28 @@ mod cpal_backend {
 mod linux_backend {
     use super::*;
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn getppid() -> std::ffi::c_int;
+    }
+
+    fn bind_parent_death_sigkill(cmd: &mut Command) {
+        let parent_pid = std::process::id() as std::ffi::c_int;
+        unsafe {
+            cmd.pre_exec(move || {
+                const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+                const SIGKILL: std::ffi::c_ulong = 9;
+                let _ = prctl(PR_SET_PDEATHSIG, SIGKILL, 0usize, 0usize, 0usize);
+                if getppid() != parent_pid {
+                    std::process::exit(0);
+                }
+                Ok(())
+            });
+        }
+    }
 
     pub fn list_inputs() -> Result<Vec<(String, String)>> {
         if let Ok(out) = Command::new("pactl")
@@ -264,6 +285,7 @@ mod linux_backend {
         if let Some(dev) = &selected {
             parec.args(["-d", dev]);
         }
+        bind_parent_death_sigkill(&mut parec);
         if let Ok(child) = parec.spawn() {
             return Ok((child, selected.unwrap_or_else(|| "pulse-default".into())));
         }
@@ -276,6 +298,7 @@ mod linux_backend {
         if let Some(dev) = &selected {
             arecord.args(["-D", dev]);
         }
+        bind_parent_death_sigkill(&mut arecord);
         let child = arecord
             .spawn()
             .map_err(|e| anyhow!("Failed to launch parec or arecord on Linux: {}", e))?;

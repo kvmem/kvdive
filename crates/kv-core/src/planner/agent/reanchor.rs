@@ -401,6 +401,44 @@ pub(super) fn reanchor_point(
         (zncc, mad)
     };
 
+    // Always include the local continuity neighborhood around (px, py) in candidate peaks
+    // so an identical distant twin cannot crowd out the true nearby moving object in coarse top-8.
+    let local_rx = 36i32;
+    let local_ry = 36i32;
+    let l_x0 = ((x0 - local_rx).max(0) as usize) / 2;
+    let l_x1 = (((x0 + local_rx).min(max_x as i32).max(0)) as usize / 2).min(h_max_x);
+    let l_y0 = ((y0 - local_ry).max(0) as usize) / 2;
+    let l_y1 = (((y0 + local_ry).min(max_y as i32).max(0)) as usize / 2).min(h_max_y);
+    let mut best_local_coarse: Option<(u64, usize, usize)> = None;
+    for cy in l_y0..=l_y1 {
+        for cx in l_x0..=l_x1 {
+            let mut sad = 0u64;
+            let mut abandoned = false;
+            for dy in 0..hph {
+                let c_row = &cur_half[(cy + dy) * hw + cx..(cy + dy) * hw + cx + hpw];
+                let t_row = &tmpl_half[dy * hpw..(dy + 1) * hpw];
+                for dx in 0..hpw {
+                    sad += t_row[dx].abs_diff(c_row[dx]) as u64;
+                }
+                if sad > max_coarse_sad {
+                    abandoned = true;
+                    break;
+                }
+            }
+            if !abandoned && best_local_coarse.is_none_or(|b| sad < b.0) {
+                best_local_coarse = Some((sad, (cx * 2).min(max_x), (cy * 2).min(max_y)));
+            }
+        }
+    }
+    if let Some((_, lcx, lcy)) = best_local_coarse {
+        if peaks
+            .iter()
+            .all(|&(px0, py0)| lcx.abs_diff(px0) >= 8 || lcy.abs_diff(py0) >= 8)
+        {
+            peaks.push((lcx, lcy));
+        }
+    }
+
     let mut refined: Vec<(f32, f32, usize, usize)> = Vec::with_capacity(peaks.len());
     for (pcx, pcy) in peaks {
         let mut best_local = (-1.0f32, 255.0f32, pcx, pcy);
@@ -420,6 +458,55 @@ pub(super) fn reanchor_point(
     }
 
     refined.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    // Stage 1 (Local continuity preference): when a moving target drifted continuously within
+    // a tight local radius (4..36 px on the 480-wide grid, ~7.5% of window width) with strong
+    // visual fidelity and NO competing rival peak inside the extended local zone (<= 56 px),
+    // track that local continuous trajectory even if an identical clone exists far across the window.
+    let local_valid: Vec<(f32, f32, usize, usize, f32)> = refined
+        .iter()
+        .filter_map(|&(z, m, rx0, ry0)| {
+            if z < 0.85 || m > 20.0 || m > same_pos_mad * 0.45 {
+                return None;
+            }
+            let cx = rx0 as i32 + off_x;
+            let cy = ry0 as i32 + off_y;
+            let disp = (((cx - px) as f32).powi(2) + ((cy - py) as f32).powi(2)).sqrt();
+            (4.0..=36.0)
+                .contains(&disp)
+                .then_some((z, m, rx0, ry0, disp))
+        })
+        .collect();
+    if let Some(&(lz, lm, lbx0, lby0, ldisp)) = local_valid.first() {
+        let lbx = lbx0 as i32 + off_x;
+        let lby = lby0 as i32 + off_y;
+        let has_local_rival = refined.iter().any(|&(rz, _, rx0, ry0)| {
+            let rbx = rx0 as i32 + off_x;
+            let rby = ry0 as i32 + off_y;
+            let from_orig = (((rbx - px) as f32).powi(2) + ((rby - py) as f32).powi(2)).sqrt();
+            let from_best = (((rbx - lbx) as f32).powi(2) + ((rby - lby) as f32).powi(2)).sqrt();
+            from_orig <= 56.0 && from_best >= 16.0 && rz >= lz - 0.05
+        });
+        if !has_local_rival {
+            let nx = ((lbx as f64 / (w.saturating_sub(1) as f64)) * 1000.0)
+                .round()
+                .clamp(0.0, 1000.0) as i32;
+            let ny = ((lby as f64 / (h.saturating_sub(1) as f64)) * 1000.0)
+                .round()
+                .clamp(0.0, 1000.0) as i32;
+            return Some(ReanchorMatch {
+                x: nx,
+                y: ny,
+                zncc: lz,
+                mad: lm,
+                same_pos_mad,
+                disp_px: ldisp,
+            });
+        }
+    }
+
+    // Stage 2 (Global match with strict uniqueness gate): handles large jumps (e.g. a floating
+    // dialog relocating across the screen) while rejecting ambiguous distant identical twins.
     let (best_zncc, best_mad, bx0, by0) = *refined.first()?;
 
     if best_zncc < 0.82 || best_mad > 22.0 || best_mad > same_pos_mad * 0.45 {
@@ -652,6 +739,52 @@ mod tests {
         assert!(
             reanchor_point(&ref_f, &f2, old_nx, old_ny).is_none(),
             "ambiguous twin matches must be rejected"
+        );
+    }
+
+    #[test]
+    fn moving_target_tracks_local_continuity_despite_distant_identical_twin() {
+        let (w, h) = (480usize, 270usize);
+        let stamp = |buf: &mut [u8], mx: usize, my: usize| {
+            let mut tmp = vec![0u8; w * h];
+            draw_modal(&mut tmp, w, h, mx, my);
+            for y in my..(my + 55).min(h) {
+                for x in mx..(mx + 80).min(w) {
+                    buf[y * w + x] = tmp[y * w + x];
+                }
+            }
+        };
+        let mut f1 = vec![0u8; w * h];
+        draw_modal(&mut f1, w, h, 60, 50);
+        stamp(&mut f1, 290, 50);
+
+        let mut f2 = vec![0u8; w * h];
+        // Distant twin moved +10px down; target at (290, 50) moved +14px down
+        draw_modal(&mut f2, w, h, 60, 60);
+        stamp(&mut f2, 290, 64);
+
+        let ref_f = LastVisualFrame {
+            window_id: "w1".into(),
+            width: w as u32,
+            height: h as u32,
+            gray: f1,
+            captured_at: Instant::now(),
+        };
+        // Aim at Close button of right target: (290 + 80 - 22 + 9, 50 + 5 + 5) = (357, 60)
+        let old_nx = (357.0_f64 / 479.0 * 1000.0).round() as i32;
+        let old_ny = (60.0_f64 / 269.0 * 1000.0).round() as i32;
+        let expected_nx = (357.0_f64 / 479.0 * 1000.0).round() as i32;
+        let expected_ny = (74.0_f64 / 269.0 * 1000.0).round() as i32;
+
+        let m = reanchor_point(&ref_f, &f2, old_nx, old_ny)
+            .expect("should track local continuous motion despite distant twin");
+        assert!(
+            (m.x - expected_nx).abs() <= 4 && (m.y - expected_ny).abs() <= 5,
+            "got ({}, {}) expected ({}, {})",
+            m.x,
+            m.y,
+            expected_nx,
+            expected_ny
         );
     }
 
