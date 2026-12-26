@@ -599,7 +599,7 @@ except Exception:
     let script = match ext {
         "xlsx" => {
             r#"
-import sys, zipfile, xml.etree.ElementTree as ET
+import re, sys, zipfile, xml.etree.ElementTree as ET
 p = sys.argv[1]
 try:
     import openpyxl
@@ -614,13 +614,24 @@ try:
                 print("\t".join("" if v is None else str(v) for v in row))
 except ImportError:
     with zipfile.ZipFile(p) as z:
+        names = set(z.namelist())
         shared = []
-        if "xl/sharedStrings.xml" in z.namelist():
+        if "xl/sharedStrings.xml" in names:
             root = ET.fromstring(z.read("xl/sharedStrings.xml"))
             for si in root.findall(".//{*}si"):
                 shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
-        for name in sorted(n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")):
-            print(f"=== {name} ===")
+        sheet_names = []
+        if "xl/workbook.xml" in names:
+            wb_root = ET.fromstring(z.read("xl/workbook.xml"))
+            for sh in wb_root.findall(".//{*}sheet"):
+                sheet_names.append(sh.attrib.get("name", ""))
+        sheets = sorted(
+            [n for n in z.namelist() if re.match(r"^xl/worksheets/sheet\d+\.xml$", n)],
+            key=lambda s: int(re.search(r"(\d+)", s).group(1)),
+        )
+        for idx, name in enumerate(sheets):
+            label = sheet_names[idx] if idx < len(sheet_names) and sheet_names[idx] else name
+            print(f"=== Sheet: {label} ===")
             root = ET.fromstring(z.read(name))
             for r in root.findall(".//{*}row")[:150]:
                 vals = []
@@ -628,8 +639,11 @@ except ImportError:
                     t = c.attrib.get("t", "")
                     f_el = c.find("{*}f")
                     v_el = c.find("{*}v")
+                    is_el = c.find("{*}is")
                     if f_el is not None and f_el.text:
                         vals.append("=" + f_el.text)
+                    elif t == "inlineStr" and is_el is not None:
+                        vals.append("".join(tn.text or "" for tn in is_el.findall(".//{*}t")))
                     elif v_el is not None and v_el.text is not None:
                         vals.append(shared[int(v_el.text)] if t == "s" and int(v_el.text) < len(shared) else v_el.text)
                     else:
