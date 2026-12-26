@@ -23,6 +23,37 @@ pub fn suppress_takeover_for(duration_ms: u64) {
     SUPPRESS_TAKEOVER_UNTIL_MS.store(now_ms().saturating_add(duration_ms), Ordering::SeqCst);
 }
 
+// The URL is a bearer capability. Send it once, over a private pipe, never
+// through the process command line or inherited environment.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn spawn_webkit_host(script: &str, url: &str) -> std::io::Result<std::process::Child> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let bootstrap =
+        format!("import sys\nurl = sys.stdin.read()\nif not url: sys.exit(2)\n{script}");
+    let mut child = Command::new("python3")
+        .args(["-u", "-c", &bootstrap])
+        .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
+        .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("HUD pipe unavailable"))
+        .and_then(|mut pipe| pipe.write_all(url.as_bytes()));
+    // Dropping the writer signals EOF before we wait for WEBKIT_READY.
+    if let Err(error) = sent {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
+}
+
 #[cfg(target_os = "linux")]
 mod x11_hud {
     use super::*;
@@ -348,10 +379,6 @@ try:
 except Exception:
     sys.exit(42)
 
-url = sys.argv[1] if len(sys.argv) > 1 else ""
-if not url:
-    sys.exit(2)
-
 win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
 win.set_title("KV-Dive HUD")
 screen = win.get_screen()
@@ -472,16 +499,10 @@ Gtk.main()
             hud_rect: Arc<Mutex<[i32; 4]>>,
             confirm_rects: Arc<Mutex<Option<ConfirmButtonRects>>>,
         ) -> Option<Self> {
-            let mut child = Command::new("python3")
-                .args(["-u", "-c", LINUX_WEBKIT_HOST_PY, url])
-                .env("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
-                .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let stdout = child.stdout.take()?;
+            let mut host = Self {
+                child: spawn_webkit_host(LINUX_WEBKIT_HOST_PY, url).ok()?,
+            };
+            let stdout = host.child.stdout.take()?;
             let (ready_tx, ready_rx) = mpsc::channel::<bool>();
             std::thread::Builder::new()
                 .name("kv-linux-webkit-io".into())
@@ -527,10 +548,9 @@ Gtk.main()
                 .ok()?;
 
             if matches!(ready_rx.recv_timeout(Duration::from_secs(4)), Ok(true)) {
-                Some(Self { child })
+                Some(host)
             } else {
-                let _ = child.kill();
-                let _ = child.wait();
+                // The Drop guard also covers failures during reader setup.
                 None
             }
         }
@@ -1681,3 +1701,29 @@ mod stub_hud {
 pub use stub_hud::HudHandle;
 #[cfg(target_os = "linux")]
 pub use x11_hud::HudHandle;
+
+#[cfg(all(test, unix))]
+#[test]
+fn hud_url_is_delivered_by_pipe_only() {
+    // Exercise the same bootstrap as the GTK host, without starting a GUI.
+    let url = "http://127.0.0.1:1234/?token=synthetic-hud-test&platform=linux";
+    let script = r#"
+import os, sys
+assert all(url not in arg for arg in sys.argv)
+assert all(url not in value for value in os.environ.values())
+if os.path.exists('/proc/self/cmdline'):
+    with open('/proc/self/cmdline', 'rb') as f:
+        assert url.encode() not in f.read()
+print(url, end='')
+"#;
+    let child = spawn_webkit_host(script, url).expect("start HUD pipe probe");
+    assert!(child.stdin.is_none());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, url.as_bytes());
+    let empty = spawn_webkit_host("sys.exit(0)", "")
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(empty.code(), Some(2));
+}

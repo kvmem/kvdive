@@ -58,37 +58,46 @@ fn parse_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
     }
 }
 
-fn score_cdp_target(page: &Value, want_full: &str, want_stripped: &str) -> i32 {
-    if page.get("type").and_then(|v| v.as_str()) != Some("page") {
-        return -1;
-    }
-    let Some(ws) = page.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
-        return -1;
-    };
-    if !ws.starts_with("ws://127.0.0.1:") && !ws.starts_with("ws://localhost:") {
-        return -1;
-    }
-    let url = page.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    if url.starts_with("devtools://") || url.contains("-extension://") {
-        return -1;
-    }
-    let pt = page
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
-    for want in [want_stripped, want_full] {
-        if !want.is_empty() {
-            if pt == want {
-                return 100;
+struct CdpTarget {
+    port: u16,
+    ws_url: String,
+    title: String,
+}
+
+// Only inspect a unique, exact match. Arbitrary or partial matches can
+// expose an unrelated tab when multiple windows or profiles are open.
+fn select_cdp_target(target_title: &str, pages: Vec<(u16, Vec<Value>)>) -> Option<CdpTarget> {
+    let (full, stripped) = candidate_title_variants(target_title);
+    let mut found = None;
+    for (port, candidates) in pages {
+        for page in candidates {
+            if page["type"] != "page" {
+                continue;
             }
-            if !pt.is_empty() && (want.contains(&pt) || pt.contains(want)) {
-                return 70;
+            let title = page["title"].as_str().unwrap_or("").trim();
+            let normalized = title.to_lowercase();
+            if title.is_empty() || (normalized != full && normalized != stripped) {
+                continue;
             }
+            let url = page["url"].as_str().unwrap_or("");
+            if url.starts_with("devtools://") || url.contains("-extension://") {
+                continue;
+            }
+            let ws = page["webSocketDebuggerUrl"].as_str()?;
+            if found.is_some()
+                || !(ws.starts_with(&format!("ws://127.0.0.1:{port}/"))
+                    || ws.starts_with(&format!("ws://localhost:{port}/")))
+            {
+                return None;
+            }
+            found = Some(CdpTarget {
+                port,
+                ws_url: ws.to_owned(),
+                title: title.to_owned(),
+            });
         }
     }
-    10
+    found
 }
 
 fn parse_content_length(hdr: &str) -> Option<usize> {
@@ -229,24 +238,9 @@ async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
     }
 }
 
-async fn discover_cdp_ws_url(target_title: &str, ports: &[u16]) -> Option<(u16, String)> {
-    let (want_full, want_stripped) = candidate_title_variants(target_title);
+async fn discover_cdp_target(target_title: &str, ports: &[u16]) -> Option<CdpTarget> {
     let results = join_all(ports.iter().copied().map(fetch_cdp_pages_on_port)).await;
-    let mut best: Option<(i32, u16, String)> = None;
-    for (port, pages) in results.into_iter().flatten() {
-        for p in &pages {
-            let score = score_cdp_target(p, &want_full, &want_stripped);
-            if score < 0 {
-                continue;
-            }
-            if let Some(ws) = p.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-                    best = Some((score, port, ws.to_string()));
-                }
-            }
-        }
-    }
-    best.map(|(_, port, ws)| (port, ws))
+    select_cdp_target(target_title, results.into_iter().flatten().collect())
 }
 
 fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -408,6 +402,7 @@ async fn cdp_eval_readonly(ws_url: &str, expression: &str) -> Result<Value> {
 }
 
 fn build_dom_inspect_js(
+    expected_title: &str,
     win_bounds: Option<[i32; 4]>,
     filter: &str,
     selector: &str,
@@ -421,6 +416,10 @@ fn build_dom_inspect_js(
     let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"(() => {{
+  // Recheck before reading the page. The tab can change after discovery.
+  if (document.visibilityState !== 'visible' || document.title.trim() !== {expected_title}) {{
+    return {{ error: 'Browser target changed or is not visible' }};
+  }}
   const wb = {wb_json};
   const filter = ({filter_json}).trim().toLowerCase();
   const customSel = ({sel_json}).trim();
@@ -466,9 +465,12 @@ fn build_dom_inspect_js(
   try {{
     nodes = Array.from(document.querySelectorAll(customSel || defaultSel));
   }} catch (e) {{
-    return {{ error: 'invalid CSS selector: ' + String(e) }};
+    return {{ error: 'invalid CSS selector' }};
   }}
 
+  // Block form text at its source, including custom selector results and
+  // ancestor innerText. Numeric sliders still expose their position.
+  const fields = 'input, textarea, select, option, [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="combobox" i]';
   const items = [];
   for (const el of nodes) {{
     const r = el.getBoundingClientRect();
@@ -477,14 +479,14 @@ fn build_dom_inspect_js(
     if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) continue;
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
-    const aria = (el.getAttribute('aria-label') || '').trim();
-    const title = (el.getAttribute('title') || '').trim();
-    const ph = (el.getAttribute('placeholder') || '').trim();
-    const rawTxt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-    const text = rawTxt.slice(0, 64);
-    const label = (aria || title || ph).slice(0, 64);
-    const val = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value ?? '').slice(0, 64) : '';
-    const sel = cssPath(el);
+    const field = el.isContentEditable || !!el.closest(fields);
+    const slider = tag === 'input' && el.type === 'range';
+    const mutableText = field || el.querySelector(fields);
+    const text = mutableText ? '' : (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 64);
+    const label = mutableText && !slider ? '' :
+      (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 64);
+    const val = slider && Number.isFinite(el.valueAsNumber) ? String(el.valueAsNumber) : '';
+    const sel = mutableText && !slider ? tag : cssPath(el);
     if (filter) {{
       const hay = (tag + ' ' + role + ' ' + text + ' ' + label + ' ' + val + ' ' + sel).toLowerCase();
       if (!hay.includes(filter)) continue;
@@ -503,10 +505,10 @@ fn build_dom_inspect_js(
     if (text) entry.text = text;
     if (label && label !== text) entry.label = label;
     if (val) entry.value = val;
-    if (tag === 'input' && el.type === 'range') {{
-      entry.input_type = 'range';
+    if (tag === 'input') entry.input_type = el.type;
+    if (slider) {{
       entry.range = [Number(el.min || 0), Number(el.max || 100)];
-    }} else if (role === 'slider' || role === 'separator') {{
+    }} else if (!field && (role === 'slider' || role === 'separator')) {{
       const vmin = el.getAttribute('aria-valuemin');
       const vmax = el.getAttribute('aria-valuemax');
       const vnow = el.getAttribute('aria-valuenow');
@@ -515,8 +517,8 @@ fn build_dom_inspect_js(
         const nmax = Number(vmax);
         if (!Number.isNaN(nmin) && !Number.isNaN(nmax)) entry.range = [nmin, nmax];
       }}
-      if (vnow !== null && vnow !== '' && !entry.value) {{
-        entry.value = String(vnow).slice(0, 64);
+      if (vnow !== null && vnow.trim() && Number.isFinite(Number(vnow))) {{
+        entry.value = String(Number(vnow));
       }}
     }}
     if (occluded) entry.occluded = true;
@@ -529,14 +531,14 @@ fn build_dom_inspect_js(
   items.sort((a, b) => (a.row - b.row) || (a.left - b.left));
   const total = items.length;
   return {{
-    url: location.href,
-    title: document.title,
+    url: ['http:', 'https:'].includes(location.protocol) ? location.origin : '',
     viewport: {{ w: vw, h: vh, dpr, scrollX: Math.round(scrollX), scrollY: Math.round(scrollY), scrollH: document.documentElement.scrollHeight }},
     canvases,
     total_matched: total,
     elements: items.slice(0, maxItems).map((it) => it.entry)
   }};
 }})()"#,
+        expected_title = json!(expected_title),
         wb_json = wb_json,
         filter_json = filter_json,
         sel_json = sel_json,
@@ -565,23 +567,28 @@ pub async fn inspect_browser_dom_on_ports(
     ports: &[u16],
 ) -> (String, bool) {
     let clamped_max = max_items.clamp(1, 120);
-    let Some((port, ws_url)) = discover_cdp_ws_url(&target.title, ports).await else {
+    let Some(CdpTarget {
+        port,
+        ws_url,
+        title,
+    }) = discover_cdp_target(&target.title, ports).await
+    else {
         return (
             json!({
                 "ok": false,
                 "cdp_available": false,
-                "hint": "No local Chromium DevTools (CDP) port responded on 127.0.0.1. Fall back to inspect_window for accessible controls and screenshot(region=[x1,y1,x2,y2]) for high-resolution layout/alignment inspection."
+                "hint": "No unique matching local browser tab. Fall back to inspect_window for accessible controls and screenshot(region=[x1,y1,x2,y2]) for high-resolution layout/alignment inspection."
             })
             .to_string(),
             false,
         );
     };
-    let expr = build_dom_inspect_js(parse_bounds(target), filter, selector, clamped_max);
+    let expr = build_dom_inspect_js(&title, parse_bounds(target), filter, selector, clamped_max);
     match cdp_eval_readonly(&ws_url, &expr).await {
         Ok(val) => {
-            if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            if !val.is_object() || val.get("error").is_some() {
                 return (
-                    json!({"ok": false, "cdp_available": true, "port": port, "error": err})
+                    json!({"ok": false, "cdp_available": true, "port": port, "error": "DOM unavailable: verify the active tab and selector"})
                         .to_string(),
                     true,
                 );
@@ -599,12 +606,12 @@ pub async fn inspect_browser_dom_on_ports(
                 false,
             )
         }
-        Err(e) => (
+        Err(_) => (
             json!({
                 "ok": false,
                 "cdp_available": false,
                 "port": port,
-                "error": e.to_string(),
+                "error": "DOM inspection failed",
                 "hint": "CDP evaluation failed; fall back to inspect_window and screenshot(region=...)."
             })
             .to_string(),
@@ -618,6 +625,25 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn require_one_matching_local_tab() {
+        let page = |title: &str| {
+            json!({
+                "type": "page", "title": title, "url": "https://example.invalid/",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:9001/devtools/page/mock"
+            })
+        };
+        let select = |tabs| select_cdp_target("Accounts - Browser", vec![(9001, tabs)]);
+        assert!(select(vec![page("Account"), page("Other")]).is_none());
+        assert!(select(vec![page("")]).is_none());
+        assert!(select(vec![page("Accounts"), page("Accounts")]).is_none());
+        let mut wrong_port = page("Accounts");
+        wrong_port["webSocketDebuggerUrl"] = json!("ws://localhost:9002/devtools/page/mock");
+        assert!(select(vec![wrong_port]).is_none());
+        let found = select(vec![page("Other"), page("Accounts")]).unwrap();
+        assert_eq!(found.title, "Accounts");
+    }
 
     fn mock_ws_accept_header() -> String {
         // Minimal valid 101 handshake reply (our client checks HTTP 101 status).
@@ -684,8 +710,7 @@ mod tests {
                             "result": {
                                 "type": "object",
                                 "value": {
-                                    "url": "http://127.0.0.1:8080/dashboard",
-                                    "title": "Dashboard Layout",
+                                    "url": "http://127.0.0.1:8080",
                                     "viewport": {"w": 1600, "h": 872, "dpr": 2},
                                     "canvases": [],
                                     "total_matched": 1,
@@ -748,7 +773,7 @@ mod tests {
 
     #[test]
     fn build_dom_inspect_js_includes_aria_roles_and_unifies_0_to_1000_coords() {
-        let js = build_dom_inspect_js(Some([0, 0, 2560, 1440]), "", "", 60);
+        let js = build_dom_inspect_js("Dashboard Layout", Some([0, 0, 2560, 1440]), "", "", 60);
         assert!(js.contains(r#"[role="separator"]"#));
         assert!(js.contains(r#"[role="switch"]"#));
         assert!(js.contains("aria-valuemin"));

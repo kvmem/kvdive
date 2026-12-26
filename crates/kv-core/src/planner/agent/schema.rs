@@ -125,12 +125,12 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "inspect_dom",
-                "description": "Read-only browser DOM & layout geometry inspector for Chromium-based web browsers (auto-connects to local CDP if available; otherwise reports cdp_available=false cleanly so you fall back to inspect_window / screenshot). Returns exact visible HTML elements with tag, role (including slider/separator/switch), label/title, CSS selector, occlusion flag, ARIA/range [min,max] and current value for sliders/separators, and unified 0..1000 window coordinates `win_pt=[cx,cy]` and `win_box=[x1,y1,x2,y2]` (ready for click_point(refine=false) or drag_point), plus canvas bounding boxes.",
+                "description": "Read-only browser DOM & layout geometry inspector for Chromium-based web browsers (auto-connects to local CDP if available; otherwise reports cdp_available=false cleanly so you fall back to inspect_window / screenshot). Requires a unique matching visible tab. Form contents and full URLs are withheld. Returns visible HTML elements with tag, role (including slider/separator/switch), label/title, CSS selector, occlusion flag, ARIA/range [min,max] and current value for sliders/separators, and unified 0..1000 window coordinates `win_pt=[cx,cy]` and `win_box=[x1,y1,x2,y2]` (ready for click_point(refine=false) or drag_point), plus canvas bounding boxes.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string", "description": "Optional browser window id; defaults to active foreground window"},
-                        "filter": {"type": "string", "description": "Optional case-insensitive substring matching element text, aria-label, title, placeholder, value, or selector"},
+                        "filter": {"type": "string", "description": "Optional case-insensitive substring matching visible text, public labels, numeric slider value, or selector. Form contents are excluded"},
                         "selector": {"type": "string", "description": "Optional CSS selector (e.g. 'button, .card, input[type=range]') to inspect specific webpage elements"},
                         "max_items": {"type": "integer", "description": "Max elements to return (1..120, default 60)"}
                     },
