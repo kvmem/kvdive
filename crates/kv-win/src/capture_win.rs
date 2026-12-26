@@ -49,14 +49,14 @@ fn scaled_dimensions(sw: i32, sh: i32, max_edge: u32) -> (i32, i32) {
     }
 }
 
-fn capture_region_rgb_scaled(
+fn capture_region_bgra_scaled(
     sx: i32,
     sy: i32,
     sw: i32,
     sh: i32,
     dst_w: i32,
     dst_h: i32,
-) -> Result<RgbImage> {
+) -> Result<Vec<u8>> {
     if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
         return Err(anyhow!(
             "Invalid capture size {}x{} -> {}x{}",
@@ -66,7 +66,7 @@ fn capture_region_rgb_scaled(
             dst_h
         ));
     }
-    let bgra = unsafe {
+    unsafe {
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Result<Vec<u8>> {
             let scr = GetDC(HWND::default());
@@ -120,9 +120,29 @@ fn capture_region_rgb_scaled(
         if !prev.is_invalid() {
             let _ = SetThreadDpiAwarenessContext(prev);
         }
-        res?
-    };
+        res
+    }
+}
 
+fn bgra_to_bt601_luma(bgra: &[u8]) -> Vec<u8> {
+    let mut luma = Vec::with_capacity(bgra.len() / 4);
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    for px in bgra.chunks_exact(4) {
+        luma.push(((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114 + 500) / 1000)
+            as u8);
+    }
+    luma
+}
+
+fn capture_region_rgb_scaled(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Result<RgbImage> {
+    let bgra = capture_region_bgra_scaled(sx, sy, sw, sh, dst_w, dst_h)?;
     let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
     #[allow(clippy::chunks_exact_to_as_chunks)]
     for px in bgra.chunks_exact(4) {
@@ -337,6 +357,30 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     Ok(data_url)
 }
 
+/// Capture `target` directly as a downscaled 8-bit BT.601 grayscale buffer via Win32 GDI
+/// `StretchBlt(HALFTONE)`, skipping RGB allocation, JPEG encoding, base64, and JPEG decoding.
+pub fn capture_window_gray_sync(target: &WindowInfo, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
+    let r = window_rect_dpi(hwnd).ok_or_else(|| anyhow!("GetWindowRect failed"))?;
+    let (sw, sh) = screen_dimensions();
+    let left = r.left.max(0);
+    let top = r.top.max(0);
+    let right = r.right.min(sw);
+    let bottom = r.bottom.min(sh);
+    let w = right - left;
+    let h = bottom - top;
+    let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
+    if dst_w < 32 || dst_h < 32 {
+        return Err(anyhow!(
+            "Window too small for grayscale capture: {}x{}",
+            dst_w,
+            dst_h
+        ));
+    }
+    let bgra = capture_region_bgra_scaled(left, top, w, h, dst_w, dst_h)?;
+    Ok((dst_w as u32, dst_h as u32, bgra_to_bt601_luma(&bgra)))
+}
+
 /// Capture a normalized `[x1, y1, x2, y2]` (`0..1000`) sub-region of `target` directly at
 /// native screen DPI (reusing the cached native framebuffer when fresh), preserving full detail
 /// for horizontal/vertical sibling alignment and dense web UI inspection.
@@ -462,7 +506,7 @@ pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
 
 #[cfg(test)]
 mod tests {
-    use super::scaled_dimensions;
+    use super::{bgra_to_bt601_luma, scaled_dimensions};
 
     #[test]
     fn scaled_dimensions_preserves_aspect_and_bounds() {
@@ -470,5 +514,17 @@ mod tests {
         assert_eq!(scaled_dimensions(3200, 2000, 480), (480, 300));
         assert_eq!(scaled_dimensions(800, 600, 1024), (800, 600));
         assert_eq!(scaled_dimensions(1920, 1080, 0), (1920, 1080));
+    }
+
+    #[test]
+    fn bgra_to_bt601_luma_matches_standard_weights() {
+        // Pure red (B=0, G=0, R=255), pure green, pure blue, pure white
+        let bgra = [
+            0u8, 0, 255, 255, // red -> round(255 * 0.299) = 76
+            0, 255, 0, 255, // green -> round(255 * 0.587) = 150
+            255, 0, 0, 255, // blue -> round(255 * 0.114) = 29
+            255, 255, 255, 255, // white -> 255
+        ];
+        assert_eq!(bgra_to_bt601_luma(&bgra), vec![76, 150, 29, 255]);
     }
 }
