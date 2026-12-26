@@ -920,6 +920,17 @@ Gtk.main()
                                     }
                                 }
                                 HudCmd::ResolveConfirm(dec) => {
+                                    // Physical-origin guard: reject WebKit confirm clicks injected
+                                    // during KV-Dive's own synthetic input suppression window.
+                                    if dec == ConfirmDecision::Confirmed {
+                                        let ts = now_ms();
+                                        let sup_until = SUPPRESS_TAKEOVER_UNTIL_MS
+                                            .load(Ordering::SeqCst)
+                                            .max(crate::safety_linux::takeover_suppressed_until_ms());
+                                        if ts < sup_until {
+                                            continue;
+                                        }
+                                    }
                                     if let Some(mut ac) = active_confirm.take() {
                                         if let Ok(mut g) = confirm_rects_bg.lock() {
                                             *g = None;
