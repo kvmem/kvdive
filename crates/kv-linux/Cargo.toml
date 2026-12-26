@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust Linux X11/XTest, MIT-SHM/XComposite capture, AT-SPI2, and GTK3/WebKit2 HUD backend for KV-Dive"
 
 [dependencies]
 anyhow.workspace = true

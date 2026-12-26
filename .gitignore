@@ -1,6 +1,7 @@
-# Rust build artifacts
+# Rust build & release packaging artifacts
 /target/
 **/target/
+/dist/
 
 # Local runtime models, binaries & audio assets
 audio/

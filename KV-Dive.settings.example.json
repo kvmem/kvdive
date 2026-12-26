@@ -13,7 +13,7 @@
     "args": ["{prompt}"],
     "workdir": "~/KV-Dive-Workspace",
     "timeoutSec": 240,
-    "showTerminal": true,
+    "showTerminal": false,
     "env": {}
   }
 }

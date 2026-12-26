@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+description = "OpenAI-compatible multimodal HTTP/SSE client and KVMem full-duplex KV-cache protocol adapter"
 
 [dependencies]
 anyhow.workspace = true
