@@ -7,7 +7,8 @@ use kv_core::types::{MouseButton, OverlayClickResult, WindowInfo};
 use std::time::Duration;
 use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -19,10 +20,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
     VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
-    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_LEFT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetSystemMetrics, WindowFromPoint, GA_ROOT,
@@ -348,9 +349,11 @@ pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
 fn map_vk(key: &str) -> Option<VIRTUAL_KEY> {
     let low = key.trim().to_lowercase();
     match low.as_str() {
-        "ctrl" | "control" => Some(VK_CONTROL),
-        "alt" | "menu" => Some(VK_MENU),
-        "shift" => Some(VK_SHIFT),
+        // Use concrete left-side modifier VKs (VK_LCONTROL / VK_LMENU / VK_LSHIFT) so modern
+        // Win11 WinUI 3 / Electron / Chromium apps never drop modifier state on shortcuts.
+        "ctrl" | "control" => Some(VK_LCONTROL),
+        "alt" | "menu" => Some(VK_LMENU),
+        "shift" => Some(VK_LSHIFT),
         "win" | "meta" | "super" => Some(VK_LWIN),
         "enter" | "return" => Some(VK_RETURN),
         "escape" | "esc" => Some(VK_ESCAPE),
@@ -426,36 +429,198 @@ fn send_vk_event(vk: VIRTUAL_KEY, key_up: bool) -> bool {
     unsafe { SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
-fn send_unicode_char(ch: u16) {
+fn send_unicode_scalar(ch: char) {
+    let mut buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut buf);
     unsafe {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: ch,
-                        dwFlags: KEYEVENTF_UNICODE,
-                        time: 0,
-                        dwExtraInfo: 0,
+        if units.len() == 1 {
+            let u = units[0];
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: u,
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
                     },
                 },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: ch,
-                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: u,
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
                     },
                 },
-            },
-        ];
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        } else {
+            // Standard Windows WM_CHAR surrogate-pair order: high down/up then low down/up.
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: units[0],
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: units[0],
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: units[1],
+                            dwFlags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: units[1],
+                            dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
     }
+}
+
+/// BMP text (including Chinese, ASCII, and BMP symbols like `✅`) bypasses Windows Chinese IME
+/// cleanly via direct `KEYEVENTF_UNICODE` without touching the clipboard. Only astral emoji
+/// (`U+10000+`, which WinUI 3 RichEdit drops over `WM_CHAR`) or long non-ASCII paragraphs (`>=48`
+/// chars) route through clipboard-preserving `Ctrl+V` paste.
+fn should_use_clipboard_paste_for_literal(lit: &str) -> bool {
+    lit.chars().any(|c| (c as u32) > 0xFFFF) || (!lit.is_ascii() && lit.chars().count() >= 48)
+}
+
+enum ClipboardSnapshot {
+    Empty,
+    Text(String),
+    NonText,
+}
+
+fn snapshot_clipboard_text_only() -> Option<ClipboardSnapshot> {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if !opened {
+            return None;
+        }
+        let snap = if CountClipboardFormats() == 0 {
+            ClipboardSnapshot::Empty
+        } else if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+            match GetClipboardData(CF_UNICODETEXT.0 as u32) {
+                Ok(h) if !h.0.is_null() => {
+                    let hglobal = windows::Win32::Foundation::HGLOBAL(h.0);
+                    let ptr = GlobalLock(hglobal) as *const u16;
+                    if ptr.is_null() {
+                        ClipboardSnapshot::NonText
+                    } else {
+                        let mut len = 0usize;
+                        while len < 1_048_576 && *ptr.add(len) != 0 {
+                            len += 1;
+                        }
+                        let slice = std::slice::from_raw_parts(ptr, len);
+                        let txt = String::from_utf16_lossy(slice);
+                        let _ = GlobalUnlock(hglobal);
+                        ClipboardSnapshot::Text(txt)
+                    }
+                }
+                _ => ClipboardSnapshot::NonText,
+            }
+        } else {
+            ClipboardSnapshot::NonText
+        };
+        let _ = CloseClipboard();
+        Some(snap)
+    }
+}
+
+/// Read current plain-text (`CF_UNICODETEXT`) clipboard content, if present.
+pub fn get_clipboard_unicode() -> Option<String> {
+    match snapshot_clipboard_text_only()? {
+        ClipboardSnapshot::Text(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn clear_clipboard() {
+    unsafe {
+        for _ in 0..6 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+}
+
+/// Paste multi-character CJK/non-ASCII text atomically via Ctrl+V while preserving any
+/// previous plain-text clipboard content (and refusing to overwrite non-text clipboard items
+/// such as screenshots or copied files, falling back cleanly to `KEYEVENTF_UNICODE`).
+fn try_paste_preserving_clipboard(target: &WindowInfo, text: &str) -> bool {
+    let Some(snap) = snapshot_clipboard_text_only() else {
+        return false;
+    };
+    if matches!(snap, ClipboardSnapshot::NonText) {
+        return false;
+    }
+    if set_clipboard_unicode(text).is_err() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(24));
+    let pasted = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
+    std::thread::sleep(Duration::from_millis(95));
+    match snap {
+        ClipboardSnapshot::Text(prev) => {
+            let _ = set_clipboard_unicode(&prev);
+        }
+        ClipboardSnapshot::Empty => clear_clipboard(),
+        ClipboardSnapshot::NonText => {}
+    }
+    pasted
 }
 
 /// Normalize chord syntax so both `("s", ["ctrl"])` and `("ctrl+s", [])` work cleanly.
@@ -496,6 +661,11 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
         // Explicit IME-bypassing literal text sequence from agent `send_keys(text=...)`
         if raw_mods.is_empty() {
             if let Some(lit) = raw_key.strip_prefix("\0lit:") {
+                if should_use_clipboard_paste_for_literal(lit)
+                    && try_paste_preserving_clipboard(target, lit)
+                {
+                    continue;
+                }
                 for ch in lit.chars() {
                     if ch == '\n' || ch == '\r' {
                         send_vk_event(VK_RETURN, false);
@@ -506,14 +676,11 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                         std::thread::sleep(Duration::from_millis(16));
                         send_vk_event(VK_TAB, true);
                     } else {
-                        let mut buf = [0u16; 2];
-                        for &u in ch.encode_utf16(&mut buf).iter() {
-                            send_unicode_char(u);
-                        }
+                        send_unicode_scalar(ch);
                     }
-                    std::thread::sleep(Duration::from_millis(18));
+                    std::thread::sleep(Duration::from_millis(7));
                 }
-                std::thread::sleep(Duration::from_millis(28));
+                std::thread::sleep(Duration::from_millis(24));
                 continue;
             }
         }
@@ -525,30 +692,30 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
             let mut chars = trimmed.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
                 if !ch.is_ascii_alphanumeric() {
-                    for u in trimmed.encode_utf16() {
-                        send_unicode_char(u);
-                    }
-                    std::thread::sleep(Duration::from_millis(28));
+                    send_unicode_scalar(ch);
+                    std::thread::sleep(Duration::from_millis(24));
                     continue;
                 }
             }
         }
         let Some(main_vk) = map_vk(&key) else {
             if mod_vks.is_empty() {
+                if should_use_clipboard_paste_for_literal(&key)
+                    && try_paste_preserving_clipboard(target, &key)
+                {
+                    continue;
+                }
                 for ch in key.chars() {
                     if ch == '\n' {
                         send_vk_event(VK_RETURN, false);
                         std::thread::sleep(Duration::from_millis(16));
                         send_vk_event(VK_RETURN, true);
                     } else {
-                        let mut buf = [0u16; 2];
-                        for &u in ch.encode_utf16(&mut buf).iter() {
-                            send_unicode_char(u);
-                        }
+                        send_unicode_scalar(ch);
                     }
-                    std::thread::sleep(Duration::from_millis(18));
+                    std::thread::sleep(Duration::from_millis(7));
                 }
-                std::thread::sleep(Duration::from_millis(28));
+                std::thread::sleep(Duration::from_millis(24));
                 continue;
             }
             return false;
@@ -623,4 +790,19 @@ pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
     }
     std::thread::sleep(Duration::from_millis(25));
     send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_paste_routing_keeps_bmp_direct_and_pastes_astral_or_long_cjk() {
+        assert!(!should_use_clipboard_paste_for_literal("Done"));
+        assert!(!should_use_clipboard_paste_for_literal("=SUM(A1:A5)"));
+        assert!(!should_use_clipboard_paste_for_literal("明天三点开会 ✅"));
+        assert!(should_use_clipboard_paste_for_literal("进度同步 🚀"));
+        let long_cjk = "明天下午三点在会议室同步本周的实验结果与下一阶段的产品迭代计划，请大家提前把核心数据和截图整理好并放到共享目录里。";
+        assert!(should_use_clipboard_paste_for_literal(long_cjk));
+    }
 }

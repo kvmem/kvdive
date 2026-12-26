@@ -13,13 +13,15 @@ use tokio::sync::{mpsc, watch};
 const HUD_HTML: &str = include_str!("../assets/hud/index.html");
 const MAX_STEP_ROWS: usize = 32;
 const MAX_HISTORY_ENTRIES: usize = 6;
-const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
+const COLLAPSE_SHORT_MS: u64 = 2200;
+const COLLAPSE_RICH_MS: u64 = 8000;
 
 /// Unified user/system HUD signal shared across Windows and Linux runtimes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudSignal {
     Stop,
     Mute,
+    ToggleSound,
     Takeover,
     CancelWorkers,
     OpenWorkspace,
@@ -75,12 +77,16 @@ pub struct HudSnapshot {
     pub worker: Option<WorkerHudStatus>,
     pub confirm: Option<HudConfirmView>,
     pub drawer_open: bool,
+    pub spotlight_open: bool,
+    pub spotlight_shortcut: String,
+    pub sound_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HudUiAction {
     Mute,
+    ToggleSound,
     Stop,
     CancelWorkers,
     OpenWorkspace,
@@ -88,6 +94,7 @@ pub enum HudUiAction {
     SubmitPrompt { text: String },
     ConfirmDecision { decision: String },
     DrawerChanged { open: bool },
+    SpotlightChanged { open: bool },
     Quit,
 }
 
@@ -115,6 +122,9 @@ struct HudHubInner {
     worker: Option<WorkerHudStatus>,
     confirm: Option<PendingConfirmView>,
     drawer_open: bool,
+    spotlight_open: bool,
+    spotlight_shortcut: String,
+    sound_enabled: bool,
 }
 
 impl Default for HudHubInner {
@@ -123,8 +133,8 @@ impl Default for HudHubInner {
             seq: 1,
             next_hist_id: 1,
             state: "ready".into(),
-            label: "KV-Dive 就绪".into(),
-            detail: "等待语音指令…".into(),
+            label: "KV-Dive".into(),
+            detail: String::new(),
             prompt: String::new(),
             reply: String::new(),
             turn_started: None,
@@ -137,6 +147,9 @@ impl Default for HudHubInner {
             worker: None,
             confirm: None,
             drawer_open: false,
+            spotlight_open: false,
+            spotlight_shortcut: "Alt+Space".into(),
+            sound_enabled: true,
         }
     }
 }
@@ -491,6 +504,47 @@ impl HudHub {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.drawer_open != open {
             g.drawer_open = open;
+            if open {
+                g.spotlight_open = false;
+            }
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_spotlight_open(&self, open: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.spotlight_open != open {
+            g.spotlight_open = open;
+            if open {
+                g.drawer_open = false;
+            }
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn toggle_spotlight(&self) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = !g.spotlight_open;
+        g.spotlight_open = next;
+        if next {
+            g.drawer_open = false;
+        }
+        self.bump(&mut g);
+        next
+    }
+
+    pub fn set_spotlight_shortcut(&self, shortcut: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.spotlight_shortcut != shortcut {
+            g.spotlight_shortcut = shortcut.to_string();
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_sound_enabled(&self, enabled: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.sound_enabled != enabled {
+            g.sound_enabled = enabled;
             self.bump(&mut g);
         }
     }
@@ -522,9 +576,14 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
     } else {
         g.final_elapsed_ms
     };
+    let collapse_ms = if g.artifacts.is_empty() && g.reply.chars().count() <= 48 {
+        COLLAPSE_SHORT_MS
+    } else {
+        COLLAPSE_RICH_MS
+    };
     let recently_finished = g
         .finished_at
-        .map(|t| t.elapsed() < Duration::from_secs(COLLAPSE_AFTER_DONE_SECS))
+        .map(|t| t.elapsed() < Duration::from_millis(collapse_ms))
         .unwrap_or(false);
     let confirm = g.confirm.as_ref().map(|c| {
         let rem = c
@@ -556,6 +615,9 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         worker: g.worker.clone(),
         confirm,
         drawer_open: g.drawer_open,
+        spotlight_open: g.spotlight_open,
+        spotlight_shortcut: g.spotlight_shortcut.clone(),
+        sound_enabled: g.sound_enabled,
     }
 }
 
@@ -661,6 +723,9 @@ async fn handle_http_conn(
                     HudUiAction::Mute => {
                         let _ = signal_tx.send(HudSignal::Mute);
                     }
+                    HudUiAction::ToggleSound => {
+                        let _ = signal_tx.send(HudSignal::ToggleSound);
+                    }
                     HudUiAction::Stop => {
                         if let Some(ref res) = confirm_resolver {
                             res(ConfirmDecision::Stopped);
@@ -682,6 +747,14 @@ async fn handle_http_conn(
                     HudUiAction::SubmitPrompt { text } => {
                         let trimmed = text.trim();
                         if !trimmed.is_empty() {
+                            {
+                                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.spotlight_open {
+                                    g.spotlight_open = false;
+                                    g.seq = g.seq.saturating_add(1);
+                                    let _ = ver_tx.send(g.seq);
+                                }
+                            }
                             let _ = signal_tx.send(HudSignal::SubmitPrompt(trimmed.to_string()));
                         }
                     }
@@ -702,6 +775,20 @@ async fn handle_http_conn(
                         let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
                         if g.drawer_open != open {
                             g.drawer_open = open;
+                            if open {
+                                g.spotlight_open = false;
+                            }
+                            g.seq = g.seq.saturating_add(1);
+                            let _ = ver_tx.send(g.seq);
+                        }
+                    }
+                    HudUiAction::SpotlightChanged { open } => {
+                        let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.spotlight_open != open {
+                            g.spotlight_open = open;
+                            if open {
+                                g.drawer_open = false;
+                            }
                             g.seq = g.seq.saturating_add(1);
                             let _ = ver_tx.send(g.seq);
                         }

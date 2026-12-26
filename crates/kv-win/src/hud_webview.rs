@@ -23,19 +23,21 @@ use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, IsWindow, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
-    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_MOUSEACTIVATE, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_MOUSEACTIVATE,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::hud_win::{
@@ -77,6 +79,8 @@ enum HostMsg {
     Resize {
         w: f32,
         h: f32,
+        #[serde(default)]
+        centered: bool,
     },
     MoveBy {
         dx: f32,
@@ -84,6 +88,9 @@ enum HostMsg {
     },
     SetFocusable {
         value: bool,
+    },
+    SetTheme {
+        theme: String,
     },
     CopyText {
         text: String,
@@ -176,25 +183,29 @@ unsafe fn handle_host_message(
     let margin = (18.0 * scale).round() as i32;
 
     match msg {
-        HostMsg::Resize { w, h } => {
-            let phys_w = (w * scale).round().clamp(120.0, 720.0) as i32;
+        HostMsg::Resize { w, h, centered } => {
+            let phys_w = (w * scale).round().clamp(120.0, 840.0) as i32;
             let phys_h = (h * scale).round().clamp(32.0, 960.0) as i32;
+            let work_w = (work.right - work.left).max(640);
+            let work_h = (work.bottom - work.top).max(480);
             let (nx, ny, hidden) = {
                 let mut g = lock_geo();
-                let mut nx = if g.user_dragged {
-                    g.x
+                let (raw_x, raw_y) = if centered {
+                    (
+                        work.left + (work_w - phys_w) / 2,
+                        work.top + ((work_h as f32) * 0.17).round() as i32,
+                    )
+                } else if g.user_dragged {
+                    (g.x, g.y)
                 } else {
-                    work.right - phys_w - margin
+                    (work.right - phys_w - margin, work.top + margin)
                 };
-                let mut ny = if g.user_dragged {
-                    g.y
-                } else {
-                    work.top + margin
-                };
-                nx = nx.clamp(work.left, (work.right - phys_w).max(work.left));
-                ny = ny.clamp(work.top, (work.bottom - phys_h).max(work.top));
-                g.x = nx;
-                g.y = ny;
+                let nx = raw_x.clamp(work.left, (work.right - phys_w).max(work.left));
+                let ny = raw_y.clamp(work.top, (work.bottom - phys_h).max(work.top));
+                if !centered {
+                    g.x = nx;
+                    g.y = ny;
+                }
                 g.w = phys_w;
                 g.h = phys_h;
                 (nx, ny, g.hidden)
@@ -240,12 +251,27 @@ unsafe fn handle_host_message(
                 }
                 WEBVIEW_FOCUSABLE.store(true, Ordering::SeqCst);
                 set_noactivate_style(hwnd, false);
+                let my_tid = GetCurrentThreadId();
+                let fg_tid = if cur_fg.0 as isize != 0 {
+                    GetWindowThreadProcessId(cur_fg, None)
+                } else {
+                    0
+                };
+                let attached = fg_tid != 0
+                    && fg_tid != my_tid
+                    && AttachThreadInput(fg_tid, my_tid, true).as_bool();
                 let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(fg_tid, my_tid, false);
+                }
                 if let Some(ctrl) = ctrl_holder.borrow().as_ref() {
                     let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
                 }
                 if let Some(wv) = wv_opt {
-                    let js = HSTRING::from("document.getElementById('composer-input')?.focus();");
+                    let js = HSTRING::from(
+                        "(document.getElementById('spotlight-input') || document.getElementById('composer-input'))?.focus();",
+                    );
                     let _ = wv.ExecuteScript(PCWSTR(js.as_ptr()), None);
                 }
             } else {
@@ -264,6 +290,19 @@ unsafe fn handle_host_message(
                     }
                 }
             }
+        }
+        HostMsg::SetTheme { theme } => {
+            let dark_val: i32 = if theme.eq_ignore_ascii_case("light") {
+                0
+            } else {
+                1
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const _ as *const _,
+                std::mem::size_of_val(&dark_val) as u32,
+            );
         }
         HostMsg::CopyText { text } => {
             let _ = copy_text_to_clipboard(hwnd, &text);
@@ -359,7 +398,14 @@ impl WebViewHudHost {
             &corner as *const _ as *const _,
             std::mem::size_of_val(&corner) as u32,
         );
-        // DWMSBT_TRANSIENTWINDOW = 3 (Win11 Acrylic frosted glass)
+        // DWMSBT_TRANSIENTWINDOW = 3 (Win11 Acrylic frosted glass), default dark until UI sends theme
+        let dark_val: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const _ as *const _,
+            std::mem::size_of_val(&dark_val) as u32,
+        );
         let acrylic: i32 = 3;
         let _ = DwmSetWindowAttribute(
             hwnd,

@@ -20,6 +20,8 @@ mod windows_win;
 
 #[cfg(windows)]
 pub use hud_win::{HudHandle, HudSignal};
+#[cfg(windows)]
+pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
 
 #[cfg(not(windows))]
 mod stub {
@@ -38,6 +40,7 @@ mod stub {
         }
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
+        pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}

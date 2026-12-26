@@ -451,14 +451,14 @@ pub(crate) fn assemble_send_keys_chords(
     normalized_chords
 }
 
-/// Generic high-risk/destructive GUI control matcher (zero app-specific names).
+/// Generic high-risk / destructive / outbound-commit GUI control matcher (zero app-specific names).
 /// Triggers the local interactive `Confirm action?` overlay gate before dispatching the click.
 pub fn is_destructive_gui_target(label: &str) -> bool {
     let lower = label.trim().to_lowercase();
     if lower.is_empty() {
         return false;
     }
-    const PATTERNS: &[&str] = &[
+    const DESTRUCTIVE_PATTERNS: &[&str] = &[
         "reset the canvas",
         "reset canvas",
         "clear canvas",
@@ -479,6 +479,9 @@ pub fn is_destructive_gui_target(label: &str) -> bool {
         "erase all",
         "drop all",
         "uninstall",
+        "delete chat",
+        "delete conversation",
+        "leave group",
         "清空画布",
         "重置画布",
         "全部删除",
@@ -491,8 +494,156 @@ pub fn is_destructive_gui_target(label: &str) -> bool {
         "格式化",
         "恢复出厂",
         "卸载",
+        "删除聊天记录",
+        "清空聊天记录",
+        "退出群聊",
+        "解散群聊",
+        "移出群聊",
     ];
-    PATTERNS.iter().any(|p| lower.contains(p))
+    if DESTRUCTIVE_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    // Extract the concrete button caption when given a formatted UIA control row such as
+    // `Button "发送" @(820,910)` so outbound-commit matching stays accurate and free of false hits.
+    let raw_caption = if let Some(start) = label.find('"') {
+        if let Some(end) = label[start + 1..].find('"') {
+            label[start + 1..start + 1 + end].trim()
+        } else {
+            label.trim()
+        }
+    } else {
+        label.trim()
+    };
+    let cap = raw_caption.to_lowercase();
+    if cap.is_empty() {
+        return false;
+    }
+    // Strip shortcut hints in parentheses such as `发送 (Ctrl+Enter)` or `Send (Enter)`.
+    let cap_base = cap
+        .split(['(', '（'])
+        .next()
+        .unwrap_or(&cap)
+        .trim();
+
+    // Exclude harmless read-only / filter / status labels.
+    const SAFE_EXCLUSIONS: &[&str] = &[
+        "已发送",
+        "发送记录",
+        "发送时间",
+        "发送方",
+        "发送人",
+        "发送状态",
+        "发件箱",
+        "发布时间",
+        "发布者",
+        "已发布",
+        "支付方式",
+        "付款方式",
+        "转账记录",
+        "sent",
+        "sender",
+        "sending",
+        "published",
+        "publisher",
+        "payment method",
+    ];
+    if SAFE_EXCLUSIONS.iter().any(|ex| cap_base.contains(ex)) {
+        return false;
+    }
+
+    // Exact/bounded outbound communication, publishing, and payment commit actions.
+    const EXACT_OUTBOUND_LABELS: &[&str] = &[
+        "send",
+        "send message",
+        "send email",
+        "send mail",
+        "send now",
+        "send all",
+        "reply all",
+        "publish",
+        "publish now",
+        "post comment",
+        "post reply",
+        "submit order",
+        "place order",
+        "pay now",
+        "confirm payment",
+        "transfer now",
+        "发送",
+        "发送消息",
+        "发送邮件",
+        "确认发送",
+        "立即发送",
+        "群发",
+        "群发消息",
+        "一键群发",
+        "立即发布",
+        "确认发布",
+        "发布文章",
+        "发布动态",
+        "提交审核",
+        "提交申请",
+        "提交订单",
+        "立即支付",
+        "确认支付",
+        "确认付款",
+        "立即付款",
+        "确认转账",
+        "立即转账",
+    ];
+    if EXACT_OUTBOUND_LABELS.contains(&cap_base) {
+        return true;
+    }
+
+    // Also match brief visual target descriptions emitted by click_point such as
+    // "蓝色发送按钮" / "右下角的发送按钮" / "blue Send button" / "点击发送" while avoiding
+    // long prose sentences or harmless metadata labels (already filtered by SAFE_EXCLUSIONS).
+    if cap_base.chars().count() <= 32 {
+        let mut stripped = cap_base
+            .trim_end_matches("按钮")
+            .trim_end_matches("图标")
+            .trim_end_matches("键")
+            .trim_end_matches("button")
+            .trim_end_matches("btn")
+            .trim_end_matches("icon")
+            .trim();
+        for prefix in [
+            "点击", "按下", "蓝色", "绿色", "红色", "主色", "右下角", "右上角", "底部", "下方",
+            "的", "click ", "the ", "blue ", "green ", "red ", "primary ", "bottom-right ",
+            "bottom right ",
+        ] {
+            while let Some(rest) = stripped.strip_prefix(prefix) {
+                stripped = rest.trim();
+            }
+        }
+        if EXACT_OUTBOUND_LABELS.contains(&stripped) {
+            return true;
+        }
+        const VISUAL_OUTBOUND_PHRASES: &[&str] = &[
+            "发送按钮",
+            "发送消息",
+            "发送邮件",
+            "立即发送",
+            "立即发布",
+            "立即支付",
+            "确认支付",
+            "确认付款",
+            "确认转账",
+            "提交订单",
+            "send button",
+            "send btn",
+            "send icon",
+            "send message",
+            "send email",
+            "publish button",
+            "pay now",
+        ];
+        if VISUAL_OUTBOUND_PHRASES.iter().any(|p| cap_base.contains(p)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Detect click targets that specify empty space or a relative placement offset (e.g. "below the
@@ -1194,7 +1345,7 @@ pub(super) async fn execute_agent_tool(
                 let dec = backend
                     .request_confirmation(&ConfirmRequest {
                         action_label: format!("点击「{}」", lbl),
-                        detail: "高危操作已暂停，请在浮窗确认或取消（不抢焦点）".into(),
+                        detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
                         timeout_secs: 10,
                         target: target_halo,
                     })
@@ -2075,7 +2226,7 @@ pub(super) async fn execute_agent_tool(
                 let dec = backend
                     .request_confirmation(&ConfirmRequest {
                         action_label: format!("点击「{}」", lbl),
-                        detail: "高危操作已暂停，请在浮窗确认或取消（不抢焦点）".into(),
+                        detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
                         timeout_secs: 10,
                         target: target_halo,
                     })
@@ -3317,6 +3468,23 @@ mod tests {
         ));
         assert!(is_destructive_gui_target("Delete All Tasks"));
         assert!(is_destructive_gui_target("彻底清除全部数据"));
+        assert!(is_destructive_gui_target("Button \"发送\" @(880,940)"));
+        assert!(is_destructive_gui_target(
+            "Button \"发送 (Ctrl+Enter)\" @(880,940)"
+        ));
+        assert!(is_destructive_gui_target("发送按钮"));
+        assert!(is_destructive_gui_target("蓝色发送按钮"));
+        assert!(is_destructive_gui_target("右下角的发送按钮"));
+        assert!(is_destructive_gui_target("点击发送"));
+        assert!(is_destructive_gui_target("Send Message"));
+        assert!(is_destructive_gui_target("blue Send button"));
+        assert!(is_destructive_gui_target("立即支付"));
+        assert!(is_destructive_gui_target("Confirm Payment"));
+        assert!(!is_destructive_gui_target("已发送"));
+        assert!(!is_destructive_gui_target("Button \"发送记录\" @(120,300)"));
+        assert!(!is_destructive_gui_target("Sent"));
+        assert!(!is_destructive_gui_target("Sender"));
+        assert!(!is_destructive_gui_target("Submit"));
         assert!(!is_destructive_gui_target("Save Report"));
         assert!(!is_destructive_gui_target("Add Task"));
     }

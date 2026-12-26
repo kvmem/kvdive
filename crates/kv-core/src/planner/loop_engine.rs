@@ -816,7 +816,7 @@ pub async fn run_compact_loop(
                         let dec = backend
                             .request_confirmation(&ConfirmRequest {
                                 action_label: format!("点击「{}」", short_lbl),
-                                detail: "检测到高危/不可逆界面操作，请确认后继续".into(),
+                                detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
                                 timeout_secs: 10,
                                 target: risky,
                             })
@@ -972,7 +972,7 @@ pub async fn run_compact_loop(
                                 let dec = backend
                                     .request_confirmation(&ConfirmRequest {
                                         action_label: format!("点击「{}」", short_b),
-                                        detail: "检测到高危/不可逆界面操作，请确认后继续".into(),
+                                        detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
                                         timeout_secs: 10,
                                         target: risky,
                                     })
@@ -1583,7 +1583,7 @@ async fn try_window_visual(
             let dec = backend
                 .request_confirmation(&ConfirmRequest {
                     action_label: format!("点击「{}」", label),
-                    detail: "检测到高危/不可逆界面操作，请确认后继续".into(),
+                    detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
                     timeout_secs: 10,
                     target: Some(risky),
                 })

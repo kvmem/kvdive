@@ -1,6 +1,12 @@
 pub mod asr;
 pub mod capture;
+pub mod chime;
 pub mod vad;
+
+pub use chime::{
+    init_sound_from_env, is_chime_echo_guard_active, is_sound_enabled, mark_chime_echo_guard,
+    play_chime_async, set_sound_enabled, ChimeKind,
+};
 
 use crate::asr::AsrServer;
 use crate::capture::spawn_mic_capture;
@@ -127,7 +133,17 @@ impl VoicePipeline {
                         last_level_emit = std::time::Instant::now();
                     }
                 }
-                for out in detector.feed(&chunk) {
+                // While our own subtle UI chime is decaying over speakers and the user is NOT
+                // already mid-utterance, feed silence into Silero VAD so speaker echo cannot
+                // self-trigger a false SpeechStart wake.
+                let echo_muted_buf;
+                let vad_slice: &[u8] = if !in_speech && chime::is_chime_echo_guard_active() {
+                    echo_muted_buf = vec![0u8; chunk.len()];
+                    &echo_muted_buf
+                } else {
+                    &chunk
+                };
+                for out in detector.feed(vad_slice) {
                     match out {
                         VadOutput::SpeechStart => {
                             in_speech = true;

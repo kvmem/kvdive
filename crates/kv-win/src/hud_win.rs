@@ -83,11 +83,12 @@ const MENU_TOGGLE_HUD: u32 = 1004;
 const MENU_OPEN_WORKSPACE: u32 = 1005;
 const MENU_QUIT: u32 = 1006;
 const MENU_TOGGLE_DRAWER: u32 = 1007;
+const MENU_SPOTLIGHT: u32 = 1008;
 
 const TIMER_ANIM: usize = 101;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
-const HALO_DURATION_MS: f32 = 760.0;
-const PREVIEW_DURATION_MS: f32 = 650.0;
+const HALO_DURATION_MS: f32 = 940.0;
+const PREVIEW_DURATION_MS: f32 = 760.0;
 const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
 const MAX_STEP_ROWS: usize = 32;
@@ -95,9 +96,11 @@ const MAX_HISTORY_ENTRIES: usize = 6;
 const MAX_DRAWER_BODY_CONTENT_DP: f32 = 2400.0;
 
 const VK_ESCAPE_CODE: u32 = 0x1B;
+const VK_SPACE_CODE: u32 = 0x20;
 
 const HK_STOP: i32 = 1;
 const HK_MUTE: i32 = 2;
+const HK_SPOTLIGHT: i32 = 3;
 
 #[derive(Clone)]
 struct StepRow {
@@ -574,6 +577,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
+    let h_sp = HSTRING::from("快捷指令栏 (Alt+Space)");
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_SPOTLIGHT as usize,
+        PCWSTR(h_sp.as_ptr()),
+    );
+
     let drawer_label = if st.drawer_pinned {
         "收起详情面板"
     } else {
@@ -640,6 +651,16 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             tick_visuals(hwnd);
         }
         MENU_CANCEL_WORKER => emit_hud_signal(HudSignal::CancelWorkers),
+        MENU_SPOTLIGHT => {
+            {
+                let mut g = lock_state();
+                g.user_hidden = false;
+            }
+            if let Some(hub) = lock_hub().as_ref() {
+                hub.toggle_spotlight();
+            }
+            tick_visuals(hwnd);
+        }
         MENU_TOGGLE_DRAWER => {
             let next_open = {
                 let mut g = lock_state();
@@ -3345,17 +3366,26 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
 
     if label_h > 0 {
         let pill_w = label_w as f32;
-        let pill_h = sp(24.0, scale) as f32;
+        let pill_h = sp(26.0, scale) as f32;
         let pill_x = cx - pill_w * 0.5;
         let pill_y = (win_h - label_h + sp(2.0, scale)) as f32;
+        // Frosted Apple-style dark-glass intent pill with specular rim and leading dot
         canvas.fill_round_rect(
             pill_x,
             pill_y,
             pill_w,
             pill_h,
-            sp(11.0, scale) as f32,
-            Rgba::new(15, 20, 32, (232.0 * fade) as u8),
-            Some(accent.with_alpha((180.0 * fade) as u8)),
+            pill_h * 0.5,
+            Rgba::new(22, 24, 30, (236.0 * fade) as u8),
+            Some(Rgba::new(255, 255, 255, (56.0 * fade) as u8)),
+        );
+        canvas.draw_glow_dot(
+            pill_x + sp(12.0, scale) as f32,
+            pill_y + pill_h * 0.5,
+            sp(3.2, scale) as f32,
+            sp(7.5, scale) as f32,
+            accent.with_alpha((245.0 * fade) as u8),
+            fade,
         );
 
         let screen_dc = GetDC(HWND::default());
@@ -3367,9 +3397,9 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
                 let font = make_font(sp(13.0, scale), 600, &yahei);
                 let lbl: String = anim.target.label.chars().take(20).collect();
                 let r = RECT {
-                    left: pill_x as i32 + sp(8.0, scale),
+                    left: pill_x as i32 + sp(22.0, scale),
                     top: pill_y as i32,
-                    right: (pill_x + pill_w) as i32 - sp(8.0, scale),
+                    right: (pill_x + pill_w) as i32 - sp(10.0, scale),
                     bottom: (pill_y + pill_h) as i32,
                 };
                 draw_canvas_text(
@@ -3379,13 +3409,8 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
                     font,
                     r,
                     &lbl,
-                    Rgba::new(240, 248, 255, (250.0 * fade) as u8),
-                    (DT_VCENTER
-                        | DT_SINGLELINE
-                        | DT_NOPREFIX
-                        | DT_END_ELLIPSIS
-                        | windows::Win32::Graphics::Gdi::DT_CENTER)
-                        .0,
+                    Rgba::new(248, 250, 252, (248.0 * fade) as u8),
+                    (DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT).0,
                 );
                 let _ = DeleteObject(font);
                 let _ = DeleteObject(sbmp);
@@ -3840,22 +3865,38 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if let Some(tx) = GLOBAL_SIGNAL_TX
-                .get()
-                .and_then(|m| m.lock().ok())
-                .and_then(|g| g.clone())
-            {
-                match wp.0 as i32 {
-                    HK_STOP => {
-                        let _ = resolve_active_confirm(ConfirmDecision::Stopped);
-                        let _ = tx.send(HudSignal::Stop);
-                        tick_visuals(hwnd);
+            match wp.0 as i32 {
+                HK_SPOTLIGHT => {
+                    {
+                        let mut g = lock_state();
+                        g.user_hidden = false;
                     }
-                    HK_MUTE => {
+                    if let Some(hub) = lock_hub().as_ref() {
+                        hub.toggle_spotlight();
+                    }
+                    tick_visuals(hwnd);
+                }
+                HK_STOP => {
+                    let _ = resolve_active_confirm(ConfirmDecision::Stopped);
+                    if let Some(tx) = GLOBAL_SIGNAL_TX
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .and_then(|g| g.clone())
+                    {
+                        let _ = tx.send(HudSignal::Stop);
+                    }
+                    tick_visuals(hwnd);
+                }
+                HK_MUTE => {
+                    if let Some(tx) = GLOBAL_SIGNAL_TX
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .and_then(|g| g.clone())
+                    {
                         let _ = tx.send(HudSignal::Mute);
                     }
-                    _ => {}
                 }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -4067,10 +4108,21 @@ impl HudHandle {
                     tick_visuals(hwnd);
                 }
 
-                // Register Alt+Shift+S (stop) and Alt+Shift+M (mute)
+                // Register Alt+Shift+S (stop), Alt+Shift+M (mute), and Spotlight (Alt+Space, fallback Alt+Shift+Space)
                 let mods = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
                 let _ = RegisterHotKey(hwnd, HK_STOP, mods, b'S' as u32);
                 let _ = RegisterHotKey(hwnd, HK_MUTE, mods, b'M' as u32);
+                let alt_only = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0);
+                let spotlight_sc = if RegisterHotKey(hwnd, HK_SPOTLIGHT, alt_only, VK_SPACE_CODE).is_ok() {
+                    "Alt+Space"
+                } else if RegisterHotKey(hwnd, HK_SPOTLIGHT, mods, VK_SPACE_CODE).is_ok() {
+                    "Alt+Shift+Space"
+                } else {
+                    "Alt+Space"
+                };
+                if let Some(hub) = lock_hub().as_ref() {
+                    hub.set_spotlight_shortcut(spotlight_sc);
+                }
 
                 let hk_kb = if takeover || !headless {
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).ok()
@@ -4096,6 +4148,7 @@ impl HudHandle {
                 });
                 let _ = UnregisterHotKey(hwnd, HK_STOP);
                 let _ = UnregisterHotKey(hwnd, HK_MUTE);
+                let _ = UnregisterHotKey(hwnd, HK_SPOTLIGHT);
                 if let Some(k) = hk_kb {
                     let _ = UnhookWindowsHookEx(k);
                 }
@@ -4167,6 +4220,13 @@ impl HudHandle {
     pub fn set_audio_level(&self, level: f32) {
         if let Some(ref hub) = self.hub {
             hub.set_audio_level(level);
+        }
+    }
+
+    /// Sync procedural chime sound toggle state to the HUD UI.
+    pub fn set_sound_enabled(&self, enabled: bool) {
+        if let Some(ref hub) = self.hub {
+            hub.set_sound_enabled(enabled);
         }
     }
 

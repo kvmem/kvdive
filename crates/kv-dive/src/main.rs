@@ -900,6 +900,7 @@ async fn run_chat_mode(
                         hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
                     } else {
                         hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                        kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                     }
                 }));
             }
@@ -926,6 +927,11 @@ async fn run_chat_mode(
                         }
                     }
                     HudSignal::Mute => {}
+                    HudSignal::ToggleSound => {
+                        let next = !kv_audio::is_sound_enabled();
+                        kv_audio::set_sound_enabled(next);
+                        hud.set_sound_enabled(next);
+                    }
                     HudSignal::CancelWorkers => {
                         let ids = engine.cancel_workers(None).await;
                         if !ids.is_empty() {
@@ -1048,6 +1054,7 @@ async fn run_mic_mode(
                             hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
                         } else {
                             hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                            kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                         }
                     }));
                 }
@@ -1073,6 +1080,11 @@ async fn run_mic_mode(
                             println!("[快捷键] 已恢复监听");
                             hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
                         }
+                    }
+                    HudSignal::ToggleSound => {
+                        let next = !kv_audio::is_sound_enabled();
+                        kv_audio::set_sound_enabled(next);
+                        hud.set_sound_enabled(next);
                     }
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
@@ -1131,6 +1143,7 @@ async fn run_mic_mode(
                                         hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
                                     } else {
                                         hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                                        kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                                     }
                                 }));
                             }
@@ -1175,6 +1188,9 @@ async fn run_mic_mode(
                             // stop words or a real command before interrupting (prevents
                             // ambient noise or speaker leak from killing running tasks).
                             let _ = engine.on_speech_start().await;
+                            if !voice.is_muted() {
+                                kv_audio::play_chime_async(kv_audio::ChimeKind::ListenStart);
+                            }
                             hud_state(&hud, "listening", "正在聆听…", "请说出你的指令");
                         }
                     }
@@ -1282,6 +1298,7 @@ async fn run_mic_mode(
                                     hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
                                 } else {
                                     hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                                    kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                                 }
                             } else {
                                 hud_c.finish_turn("ready", "KV-Dive 就绪", "", res.elapsed_ms);
@@ -1372,6 +1389,7 @@ async fn run_mcp_mode(
                 }
                 HudSignal::SubmitPrompt(_)
                 | HudSignal::Mute
+                | HudSignal::ToggleSound
                 | HudSignal::CancelWorkers
                 | HudSignal::PowerResume
                 | HudSignal::Quit => {}
@@ -1425,6 +1443,7 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(args: Vec<String>) -> Result<()> {
+    kv_audio::init_sound_from_env();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1479,6 +1498,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         let takeover = std::env::var("DIVE_TAKEOVER").as_deref() != Ok("0");
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
+        hud.set_sound_enabled(kv_audio::is_sound_enabled());
         let backend: Arc<dyn DesktopBackend> = Arc::new(PlatformBackend::new(Some(hud.clone())));
         let engine = Arc::new(DesktopEngine::new(backend.clone(), mcp_cfg.clone()));
         return run_mcp_mode(engine, backend, mcp_cfg, hud, sig_rx).await;
@@ -1577,6 +1597,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         }
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
         let hud = HudHandle::start(headless, takeover, sig_tx);
+        hud.set_sound_enabled(kv_audio::is_sound_enabled());
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
         let sink = make_activity_sink(hud.clone());
         let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
@@ -1602,6 +1623,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     }
     let (sig_tx, sig_rx) = mpsc::unbounded_channel();
     let hud = HudHandle::start(headless, takeover, sig_tx);
+    hud.set_sound_enabled(kv_audio::is_sound_enabled());
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
     let sink = make_activity_sink(hud.clone());
     let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
@@ -1644,15 +1666,17 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
             );
             let hud_c = hud.clone();
             let eng_opt = eng_weak.upgrade();
-            let label = format!("后台任务{}", status_tag);
+            let label = status_tag.to_string();
             let body = if !preview.is_empty() {
-                format!("{}：{}", ev.job_id, preview)
+                preview.clone()
+            } else if !opened.is_empty() {
+                opened.trim().to_string()
             } else {
-                format!("{} ({:.1}s){}", ev.job_id, secs, opened)
+                format!("{}（{:.1}s）", status_tag, secs)
             };
             let full_summary = ev.outcome.summary.trim();
             let hud_reply = if !full_summary.is_empty() {
-                let mut s = format!("【{} · {:.1}s】\n{}", ev.job_id, secs, full_summary);
+                let mut s = full_summary.to_string();
                 if !opened.is_empty() {
                     s.push_str(&format!("\n{}", opened.trim()));
                 }
@@ -1661,6 +1685,7 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
                 body.clone()
             };
             let elapsed_ms = ev.outcome.elapsed_ms;
+            let was_cancelled = ev.outcome.cancelled;
             let opened_artifacts: Vec<String> = ev
                 .outcome
                 .opened_file
@@ -1682,6 +1707,9 @@ async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHandle
                             elapsed_ms,
                             &opened_artifacts,
                         );
+                        if !was_cancelled {
+                            kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                        }
                     }
                 });
             }
@@ -1745,6 +1773,9 @@ fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {
             glyph,
             ev.summary
         );
+        if ev.summary.starts_with("等待本地确认") {
+            kv_audio::play_chime_async(kv_audio::ChimeKind::Alert);
+        }
         hud.push_activity(&ev);
     })
 }

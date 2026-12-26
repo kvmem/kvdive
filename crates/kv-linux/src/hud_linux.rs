@@ -403,27 +403,41 @@ def get_workarea():
             return wa.x, wa.y, wa.width, wa.height
     return 0, 32, max(800, screen.get_width()), max(600, screen.get_height() - 32)
 
-state = {"x": 0, "y": 40, "w": 240, "h": 66, "dragged": False}
+state = {"x": 0, "y": 40, "w": 240, "h": 66, "dragged": False, "anchor_x": 0, "anchor_y": 40, "centered": False}
 
 def emit_rect():
     print(f"HUD_RECT {state['x']} {state['y']} {state['x']+state['w']} {state['y']+state['h']}", flush=True)
 
-def place_window(w, h):
+def place_window(w, h, centered=False):
     wx, wy, ww, wh = get_workarea()
     w = max(120, min(680, int(w)))
     h = max(44, min(780, int(h)))
-    if not state["dragged"]:
-        x = wx + ww - w - 10
-        y = wy + 8
+    if centered:
+        x = wx + (ww - w) // 2
+        y = wy + max(56, min(180, int(wh * 0.17)))
+        state["centered"] = True
     else:
-        x = state["x"]
-        y = state["y"]
+        state["centered"] = False
+        if not state["dragged"]:
+            x = wx + ww - w - 10
+            y = wy + 8
+        else:
+            x = state["anchor_x"]
+            y = state["anchor_y"]
     x = max(wx, min(wx + ww - w, x))
     y = max(wy, min(wy + wh - h, y))
+    if not centered:
+        state["anchor_x"], state["anchor_y"] = x, y
     state["x"], state["y"], state["w"], state["h"] = x, y, w, h
     win.resize(w, h)
     win.move(x, y)
     emit_rect()
+
+def on_focus_out(_widget, _event):
+    if win.get_accept_focus():
+        win.set_accept_focus(False)
+    return False
+win.connect("focus-out-event", on_focus_out)
 
 def on_draw(widget, cr):
     cr.set_operator(cairo.OPERATOR_CLEAR)
@@ -441,14 +455,17 @@ def on_host_msg(_ucm, js_res):
         return
     t = msg.get("type")
     if t == "resize":
-        place_window(msg.get("w", 240), msg.get("h", 66))
+        place_window(msg.get("w", 240), msg.get("h", 66), bool(msg.get("centered", False)))
     elif t == "move_by":
+        if state["centered"]:
+            return
         wx, wy, ww, wh = get_workarea()
         dx = int(round(msg.get("dx", 0)))
         dy = int(round(msg.get("dy", 0)))
         state["dragged"] = True
         state["x"] = max(wx, min(wx + ww - state["w"], state["x"] + dx))
         state["y"] = max(wy, min(wy + wh - state["h"], state["y"] + dy))
+        state["anchor_x"], state["anchor_y"] = state["x"], state["y"]
         win.move(state["x"], state["y"])
         emit_rect()
     elif t == "set_focusable":
@@ -801,9 +818,14 @@ Gtk.main()
                     let depth = screen.root_depth;
                     let sw = screen.width_in_pixels as i32;
 
-                    // Global Alt+Shift+S (Stop) and Alt+Shift+M (Mute) grabs
+                    // Global Alt+Shift+S (Stop), Alt+Shift+M (Mute), and Spotlight (Alt+Space or Alt+Shift+Space) grabs
                     let kc_s = find_keycode(&conn, b's' as u32);
                     let kc_m = find_keycode(&conn, b'm' as u32);
+                    let kc_space = if !headless && webkit_active {
+                        find_keycode(&conn, 0x0020)
+                    } else {
+                        None
+                    };
                     let base_mod = ModMask::M1 | ModMask::SHIFT;
                     let lock_variants = [
                         ModMask::default(),
@@ -821,6 +843,40 @@ Gtk.main()
                                 GrabMode::ASYNC,
                                 GrabMode::ASYNC,
                             );
+                        }
+                    }
+                    let mut spotlight_mod: Option<ModMask> = None;
+                    if let Some(sp_kc) = kc_space {
+                        let try_grab_space = |m: ModMask| -> bool {
+                            let ok = conn
+                                .grab_key(false, root, m, sp_kc, GrabMode::ASYNC, GrabMode::ASYNC)
+                                .ok()
+                                .and_then(|c| c.check().ok())
+                                .is_some();
+                            if ok {
+                                for lv in lock_variants.iter().skip(1) {
+                                    let _ = conn.grab_key(
+                                        false,
+                                        root,
+                                        m | *lv,
+                                        sp_kc,
+                                        GrabMode::ASYNC,
+                                        GrabMode::ASYNC,
+                                    );
+                                }
+                            }
+                            ok
+                        };
+                        if try_grab_space(ModMask::M1) {
+                            spotlight_mod = Some(ModMask::M1);
+                            if let Some(ref h) = hub_bg {
+                                h.set_spotlight_shortcut("Alt+Space");
+                            }
+                        } else if try_grab_space(base_mod) {
+                            spotlight_mod = Some(base_mod);
+                            if let Some(ref h) = hub_bg {
+                                h.set_spotlight_shortcut("Alt+Shift+Space");
+                            }
                         }
                     }
                     let _ = conn.flush();
@@ -1258,6 +1314,11 @@ Gtk.main()
                                         }
                                     } else if Some(kp.detail) == kc_m {
                                         let _ = sig_tx.send(HudSignal::Mute);
+                                    } else if spotlight_mod.is_some() && Some(kp.detail) == kc_space
+                                    {
+                                        if let Some(ref h) = hub_bg {
+                                            h.toggle_spotlight();
+                                        }
                                     }
                                 }
                                 Event::ButtonPress(bp) => {
@@ -1479,6 +1540,11 @@ Gtk.main()
                             let _ = conn.ungrab_key(kc, root, base_mod | lv);
                         }
                     }
+                    if let (Some(sp_kc), Some(sp_mod)) = (kc_space, spotlight_mod) {
+                        for lv in lock_variants {
+                            let _ = conn.ungrab_key(sp_kc, root, sp_mod | lv);
+                        }
+                    }
                     drop(_webkit_proc);
                     if let Some(ref h) = hub_bg {
                         h.shutdown();
@@ -1511,6 +1577,12 @@ Gtk.main()
         pub fn set_audio_level(&self, level: f32) {
             if let Some(ref hub) = self.hub {
                 hub.set_audio_level(level);
+            }
+        }
+
+        pub fn set_sound_enabled(&self, enabled: bool) {
+            if let Some(ref hub) = self.hub {
+                hub.set_sound_enabled(enabled);
             }
         }
 
@@ -1671,6 +1743,7 @@ mod stub_hud {
         }
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
+        pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}

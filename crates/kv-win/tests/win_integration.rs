@@ -160,17 +160,18 @@ mod windows_native_tests {
             style: HaloStyle::Click,
         });
         tokio::time::sleep(Duration::from_millis(120)).await;
-        // Interactive local Confirm gate layout & timeout sanity check (must not panic or steal focus)
+        // Interactive local Confirm gate layout & timeout sanity check on high-risk outbound Send
+        // (must not panic or steal focus, and must expose clickable Confirm/Cancel/Stop pills)
         let req = ConfirmRequest {
-            action_label: "点击「Reset the canvas」".into(),
-            detail: "高危操作已暂停，测试本地确认卡片渲染与自动取消".into(),
+            action_label: "点击「发送 (Ctrl+Enter)」".into(),
+            detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
             timeout_secs: 2,
             target: Some(HaloTarget {
                 x: 240,
                 y: 340,
                 width: Some(180),
                 height: Some(36),
-                label: "待确认 · Reset the canvas".into(),
+                label: "待确认 · 发送".into(),
                 style: HaloStyle::Risky,
             }),
         };
@@ -317,5 +318,92 @@ mod windows_native_tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         hud.close();
         tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    #[tokio::test]
+    async fn win_ime_safe_cjk_literal_typing_preserves_clipboard_in_real_editor() {
+        use kv_core::types::WindowAction;
+        use std::process::Command;
+
+        let backend = WinDesktopBackend::new(None);
+        let prior_clip = "KV_CLIP_KEEP_2026_VERBATIM";
+        kv_win::set_clipboard_unicode(prior_clip).expect("seed clipboard");
+
+        // Open a fresh empty temp file in Notepad so Windows 11 modern Notepad never collides
+        // with restored tabs; type Chinese + English + BMP/astral emoji and save with Ctrl+S.
+        let tmp_file =
+            std::env::temp_dir().join(format!("kv-win-ime-test-{}.txt", std::process::id()));
+        std::fs::write(&tmp_file, "").expect("create temp txt");
+        let file_stem = tmp_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kv-win-ime-test");
+
+        let mut child = Command::new("notepad.exe")
+            .arg(&tmp_file)
+            .spawn()
+            .expect("spawn notepad.exe");
+        let pid = child.id();
+
+        let mut target_win = None;
+        for _ in 0..35 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if let Ok(rows) = backend.list_windows(false, false).await {
+                if let Some(w) = rows.into_iter().find(|w| {
+                    w.title.contains(file_stem)
+                        || w.pid == pid
+                        || w.name.eq_ignore_ascii_case("notepad")
+                }) {
+                    target_win = Some(w);
+                    break;
+                }
+            }
+        }
+        let w = target_win.expect("notepad window should open");
+        let _ = backend.window_action(&w, WindowAction::Focus).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // 1) BMP Chinese + English + symbol via IME-bypassing KEYEVENTF_UNICODE
+        let sample_bmp = "明天三点开组会 Hello PPT ✅ ";
+        let ok1 = backend
+            .send_keys(&w, &[(format!("\0lit:{sample_bmp}"), vec![])])
+            .await
+            .unwrap_or(false);
+        // 2) Astral emoji via VK_LCONTROL clipboard-preserving paste
+        let sample_astral = "🚀";
+        let ok2 = backend
+            .send_keys(&w, &[(format!("\0lit:{sample_astral}"), vec![])])
+            .await
+            .unwrap_or(false);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Save with VK_LCONTROL + S and close cleanly
+        let ok_save = backend
+            .send_keys(&w, &[("s".into(), vec!["ctrl".into()])])
+            .await
+            .unwrap_or(false);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let clip_after = kv_win::get_clipboard_unicode();
+
+        let _ = backend.window_action(&w, WindowAction::Close).await;
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let saved_raw = std::fs::read_to_string(&tmp_file).unwrap_or_default();
+        let saved = saved_raw
+            .trim_start_matches('\u{feff}')
+            .trim_end_matches(['\r', '\n']);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        assert!(ok1 && ok2 && ok_save, "IME-safe send_keys + Ctrl+S must succeed");
+        assert_eq!(
+            clip_after.as_deref(),
+            Some(prior_clip),
+            "prior plain-text clipboard must be restored verbatim after astral paste"
+        );
+        assert_eq!(
+            saved,
+            format!("{sample_bmp}{sample_astral}"),
+            "Notepad saved UTF-8 content must match CJK + ASCII + BMP + astral emoji verbatim"
+        );
     }
 }
