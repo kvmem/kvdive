@@ -64,21 +64,35 @@ pub fn unpack_x11_pixels_to_gray_downscaled(
 
     if dw == sw && dh == sh {
         if std_bgrx {
-            for (dst, px) in out.iter_mut().zip(data[..sw * sh * 4].chunks_exact(4)) {
-                *dst = ((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114 + 500)
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 4;
+                *dst = ((data[off + 2] as u32 * 299
+                    + data[off + 1] as u32 * 587
+                    + data[off] as u32 * 114
+                    + 500)
                     / 1000) as u8;
             }
         } else if bpp == 4 {
-            for (dst, px) in out.iter_mut().zip(data[..sw * sh * 4].chunks_exact(4)) {
-                let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 4;
+                let v = u32::from_le_bytes([
+                    data[off],
+                    data[off + 1],
+                    data[off + 2],
+                    data[off + 3],
+                ]);
                 let r = (v & rm) >> rs;
                 let g = (v & gm) >> gs;
                 let b = (v & bm) >> bs;
                 *dst = ((r * 299 + g * 587 + b * 114 + 500) / 1000) as u8;
             }
         } else {
-            for (dst, px) in out.iter_mut().zip(data[..sw * sh * 3].chunks_exact(3)) {
-                *dst = ((px[2] as u32 * 299 + px[1] as u32 * 587 + px[0] as u32 * 114 + 500)
+            for (i, dst) in out.iter_mut().enumerate() {
+                let off = i * 3;
+                *dst = ((data[off + 2] as u32 * 299
+                    + data[off + 1] as u32 * 587
+                    + data[off] as u32 * 114
+                    + 500)
                     / 1000) as u8;
             }
         }
