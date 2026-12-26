@@ -180,7 +180,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- DELEGATE ALL file-system analysis, recursive search, batch archival, log/SQLite processing, Python/shell scripting, web-to-report research, and office document generation/editing (`.xlsx`, `.docx`, `.pptx`, `.pdf`, `.html`, `.md`, `.csv`, charts) to `delegate_worker(task=..., workdir=..., open_output=...)` in ONE clear, self-contained call."
+                "- DELEGATE ALL file-system analysis, recursive search, batch archival, log/SQLite processing, Python/shell scripting, web-to-report research, and office document generation/editing (`.xlsx`, `.docx`, `.pptx`, `.pdf`, `.html`, `.md`, `.csv`, charts) to `delegate_worker(task=..., workdir=..., open_output=...)` in ONE clear, self-contained call. NEVER delegate live on-screen GUI buttons, browser dialogs/wizards, canvas clicks, or visual UI steps to `delegate_worker` — handle those directly with GUI tools."
                     .into(),
             );
             lines.push(
@@ -383,12 +383,87 @@ impl AgentSession {
                                         ))
                             })
                             .count();
+                        let win_rect: Option<[i32; 4]> = snap
+                            .bounds
+                            .split(',')
+                            .filter_map(|p| p.trim().parse::<i32>().ok())
+                            .collect::<Vec<_>>()
+                            .try_into()
+                            .ok()
+                            .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1])
+                            .or_else(|| {
+                                f.bounds.as_deref().and_then(|b| {
+                                    b.split(',')
+                                        .filter_map(|p| p.trim().parse::<i32>().ok())
+                                        .collect::<Vec<_>>()
+                                        .try_into()
+                                        .ok()
+                                        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1])
+                                })
+                            });
+                        let (win_w, win_h, top_chrome_cutoff_y) = match win_rect {
+                            Some([wl, wt, wr, wb]) => {
+                                let w = wr - wl;
+                                let h = wb - wt;
+                                (w, h, wt + (h * 18) / 100)
+                            }
+                            None => (0, 0, 0),
+                        };
+                        let viewport_interactive_cnt = snap
+                            .elements
+                            .iter()
+                            .filter(|e| {
+                                if !e.enabled || e.password {
+                                    return false;
+                                }
+                                let is_ctrl = e.invoke_pattern
+                                    || e.select_pattern
+                                    || e.value_writable
+                                    || matches!(
+                                        e.kind.as_str(),
+                                        "Button"
+                                            | "Hyperlink"
+                                            | "Edit"
+                                            | "Slider"
+                                            | "MenuItem"
+                                            | "CheckBox"
+                                            | "RadioButton"
+                                            | "ListItem"
+                                            | "TreeItem"
+                                            | "DataItem"
+                                    );
+                                let in_viewport = e
+                                    .bounds
+                                    .map(|b| (b[1] + b[3]) / 2 >= top_chrome_cutoff_y)
+                                    .unwrap_or(true);
+                                is_ctrl && in_viewport
+                            })
+                            .count();
+                        let has_tabbed_toolbar = snap
+                            .elements
+                            .iter()
+                            .any(|e| matches!(e.kind.as_str(), "TabItem" | "ComboBox"));
+                        let tab_count = snap
+                            .elements
+                            .iter()
+                            .filter(|e| e.kind == "TabItem")
+                            .count();
                         // Attach Turn-1 live screenshot automatically for document/canvas viewports
-                        // with zero interactive DOM controls (pure-<canvas> web apps), or when
-                        // compact planner is disabled and the window has no substantive controls.
+                        // with zero interactive DOM controls (pure-<canvas> web apps), lazy-a11y
+                        // single-tab viewports exposing only the top toolbar strip (0 interactive
+                        // controls in the lower 82% viewport), or when compact planner is disabled
+                        // and the window has no substantive controls.
                         let is_doc_canvas_viewport = has_doc_container && doc_interactive_cnt == 0;
-                        visual_only_window = is_doc_canvas_viewport;
-                        if (is_doc_canvas_viewport || (!cfg.compact_enabled && !has_ctrls))
+                        let is_lazy_chrome_only_viewport = !has_doc_container
+                            && has_tabbed_toolbar
+                            && tab_count <= 1
+                            && win_w >= 400
+                            && win_h >= 360
+                            && viewport_interactive_cnt == 0;
+                        let is_visual_canvas_viewport =
+                            is_doc_canvas_viewport || is_lazy_chrome_only_viewport;
+                        visual_only_window = is_visual_canvas_viewport;
+                        if (is_visual_canvas_viewport || (!cfg.compact_enabled && !has_ctrls))
                             && turn1_image.is_none()
                             && self.history.is_empty()
                             && include_vision
@@ -450,7 +525,7 @@ impl AgentSession {
         }
         task_parts.push(prompt.to_string());
         if turn1_image.is_some() {
-            task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
+            task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
         }
         let task_msg = task_parts.join("\n");
 
@@ -530,8 +605,11 @@ impl AgentSession {
         let mut visual_noop_streak = 0usize;
         let mut visual_noop_nudged = false;
         let mut last_noop_click_pt: Option<(i32, i32)> = None;
+        let mut last_noop_req_pt: Option<(i32, i32)> = None;
         let mut nearby_noop_streak = 0usize;
         let mut nearby_noop_nudged = false;
+        let mut total_no_change_streak = 0usize;
+        let mut total_no_change_nudged = false;
         let mut focus_cycle_sig = String::new();
         let mut focus_cycle_seen: Vec<String> = Vec::new();
         let mut focus_cycle_wraps = 0usize;
@@ -579,11 +657,12 @@ impl AgentSession {
                     steps,
                 };
             }
-            // Estimate budget using text size + fixed token-equivalent per image (~1000 vision
-            // tokens = 3,000 chars) instead of raw base64 length, and compact only in one-shot
-            // epochs so multi-image turns (e.g. preview_doc) keep high KVMem prefix cache hits.
+            // Estimate budget using text size + fixed token-equivalent per 1024px image (~600
+            // vision tokens = 1,800 chars) instead of raw base64 length, and compact only in
+            // one-shot epochs near the 32K context ceiling so multi-image turns keep high KVMem
+            // prefix cache hits.
             let est_chars = estimate_history_budget_chars(&self.history);
-            if est_chars > 68_000 && self.history.len() >= self.compacted_up_to + 6 {
+            if est_chars > 78_000 && self.history.len() >= self.compacted_up_to + 6 {
                 let cutoff = self.history.len().saturating_sub(6);
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
@@ -1686,21 +1765,39 @@ impl AgentSession {
                         tc.name.as_str(),
                         "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
                     );
-                    let non_focus_change = parsed_receipt.as_ref().is_some_and(|v| {
-                        v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
-                            || v.get("active_window_changed").and_then(|x| x.as_bool())
-                                == Some(true)
-                            || v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true)
-                            || v.get("screen_changed").and_then(|x| x.as_bool()) == Some(true)
-                            || v.get("ui_added")
-                                .and_then(|x| x.as_array())
-                                .is_some_and(|a| !a.is_empty())
-                            || v.get("ui_changed")
-                                .and_then(|x| x.as_array())
-                                .is_some_and(|a| !a.is_empty())
+                    let explicit_visual_unchanged = matches!(
+                        tc.name.as_str(),
+                        "click_point" | "drag_point"
+                    ) && parsed_receipt.as_ref().is_some_and(|v| {
+                        v.get("visual_changed").and_then(|x| x.as_bool()) == Some(false)
+                            && v.get("screen_changed").and_then(|x| x.as_bool()) == Some(false)
+                            && v.get("title_changed").and_then(|x| x.as_bool()) != Some(true)
+                            && v.get("active_window_changed").and_then(|x| x.as_bool())
+                                != Some(true)
                     });
+                    let non_focus_change = if explicit_visual_unchanged {
+                        false
+                    } else {
+                        parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                    == Some(true)
+                                || v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true)
+                                || v.get("screen_changed").and_then(|x| x.as_bool()) == Some(true)
+                                || v.get("ui_added")
+                                    .and_then(|x| x.as_array())
+                                    .is_some_and(|a| !a.is_empty())
+                                || v.get("ui_changed")
+                                    .and_then(|x| x.as_array())
+                                    .is_some_and(|a| !a.is_empty())
+                        })
+                    };
                     let had_change = if is_mutating_gui {
-                        focused_changed || non_focus_change
+                        if explicit_visual_unchanged {
+                            false
+                        } else {
+                            focused_changed || non_focus_change
+                        }
                     } else {
                         false
                     };
@@ -1728,8 +1825,11 @@ impl AgentSession {
                     if is_mutating_gui {
                         if had_change {
                             no_change_streak = 0;
+                            total_no_change_streak = 0;
+                            total_no_change_nudged = false;
                         } else {
                             no_change_streak += 1;
+                            total_no_change_streak += 1;
                         }
                     }
                     let parsed_visual_noop =
@@ -1745,23 +1845,38 @@ impl AgentSession {
                             visual_noop_nudged = false;
                         }
                         if tc.name == "click_point" {
-                            if let Some((cx, cy)) = parsed_receipt
+                            let req_pt = serde_json::from_str::<Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|a| {
+                                    Some((
+                                        a.get("x")?.as_i64()? as i32,
+                                        a.get("y")?.as_i64()? as i32,
+                                    ))
+                                });
+                            let clicked_pt = parsed_receipt
                                 .as_ref()
                                 .and_then(|v| v.get("clicked"))
                                 .and_then(|c| c.as_array())
                                 .and_then(|a| {
                                     Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32))
+                                });
+                            let near_clicked = clicked_pt.is_some_and(|(cx, cy)| {
+                                last_noop_click_pt.is_some_and(|(lx, ly)| {
+                                    (cx - lx).abs() <= 45 && (cy - ly).abs() <= 45
                                 })
-                            {
-                                if last_noop_click_pt
-                                    .is_some_and(|(lx, ly)| (cx - lx).abs() <= 45 && (cy - ly).abs() <= 45)
-                                {
-                                    nearby_noop_streak += 1;
-                                } else {
-                                    last_noop_click_pt = Some((cx, cy));
-                                    nearby_noop_streak = 1;
-                                    nearby_noop_nudged = false;
-                                }
+                            });
+                            let near_req = req_pt.is_some_and(|(rx, ry)| {
+                                last_noop_req_pt.is_some_and(|(lx, ly)| {
+                                    (rx - lx).abs() <= 45 && (ry - ly).abs() <= 45
+                                })
+                            });
+                            if near_clicked || near_req {
+                                nearby_noop_streak += 1;
+                            } else if clicked_pt.is_some() || req_pt.is_some() {
+                                last_noop_click_pt = clicked_pt;
+                                last_noop_req_pt = req_pt;
+                                nearby_noop_streak = 1;
+                                nearby_noop_nudged = false;
                             }
                         }
                     } else if is_action_tool {
@@ -1769,6 +1884,7 @@ impl AgentSession {
                         visual_noop_streak = 0;
                         visual_noop_nudged = false;
                         last_noop_click_pt = None;
+                        last_noop_req_pt = None;
                         nearby_noop_streak = 0;
                         nearby_noop_nudged = false;
                     }
@@ -1799,6 +1915,7 @@ impl AgentSession {
                     if repeat_count >= 2
                         || visual_noop_streak >= 4
                         || nearby_noop_streak >= 4
+                        || total_no_change_streak >= 6
                         || focus_cycle_wraps >= 2
                     {
                         stopped_by_repeat = true;
@@ -1868,14 +1985,14 @@ impl AgentSession {
                 if has_live_screenshot {
                     // KV-cache-preserving append-only vision window: mutating an earlier image
                     // invalidates KVMem prefix reuse (`own/continuation`) and forces thousands of
-                    // tokens to re-prefill. Keep live screenshots append-only up to `max_window`
-                    // (default 7 — safely below 8192-token KV budget mandatory-block limits while
-                    // avoiding any mid-turn compaction on typical 5-6 frame tasks) and batch-compact
-                    // down to the 2 most recent frames only when the high-water mark is reached.
+                    // tokens to re-prefill. With KVMem pinning only the latest image in hot VRAM
+                    // and archiving older frames in host RAM, keep live screenshots append-only
+                    // across the full turn (default 28), while SSE engine-error recovery still
+                    // prunes gracefully if talking to an older server with tighter mandatory limits.
                     let max_window = std::env::var("DIVE_VISION_WINDOW_MAX")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(7);
+                        .unwrap_or(28);
                     let current_live = count_live_screenshots(&self.history);
                     if max_window == 0 {
                         let keep_prior = if action_since_last_shot { 0 } else { 1 };
@@ -1903,13 +2020,26 @@ impl AgentSession {
                 }));
             } else if nearby_noop_streak == 2 && !nearby_noop_nudged && repeat_count == 0 {
                 nearby_noop_nudged = true;
-                let (nx, ny) = last_noop_click_pt.unwrap_or((0, 0));
+                let (nx, ny) = last_noop_click_pt
+                    .or(last_noop_req_pt)
+                    .unwrap_or((0, 0));
                 self.history.push(json!({
                     "role": "user",
                     "content": format!(
                         "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false` (that cell/region is likely already open, blocked, or non-clickable). Do NOT nudge coordinates nearby again — choose a completely different target cell/element or switch strategy.",
                         nx, ny
                     )
+                }));
+            } else if total_no_change_streak == 3
+                && !total_no_change_nudged
+                && repeat_count == 0
+                && !visual_noop_nudged
+                && !nearby_noop_nudged
+            {
+                total_no_change_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: Your last 3 consecutive GUI actions produced zero visual or state change. Inspect the latest screenshot carefully — the task/game may already have ended (e.g. completed or game over), a popup/dialog may be blocking input, or the target area is non-interactive. Switch strategy immediately or conclude cleanly with what is visible on screen."
                 }));
             }
             if focus_cycle_wraps == 1 && !focus_cycle_nudged {
@@ -2070,7 +2200,7 @@ impl AgentSession {
     }
 }
 
-const IMAGE_BUDGET_EQUIV_CHARS: usize = 3_000;
+const IMAGE_BUDGET_EQUIV_CHARS: usize = 1_800;
 
 fn estimate_message_budget_chars(m: &Value) -> usize {
     let mut total = 32usize;

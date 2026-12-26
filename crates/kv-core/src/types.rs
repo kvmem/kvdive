@@ -441,6 +441,10 @@ impl EngineConfig {
     }
 
     pub fn with_worker(mut self, worker: Option<WorkerConfig>) -> Self {
+        if std::env::var("DIVE_WORKER").as_deref() == Ok("0") {
+            self.worker = None;
+            return self;
+        }
         if self.worker.is_none() {
             let mut w = worker.filter(|w| !w.cmd.trim().is_empty());
             if let Some(ref mut wc) = w {

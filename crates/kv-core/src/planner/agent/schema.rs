@@ -219,7 +219,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "click_point",
-                "description": "Click or hover at a visual point (x, y in NORMALIZED 0..1000 thousandths of THAT window's full width and height — y=500 is vertical center; NEVER use raw JPEG pixel coords). On pure-visual windows a fresh post-action screenshot is automatically attached (`auto_screenshot: true`), so proceed directly to your next action without calling screenshot() again. Optionally pass `text` (and `press_enter=true`) to click an input/canvas box, type text, and submit in ONE call! Set `refine=false` for large/clear buttons, tabs, cards, badges, or slider tracks (>= 40px) whose center is already clear from the 4-edge 0..1000 rulers (much faster); keep `refine=true` with `target` for small/dense icons (<= 32px), checkboxes, dense rows, or after a missed click.",
+                "description": "Click or hover at a visual point (x, y in NORMALIZED 0..1000 thousandths of THAT window's full width and height — y=500 is vertical center; NEVER use raw JPEG pixel coords). On pure-visual windows a fresh post-action screenshot is automatically attached (`auto_screenshot: true`), so proceed directly to your next action without calling screenshot() again. Optionally pass `text` (and `press_enter=true`) to click an input/canvas box, type text, and submit in ONE call! Set `refine=false` for large/clear buttons, tiles, grid cells, tabs, cards, badges, or slider tracks (>= 40px) whose center is already clear from the 4-edge 0..1000 rulers (much faster); keep `refine=true` with `target` for small/dense icons (<= 32px), checkboxes, dense rows, or after a missed click.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -475,7 +475,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "delegate_worker",
-                "description": "Delegate file/workspace analysis, batch file organization, scripting, SQLite/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent in ONE complete call. Pass explicit `workdir` whenever the user names a folder. Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view the resulting file on screen.",
+                "description": "Delegate local file/workspace analysis, batch file organization, scripting, SQLite/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent in ONE complete call. NEVER use delegate_worker for live on-screen GUI buttons, browser dialogs/wizards, canvas clicks, or visual UI steps — handle those directly with GUI tools. Pass explicit `workdir` whenever the user names a folder. Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view the resulting file on screen.",
                 "parameters": {
                     "type": "object",
                     "properties": {
