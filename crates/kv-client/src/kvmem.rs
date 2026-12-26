@@ -1124,16 +1124,10 @@ impl KvMemClient {
             };
             p["kv_priority"] = Value::String(prio.as_str().into());
         }
-        if p.get("kv_pin").is_none() {
-            if let Some(k) = p.get("prompt_cache_key").and_then(|v| v.as_str()) {
-                if matches!(
-                    k,
-                    LANE_FAST | LANE_COMPACT | LANE_COMPACT_LIVE | LANE_AGENT | LANE_AGENT_LIVE
-                ) {
-                    p["kv_pin"] = Value::Bool(true);
-                }
-            }
-        }
+        // Do NOT inject `kv_pin: true` on interactive streaming turns: warm_lane(),
+        // prefill_*_anchor(), and keepalive explicitly pin anchor slots. Leaving `kv_pin`
+        // unset on live turns allows KVMem duplex to route turns to `<owner>::turn`
+        // without clobbering the pinned system/tools anchor.
     }
 
     pub async fn complete_json_raw(
@@ -1593,5 +1587,25 @@ mod tests {
             .await;
         assert!(!client.has_api_key());
         assert_eq!(client.auth_header(), "Bearer local");
+    }
+
+    #[tokio::test]
+    async fn enrich_codesign_sets_priority_without_clobbering_pinned_anchors() {
+        let client = KvMemClient::new("http://127.0.0.1:18200", true, false);
+        {
+            let mut st = client.state.lock().await;
+            st.caps.codesign_version = 1;
+            st.caps.pin_registry = true;
+        }
+        let mut payload = json!({
+            "prompt_cache_key": LANE_AGENT,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        client.enrich_codesign_fields(&mut payload).await;
+        assert_eq!(payload["kv_priority"], "interactive");
+        assert!(
+            payload.get("kv_pin").is_none(),
+            "interactive turns must not inject kv_pin=true and overwrite pinned anchors"
+        );
     }
 }

@@ -673,18 +673,11 @@ impl AgentSession {
             // one-shot epochs near the 32K context ceiling so multi-image turns keep high KVMem
             // prefix cache hits.
             let est_chars = estimate_history_budget_chars(&self.history);
-            if est_chars > 78_000 && self.history.len() >= self.compacted_up_to + 6 {
+            if est_chars > 96_000 && self.history.len() >= self.compacted_up_to + 6 {
                 let cutoff = self.history.len().saturating_sub(6);
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
             }
-            let max_toks = if !cfg.shell_actions {
-                1024
-            } else if est_chars > 72_000 {
-                2048
-            } else {
-                4096
-            };
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
@@ -698,6 +691,17 @@ impl AgentSession {
                 && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
                 && think_reason_now.is_some()
                 && (cooldown_ok || bypass_cooldown);
+            let max_toks = if !cfg.shell_actions {
+                if use_short_think {
+                    512 + cfg.adaptive_think_budget
+                } else {
+                    512
+                }
+            } else if est_chars > 88_000 {
+                2048
+            } else {
+                4096
+            };
             if use_short_think {
                 think_steps_used += 1;
                 last_think_call = Some(calls);
