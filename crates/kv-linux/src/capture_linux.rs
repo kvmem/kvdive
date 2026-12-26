@@ -268,6 +268,76 @@ fn find_root_rgb_masks(conn: &RustConnection, screen_num: usize) -> (u32, u32, u
     (0x00ff0000, 0x0000ff00, 0x000000ff)
 }
 
+fn grab_region_gray_scaled_shm(
+    conn: &RustConnection,
+    screen_num: usize,
+    root: Window,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    max_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let needed = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let cell = SHM_BUF.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().ok()?;
+    let buf = ensure_shm_buf(&mut guard, conn, needed)?;
+    let rep = conn
+        .shm_get_image(
+            root,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            !0u32,
+            ImageFormat::Z_PIXMAP.into(),
+            buf.seg,
+            0,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let byte_len = (rep.size as usize).min(buf.cap);
+    if byte_len < (w as usize) * (h as usize) * 3 {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(buf.ptr, byte_len) };
+    let masks = find_root_rgb_masks(conn, screen_num);
+    crate::unpack_x11_pixels_to_gray_downscaled(slice, w as u32, h as u32, max_edge, masks)
+}
+
+fn grab_region_gray_scaled(
+    conn: &RustConnection,
+    screen_num: usize,
+    root: Window,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    if w <= 0 || h <= 0 {
+        return Err(anyhow!("Invalid X11 capture region {}x{}", w, h));
+    }
+    if let Some(gray) = grab_region_gray_scaled_shm(conn, screen_num, root, x, y, w, h, max_edge) {
+        return Ok(gray);
+    }
+    let reply = conn
+        .get_image(
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+            root,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            !0u32,
+        )?
+        .reply()?;
+    let masks = find_root_rgb_masks(conn, screen_num);
+    crate::unpack_x11_pixels_to_gray_downscaled(&reply.data, w as u32, h as u32, max_edge, masks)
+        .ok_or_else(|| anyhow!("Unexpected X11 grayscale capture size {}x{}", w, h))
+}
+
 fn grab_region_rgb(
     conn: &RustConnection,
     screen_num: usize,
@@ -309,7 +379,7 @@ pub fn capture_region_sync(x: i32, y: i32, w: i32, h: i32) -> Result<([i32; 4], 
         let img = grab_region_rgb(conn, screen_num, root, l, t, rw, rh)?;
         Ok(([l, t, l + rw, t + rh], img))
     })?;
-    let url = encode_jpeg_data_url(img, 0, 92)?;
+    let url = encode_jpeg_data_url(&img, 0, 92)?;
     Ok((bounds, url))
 }
 
@@ -348,19 +418,21 @@ pub fn capture_grid_48x32_b64(
     Some(base64::engine::general_purpose::STANDARD.encode(luma))
 }
 
-fn encode_jpeg_data_url(img: RgbImage, max_edge: u32, quality: u8) -> Result<String> {
+fn encode_jpeg_data_url(img: &RgbImage, max_edge: u32, quality: u8) -> Result<String> {
     let (w, h) = img.dimensions();
-    let final_img = if max_edge > 0 && w.max(h) > max_edge {
+    let resized;
+    let final_img: &RgbImage = if max_edge > 0 && w.max(h) > max_edge {
         let scale = max_edge as f64 / w.max(h) as f64;
         let nw = ((w as f64 * scale).round() as u32).max(1);
         let nh = ((h as f64 * scale).round() as u32).max(1);
-        image::imageops::resize(&img, nw, nh, FilterType::Triangle)
+        resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
+        &resized
     } else {
         img
     };
     let mut buf = Vec::with_capacity(64 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
-    enc.encode_image(&final_img)?;
+    enc.encode_image(final_img)?;
     Ok(format!(
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&buf)
@@ -379,7 +451,33 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
         let bb = r.bottom.min(sh);
         grab_region_rgb(conn, screen_num, root, l, t, rr - l, bb - t)
     })?;
-    encode_jpeg_data_url(img, max_edge, 85)
+    encode_jpeg_data_url(&img, max_edge, 85)
+}
+
+/// Capture `target` directly as a downscaled 8-bit BT.601 grayscale buffer via X11 MIT-SHM,
+/// skipping RGB allocation, JPEG encoding, base64, JPEG decoding, and redundant focus requests.
+pub fn capture_window_gray_sync(
+    target: &WindowInfo,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
+    let (dw, dh, gray) = with_x11(|conn, screen_num, root, sw, sh, _atoms| {
+        let r =
+            window_rect_root(conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        grab_region_gray_scaled(conn, screen_num, root, l, t, rr - l, bb - t, max_edge)
+    })?;
+    if dw < 32 || dh < 32 {
+        return Err(anyhow!(
+            "Window too small for grayscale capture: {}x{}",
+            dw,
+            dh
+        ));
+    }
+    Ok((dw, dh, gray))
 }
 
 pub fn capture_window_region_sync(
@@ -408,7 +506,7 @@ pub fn capture_window_region_sync(
         let cb = (t + (wh * ry2 as f64 / 1000.0).ceil() as i32).clamp(ct + 16, sh);
         grab_region_rgb(conn, screen_num, root, cl, ct, cr - cl, cb - ct)
     })?;
-    encode_jpeg_data_url(img, max_edge, 90)
+    encode_jpeg_data_url(&img, max_edge, 90)
 }
 
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
@@ -464,8 +562,9 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
         }
         Ok((sw, sh, img, protected, overlays))
     })?;
-    // Cache the native-resolution full-screen capture briefly so an immediate
-    // coarse -> refine `crop_screen_sync` reuses in-memory pixels with zero X11 grab.
+    // Encode from borrowed native buffer, then move native pixels into the brief crop cache
+    // with zero full-screen RgbImage clone.
+    let image_data_url = encode_jpeg_data_url(&img, max_edge, 85)?;
     {
         let cache = LAST_FULL_SCREEN.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = cache.lock() {
@@ -473,11 +572,10 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
                 captured_at: Instant::now(),
                 sw,
                 sh,
-                img: img.clone(),
+                img,
             });
         }
     }
-    let image_data_url = encode_jpeg_data_url(img, max_edge, 85)?;
     Ok(ScreenCapture {
         screen: Rect {
             left: 0,
@@ -521,7 +619,7 @@ pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
             Ok(([cl, ct, cl + cw, ct + ch], sub))
         })?
     };
-    let image_data_url = encode_jpeg_data_url(img, 0, 92)?;
+    let image_data_url = encode_jpeg_data_url(&img, 0, 92)?;
     Ok(CropCapture {
         crop_bounds,
         image_data_url,
