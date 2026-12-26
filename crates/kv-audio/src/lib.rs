@@ -36,12 +36,28 @@ pub enum VoiceEvent {
 
 pub struct VoicePipeline {
     muted: Arc<AtomicBool>,
+    ptt_mode: Arc<AtomicBool>,
+    ptt_active: Arc<AtomicBool>,
     cancel: CancellationToken,
     mic_cancel: std::sync::Mutex<CancellationToken>,
-    device_key: Option<String>,
+    device_key: std::sync::Mutex<Option<String>>,
     pcm_tx: mpsc::Sender<Vec<u8>>,
     ev_tx: mpsc::UnboundedSender<VoiceEvent>,
     asr: Arc<AsrServer>,
+}
+
+fn should_gate_vad_to_silence(
+    in_speech: bool,
+    echo_guard_active: bool,
+    ptt_mode: bool,
+    ptt_active: bool,
+) -> bool {
+    if ptt_mode && !ptt_active {
+        // When PTT key is not held, feed silence: prevents accidental wakes while idle AND
+        // cleanly closes an active utterance into VadOutput::Final on key release.
+        return true;
+    }
+    !in_speech && echo_guard_active
 }
 
 fn is_silent_tail_extension(cand: &[u8], full: &[u8]) -> bool {
@@ -79,6 +95,8 @@ impl VoicePipeline {
         let _ = asr.ensure_started(false).await?;
 
         let muted = Arc::new(AtomicBool::new(false));
+        let ptt_mode = Arc::new(AtomicBool::new(false));
+        let ptt_active = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
 
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<u8>>(32);
@@ -97,6 +115,8 @@ impl VoicePipeline {
         let asr_bg = asr.clone();
         let cancel_bg = cancel.clone();
         let ev_tx_bg = ev_tx.clone();
+        let ptt_mode_bg = ptt_mode.clone();
+        let ptt_active_bg = ptt_active.clone();
         tokio::spawn(async move {
             let ev_tx = ev_tx_bg;
             let mut active_preview_cancel: Option<CancellationToken> = None;
@@ -133,11 +153,16 @@ impl VoicePipeline {
                         last_level_emit = std::time::Instant::now();
                     }
                 }
-                // While our own subtle UI chime is decaying over speakers and the user is NOT
-                // already mid-utterance, feed silence into Silero VAD so speaker echo cannot
-                // self-trigger a false SpeechStart wake.
+                // Feed silence into Silero VAD when Push-to-Talk is released or while our own
+                // subtle UI chime is decaying over speakers, preventing speaker echo / ambient wakes.
+                let gate_silence = should_gate_vad_to_silence(
+                    in_speech,
+                    chime::is_chime_echo_guard_active(),
+                    ptt_mode_bg.load(Ordering::Relaxed),
+                    ptt_active_bg.load(Ordering::Relaxed),
+                );
                 let echo_muted_buf;
-                let vad_slice: &[u8] = if !in_speech && chime::is_chime_echo_guard_active() {
+                let vad_slice: &[u8] = if gate_silence {
                     echo_muted_buf = vec![0u8; chunk.len()];
                     &echo_muted_buf
                 } else {
@@ -240,17 +265,19 @@ impl VoicePipeline {
 
         Ok(Self {
             muted,
+            ptt_mode,
+            ptt_active,
             cancel,
             mic_cancel: std::sync::Mutex::new(mic_cancel_tok),
-            device_key,
+            device_key: std::sync::Mutex::new(device_key),
             pcm_tx,
             ev_tx,
             asr,
         })
     }
 
-    /// Re-bind the microphone input stream cleanly (e.g., after OS sleep/hibernate wake)
-    /// without reloading Silero VAD or the local ASR engine.
+    /// Re-bind the microphone input stream cleanly (e.g., after OS sleep/hibernate wake
+    /// or after switching microphone devices in Settings) without reloading VAD/ASR.
     pub fn restart_capture(&self) {
         if self.cancel.is_cancelled() {
             return;
@@ -260,9 +287,14 @@ impl VoicePipeline {
             guard.cancel();
             *guard = next_tok.clone();
         }
+        let dev = self
+            .device_key
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         let ev_mic = self.ev_tx.clone();
         let _ = spawn_mic_capture(
-            self.device_key.clone(),
+            dev,
             self.muted.clone(),
             self.pcm_tx.clone(),
             next_tok,
@@ -270,6 +302,40 @@ impl VoicePipeline {
                 let _ = ev_mic.send(VoiceEvent::MicReady(name));
             }),
         );
+    }
+
+    /// Hot-swap the active microphone input device without reloading local VAD/ASR models.
+    pub fn set_input_device(&self, device_key: Option<String>) {
+        let cleaned = device_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut g) = self.device_key.lock() {
+            *g = cleaned;
+        }
+        self.restart_capture();
+    }
+
+    pub fn input_device(&self) -> Option<String> {
+        self.device_key.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_ptt_mode(&self, enabled: bool) {
+        self.ptt_mode.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.ptt_active.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_ptt_mode(&self) -> bool {
+        self.ptt_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ptt_active(&self, active: bool) {
+        self.ptt_active.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_active.load(Ordering::SeqCst)
     }
 
     pub fn set_muted(&self, m: bool) {
@@ -307,5 +373,19 @@ mod tests {
         let mut with_more_speech = speech.clone();
         with_more_speech.extend_from_slice(&speech);
         assert!(!is_silent_tail_extension(&speech, &with_more_speech));
+    }
+
+    #[test]
+    fn ptt_gating_blocks_when_released_and_passes_when_held() {
+        // Continuous mode: only echo guard while idle gates audio
+        assert!(!should_gate_vad_to_silence(false, false, false, false));
+        assert!(should_gate_vad_to_silence(false, true, false, false));
+        assert!(!should_gate_vad_to_silence(true, true, false, false));
+
+        // PTT mode: released always gates (closing active utterance cleanly), held passes
+        assert!(should_gate_vad_to_silence(false, false, true, false));
+        assert!(should_gate_vad_to_silence(true, false, true, false));
+        assert!(!should_gate_vad_to_silence(false, false, true, true));
+        assert!(!should_gate_vad_to_silence(true, true, true, true));
     }
 }

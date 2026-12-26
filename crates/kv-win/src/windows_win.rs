@@ -36,8 +36,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY,
 };
 use windows::Win32::UI::Shell::{
-    IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowserApp,
-    SHGetPathFromIDListW, ShellWindows,
+    IFolderView, IPersistFolder2, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp,
+    SHGetPathFromIDListW, ShellWindows, SIGDN_FILESYSPATH, SVGIO_SELECTION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowExW,
@@ -356,12 +356,13 @@ fn extract_existing_file_arg_for_title(cmdline: &str, title: &str) -> Option<Str
     candidates.pop()
 }
 
-/// Query active Explorer folder path via ShellWindows COM without PowerShell.
-fn explorer_folder_path(target_hwnd: HWND) -> Option<String> {
+/// Query active Explorer folder path AND selected file/folder paths via ShellWindows COM
+/// without spawning PowerShell.
+fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let need_uninit = hr.is_ok();
-        let res = (|| -> Option<String> {
+        let res = (|| -> Option<(Option<String>, Vec<String>)> {
             let sw: IShellWindows =
                 CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
             let count = sw.Count().ok()?;
@@ -387,29 +388,51 @@ fn explorer_folder_path(target_hwnd: HWND) -> Option<String> {
                 let Ok(fview) = view.cast::<IFolderView>() else {
                     continue;
                 };
-                let Ok(pf) = fview.GetFolder::<IPersistFolder2>() else {
-                    continue;
-                };
-                let Ok(pidl) = pf.GetCurFolder() else {
-                    continue;
-                };
-                let mut buf = [0u16; MAX_PATH as usize];
-                let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
-                windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
-                if ok {
-                    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                    let path = String::from_utf16_lossy(&buf[..end]);
-                    if path.len() >= 3 && path.as_bytes()[1] == b':' {
-                        return Some(path);
+                let folder = fview.GetFolder::<IPersistFolder2>().ok().and_then(|pf| {
+                    let pidl = pf.GetCurFolder().ok()?;
+                    let mut buf = [0u16; MAX_PATH as usize];
+                    let ok = SHGetPathFromIDListW(pidl, &mut buf).as_bool();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+                    if ok {
+                        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                        let path = String::from_utf16_lossy(&buf[..end]);
+                        if path.len() >= 3 && path.as_bytes()[1] == b':' {
+                            return Some(path);
+                        }
+                    }
+                    None
+                });
+                let mut selected_files = Vec::new();
+                if let Ok(arr) = fview.Items::<IShellItemArray>(SVGIO_SELECTION) {
+                    if let Ok(sel_count) = arr.GetCount() {
+                        for j in 0..sel_count.min(8) {
+                            if let Ok(item) = arr.GetItemAt(j) {
+                                if let Ok(pw) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                                    if !pw.is_null() {
+                                        if let Ok(p) = pw.to_string() {
+                                            if (p.len() >= 3 && p.as_bytes()[1] == b':')
+                                                || p.starts_with("\\\\")
+                                            {
+                                                selected_files.push(p);
+                                            }
+                                        }
+                                        windows::Win32::System::Com::CoTaskMemFree(Some(
+                                            pw.0 as *const _,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                return Some((folder, selected_files));
             }
             None
         })();
         if need_uninit {
             CoUninitialize();
         }
-        res
+        res.unwrap_or((None, Vec::new()))
     }
 }
 
@@ -561,6 +584,7 @@ pub fn list_windows_sync(
         enum_visible_hwnds()
     };
 
+    let self_elevated = crate::win_system::is_current_process_elevated();
     let mut rows = Vec::with_capacity(handles.len());
     for h in handles {
         let title = window_title(h);
@@ -595,23 +619,27 @@ pub fn list_windows_sync(
         let bounds =
             window_rect_dpi(h).map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
         let app_id = window_app_id(h);
-        let folder = if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {
-            explorer_folder_path(h).or_else(|| {
-                let cand = title.split(" - ").next().unwrap_or("").trim();
-                if cand.len() >= 3 && cand.as_bytes()[1] == b':' && Path::new(cand).is_dir() {
-                    Some(cand.to_string())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
+        let (folder, selected_files) =
+            if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {
+                let (com_folder, sel) = explorer_folder_and_selection(h);
+                let resolved_folder = com_folder.or_else(|| {
+                    let cand = title.split(" - ").next().unwrap_or("").trim();
+                    if cand.len() >= 3 && cand.as_bytes()[1] == b':' && Path::new(cand).is_dir() {
+                        Some(cand.to_string())
+                    } else {
+                        None
+                    }
+                });
+                (resolved_folder, sel)
+            } else {
+                (None, Vec::new())
+            };
         let doc_path = if !foreground_only && !min && !name.eq_ignore_ascii_case("explorer") {
             process_open_file_path(pid, &title)
         } else {
             None
         };
+        let elevated = !self_elevated && crate::win_system::is_pid_elevated(pid);
         let control = focused_control
             .as_ref()
             .filter(|(fpid, _)| *fpid == pid)
@@ -642,6 +670,8 @@ pub fn list_windows_sync(
             control,
             folder,
             doc_path,
+            selected_files,
+            elevated,
             frame,
             clip_seq,
             ..Default::default()

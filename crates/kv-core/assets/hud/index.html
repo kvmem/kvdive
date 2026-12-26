@@ -711,6 +711,140 @@
   .mac-btn.primary { background: var(--confirm-primary-bg); color: var(--confirm-primary-fg); }
   .mac-btn.neutral { background: var(--surface-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); }
   .mac-btn.stop    { background: var(--apple-red); color: #ffffff; }
+
+  /* ==================== 7. MACOS SYSTEM SETTINGS DRAWER ==================== */
+  .settings-body {
+    padding: 10px 13px 13px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 490px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .settings-body::-webkit-scrollbar { width: 5px; }
+  .settings-body::-webkit-scrollbar-track { background: transparent; }
+  .settings-body::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 999px; }
+  .set-group {
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .set-group-title {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-tertiary);
+    padding: 0 3px 4px 3px;
+  }
+  .set-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+  }
+  .set-row:last-child { border-bottom: none; }
+  .set-row-col {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+  }
+  .set-row-col:last-child { border-bottom: none; }
+  .set-label-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+  .set-label { font-size: 12.6px; font-weight: 550; color: var(--text-primary); }
+  .set-sub { font-size: 11.2px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .status-dot {
+    width: 7.5px; height: 7.5px; border-radius: 50%; flex: 0 0 auto;
+    background: var(--apple-green); box-shadow: 0 0 6px var(--apple-green);
+  }
+  .status-dot.warn { background: var(--apple-orange); box-shadow: 0 0 6px var(--apple-orange); }
+  .status-dot.err  { background: var(--apple-red); box-shadow: 0 0 6px var(--apple-red); }
+  .status-lead { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+
+  /* Apple-style segmented control */
+  .seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    gap: 2px;
+    flex: 0 0 auto;
+  }
+  .seg button {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--text-secondary);
+    transition: background 140ms ease, color 140ms ease;
+    white-space: nowrap;
+  }
+  .seg button.active {
+    background: var(--apple-blue);
+    color: #ffffff;
+  }
+  .seg button:disabled { opacity: 0.4; cursor: default; }
+
+  /* Apple-style toggle switch */
+  .mac-switch {
+    position: relative;
+    width: 36px;
+    height: 21px;
+    border-radius: 999px;
+    background: var(--surface-active);
+    border: 1px solid var(--border-subtle);
+    transition: background 180ms ease, border-color 180ms ease;
+    flex: 0 0 auto;
+  }
+  .mac-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+    transition: transform 180ms var(--spring);
+  }
+  .mac-switch.on {
+    background: var(--apple-green);
+    border-color: rgba(48, 209, 88, 0.5);
+  }
+  .mac-switch.on::after { transform: translateX(15px); }
+
+  .mac-select, .mac-input {
+    width: 100%;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-input);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12px;
+    outline: none;
+    transition: border-color 140ms ease;
+  }
+  .mac-select { cursor: pointer; }
+  .mac-select option { background: #1e2028; color: #f8fafc; }
+  body.theme-light .mac-select option { background: #ffffff; color: #1d1d1f; }
+  .mac-select:focus, .mac-input:focus { border-color: var(--apple-blue); }
+  .mac-input::placeholder { color: var(--text-tertiary); }
+  .set-field-lbl { font-size: 11.2px; color: var(--text-secondary); margin-bottom: 2px; }
+  .set-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 4px; }
+  .set-saved-msg { font-size: 11.2px; color: var(--apple-green); margin-right: auto; }
+  .icon-btn.active-tab { background: var(--surface-active); color: var(--text-strong); }
 </style>
 </head>
 <body class="platform-browser theme-dark">
@@ -775,6 +909,8 @@
     folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
     file: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
     send: '<svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>',
+    gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
   };
 
   async function sendAction(payload) {
@@ -870,9 +1006,21 @@
     elapsed_ms: null, turn_active: false, recently_finished: false, audio_level: 0,
     steps: [], artifacts: [], history: [], worker: null, confirm: null,
     drawer_open: false, spotlight_open: false, spotlight_shortcut: "Alt+Space", sound_enabled: true,
+    settings: {
+      kvmem_url: "http://127.0.0.1:18200", model: "qwen4-35b-a3b", has_api_key: false,
+      endpoint_ok: false, endpoint_detail: "检测中…", voice_available: false,
+      voice_backend: "文字模式", voice_mode: "continuous", ptt_shortcut: "Alt+V",
+      input_device: "", active_mic_name: "", available_mics: [],
+      confirm_destructive: true, sound_enabled: true, autostart_supported: false, autostart_enabled: false,
+    },
   };
   let selectedHistIdx = null;
   let stepsExpanded = false;
+  let settingsOpen = false;
+  let endpointOpen = false;
+  let endpointDraft = { url: "", model: "", apiKey: "", dirty: false };
+  let settingsSavedMsg = "";
+  let settingsSavedTimer = null;
   let copyFlashTimer = null;
   let copyFlashed = false;
   let draftText = "";
@@ -1130,6 +1278,142 @@
           (!snap.turn_active ? renderArtifacts(snap.artifacts) : '') +
         '</div>' +
         renderWorkerDock();
+    } else if (settingsOpen) {
+      // mode === "drawer" with built-in macOS System Settings panel
+      const st = snap.settings || {};
+      const epOk = !!st.endpoint_ok;
+      const voiceOk = !!st.voice_available;
+      const isPtt = st.voice_mode === "ptt";
+      const mics = Array.isArray(st.available_mics) ? st.available_mics : [];
+      const curMic = st.input_device || "";
+      const micOptions = ['<option value=""' + (curMic === "" ? ' selected' : '') + '>系统默认麦克风</option>']
+        .concat(mics.map(m => '<option value="' + escHtml(m) + '"' + (curMic === m ? ' selected' : '') + '>' + escHtml(m) + '</option>'))
+        .join("");
+      const activeMicText = voiceOk
+        ? ((st.voice_backend || "本地语音") + (st.active_mic_name ? (" · " + st.active_mic_name) : ""))
+        : "未检测到语音模型或麦克风 · 按 " + (snap.spotlight_shortcut || "Alt+Space") + " 使用文字模式";
+
+      const urlVal = endpointDraft.dirty ? endpointDraft.url : (st.kvmem_url || "http://127.0.0.1:18200");
+      const modelVal = endpointDraft.dirty ? endpointDraft.model : (st.model || "");
+      const keyVal = endpointDraft.dirty ? endpointDraft.apiKey : "";
+      const keyPlaceholder = st.has_api_key ? "已加密保存（留空保持不变）" : "可选（本地 KVMem 无需填写）";
+
+      html =
+        '<div class="header" data-drag="1">' +
+          '<button class="icon-btn" data-act="close-settings" title="返回">' + ICONS.chevLeft + '</button>' +
+          '<div class="header-title">偏好设置</div>' +
+          '<div class="header-controls">' +
+            '<button class="icon-btn" data-act="theme" title="' + themeTitle + '">' + themeIcon + '</button>' +
+            '<button class="icon-btn" data-act="close-drawer" title="收起">' + ICONS.chevUp + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="settings-body">' +
+          '<div>' +
+            '<div class="set-group-title">连接与状态</div>' +
+            '<div class="set-group">' +
+              '<div class="set-row">' +
+                '<div class="status-lead">' +
+                  '<span class="status-dot' + (epOk ? '' : ' err') + '"></span>' +
+                  '<div class="set-label-wrap">' +
+                    '<div class="set-label">' + escHtml(st.model || "模型端点") + '</div>' +
+                    '<div class="set-sub" title="' + escHtml(st.kvmem_url || "") + '">' + escHtml(st.endpoint_detail || (epOk ? "已连接" : "未连接")) + '</div>' +
+                  '</div>' +
+                '</div>' +
+                '<button class="pill-btn" data-act="probe-health">' + ICONS.refresh + '重连</button>' +
+              '</div>' +
+              '<div class="set-row">' +
+                '<div class="status-lead">' +
+                  '<span class="status-dot' + (voiceOk ? '' : ' warn') + '"></span>' +
+                  '<div class="set-label-wrap">' +
+                    '<div class="set-label">本地语音</div>' +
+                    '<div class="set-sub">' + escHtml(activeMicText) + '</div>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+
+          '<div>' +
+            '<div class="set-group-title">语音与触发</div>' +
+            '<div class="set-group">' +
+              '<div class="set-row">' +
+                '<div class="set-label-wrap">' +
+                  '<div class="set-label">触发方式</div>' +
+                  '<div class="set-sub">' + (isPtt ? ("按住 " + (st.ptt_shortcut || "Alt+V") + " 说话，松开执行") : "开口即听，静音请按 Alt+Shift+M") + '</div>' +
+                '</div>' +
+                '<div class="seg">' +
+                  '<button data-set-vmode="continuous" class="' + (!isPtt ? 'active' : '') + '"' + (voiceOk ? '' : ' disabled') + '>持续监听</button>' +
+                  '<button data-set-vmode="ptt" class="' + (isPtt ? 'active' : '') + '"' + (voiceOk ? '' : ' disabled') + '>按住说话</button>' +
+                '</div>' +
+              '</div>' +
+              (voiceOk ? (
+                '<div class="set-row-col">' +
+                  '<div class="set-label">麦克风设备</div>' +
+                  '<select id="set-mic-select" class="mac-select">' + micOptions + '</select>' +
+                '</div>'
+              ) : '') +
+            '</div>' +
+          '</div>' +
+
+          '<div>' +
+            '<div class="set-group-title">安全与系统</div>' +
+            '<div class="set-group">' +
+              '<div class="set-row">' +
+                '<div class="set-label-wrap">' +
+                  '<div class="set-label">高危操作确认弹窗</div>' +
+                  '<div class="set-sub">发送消息、删除或提交前暂停确认</div>' +
+                '</div>' +
+                '<button class="mac-switch' + (st.confirm_destructive ? ' on' : '') + '" data-act="toggle-confirm" aria-label="高危操作确认"></button>' +
+              '</div>' +
+              '<div class="set-row">' +
+                '<div class="set-label-wrap">' +
+                  '<div class="set-label">提示音反馈</div>' +
+                  '<div class="set-sub">开始聆听、完成任务和确认时轻声提示</div>' +
+                '</div>' +
+                '<button class="mac-switch' + (st.sound_enabled ? ' on' : '') + '" data-act="sound" aria-label="提示音反馈"></button>' +
+              '</div>' +
+              (st.autostart_supported ? (
+                '<div class="set-row">' +
+                  '<div class="set-label-wrap">' +
+                    '<div class="set-label">开机自动启动</div>' +
+                    '<div class="set-sub">登录 Windows 时自动在后台启动 KV-Dive</div>' +
+                  '</div>' +
+                  '<button class="mac-switch' + (st.autostart_enabled ? ' on' : '') + '" data-act="toggle-autostart" aria-label="开机自动启动"></button>' +
+                '</div>'
+              ) : '') +
+            '</div>' +
+          '</div>' +
+
+          '<div>' +
+            '<button class="disclosure-btn' + (endpointOpen ? ' open' : '') + '" data-act="toggle-endpoint">' +
+              '<span class="disclosure-left">' + ICONS.chevRight + '<span>模型端点与 API Key（本地 / 远端）</span></span>' +
+              '<span>' + (endpointOpen ? '收起' : '配置') + '</span>' +
+            '</button>' +
+            (endpointOpen ? (
+              '<form id="endpoint-form" class="set-group" style="margin-top:6px;">' +
+                '<div class="set-row-col">' +
+                  '<div>' +
+                    '<div class="set-field-lbl">端点地址（OpenAI 兼容 / 本地 KVMem）</div>' +
+                    '<input id="set-ep-url" class="mac-input" type="text" autocomplete="off" placeholder="http://127.0.0.1:18200" value="' + escHtml(urlVal) + '" />' +
+                  '</div>' +
+                  '<div>' +
+                    '<div class="set-field-lbl">模型名称</div>' +
+                    '<input id="set-ep-model" class="mac-input" type="text" autocomplete="off" placeholder="qwen4-35b-a3b" value="' + escHtml(modelVal) + '" />' +
+                  '</div>' +
+                  '<div>' +
+                    '<div class="set-field-lbl">API Key（本机 DPAPI 加密存储）</div>' +
+                    '<input id="set-ep-key" class="mac-input" type="password" autocomplete="off" placeholder="' + escHtml(keyPlaceholder) + '" value="' + escHtml(keyVal) + '" />' +
+                  '</div>' +
+                  '<div class="set-form-actions">' +
+                    (settingsSavedMsg ? '<span class="set-saved-msg">' + escHtml(settingsSavedMsg) + '</span>' : '') +
+                    (st.has_api_key ? '<button type="button" class="pill-btn danger" data-act="clear-api-key">清除密钥</button>' : '') +
+                    '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.8px;">保存并重连</button>' +
+                  '</div>' +
+                '</div>' +
+              '</form>'
+            ) : '') +
+          '</div>' +
+        '</div>';
     } else {
       // mode === "drawer"
       const timer = view.elapsed_ms != null ? '<span class="timer-pill">' + fmtSec(view.elapsed_ms) + '</span>' : '';
@@ -1171,6 +1455,13 @@
 
       const isEmpty = !view.prompt && !replyBlock && !stepsBlock && !snap.worker;
       const scParts = (snap.spotlight_shortcut || "Alt+Space").split("+").map(k => "<kbd>" + escHtml(k) + "</kbd>").join(" ");
+      const epWarnBanner = (snap.settings && snap.settings.endpoint_ok === false && snap.settings.endpoint_detail && snap.settings.endpoint_detail !== "检测中…")
+        ? ('<div class="set-group" style="padding:8px 11px;display:flex;align-items:center;gap:8px;">' +
+            '<span class="status-dot err"></span>' +
+            '<span style="flex:1 1 auto;font-size:12px;color:var(--text-primary);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escHtml(snap.settings.endpoint_detail) + '</span>' +
+            '<button class="pill-btn" data-act="open-settings">去配置</button>' +
+           '</div>')
+        : '';
       const guideBlock = isEmpty ? (
         '<div class="guide-card">' +
           '<div class="guide-row"><span>随时居中唤起快捷指令栏</span><span>' + scParts + '</span></div>' +
@@ -1191,6 +1482,7 @@
             '<button class="icon-btn" data-act="sound" title="' + (snap.sound_enabled ? '关闭提示音' : '开启提示音') + '">' + (snap.sound_enabled ? ICONS.volOn : ICONS.volOff) + '</button>' +
             '<button class="icon-btn" data-act="theme" title="' + themeTitle + '">' + themeIcon + '</button>' +
             '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="静音切换">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
+            '<button class="icon-btn" data-act="open-settings" title="偏好设置">' + ICONS.gear + '</button>' +
             stopBtn +
             '<button class="icon-btn" data-act="close-drawer" title="收起">' + ICONS.chevUp + '</button>' +
           '</div>' +
@@ -1205,6 +1497,7 @@
           '</div>' +
         '</div>' +
         '<div class="body">' +
+          epWarnBanner +
           (view.prompt ? '<div class="prompt-caption">“' + escHtml(view.prompt) + '”</div>' : '') +
           orderedMain +
           guideBlock +
@@ -1311,6 +1604,66 @@
         });
       }
 
+      const micSel = document.getElementById("set-mic-select");
+      if (micSel) {
+        micSel.addEventListener("pointerdown", () => {
+          postHost({ type: "set_focusable", value: true });
+        });
+        micSel.addEventListener("blur", () => {
+          postHost({ type: "set_focusable", value: false });
+        });
+        micSel.addEventListener("change", () => {
+          const val = micSel.value;
+          if (snap.settings) snap.settings.input_device = val;
+          sendAction({ type: "update_settings", input_device: val });
+          micSel.blur();
+          postHost({ type: "set_focusable", value: false });
+        });
+      }
+      const epForm = document.getElementById("endpoint-form");
+      if (epForm) {
+        const uEl = document.getElementById("set-ep-url");
+        const mEl = document.getElementById("set-ep-model");
+        const kEl = document.getElementById("set-ep-key");
+        for (const el of [uEl, mEl, kEl]) {
+          if (!el) continue;
+          el.addEventListener("pointerdown", () => {
+            inputFocused = true;
+            postHost({ type: "set_focusable", value: true });
+          });
+          el.addEventListener("focus", () => {
+            inputFocused = true;
+            postHost({ type: "set_focusable", value: true });
+          });
+          el.addEventListener("input", () => {
+            endpointDraft = {
+              url: uEl ? uEl.value : "",
+              model: mEl ? mEl.value : "",
+              apiKey: kEl ? kEl.value : "",
+              dirty: true,
+            };
+          });
+        }
+        epForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const url = (uEl ? uEl.value : "").trim();
+          const model = (mEl ? mEl.value : "").trim();
+          const key = (kEl ? kEl.value : "").trim();
+          const patch = { type: "update_settings" };
+          if (url) patch.kvmem_url = url;
+          if (model) patch.model = model;
+          if (key) patch.api_key = key;
+          endpointDraft = { url, model, apiKey: "", dirty: false };
+          inputFocused = false;
+          postHost({ type: "set_focusable", value: false });
+          sendAction(patch);
+          settingsSavedMsg = "已保存并重连";
+          clearTimeout(settingsSavedTimer);
+          render();
+          settingsSavedTimer = setTimeout(() => { settingsSavedMsg = ""; render(); }, 2200);
+        });
+      }
+
       if (leftSpotlight) {
         inputFocused = false;
         postHost({ type: "set_focusable", value: false });
@@ -1353,7 +1706,7 @@
   let dragState = null;
   document.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
-    if (e.target.closest("button, input, a, .reply-card, .prompt-caption, .step-detail")) return;
+    if (e.target.closest("button, input, select, a, .reply-card, .prompt-caption, .step-detail")) return;
     const handle = e.target.closest("[data-drag]");
     if (!handle) return;
     dragState = { x: e.screenX, y: e.screenY, moved: false };
@@ -1414,6 +1767,14 @@
       sendAction({ type: "confirm_decision", decision: confirmBtn.dataset.confirm });
       return;
     }
+    const vmodeBtn = e.target.closest("[data-set-vmode]");
+    if (vmodeBtn && !vmodeBtn.disabled) {
+      const vm = vmodeBtn.dataset.setVmode;
+      if (snap.settings) snap.settings.voice_mode = vm;
+      sendAction({ type: "update_settings", voice_mode: vm });
+      render();
+      return;
+    }
     const actEl = e.target.closest("[data-act]");
     if (!actEl) return;
     const act = actEl.dataset.act;
@@ -1424,12 +1785,52 @@
       render();
     } else if (act === "close-drawer") {
       snap.drawer_open = false;
+      settingsOpen = false;
+      endpointDraft.dirty = false;
       selectedHistIdx = null;
       stepsExpanded = false;
       inputFocused = false;
       postHost({ type: "set_focusable", value: false });
       sendAction({ type: "drawer_changed", open: false });
       render();
+    } else if (act === "open-settings") {
+      settingsOpen = true;
+      endpointDraft.dirty = false;
+      if (snap.settings && snap.settings.endpoint_ok === false) endpointOpen = true;
+      render();
+    } else if (act === "close-settings") {
+      settingsOpen = false;
+      endpointDraft.dirty = false;
+      inputFocused = false;
+      postHost({ type: "set_focusable", value: false });
+      render();
+    } else if (act === "toggle-endpoint") {
+      endpointOpen = !endpointOpen;
+      if (!endpointOpen) {
+        inputFocused = false;
+        postHost({ type: "set_focusable", value: false });
+      }
+      render();
+    } else if (act === "probe-health") {
+      sendAction({ type: "probe_health" });
+    } else if (act === "toggle-confirm") {
+      const next = !(snap.settings && snap.settings.confirm_destructive);
+      if (snap.settings) snap.settings.confirm_destructive = next;
+      sendAction({ type: "update_settings", confirm_destructive: next });
+      render();
+    } else if (act === "toggle-autostart") {
+      const next = !(snap.settings && snap.settings.autostart_enabled);
+      if (snap.settings) snap.settings.autostart_enabled = next;
+      sendAction({ type: "update_settings", autostart_enabled: next });
+      render();
+    } else if (act === "clear-api-key") {
+      if (snap.settings) snap.settings.has_api_key = false;
+      endpointDraft.apiKey = "";
+      sendAction({ type: "update_settings", api_key: "" });
+      settingsSavedMsg = "已清除 API Key";
+      clearTimeout(settingsSavedTimer);
+      render();
+      settingsSavedTimer = setTimeout(() => { settingsSavedMsg = ""; render(); }, 2200);
     } else if (act === "toggle-steps") {
       stepsExpanded = !stepsExpanded;
       render();
@@ -1487,6 +1888,8 @@
           selectedHistIdx = null;
           stepsExpanded = false;
         }
+        // Avoid tearing down an active Endpoint text input mid-keystroke on background SSE ticks.
+        if (settingsOpen && endpointOpen && inputFocused) return;
         render();
       } catch (_) {}
     };

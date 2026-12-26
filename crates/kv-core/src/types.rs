@@ -3,6 +3,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Rect {
     pub left: i32,
@@ -48,6 +52,10 @@ pub struct WindowInfo {
     pub folder: Option<String>,
     #[serde(default, rename = "docPath")]
     pub doc_path: Option<String>,
+    #[serde(default, rename = "selectedFiles", skip_serializing_if = "Vec::is_empty")]
+    pub selected_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub elevated: bool,
     #[serde(default)]
     pub frame: Option<String>,
     #[serde(default, rename = "clipSeq")]
@@ -320,6 +328,8 @@ pub struct WorkerConfig {
 pub struct EngineConfig {
     pub model: String,
     pub kvmem_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
     pub defaults: HashMap<String, DefaultApp>,
     pub allow_apps: bool,
     pub allow_system_input: bool,
@@ -370,6 +380,14 @@ impl EngineConfig {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| "http://127.0.0.1:18200".to_string());
+        let api_key = std::env::var("KVMEM_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -417,6 +435,7 @@ impl EngineConfig {
         Self {
             model,
             kvmem_url,
+            api_key,
             defaults,
             allow_apps,
             allow_system_input,

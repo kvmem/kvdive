@@ -1,4 +1,5 @@
 use crate::types::{DefaultApp, WorkerConfig};
+use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,27 @@ pub struct Preferences {
     pub defaults: HashMap<String, DefaultApp>,
     pub input_device: Option<String>,
     pub worker: Option<WorkerConfig>,
+    pub confirm_destructive: Option<bool>,
+    pub sound_enabled: Option<bool>,
+    pub voice_mode: Option<String>,
+    pub kvmem_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
+}
+
+/// Partial update written atomically to `KV-Dive.settings.json` while preserving all
+/// unrelated user keys (such as `allowDesktopApps`, `defaultApps`, and `worker`).
+#[derive(Debug, Clone, Default)]
+pub struct PreferencesPatch {
+    pub input_device: Option<Option<String>>,
+    pub confirm_destructive: Option<bool>,
+    pub sound_enabled: Option<bool>,
+    pub voice_mode: Option<String>,
+    pub kvmem_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<Option<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +46,18 @@ struct RawSettings {
     input_device: Option<String>,
     #[serde(default)]
     worker: Option<WorkerConfig>,
+    #[serde(default, rename = "confirmDestructive")]
+    confirm_destructive: Option<bool>,
+    #[serde(default, rename = "soundEnabled")]
+    sound_enabled: Option<bool>,
+    #[serde(default, rename = "voiceMode")]
+    voice_mode: Option<String>,
+    #[serde(default, rename = "kvmemUrl")]
+    kvmem_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, rename = "apiKey")]
+    api_key: Option<String>,
 }
 
 fn default_settings_dirs() -> Vec<PathBuf> {
@@ -43,6 +75,113 @@ fn default_settings_dirs() -> Vec<PathBuf> {
         dirs.push(cwd);
     }
     dirs
+}
+
+/// Resolve the canonical writable path for `KV-Dive.settings.json`.
+pub fn default_settings_write_path(existing: Option<&Path>) -> PathBuf {
+    if let Some(p) = existing {
+        return p.to_path_buf();
+    }
+    if let Some(explicit) = std::env::var_os("KVDIVE_SETTINGS").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    if let Some(dir) = default_settings_dirs().into_iter().next() {
+        return dir.join("KV-Dive.settings.json");
+    }
+    PathBuf::from("KV-Dive.settings.json")
+}
+
+/// Atomically merge `patch` into `target_path`, preserving all existing JSON keys.
+pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> Result<()> {
+    let mut obj = match std::fs::read_to_string(target_path) {
+        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        },
+        Err(_) => serde_json::Map::new(),
+    };
+
+    if let Some(ref dev_opt) = patch.input_device {
+        match dev_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(dev) => {
+                obj.insert(
+                    "inputDevice".into(),
+                    serde_json::Value::String(dev.to_string()),
+                );
+            }
+            None => {
+                obj.remove("inputDevice");
+            }
+        }
+    }
+    if let Some(confirm) = patch.confirm_destructive {
+        obj.insert("confirmDestructive".into(), serde_json::Value::Bool(confirm));
+    }
+    if let Some(sound) = patch.sound_enabled {
+        obj.insert("soundEnabled".into(), serde_json::Value::Bool(sound));
+    }
+    if let Some(ref mode) = patch.voice_mode {
+        let norm = if mode.eq_ignore_ascii_case("ptt") {
+            "ptt"
+        } else {
+            "continuous"
+        };
+        obj.insert("voiceMode".into(), serde_json::Value::String(norm.into()));
+    }
+    if let Some(ref url) = patch.kvmem_url {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            obj.insert(
+                "kvmemUrl".into(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    if let Some(ref model) = patch.model {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            obj.insert(
+                "model".into(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    if let Some(ref key_opt) = patch.api_key {
+        match key_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(key) => {
+                obj.insert("apiKey".into(), serde_json::Value::String(key.to_string()));
+            }
+            None => {
+                obj.remove("apiKey");
+            }
+        }
+    }
+
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow!("create settings dir failed: {e}"))?;
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
+    let tmp_path = target_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, pretty.as_bytes())
+        .map_err(|e| anyhow!("write temp settings failed: {e}"))?;
+    if std::fs::rename(&tmp_path, target_path).is_err() {
+        // Windows `rename` can fail if destination exists and is momentarily read; fall back.
+        std::fs::write(target_path, pretty.as_bytes())
+            .map_err(|e| anyhow!("write settings failed: {e}"))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    Ok(())
 }
 
 pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
@@ -70,6 +209,22 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                     .input_device
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let voice_mode = parsed
+                    .voice_mode
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s == "continuous" || s == "ptt");
+                let kvmem_url = parsed
+                    .kvmem_url
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
+                let model = parsed
+                    .model
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let api_key = parsed
+                    .api_key
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let mut hints = Vec::new();
                 for (role, app) in &parsed.default_apps {
                     hints.push(format!(
@@ -84,6 +239,12 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                     defaults: parsed.default_apps,
                     input_device,
                     worker,
+                    confirm_destructive: parsed.confirm_destructive,
+                    sound_enabled: parsed.sound_enabled,
+                    voice_mode,
+                    kvmem_url,
+                    model,
+                    api_key,
                     prompt_hint: hints.join(" "),
                     source_path: Some(path),
                 };
@@ -124,6 +285,64 @@ mod tests {
         assert_eq!(w.cmd, "my-agent");
         assert_eq!(w.args, vec!["--json", "{prompt}"]);
         assert_eq!(w.timeout_sec, 180);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_preferences_patch_preserves_unknown_keys_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-save-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("KV-Dive.settings.json");
+        fs::write(
+            &path,
+            r#"{"allowDesktopApps":true,"allowSystemInput":true,"customFlag":42,"worker":{"cmd":"my-agent","args":["--run"],"timeoutSec":90}}"#,
+        )
+        .unwrap();
+
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                input_device: Some(Some("USB Mic".into())),
+                confirm_destructive: Some(false),
+                sound_enabled: Some(true),
+                voice_mode: Some("ptt".into()),
+                kvmem_url: Some("https://api.example.com/".into()),
+                model: Some("demo-vl".into()),
+                api_key: Some(Some("dpapi:abc".into())),
+            },
+        )
+        .expect("save patch");
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["customFlag"], 42);
+        assert_eq!(raw["worker"]["cmd"], "my-agent");
+
+        let loaded = load_preferences(Some(&dir));
+        assert!(loaded.allow_apps);
+        assert!(loaded.allow_system_input);
+        assert_eq!(loaded.input_device.as_deref(), Some("USB Mic"));
+        assert_eq!(loaded.confirm_destructive, Some(false));
+        assert_eq!(loaded.sound_enabled, Some(true));
+        assert_eq!(loaded.voice_mode.as_deref(), Some("ptt"));
+        assert_eq!(loaded.kvmem_url.as_deref(), Some("https://api.example.com"));
+        assert_eq!(loaded.model.as_deref(), Some("demo-vl"));
+        assert_eq!(loaded.api_key.as_deref(), Some("dpapi:abc"));
+
+        // Clearing input_device and api_key removes them cleanly
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                input_device: Some(None),
+                api_key: Some(None),
+                ..Default::default()
+            },
+        )
+        .expect("clear patch");
+        let loaded2 = load_preferences(Some(&dir));
+        assert!(loaded2.input_device.is_none());
+        assert!(loaded2.api_key.is_none());
+        assert_eq!(loaded2.voice_mode.as_deref(), Some("ptt"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,12 +16,19 @@ mod shell_win;
 #[cfg(windows)]
 mod uia_win;
 #[cfg(windows)]
+mod win_system;
+#[cfg(windows)]
 mod windows_win;
 
 #[cfg(windows)]
 pub use hud_win::{HudHandle, HudSignal};
 #[cfg(windows)]
 pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
+#[cfg(windows)]
+pub use win_system::{
+    is_autostart_enabled, is_current_process_elevated, protect_secret_dpapi,
+    set_autostart_enabled, unprotect_secret_dpapi,
+};
 
 #[cfg(not(windows))]
 mod stub {
@@ -41,6 +48,8 @@ mod stub {
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
+        pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+        pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
@@ -138,6 +147,32 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::{HudHandle, HudSignal, WinDesktopBackend};
+
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn set_autostart_enabled(_enabled: bool) -> anyhow::Result<()> {
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn protect_secret_dpapi(plain: &str) -> anyhow::Result<String> {
+    Ok(plain.to_string())
+}
+#[cfg(not(windows))]
+pub fn unprotect_secret_dpapi(stored: &str) -> Option<String> {
+    let t = stored.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+#[cfg(not(windows))]
+pub fn is_current_process_elevated() -> bool {
+    false
+}
 
 #[cfg(windows)]
 mod win_impl {

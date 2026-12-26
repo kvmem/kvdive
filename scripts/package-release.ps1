@@ -77,6 +77,12 @@ try {
     }
     Copy-Item -Path $src -Destination (Join-Path $stageDir $item) -Force
   }
+  $setupSrc = Join-Path $repo "scripts\setup-win.ps1"
+  if (Test-Path $setupSrc) {
+    $scriptsOut = Join-Path $stageDir "scripts"
+    New-Item -ItemType Directory -Path $scriptsOut -Force | Out-Null
+    Copy-Item -Path $setupSrc -Destination (Join-Path $scriptsOut "setup-win.ps1") -Force
+  }
 
   if (Test-Path $archivePath) { Remove-Item $archivePath -Force }
   Compress-Archive -Path $stageDir -DestinationPath $archivePath -CompressionLevel Optimal -Force

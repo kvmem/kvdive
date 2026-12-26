@@ -849,6 +849,20 @@ fn extract_quoted_control_label(row: &str) -> String {
     row.trim().chars().take(48).collect()
 }
 
+fn elevated_input_error(w: &WindowInfo) -> Option<String> {
+    if !w.elevated {
+        return None;
+    }
+    Some(format!(
+        "error: target window '{}' is running with elevated Administrator privileges (Windows UAC/UIPI), which blocks synthetic mouse/keyboard input from a non-elevated assistant. Tell the user clearly to complete that step manually or restart KV-Dive as Administrator.",
+        w.title
+    ))
+}
+
+fn should_route_paste_via_literal_keys(visual_only_window: bool, text: &str) -> bool {
+    visual_only_window && !text.is_empty() && text.chars().count() <= 64
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -1305,6 +1319,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1616,6 +1633,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1743,6 +1763,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1755,7 +1778,7 @@ pub(super) async fn execute_agent_tool(
                 .control
                 .as_deref()
                 .is_some_and(|c| !matches!(c, "ControlType.Edit" | "ControlType.Document"));
-            if known_non_text_focus {
+            if known_non_text_focus && !visual_only_window {
                 if let Ok(snap) = backend.read_uia(&w, 120, 12, false).await {
                     if let Some(doc) = snap
                         .elements
@@ -1772,7 +1795,14 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
-            let ok = backend.paste_text(&w, text).await.unwrap_or(false);
+            // Pure visual/canvas windows (0 interactive UIA controls) often ignore clipboard Ctrl+V
+            // while handling direct Unicode keystrokes reliably. Route short text directly via `\0lit:`.
+            let ok = if should_route_paste_via_literal_keys(visual_only_window, text) {
+                let lit = vec![(format!("\0lit:{}", text), vec![])];
+                backend.send_keys(&w, &lit).await.unwrap_or(false)
+            } else {
+                backend.paste_text(&w, text).await.unwrap_or(false)
+            };
             let mut after_title = w.title.clone();
             if ok && submit {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1820,6 +1850,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             let delta = if dir == "up" { lines } else { -lines };
             let ok = backend.scroll_window(&w, delta).await.unwrap_or(false);
             tokio::time::sleep(Duration::from_millis(90)).await;
@@ -2014,6 +2047,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             // Cross-turn stale-coordinate guard: in multi-turn sessions, require a fresh
             // screenshot in THIS turn before blind visual clicks (UIA @(x,y) points from
             // this turn's [Visible controls] remain allowed without an extra screenshot).
@@ -2440,6 +2476,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if require_fresh_screenshot {
                 return (
                     "error: no live screenshot captured in this turn yet — call screenshot(full_screen=false, window_id=...) first so drag_point reads fresh 0..1000 coordinates from the top/left 100..900 rulers instead of guessing from an earlier turn.".into(),
@@ -3572,5 +3611,28 @@ mod tests {
         assert!(should_refine_target(Some(true), "Export Now", false));
         assert!(should_refine_target(None, "Export Now", false));
         assert!(!should_refine_target(None, "empty canvas area", false));
+    }
+
+    #[test]
+    fn elevated_window_blocks_synthetic_input_with_clear_uac_error() {
+        let mut w = WindowInfo {
+            title: "System Utility".into(),
+            elevated: false,
+            ..Default::default()
+        };
+        assert!(elevated_input_error(&w).is_none());
+        w.elevated = true;
+        let err = elevated_input_error(&w).expect("expected UAC error");
+        assert!(err.contains("UAC/UIPI"));
+        assert!(err.contains("Administrator"));
+    }
+
+    #[test]
+    fn visual_canvas_short_paste_routes_via_literal_keys() {
+        assert!(should_route_paste_via_literal_keys(true, "Hello Canvas"));
+        assert!(!should_route_paste_via_literal_keys(false, "Hello Canvas"));
+        assert!(!should_route_paste_via_literal_keys(true, ""));
+        let long_text = "a".repeat(80);
+        assert!(!should_route_paste_via_literal_keys(true, &long_text));
     }
 }

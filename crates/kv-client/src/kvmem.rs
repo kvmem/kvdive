@@ -180,7 +180,8 @@ struct CacheState {
 #[derive(Clone)]
 pub struct KvMemClient {
     http: Client,
-    base_url: String,
+    base_url: Arc<std::sync::RwLock<String>>,
+    api_key: Arc<std::sync::RwLock<Option<String>>>,
     enabled: bool,
     keepalive_enabled: bool,
     state: Arc<Mutex<CacheState>>,
@@ -195,19 +196,124 @@ impl KvMemClient {
             .expect("reqwest client");
         Self {
             http,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url: Arc::new(std::sync::RwLock::new(
+                base_url.into().trim_end_matches('/').to_string(),
+            )),
+            api_key: Arc::new(std::sync::RwLock::new(None)),
             enabled,
             keepalive_enabled,
             state: Arc::new(Mutex::new(CacheState::default())),
         }
     }
 
+    pub fn with_api_key(self, api_key: Option<String>) -> Self {
+        let cleaned = api_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut g) = self.api_key.write() {
+            *g = cleaned;
+        }
+        self
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
+    pub fn base_url(&self) -> String {
+        self.base_url
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.api_key
+            .read()
+            .map(|g| g.as_ref().is_some_and(|s| !s.is_empty()))
+            .unwrap_or(false)
+    }
+
+    fn auth_header(&self) -> String {
+        self.api_key
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|s| !s.is_empty())
+            .map(|k| format!("Bearer {}", k))
+            .unwrap_or_else(|| "Bearer local".to_string())
+    }
+
+    /// Hot-reconfigure endpoint URL and optional Bearer API key at runtime (e.g. from the
+    /// HUD Settings drawer) and invalidate cached capabilities and warm KV anchors.
+    pub async fn reconfigure(&self, base_url: impl Into<String>, api_key: Option<String>) {
+        let normalized = base_url.into().trim().trim_end_matches('/').to_string();
+        if !normalized.is_empty() {
+            if let Ok(mut g) = self.base_url.write() {
+                *g = normalized;
+            }
+        }
+        if let Ok(mut g) = self.api_key.write() {
+            *g = api_key
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        let mut st = self.state.lock().await;
+        st.caps = ServerCapabilities::default();
+        st.seeds.clear();
+        st.seed_age.clear();
+        st.needs_reseed.clear();
+        st.screen_anchor = None;
+        st.agent_anchor = None;
+    }
+
+    /// Force the next `probe_capabilities()` call to re-query the server live.
+    pub async fn reset_capabilities(&self) {
+        self.state.lock().await.caps = ServerCapabilities::default();
+    }
+
+    /// Check whether either a local KVMem server (`/health` / `/metrics`) or a standard
+    /// remote OpenAI-compatible endpoint (`/v1/models`) is reachable and authorized.
+    pub async fn probe_health(&self, timeout: Duration) -> Result<bool> {
+        let base = self.base_url();
+        let auth = self.auth_header();
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/health", base))
+            .header("authorization", &auth)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                return Ok(true);
+            }
+        }
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/v1/models", base))
+            .header("authorization", &auth)
+            .timeout(timeout)
+            .send()
+            .await
+        {
+            let st = resp.status();
+            if st.is_success() {
+                return Ok(true);
+            }
+            if st.as_u16() == 401 || st.as_u16() == 403 {
+                return Err(anyhow!("API key rejected (HTTP {})", st.as_u16()));
+            }
+        }
+        let resp = self
+            .http
+            .get(format!("{}/metrics", base))
+            .header("authorization", &auth)
+            .timeout(timeout)
+            .send()
+            .await
+            .context("Endpoint unreachable")?;
+        Ok(resp.status().is_success())
     }
 
     /// Probe `/v1/kv/capabilities` once to auto-detect KVMem full-duplex co-design
@@ -227,9 +333,12 @@ impl KvMemClient {
             }
         }
         let mut caps = ServerCapabilities::default();
+        let base = self.base_url();
+        let auth = self.auth_header();
         if let Ok(resp) = self
             .http
-            .get(format!("{}/v1/kv/capabilities", self.base_url))
+            .get(format!("{}/v1/kv/capabilities", base))
+            .header("authorization", &auth)
             .timeout(Duration::from_millis(2500))
             .send()
             .await
@@ -260,7 +369,8 @@ impl KvMemClient {
         if caps.codesign_version == 0 {
             if let Ok(resp) = self
                 .http
-                .get(format!("{}/metrics", self.base_url))
+                .get(format!("{}/metrics", base))
+                .header("authorization", &auth)
                 .timeout(Duration::from_millis(1500))
                 .send()
                 .await
@@ -275,7 +385,8 @@ impl KvMemClient {
         // Probe `/health` to discover whether the multimodal vision encoder is loaded.
         if let Ok(resp) = self
             .http
-            .get(format!("{}/health", self.base_url))
+            .get(format!("{}/health", base))
+            .header("authorization", &auth)
             .timeout(Duration::from_millis(1500))
             .send()
             .await
@@ -337,7 +448,8 @@ impl KvMemClient {
     pub async fn is_idle(&self, timeout: Duration) -> Result<bool> {
         let resp = self
             .http
-            .get(format!("{}/metrics", self.base_url))
+            .get(format!("{}/metrics", self.base_url()))
+            .header("authorization", self.auth_header())
             .timeout(timeout)
             .send()
             .await
@@ -375,7 +487,8 @@ impl KvMemClient {
         if has_interrupt {
             let _ = self
                 .http
-                .post(format!("{}/v1/kv/interrupt", self.base_url))
+                .post(format!("{}/v1/kv/interrupt", self.base_url()))
+                .header("authorization", self.auth_header())
                 .timeout(Duration::from_millis(600))
                 .json(&json!({"scope": scope, "reason": reason}))
                 .send()
@@ -532,8 +645,8 @@ impl KvMemClient {
         });
         let req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .header("authorization", "Bearer local")
+            .post(format!("{}/v1/chat/completions", self.base_url()))
+            .header("authorization", self.auth_header())
             .header("content-type", "application/json")
             .timeout(Duration::from_secs(12))
             .json(&payload)
@@ -674,8 +787,8 @@ impl KvMemClient {
         });
         let req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .header("authorization", "Bearer local")
+            .post(format!("{}/v1/chat/completions", self.base_url()))
+            .header("authorization", self.auth_header())
             .header("content-type", "application/json")
             .timeout(Duration::from_secs(12))
             .json(&payload)
@@ -775,8 +888,8 @@ impl KvMemClient {
         }
         let req = self
             .http
-            .post(format!("{}/v1/vision/preencode", self.base_url))
-            .header("authorization", "Bearer local")
+            .post(format!("{}/v1/vision/preencode", self.base_url()))
+            .header("authorization", self.auth_header())
             .header("content-type", "application/json")
             .timeout(Duration::from_secs(12))
             .json(&json!({"image_url": image_data_url}))
@@ -1032,8 +1145,8 @@ impl KvMemClient {
         let t0 = Instant::now();
         let req = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .header("authorization", "Bearer local")
+            .post(format!("{}/v1/chat/completions", self.base_url()))
+            .header("authorization", self.auth_header())
             .header("content-type", "application/json")
             .timeout(timeout)
             .json(payload)
@@ -1111,8 +1224,8 @@ impl KvMemClient {
         let t0 = Instant::now();
         let send_fut = self
             .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .header("authorization", "Bearer local")
+            .post(format!("{}/v1/chat/completions", self.base_url()))
+            .header("authorization", self.auth_header())
             .header("content-type", "application/json")
             .timeout(timeout)
             .json(&p)
@@ -1456,5 +1569,29 @@ mod tests {
             extract_sse_error_message(&json!({"choices": [{"delta": {"content": "ok"}}]})),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn kvmem_client_reconfigure_updates_url_and_bearer_auth() {
+        let client = KvMemClient::new("http://127.0.0.1:18200/", true, false);
+        assert_eq!(client.base_url(), "http://127.0.0.1:18200");
+        assert!(!client.has_api_key());
+        assert_eq!(client.auth_header(), "Bearer local");
+
+        let client = client.with_api_key(Some("tok-initial".into()));
+        assert!(client.has_api_key());
+        assert_eq!(client.auth_header(), "Bearer tok-initial");
+
+        client
+            .reconfigure("https://api.example.com/v1/", Some("tok-updated".into()))
+            .await;
+        assert_eq!(client.base_url(), "https://api.example.com/v1");
+        assert_eq!(client.auth_header(), "Bearer tok-updated");
+
+        client
+            .reconfigure("http://127.0.0.1:18200", None)
+            .await;
+        assert!(!client.has_api_key());
+        assert_eq!(client.auth_header(), "Bearer local");
     }
 }

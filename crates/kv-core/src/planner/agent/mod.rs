@@ -591,9 +591,18 @@ impl AgentSession {
         if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
             open_doc_paths.push(fp);
         }
+        if let Some(f) = focused {
+            for sp in &f.selected_files {
+                if !open_doc_paths.iter().any(|x| x == sp) {
+                    open_doc_paths.push(sp.clone());
+                }
+            }
+        }
         for w in others {
             if let Some(fp) = &w.doc_path {
-                open_doc_paths.push(fp.clone());
+                if !open_doc_paths.iter().any(|x| x == fp) {
+                    open_doc_paths.push(fp.clone());
+                }
             }
         }
 

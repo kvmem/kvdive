@@ -1586,6 +1586,14 @@ Gtk.main()
             }
         }
 
+        pub fn set_settings(&self, settings: kv_core::hud_hub::HudSettingsState) {
+            if let Some(ref hub) = self.hub {
+                hub.set_settings(settings);
+            }
+        }
+
+        pub fn set_ptt_mode(&self, _enabled: bool) {}
+
         pub fn begin_turn(&self, prompt: &str) {
             if let Some(ref hub) = self.hub {
                 hub.begin_turn(prompt);
@@ -1744,6 +1752,8 @@ mod stub_hud {
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
+        pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+        pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}

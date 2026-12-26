@@ -20,24 +20,29 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, WebMessageReceivedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindow, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow,
-    GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE, WM_MOUSEACTIVATE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE,
+    WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::hud_win::{
@@ -169,6 +174,51 @@ unsafe fn apply_window_bounds(
     update_hud_screen_rect([x, y, x + w, y + h]);
 }
 
+unsafe fn monitor_work_and_scale_for_point(pt: POINT, fallback_hwnd: HWND) -> (RECT, f32) {
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = if !hmon.is_invalid()
+        && GetMonitorInfoW(hmon, &mut info).as_bool()
+        && info.rcWork.right > info.rcWork.left
+        && info.rcWork.bottom > info.rcWork.top
+    {
+        info.rcWork
+    } else {
+        primary_work_area()
+    };
+    let mut dpi_x: u32 = 0;
+    let mut dpi_y: u32 = 0;
+    let scale = if !hmon.is_invalid()
+        && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+        && dpi_x >= 96
+    {
+        (dpi_x as f32 / 96.0).clamp(1.0, 3.0)
+    } else {
+        hud_dpi_scale(fallback_hwnd)
+    };
+    (work, scale)
+}
+
+unsafe fn virtual_desktop_bounds() -> RECT {
+    let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if vw > 0 && vh > 0 {
+        RECT {
+            left: vx,
+            top: vy,
+            right: vx + vw,
+            bottom: vy + vh,
+        }
+    } else {
+        primary_work_area()
+    }
+}
+
 unsafe fn handle_host_message(
     hwnd: HWND,
     ctrl_holder: &Rc<RefCell<Option<ICoreWebView2Controller>>>,
@@ -178,14 +228,33 @@ unsafe fn handle_host_message(
     let Ok(msg) = serde_json::from_str::<HostMsg>(raw) else {
         return;
     };
-    let scale = hud_dpi_scale(hwnd);
-    let work = primary_work_area();
-    let margin = (18.0 * scale).round() as i32;
+    let base_scale = hud_dpi_scale(hwnd);
 
     match msg {
         HostMsg::Resize { w, h, centered } => {
-            let phys_w = (w * scale).round().clamp(120.0, 840.0) as i32;
-            let phys_h = (h * scale).round().clamp(32.0, 960.0) as i32;
+            let (work, scale) = if centered {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    monitor_work_and_scale_for_point(pt, hwnd)
+                } else {
+                    (primary_work_area(), base_scale)
+                }
+            } else {
+                let g = lock_geo();
+                if g.user_dragged {
+                    let center = POINT {
+                        x: g.x + g.w / 2,
+                        y: g.y + g.h / 2,
+                    };
+                    drop(g);
+                    monitor_work_and_scale_for_point(center, hwnd)
+                } else {
+                    (primary_work_area(), base_scale)
+                }
+            };
+            let margin = (18.0 * scale).round() as i32;
+            let phys_w = (w * scale).round().clamp(120.0, 960.0) as i32;
+            let phys_h = (h * scale).round().clamp(32.0, 1080.0) as i32;
             let work_w = (work.right - work.left).max(640);
             let work_h = (work.bottom - work.top).max(480);
             let (nx, ny, hidden) = {
@@ -217,16 +286,17 @@ unsafe fn handle_host_message(
             }
         }
         HostMsg::MoveBy { dx, dy } => {
-            let pdx = (dx * scale).round() as i32;
-            let pdy = (dy * scale).round() as i32;
+            let pdx = (dx * base_scale).round() as i32;
+            let pdy = (dy * base_scale).round() as i32;
             if pdx == 0 && pdy == 0 {
                 return;
             }
+            let vdesk = virtual_desktop_bounds();
             let (nx, ny, w, h) = {
                 let mut g = lock_geo();
                 g.user_dragged = true;
-                g.x = (g.x + pdx).clamp(work.left, (work.right - g.w).max(work.left));
-                g.y = (g.y + pdy).clamp(work.top, (work.bottom - g.h).max(work.top));
+                g.x = (g.x + pdx).clamp(vdesk.left, (vdesk.right - g.w).max(vdesk.left));
+                g.y = (g.y + pdy).clamp(vdesk.top, (vdesk.bottom - g.h).max(vdesk.top));
                 (g.x, g.y, g.w, g.h)
             };
             let _ = SetWindowPos(
@@ -327,10 +397,10 @@ unsafe fn handle_host_message(
             let _ = GetWindowRect(hwnd, &mut wr);
             let scale_rect = |r: [i32; 4]| {
                 [
-                    (r[0] as f32 * scale).round() as i32,
-                    (r[1] as f32 * scale).round() as i32,
-                    (r[2] as f32 * scale).round() as i32,
-                    (r[3] as f32 * scale).round() as i32,
+                    (r[0] as f32 * base_scale).round() as i32,
+                    (r[1] as f32 * base_scale).round() as i32,
+                    (r[2] as f32 * base_scale).round() as i32,
+                    (r[3] as f32 * base_scale).round() as i32,
                 ]
             };
             set_webview_confirm_rects(
