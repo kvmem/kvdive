@@ -258,8 +258,42 @@ pub(super) fn annotate_zoom_crop(
     encode_jpeg_url(&img, 92)
 }
 
+pub(super) type ProcessedScreenshot = (String, Option<(u32, u32, Vec<u8>)>, bool);
+
+/// Single-pass screenshot processor: decodes `raw_data_url` ONCE into `RgbImage`, extracts
+/// the unannotated grayscale `LastVisualFrame` buffer, draws the 0..1000 border rulers and
+/// optional red last-pointer crosshair in-place, and encodes JPEG ONCE (eliminating 2 extra
+/// JPEG decodes + 1 re-encode per screenshot).
+pub(super) fn process_window_screenshot_once(
+    raw_data_url: &str,
+    last_ptr: Option<(i32, i32)>,
+    reanchor_w: u32,
+) -> ProcessedScreenshot {
+    let Some(mut img) = decode_rgb(raw_data_url) else {
+        return (raw_data_url.to_string(), None, false);
+    };
+    let gray = super::reanchor::rgb_to_gray_downscaled(&img, reanchor_w);
+    let (w, h) = img.dimensions();
+    if w >= 240 && h >= 160 {
+        crate::grounding::overlay::draw_window_ruler_0_to_1000_in_place(&mut img);
+    }
+    let mut ptr_marked = false;
+    if let Some((lx, ly)) = last_ptr {
+        if w >= 64 && h >= 64 {
+            let px = ((lx.clamp(0, 1000) as f64 / 1000.0) * (w as i32 - 1) as f64).round() as i32;
+            let py = ((ly.clamp(0, 1000) as f64 / 1000.0) * (h as i32 - 1) as f64).round() as i32;
+            let lbl = format!("({},{})", lx, ly);
+            draw_crosshair(&mut img, px, py, Some(&lbl));
+            ptr_marked = true;
+        }
+    }
+    let encoded = encode_jpeg_url(&img, 86).unwrap_or_else(|| raw_data_url.to_string());
+    (encoded, gray, ptr_marked)
+}
+
 /// Overlay a compact red crosshair at the most recent `click_point` / `hover` position on a
 /// full window screenshot so the VLM can see where its last action landed and self-correct.
+#[allow(dead_code)]
 pub(super) fn annotate_last_pointer_on_screenshot(
     data_url: &str,
     last_x: i32,
@@ -323,5 +357,23 @@ mod tests {
         let arm = decoded.get_pixel(328, 180);
         assert!(center[0] > 200 && center[1] > 200, "center={:?}", center);
         assert!(arm[0] > 180 && arm[1] < 110, "arm={:?}", arm);
+    }
+
+    #[test]
+    fn process_window_screenshot_once_extracts_unannotated_gray_and_draws_ruler_and_crosshair() {
+        let url = blank_png_url(640, 360, [240, 240, 240]);
+        let (out, gray_opt, marked) = process_window_screenshot_once(&url, Some((500, 500)), 480);
+        assert!(marked);
+        let (gw, gh, gray) = gray_opt.expect("grayscale buffer extracted");
+        assert_eq!(gw, 480);
+        assert_eq!(gh, 270);
+        // Grayscale buffer MUST be extracted BEFORE rulers/crosshair are drawn (all light ~240)
+        assert!(gray.iter().all(|&p| p >= 230));
+        // Output JPEG has both top 500 ruler tick AND red crosshair arm
+        let decoded = decode_rgb(&out).expect("valid jpeg");
+        let top_tick = decoded.get_pixel(320, 22);
+        assert!(top_tick[0] > 170 && top_tick[1] < 110, "top_tick={:?}", top_tick);
+        let arm = decoded.get_pixel(328, 180);
+        assert!(arm[0] > 170 && arm[1] < 110, "arm={:?}", arm);
     }
 }

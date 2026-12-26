@@ -195,25 +195,12 @@ fn draw_ruler_pill(rgb: &mut image::RgbImage, x0: i32, y0: i32, text: &str, high
     }
 }
 
-/// Draw crisp non-occluding `0..1000` normalized coordinate rulers strictly along the outer
-/// borders of a model-facing window screenshot (100..900 numeric pills on top & left borders,
-/// 50-unit minor ticks, and matching 100..900 alignment ticks on right & bottom borders).
-/// Keeps the entire window interior pixel-identical while eliminating raw-JPEG-pixel vs
-/// normalized-0..1000 Y-axis confusion on wide aspect-ratio windows.
-pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
-    let Some((_, b64)) = data_url.split_once(";base64,") else {
-        return data_url.to_string();
-    };
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
-        return data_url.to_string();
-    };
-    let Ok(dyn_img) = image::load_from_memory(&bytes) else {
-        return data_url.to_string();
-    };
-    let mut rgb = dyn_img.to_rgb8();
+/// Draw crisp non-occluding `0..1000` normalized coordinate rulers in-place onto an `RgbImage`
+/// (100..900 numeric pills on all 4 borders, 50-unit minor ticks, faint dashed interior grid).
+pub fn draw_window_ruler_0_to_1000_in_place(rgb: &mut image::RgbImage) {
     let (w, h) = rgb.dimensions();
     if w < 240 || h < 160 {
-        return data_url.to_string();
+        return;
     }
 
     let red = Rgb([235u8, 45u8, 45u8]);
@@ -249,8 +236,8 @@ pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
     for step in (50..=950).step_by(100) {
         let px = (((step as f64) * (w as f64 - 1.0)) / 1000.0).round() as i32;
         let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
-        put_tick_v(&mut rgb, px, 0, 6);
-        put_tick_h(&mut rgb, py, 0, 6);
+        put_tick_v(rgb, px, 0, 6);
+        put_tick_h(rgb, py, 0, 6);
     }
 
     // Faint translucent 1px dashed 100..900 coordinate grid lines spanning the window so VLMs
@@ -268,12 +255,12 @@ pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
         let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
         for y in 24..(h as i32 - 24) {
             if (y % 8) < 4 {
-                blend_pixel(&mut rgb, px, y, color, alpha);
+                blend_pixel(rgb, px, y, color, alpha);
             }
         }
         for x in 42..(w as i32 - 42) {
             if (x % 8) < 4 {
-                blend_pixel(&mut rgb, x, py, color, alpha);
+                blend_pixel(rgb, x, py, color, alpha);
             }
         }
     }
@@ -285,12 +272,12 @@ pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
         let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
         for y in 24..(h as i32 - 24) {
             if (y % 10) < 3 {
-                blend_pixel(&mut rgb, px, y, [51u8, 65u8, 85u8], 0.10);
+                blend_pixel(rgb, px, y, [51u8, 65u8, 85u8], 0.10);
             }
         }
         for x in 42..(w as i32 - 42) {
             if (x % 10) < 3 {
-                blend_pixel(&mut rgb, x, py, [51u8, 65u8, 85u8], 0.10);
+                blend_pixel(rgb, x, py, [51u8, 65u8, 85u8], 0.10);
             }
         }
     }
@@ -306,39 +293,62 @@ pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
         let py = (((step as f64) * (h as f64 - 1.0)) / 1000.0).round() as i32;
 
         // Top & bottom X pills + notches
-        draw_ruler_pill(&mut rgb, px - pill_w / 2, 0, &label, is_center);
-        put_tick_v(&mut rgb, px, pill_h, pill_h + if is_center { 7 } else { 5 });
+        draw_ruler_pill(rgb, px - pill_w / 2, 0, &label, is_center);
+        put_tick_v(rgb, px, pill_h, pill_h + if is_center { 7 } else { 5 });
         draw_ruler_pill(
-            &mut rgb,
+            rgb,
             px - pill_w / 2,
             h as i32 - pill_h,
             &label,
             is_center,
         );
         put_tick_v(
-            &mut rgb,
+            rgb,
             px,
             h as i32 - pill_h - if is_center { 7 } else { 5 },
             h as i32 - pill_h,
         );
 
         // Left & right Y pills + notches
-        draw_ruler_pill(&mut rgb, 0, py - pill_h / 2, &label, is_center);
-        put_tick_h(&mut rgb, py, pill_w, pill_w + if is_center { 7 } else { 5 });
+        draw_ruler_pill(rgb, 0, py - pill_h / 2, &label, is_center);
+        put_tick_h(rgb, py, pill_w, pill_w + if is_center { 7 } else { 5 });
         draw_ruler_pill(
-            &mut rgb,
+            rgb,
             w as i32 - pill_w,
             py - pill_h / 2,
             &label,
             is_center,
         );
         put_tick_h(
-            &mut rgb,
+            rgb,
             py,
             w as i32 - pill_w - if is_center { 7 } else { 5 },
             w as i32 - pill_w,
         );
     }
+}
+
+/// Draw crisp non-occluding `0..1000` normalized coordinate rulers strictly along the outer
+/// borders of a model-facing window screenshot (100..900 numeric pills on top & left borders,
+/// 50-unit minor ticks, and matching 100..900 alignment ticks on right & bottom borders).
+/// Keeps the entire window interior pixel-identical while eliminating raw-JPEG-pixel vs
+/// normalized-0..1000 Y-axis confusion on wide aspect-ratio windows.
+pub fn annotate_window_ruler_0_to_1000(data_url: &str) -> String {
+    let Some((_, b64)) = data_url.split_once(";base64,") else {
+        return data_url.to_string();
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return data_url.to_string();
+    };
+    let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+        return data_url.to_string();
+    };
+    let mut rgb = dyn_img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w < 240 || h < 160 {
+        return data_url.to_string();
+    }
+    draw_window_ruler_0_to_1000_in_place(&mut rgb);
 
     let mut out = Cursor::new(Vec::new());
     let mut enc = JpegEncoder::new_with_quality(&mut out, 88);
@@ -570,7 +580,8 @@ pub async fn query_vision_hit(
     max: i32,
     cancel: CancellationToken,
 ) -> Option<VisionHit> {
-    let payload = json!({
+    let caps = kv.capabilities().await;
+    let mut payload = json!({
         "model": model,
         "stream": false,
         "temperature": 0,
@@ -578,6 +589,7 @@ pub async fn query_vision_hit(
         "response_format": {"type": "json_object"},
         "chat_template_kwargs": {"enable_thinking": false},
         "prompt_cache_key": LANE_VISION,
+        "strata_checkpoint": false,
         "messages": [
             {"role": "system", "content": policy},
             {"role": "user", "content": [
@@ -586,6 +598,9 @@ pub async fn query_vision_hit(
             ]}
         ]
     });
+    if caps.has_codesign() {
+        payload["kv_priority"] = Value::String("interactive".into());
+    }
     let res = kv
         .complete_json_raw(&payload, Duration::from_secs(30), cancel)
         .await

@@ -3079,12 +3079,22 @@ async fn e2e_click_point_reanchors_moving_target_before_click() {
     );
 
     let reqs = rec.lock().unwrap();
-    let msg_after_click = reqs[3].body["messages"].as_array().unwrap().last().unwrap()["content"]
+    let msgs_after_click = reqs[3].body["messages"].as_array().unwrap();
+    let msg_after_click = msgs_after_click
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
         .as_str()
         .unwrap();
     assert!(
         msg_after_click.contains("\"reanchored\""),
         "expected reanchored telemetry in click receipt, got: {}",
+        msg_after_click
+    );
+    assert!(
+        msg_after_click.contains("\"auto_screenshot\":true"),
+        "expected post-click auto_screenshot in visual mode, got: {}",
         msg_after_click
     );
 }
