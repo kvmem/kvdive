@@ -1,6 +1,6 @@
 # KV-Dive
 
-简体中文 | [English](README.md)
+简体中文 | [English](README.md) | [端到端部署手册（含 Agent 自动部署）](docs/deployment.zh-CN.md)
 
 **KV-Dive** 是一款基于 Rust 编写、本地优先的 **Windows / Linux** 桌面语音与 MCP 智能体，面向低延迟电脑操控设计，可与 [KVMem](https://github.com/kvmem/kvmem) 深度协同运行，也兼容任意 OpenAI 协议的多模态大模型端点。
 
@@ -20,9 +20,12 @@
 
 ## 五分钟快速开始
 
-### 前置准备：大模型端点
+### 前置准备：大模型端点（三选一）
 
-KV-Dive 默认连接本地 `http://127.0.0.1:18200` 的多模态模型端点（默认模型名 `qwen4-35b-a3b`，已在 KVMem + `Qwen4-35B-A3B` 上完成全量实测）。你也可以通过环境变量 `KVMEM_URL` / `KVMEM_MODEL`，或在悬浮窗 `⚙ 偏好设置` 中随时切换到自己的本地模型服务（如 KVMem、llama.cpp、vLLM）或兼容 OpenAI 协议的远端多模态 API。
+KV-Dive 支持三类多模态模型后端，详见完整部署配方与启动命令 **[docs/deployment.zh-CN.md](docs/deployment.zh-CN.md)**：
+1. **零本地显卡（最快体验）**：直接接云端 OpenAI 兼容多模态 API（如阿里云百炼 Qwen-VL、OpenRouter、OpenAI），通过 `--endpoint-url` / `--model` / `--api-key` 或悬浮窗 `⚙ 偏好设置` 填入即可；
+2. **通用本地开源引擎**：使用 `llama-server`（带 `--mmproj`）或 `vLLM` 启动多模态模型监听 `127.0.0.1:18200`；
+3. **KVMem 全双工协同（推荐）**：按 [kvmem/kvmem](https://github.com/kvmem/kvmem) 启动服务监听 `127.0.0.1:18200`，享受投机预填、64K 稀疏分页与 `< 1 ms` 急停。
 
 ---
 
@@ -60,29 +63,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -SkipV
 cargo build --release
 ```
 
-2. **可选桌面增强依赖**（不装也能跑，装上后体验更好）：
-   - `python3-gi` + AT-SPI2：启用桌面控件树精确读取，大幅加快日常软件操作；
-   - `gir1.2-webkit2-4.1`（或 Ubuntu 22.04 的 `gir1.2-webkit2-4.0`）：启用现代圆角悬浮 HUD 与 `Alt+Space` 快捷栏（未安装时自动回退至纯 Rust X11 悬浮卡片）；
-   - `pulseaudio-utils`（`pactl` / `parec`）：提供麦克风采集与系统外放回声消除（AEC）。
-3. **初始化配置与环境体检**：
+2. **一键安装语音资产、系统增强依赖与初始化配置**（脚本支持 `--mirror` 国内镜像、`--skip-voice`、`--non-interactive`、`--api-key`，人类与 Agent 均可直接执行）：
 
 ```bash
-./kv-dive init            # 交互生成 ~/.config/kv-dive/settings.json 与 ~/KV-Dive-Workspace
-./kv-dive doctor          # 7 项健康体检（显示、权限、模型/视觉、语音、日志、慢脑、配置）
-./kv-dive --list-inputs   # 查看可用麦克风设备
+# 推荐：下载 0 显存本地语音包（约 252 MB：Silero VAD + sherpa-onnx v2.0.4 + SenseVoice-Small）+ 安装可选桌面包（WebKit2/AT-SPI2/PulseAudio）
+bash scripts/setup-linux.sh --mirror --install-deps
+
+# 零显卡连云端 API 且暂不需要语音（跳过语音下载、无需 sudo）：
+bash scripts/setup-linux.sh --skip-voice --endpoint-url "https://dashscope.aliyuncs.com/compatible-mode" --model "qwen-vl-max" --api-key "sk-你的密钥"
 ```
 
-4. **准备语音资产（仅 `--mic` 语音模式需要）**：
-   将以下文件放入 `./audio/`（或通过 `DIVE_AUDIO_DIR` 指定目录；未放置时 `--mic` 会自动进入 `Alt+Space` 文字模式）：
-   - `audio/silero_vad.onnx`
-   - `audio/libsherpa-onnx-c-api.so` + 配套 `audio/libonnxruntime.so`（要求 `sherpa-onnx >= 2.0`）
-   - **推荐方案 A（CPU 0 显存，推理 40–130 ms）**：`audio/sense-voice/model.int8.onnx` + `audio/sense-voice/tokens.txt`
-   - **备选方案 B（GGUF）**：`audio/gg/llama-server` + `Qwen3-ASR-0.6B-Q8_0.gguf` + `mmproj-Qwen3-ASR-0.6B-Q8_0.gguf`
-   - 如果你在本地电脑通过远程桌面连接 Linux 服务器且没有麦克风重定向，可运行 `scripts/linux-remote-mic.sh <ssh-host>` 把本机麦克风实时串流到远端 PulseAudio 虚拟麦，所有 VAD/ASR 与模型推理仍留在远端 Linux 主机。
-5. **启动运行**：
+3. **启动运行**（若通过远程桌面连接且无麦克风重定向，可在本地运行 `scripts/linux-remote-mic.sh <ssh-host> :default` 转发麦克风）：
 
 ```bash
-./kv-dive --mic
+DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --mic
 ```
 
 ---
@@ -231,6 +225,7 @@ python3 integrations/kvmem/test_codesign.py
 
 ## 更多文档与开源协议
 
+- [端到端部署手册（人类 & Agent 自动部署）](docs/deployment.zh-CN.md)
 - [英文完整文档 (README.md)](README.md)
 - [架构设计与三层执行链路](docs/architecture.md)
 - [KV-Dive × KVMem 全双工协同协议](docs/protocol/kvmem-duplex.md)

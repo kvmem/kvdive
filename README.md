@@ -1,6 +1,6 @@
 # KV-Dive
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [Deployment Guide](docs/deployment.md) | [中文部署手册](docs/deployment.zh-CN.md)
 
 **KV-Dive** is a native Rust, local-first voice and MCP desktop agent for **Windows and Linux**, engineered for low-latency computer use alongside [KVMem](https://github.com/kvmem/kvmem).
 
@@ -84,7 +84,16 @@ cargo build --release
 
 ### 2. Initialize & Diagnose Environment
 
+For one-click setup (including automatic download of zero-VRAM `Silero VAD` + `sherpa-onnx v2.0.4` + `SenseVoice-Small` assets and backend recipes for Cloud API / `llama-server` / `vLLM` / KVMem), see [docs/deployment.md](docs/deployment.md):
+
 ```bash
+# Linux (X11): one-click voice assets, optional desktop deps, settings.json & doctor
+bash scripts/setup-linux.sh --install-deps
+
+# Windows (PowerShell): one-click voice assets, settings.json & doctor
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1
+
+# Manual CLI initialization & 7-point diagnostic
 ./target/release/kv-dive init            # Interactive first-run setup (creates settings.json & workspace)
 ./target/release/kv-dive doctor          # 7-point check: display, permissions, LLM/vision, VAD/ASR, trace, worker, config
 ./target/release/kv-dive --dump-config   # Print validated effective RuntimeConfig as JSON
@@ -259,6 +268,7 @@ See [benchmarks/README.md](benchmarks/README.md) for all 14 reproducible suites 
 
 - [CHANGELOG.md](CHANGELOG.md) — Release history and version highlights.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local dev workflow, test gates, and PR hygiene rules.
+- [docs/deployment.md](docs/deployment.md) ([中文部署手册](docs/deployment.zh-CN.md)) — End-to-end human & agent deployment guide (backend recipes, one-click Windows/Linux scripts, machine-verifiable checklist, troubleshooting).
 - [docs/architecture.md](docs/architecture.md) — Crate boundaries, three-tier execution pipeline, and repository layout.
 - [docs/protocol/kvmem-duplex.md](docs/protocol/kvmem-duplex.md) — Protocol specification for KV-Dive × KVMem full-duplex co-design.
 - [docs/releasing.md](docs/releasing.md) — Packaging, checksum verification, and release checklist.

@@ -19,6 +19,7 @@ param(
   [switch]$NonInteractive,
   [string]$EndpointUrl = "",
   [string]$Model = "",
+  [string]$ApiKey = "",
   [string]$AudioDir = ""
 )
 
@@ -172,7 +173,9 @@ if (-not $settings.Contains("allowDesktopApps")) { $settings["allowDesktopApps"]
 if (-not $settings.Contains("allowSystemInput")) { $settings["allowSystemInput"] = $true }
 if (-not $settings.Contains("confirmDestructive")) { $settings["confirmDestructive"] = $true }
 if (-not $settings.Contains("soundEnabled")) { $settings["soundEnabled"] = $true }
-if (-not $settings.Contains("voiceMode")) { $settings["voiceMode"] = "continuous" }
+if (-not $settings.Contains("voiceMode")) { $settings["voiceMode"] = "session" }
+if (-not $settings.Contains("echoSuppress")) { $settings["echoSuppress"] = "aec" }
+if (-not $settings.Contains("voiceIdleSec")) { $settings["voiceIdleSec"] = 180 }
 
 if ($EndpointUrl) {
   $settings["kvmemUrl"] = $EndpointUrl.TrimEnd("/")
@@ -183,6 +186,9 @@ if ($Model) {
   $settings["model"] = $Model.Trim()
 } elseif (-not $settings.Contains("model")) {
   $settings["model"] = "qwen4-35b-a3b"
+}
+if ($ApiKey) {
+  $settings["apiKey"] = $ApiKey.Trim()
 }
 
 $jsonOut = $settings | ConvertTo-Json -Depth 10
@@ -204,12 +210,12 @@ if ($EnableAutostart -and $bin) {
 # 6. Run live self-check if binary is available
 if ($bin) {
   Write-Host ""
-  Write-Host "=== Running kv-dive --check ===" -ForegroundColor Cyan
-  & $bin --check
+  Write-Host "=== Running kv-dive doctor ===" -ForegroundColor Cyan
+  & $bin doctor
   if ($LASTEXITCODE -ne 0) {
     Write-Host ""
     Write-Host "[NOTE] Model endpoint is not reachable yet." -ForegroundColor Yellow
-    Write-Host "       Start your local KVMem server, OR double-click KV-Dive.cmd and configure a remote" -ForegroundColor Yellow
+    Write-Host "       Start your local KVMem / OpenAI-compatible server, OR double-click KV-Dive.cmd and configure a remote" -ForegroundColor Yellow
     Write-Host "       OpenAI-compatible endpoint directly in the HUD Settings drawer (gear icon)." -ForegroundColor Yellow
   }
 } else {
