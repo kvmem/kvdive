@@ -66,7 +66,7 @@ STAGE_DIR="${STAGE_PARENT}/${PKG_NAME}"
 mkdir -p "$STAGE_DIR"
 
 install -m 0755 "$BIN" "$STAGE_DIR/kv-dive"
-for doc in LICENSE THIRD_PARTY_NOTICES.md README.md SECURITY.md CHANGELOG.md KV-Dive.settings.example.json; do
+for doc in LICENSE THIRD_PARTY_NOTICES.md README.md README.zh-CN.md SECURITY.md CHANGELOG.md KV-Dive.settings.example.json; do
   if [[ ! -f "$REPO/$doc" ]]; then
     echo "ERROR: required release file missing: $doc" >&2
     exit 1

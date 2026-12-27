@@ -66,6 +66,7 @@ try {
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "README.md",
+    "README.zh-CN.md",
     "SECURITY.md",
     "CHANGELOG.md",
     "KV-Dive.settings.example.json"

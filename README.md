@@ -1,5 +1,7 @@
 # KV-Dive
 
+English | [简体中文](README.zh-CN.md)
+
 **KV-Dive** is a native Rust, local-first voice and MCP desktop agent for **Windows and Linux**, engineered for low-latency computer use alongside [KVMem](https://github.com/kvmem/kvmem).
 
 It compiles into a single self-contained native binary (`kv-dive.exe` on Windows, `kv-dive` on Linux) with direct Win32/COM/UI Automation on Windows, pure-Rust X11/XTest + MIT-SHM/XComposite capture + AT-SPI2 on Linux (zero C `-dev` headers required), local Silero VAD + in-process `SenseVoice-Small` INT8 ONNX (CPU, 0 VRAM) or `Qwen3-ASR`, a cross-platform frosted-glass floating HUD with `Alt+Space` Spotlight bar, a **16-tool stdio MCP server**, and **full-duplex KVMem co-design** (speculative `SpeechStart` zero-decode screen prefill, priority preemption, vision pre-encoding, and millisecond server-side barge-in interrupt).
