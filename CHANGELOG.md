@@ -4,6 +4,24 @@ All notable changes to KV-Dive are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Session-Based Voice Control (`session` default, plus `ptt` & `continuous`)**:
+  - Launches quietly in **Standby** (mic gated to silence, zero accidental wakes); single-tap `Alt+V` (Windows & Linux) or click the HUD mic button to enter a hands-free multi-turn voice session; exit naturally via local 0 ms voice commands (`结束语音` / `退出语音` / `先不用了` / `休眠` / `待命` / `闭麦` / `stop listening`, without hijacking app-close commands or `Cancel`), another `Alt+V` tap, or configurable idle auto-standby (`DIVE_VOICE_IDLE_SEC=180`).
+  - Upgraded the HUD `⚙` Settings drawer with 3-way Voice Mode (`语音会话` / `按住说话` / `始终监听`), Speaker Echo Suppression (`回声消除` / `强抑制` / `关闭`), and Idle Auto-Standby selectors.
+- **System Speaker-Loopback Acoustic Echo Cancellation (`crates/kv-audio/src/{aec,loopback}.rs`)**:
+  - Captures real OS speaker reference audio via native WASAPI loopback (`cpal`, zero extra deps) on Windows and PulseAudio/PipeWire `<default_sink>.monitor` (`parec` + `PR_SET_PDEATHSIG(SIGKILL)`) on Linux.
+  - Pure-Rust delay-aligned 512-tap NLMS adaptive filter + double-talk detector + residual echo gate (`DIVE_ECHO_SUPPRESS=aec|gate|off`) blocks speaker playback bleed from triggering false commands while preserving near-field double-talk commands over playing audio.
+
+### Fixed
+
+- **Multi-Monitor & Mixed-DPI External Display Support (`crates/kv-win/src/{display_geom,capture_win,input_win,windows_win,hud_win,hud_webview}.rs`, `crates/kv-linux/src/input_linux.rs`)**:
+  - Enabled process-wide `PER_MONITOR_AWARE_V2` DPI awareness at Windows startup (`init_process_dpi_awareness`), eliminating mixed-DPI `SendInput` and hook coordinate drift on laptop + external monitor setups.
+  - Replaced primary-monitor-only `SM_CXSCREEN` / `SM_CYSCREEN` clamping across window capture, grayscale diffing, `zoom_region`, 1:1 `crop_screen`, full-screen overlay capture, `topmost_overlays`, and `click_screen_guarded` with full virtual desktop bounds (`SM_X/Y/CX/CYVIRTUALSCREEN`, supporting negative left/top monitor origins and maximized `-8 px` borders) shared 1:1 between capture and relative click/drag.
+  - Updated Windows Halo placement to use virtual desktop bounds, Edge Aura to follow the active foreground window's monitor, and WebView2 HUD to handle `WM_DPICHANGED` cleanly when dragged across monitors of different DPI scaling.
+
 ## [0.2.0] - 2026-12-27
 
 Major release advancing **KV-Dive + KVMem** with a unified 4-Dimensional Computer Use Evaluation System, KVMem Duplex v2 64K sparse paging negotiation, out-of-the-box CLI onboarding/diagnostics, Windows HUD Settings/Push-to-Talk polish, and major modular refactors.

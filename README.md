@@ -128,11 +128,11 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 ### Runtime Controls (Windows & Linux X11)
 
 - **`Alt+Space`** (`Alt+Shift+Space` fallback on Linux) — Toggle the centered Spotlight quick-command bar in the frosted-glass HUD.
-- **`Alt+V`** (Windows, optional) — Push-to-Talk voice capture when switched from continuous listening in the HUD `⚙` Settings drawer.
+- **`Alt+V`** (Windows & Linux) — In default **Voice Session** mode (`session`), single-tap (or click the HUD mic button) to start a hands-free multi-turn voice session from standby, and tap again or say **"结束语音" / "先不用了" / "休眠" / "stop listening"** to return to standby. In **Push-to-Talk** mode (`ptt`), hold `Alt+V` to speak and release to execute.
 - **`Alt+Shift+S`** — Emergency stop (cancels local actions + sends `POST /v1/kv/interrupt` in `< 1 ms`).
-- **`Alt+Shift+M`** (or type `m` + Enter) — Toggle microphone mute.
+- **`Alt+Shift+M`** (or type `m` + Enter) — Toggle voice session standby / microphone mute.
 - **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn (synthetic clicks are ignored).
-- **Floating HUD (`⚙` Settings) & Windows tray** — Displays live turn steps, collapsible slow-brain tool stream, light/dark theme toggle, clickable artifact chips, background worker status (live elapsed timer, foreground-yield badge, Cancel button), and a built-in `⚙` Settings drawer (live endpoint/voice health probe, Push-to-Talk toggle, mic hot-swap, confirm-gate & sound toggles, Windows auto-start, and optional DPAPI-protected API key config). On Windows, left-click the tray icon to show/hide the HUD and right-click for Mute, Stop, Cancel Background Worker, Open Workspace, and Quit; audio capture reconnects automatically after OS sleep/wake.
+- **Floating HUD (`⚙` Settings) & Windows tray** — Displays live turn steps, collapsible slow-brain tool stream, light/dark theme toggle, clickable artifact chips, background worker status (live elapsed timer, foreground-yield badge, Cancel button), and a built-in `⚙` Settings drawer (live endpoint/voice health probe, 3-way Voice Mode `session` / `ptt` / `continuous`, speaker echo suppression `aec` / `gate` / `off`, idle auto-standby timeout, mic hot-swap, confirm-gate & sound toggles, Windows auto-start, and optional DPAPI-protected API key config). On Windows, left-click the tray icon to show/hide the HUD and right-click for Mute, Stop, Cancel Background Worker, Open Workspace, and Quit; audio capture reconnects automatically after OS sleep/wake.
 
 ---
 
@@ -151,6 +151,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_VAD_THRESHOLD` | `0.45` | Silero VAD speech probability threshold (`0.25`–`0.85`) |
 | `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD (`350`–`2000`) |
 | `DIVE_VAD_PREROLL_MS` | `650` | Pre-speech audio buffer (ms) kept before VAD trigger to preserve leading syllables |
+| `DIVE_VOICE_MODE` | `session` | Voice trigger mode: `session` (start standby, tap `Alt+V` for hands-free multi-turn, voice-exit or idle sleep), `ptt` (hold `Alt+V`), or `continuous` |
+| `DIVE_ECHO_SUPPRESS` | `aec` | Speaker-loopback echo suppression: `aec` (delay-aligned NLMS + residual gate), `gate` (strict playback ducking), or `off` |
+| `DIVE_VOICE_IDLE_SEC` | `180` | Idle auto-standby timeout (seconds) in `session` mode when silent and no tasks are active (`0` disables) |
 | `DIVE_STREAM_ASR` | `1` | Enable rolling preview ASR during speech for fast barge-in stop words (`0` disables) |
 | `DIVE_STREAM_ASR_MS` | `960` | Rolling preview ASR emission interval (ms) while speaking |
 | `DIVE_HUD` | `1` | Show floating HUD capsule (`0` runs headless; same as `--headless`) |
