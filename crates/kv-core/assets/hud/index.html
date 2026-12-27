@@ -1830,6 +1830,17 @@
     }
   });
 
+  // Re-focus Spotlight input when the native host finishes granting X11/Win32 focus
+  window.addEventListener("focus", () => {
+    if (snap.spotlight_open) {
+      const spInp = document.getElementById("spotlight-input");
+      if (spInp && document.activeElement !== spInp) {
+        spInp.focus();
+        spInp.setSelectionRange(spInp.value.length, spInp.value.length);
+      }
+    }
+  });
+
   // Dismiss Spotlight if window loses focus cleanly (ignore initial activation settle window)
   window.addEventListener("blur", () => {
     if (snap.spotlight_open && Date.now() - spotlightOpenedAt > 350) {

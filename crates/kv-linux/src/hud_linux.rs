@@ -376,6 +376,11 @@ try:
     except Exception:
         gi.require_version("WebKit2", "4.0")
     from gi.repository import Gtk, Gdk, WebKit2, GLib
+    try:
+        gi.require_version("GdkX11", "3.0")
+        from gi.repository import GdkX11
+    except Exception:
+        GdkX11 = None
 except Exception:
     sys.exit(42)
 
@@ -453,6 +458,25 @@ def on_draw(widget, cr):
 win.connect("draw", on_draw)
 
 ucm = WebKit2.UserContentManager()
+def focus_window_now():
+    if not win.get_accept_focus():
+        return False
+    gdk_win = win.get_window()
+    ts = Gdk.CURRENT_TIME
+    if GdkX11 is not None and gdk_win is not None:
+        try:
+            ts = GdkX11.x11_get_server_time(gdk_win)
+        except Exception:
+            ts = Gdk.CURRENT_TIME
+    win.present_with_time(ts)
+    if gdk_win is not None:
+        try:
+            gdk_win.focus(ts)
+        except Exception:
+            pass
+    wv.grab_focus()
+    return False
+
 def on_host_msg(_ucm, js_res):
     try:
         raw = js_res.get_js_value().to_string()
@@ -478,7 +502,8 @@ def on_host_msg(_ucm, js_res):
         val = bool(msg.get("value", False))
         win.set_accept_focus(val)
         if val:
-            win.present()
+            focus_window_now()
+            GLib.timeout_add(40, focus_window_now)
     elif t == "copy_text":
         txt = msg.get("text", "")
         if txt:
