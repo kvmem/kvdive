@@ -379,6 +379,10 @@ try:
 except Exception:
     sys.exit(42)
 
+css = Gtk.CssProvider()
+css.load_from_data(b"window, window.background { background-color: transparent; background-image: none; border: none; box-shadow: none; }")
+Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
 win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
 win.set_title("KV-Dive HUD")
 screen = win.get_screen()
@@ -411,7 +415,7 @@ def emit_rect():
 def place_window(w, h, centered=False):
     wx, wy, ww, wh = get_workarea()
     w = max(120, min(680, int(w)))
-    h = max(44, min(780, int(h)))
+    h = max(36, min(780, int(h)))
     if centered:
         x = wx + (ww - w) // 2
         y = wy + max(56, min(180, int(wh * 0.17)))
@@ -419,8 +423,8 @@ def place_window(w, h, centered=False):
     else:
         state["centered"] = False
         if not state["dragged"]:
-            x = wx + ww - w - 10
-            y = wy + 8
+            x = wx + ww - w - 12
+            y = wy + 10
         else:
             x = state["anchor_x"]
             y = state["anchor_y"]
@@ -431,6 +435,7 @@ def place_window(w, h, centered=False):
     state["x"], state["y"], state["w"], state["h"] = x, y, w, h
     win.resize(w, h)
     win.move(x, y)
+    win.queue_draw()
     emit_rect()
 
 def on_focus_out(_widget, _event):
@@ -491,6 +496,7 @@ ucm.connect("script-message-received::hudHost", on_host_msg)
 ucm.register_script_message_handler("hudHost")
 
 wv = WebKit2.WebView.new_with_user_content_manager(ucm)
+wv.set_size_request(1, 1)
 wv.set_background_color(Gdk.RGBA(0, 0, 0, 0))
 settings = wv.get_settings()
 settings.set_enable_developer_extras(False)
@@ -498,7 +504,7 @@ settings.set_enable_write_console_messages_to_stdout(False)
 wv.connect("context-menu", lambda *_: True)
 wv.load_uri(url)
 win.add(wv)
-place_window(240, 66)
+place_window(200, 42)
 win.show_all()
 print("WEBKIT_READY", flush=True)
 
