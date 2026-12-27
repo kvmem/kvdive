@@ -81,7 +81,7 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links 
 cargo build --release
 ```
 
-This checkout also supports a project-local toolchain. `./scripts/cargo-local.sh build --release` uses `.rustup` and `.cargo` under the repository and leaves the macOS-wide Rust installation untouched.
+This checkout also supports a project-local toolchain. Run `./scripts/setup-local-rust.sh` once, then use `./scripts/cargo-local.sh build --release`. Both scripts use `.rustup` and `.cargo` under the repository and leave the macOS-wide Rust installation untouched.
 
 ### 2. Initialize & Diagnose Environment
 

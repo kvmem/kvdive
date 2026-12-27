@@ -1828,8 +1828,14 @@ impl KvMemClient {
                     LlmApiMode::AnthropicMessages => match kind {
                         "message_start" => {
                             if let Some(u) = v["message"]["usage"].as_object() {
-                                usage.prompt_tokens = u["input_tokens"].as_u64().unwrap_or(0);
-                                usage.cached_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                                usage.prompt_tokens = u
+                                    .get("input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                usage.cached_tokens = u
+                                    .get("cache_read_input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
                             }
                         }
                         "content_block_start" => {
@@ -1878,7 +1884,10 @@ impl KvMemClient {
                         "message_delta" => {
                             finish_reason = v["delta"]["stop_reason"].as_str().map(str::to_string);
                             if let Some(u) = v["usage"].as_object() {
-                                usage.completion_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+                                usage.completion_tokens = u
+                                    .get("output_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
                             }
                         }
                         "message_stop" => saw_done = true,
@@ -2413,6 +2422,64 @@ fn extract_sse_error_message(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    async fn spawn_http_mock(body: String, content_type: &'static str) -> (String, oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&request[..pos]);
+                        content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("Content-Length:")
+                                    .or_else(|| line.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if request.len() >= end + content_length {
+                        break;
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&request).into_owned();
+            let _ = tx.send(raw);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                content_type,
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        (format!("http://{}", addr), rx)
+    }
+
+    fn request_body(raw: &str) -> Value {
+        let body = raw.split_once("\r\n\r\n").map(|(_, body)| body).unwrap_or("");
+        serde_json::from_str(body).unwrap()
+    }
 
     #[test]
     fn strips_markdown_json_fences() {
@@ -2539,6 +2606,144 @@ mod tests {
             payload.get("kv_pin").is_none(),
             "interactive turns must not inject kv_pin=true and overwrite pinned anchors"
         );
+    }
+
+    #[tokio::test]
+    async fn openai_responses_http_adapter_sends_native_request_and_parses_reply() {
+        let response = json!({
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        })
+        .to_string();
+        let (url, request_rx) = spawn_http_mock(response, "application/json").await;
+        let client = KvMemClient::new_with_api_mode(
+            url,
+            true,
+            false,
+            LlmApiMode::OpenAiResponses,
+        )
+        .with_api_key(Some("openai-test".into()));
+        let result = client
+            .complete_json_raw(
+                &json!({
+                    "model": "gpt-test",
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let raw = request_rx.await.unwrap();
+        assert!(raw.starts_with("POST /v1/responses HTTP/1.1"));
+        assert!(raw
+            .to_ascii_lowercase()
+            .contains("authorization: bearer openai-test"));
+        let body = request_body(&raw);
+        assert_eq!(body["model"], "gpt-test");
+        assert_eq!(body["max_output_tokens"], 32);
+        assert_eq!(body["input"][0]["content"][0]["text"], "hello");
+        assert_eq!(result.content, "ok");
+        assert_eq!(result.usage.prompt_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_http_adapter_sends_native_request_and_parses_reply() {
+        let response = json!({
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 4, "output_tokens": 2}
+        })
+        .to_string();
+        let (url, request_rx) = spawn_http_mock(response, "application/json").await;
+        let client = KvMemClient::new_with_api_mode(
+            url,
+            true,
+            false,
+            LlmApiMode::AnthropicMessages,
+        )
+        .with_api_key(Some("anthropic-test".into()));
+        let result = client
+            .complete_json_raw(
+                &json!({
+                    "model": "claude-test",
+                    "max_tokens": 32,
+                    "messages": [
+                        {"role": "system", "content": "Be concise."},
+                        {"role": "user", "content": "hello"}
+                    ]
+                }),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let raw = request_rx.await.unwrap();
+        assert!(raw.starts_with("POST /v1/messages HTTP/1.1"));
+        assert!(raw.contains("x-api-key: anthropic-test"));
+        assert!(raw.contains("anthropic-version: 2023-06-01"));
+        let body = request_body(&raw);
+        assert_eq!(body["model"], "claude-test");
+        assert_eq!(body["system"], "Be concise.");
+        assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
+        assert_eq!(result.content, "ok");
+        assert_eq!(result.usage.completion_tokens, 2);
+    }
+
+    #[tokio::test]
+    async fn provider_stream_adapters_parse_openai_and_anthropic_sse() {
+        let openai_sse = [
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2},\"output\":[]}}\n\n",
+        ]
+        .concat();
+        let (url, _) = spawn_http_mock(openai_sse, "text/event-stream").await;
+        let openai = KvMemClient::new_with_api_mode(
+            url,
+            true,
+            false,
+            LlmApiMode::OpenAiResponses,
+        );
+        let openai_result = openai
+            .complete_stream(
+                &json!({"model":"gpt-test", "messages":[{"role":"user","content":"hi"}]}),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(openai_result.content, "hello");
+        assert_eq!(openai_result.usage.completion_tokens, 2);
+
+        let anthropic_sse = [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ]
+        .concat();
+        let (url, _) = spawn_http_mock(anthropic_sse, "text/event-stream").await;
+        let anthropic = KvMemClient::new_with_api_mode(
+            url,
+            true,
+            false,
+            LlmApiMode::AnthropicMessages,
+        );
+        let anthropic_result = anthropic
+            .complete_stream(
+                &json!({"model":"claude-test", "messages":[{"role":"user","content":"hi"}]}),
+                Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anthropic_result.content, "hi");
+        assert_eq!(anthropic_result.usage.prompt_tokens, 4);
+        assert_eq!(anthropic_result.usage.completion_tokens, 1);
     }
 
     #[test]
