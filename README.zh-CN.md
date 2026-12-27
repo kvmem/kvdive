@@ -1,6 +1,6 @@
 # KV-Dive
 
-简体中文 | [English](README.md) | [端到端部署手册（含 Agent 自动部署）](docs/deployment.zh-CN.md)
+简体中文 | [English](README.md) | [文档首页](docs/README.zh-CN.md) | [端到端部署手册（含 Agent 自动部署）](docs/deployment.zh-CN.md)
 
 **KV-Dive** 是一款基于 Rust 编写、本地优先的 **Windows / Linux** 桌面语音与 MCP 智能体，面向低延迟电脑操控设计，可与 [KVMem](https://github.com/kvmem/kvmem) 深度协同运行，也兼容任意 OpenAI 协议的多模态大模型端点。
 
@@ -227,10 +227,12 @@ python3 integrations/kvmem/test_codesign.py
 
 ## 更多文档与开源协议
 
+- [文档首页](docs/README.zh-CN.md) — 快速开始、配置、架构、部署和协议的中英文导航。
+- [配置参考](docs/zh-CN/configuration.md) ([English configuration reference](docs/en/configuration.md)) — 配置文件、服务商模式、安全、语音、追踪和环境变量覆盖。
 - [端到端部署手册（人类 & Agent 自动部署）](docs/deployment.zh-CN.md)
 - [英文完整文档 (README.md)](README.md)
-- [架构设计与三层执行链路](docs/architecture.md)
-- [KV-Dive × KVMem 全双工协同协议](docs/protocol/kvmem-duplex.md)
+- [架构设计与三层执行链路](docs/architecture.zh-CN.md) ([English architecture](docs/architecture.md))
+- [KV-Dive × KVMem 全双工协同协议中文摘要](docs/protocol/kvmem-duplex.zh-CN.md) ([English specification](docs/protocol/kvmem-duplex.md))
 - [版本变更记录 (CHANGELOG.md)](CHANGELOG.md)
 - [安全模型与权限边界 (SECURITY.md)](SECURITY.md)
 - [贡献指南 (CONTRIBUTING.md)](CONTRIBUTING.md)
