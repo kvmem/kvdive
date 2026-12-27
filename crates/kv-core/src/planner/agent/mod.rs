@@ -126,6 +126,10 @@ impl AgentSession {
         self.compacted_up_to = 0;
     }
 
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty()
+    }
+
     /// Repair conversation history after a mid-turn interrupt / steer so all completed
     /// tool observations and KV prefixes are preserved while any dangling assistant
     /// `tool_calls` batch without matching tool responses is cleanly trimmed.

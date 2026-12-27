@@ -317,8 +317,17 @@ pub(crate) fn build_compact_handoff(
     Some(lines.join("\n"))
 }
 
+fn compact_prewarm_enabled() -> bool {
+    std::env::var("DIVE_WARM_COMPACT")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
 pub async fn warm_compact(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
-    if !cfg.compact_enabled {
+    if !cfg.compact_enabled || !compact_prewarm_enabled() {
         return;
     }
     let _ = kv
