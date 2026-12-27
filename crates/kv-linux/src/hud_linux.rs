@@ -435,6 +435,7 @@ def place_window(w, h, centered=False):
     state["x"], state["y"], state["w"], state["h"] = x, y, w, h
     win.resize(w, h)
     win.move(x, y)
+    GLib.idle_add(lambda: (win.move(state["x"], state["y"]), False)[1])
     win.queue_draw()
     emit_rect()
 
