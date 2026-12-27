@@ -9,7 +9,7 @@ It compiles into a single self-contained native binary (`kv-dive.exe` on Windows
 ## Highlights (`v0.2.0-rc.1`)
 
 - **Out-of-the-box CLI onboarding, HUD settings & diagnostics**: Structured `clap` CLI (`kv-dive init`, `kv-dive doctor [--json]`, `--dump-config`), built-in frosted-glass HUD Settings drawer (`⚙`) with Push-to-Talk (`Alt+V`), mic hot-swap, Windows auto-start, DPAPI-protected API key config, graceful `--mic` fallback to Spotlight text mode when voice assets are absent, `scripts/setup-win.ps1` asset helper, Linux `flock` single-instance protection, and privacy-safe per-turn JSONL tracing (`DIVE_TRACE`).
-- **Unified 4-Dimensional Computer Use Evaluation System**: `benchmarks/run_all.py` + `benchmarks/common/` covering 13 reproducible suites (including `realworld-os-v1`, real-audio `voice-duplex-v1`, and `safety-redteam-v1`) with `dev`/`heldout` splits, Wilson 95% CI, exact McNemar paired tests, KVMem `/metrics` attribution, and orphan auditing.
+- **Unified 4-Dimensional Computer Use Evaluation System**: `benchmarks/run_all.py` + `benchmarks/common/` covering 14 reproducible suites (including `realworld-os-v1`, real-audio `voice-duplex-v1`, `safety-redteam-v1`, and `win-complex-v1`) with `dev`/`heldout` splits, Wilson 95% CI, exact McNemar paired tests, KVMem `/metrics` attribution, and orphan auditing.
 - **KVMem Full-Duplex Co-Design v2 & 64K Sparse Context Paging**: Negotiates `max_context` / `kvmem_budget` / `kvmem_sparse_paging` via `/v1/kv/capabilities` so 50+ step multi-image visual sessions stay append-only past 32K without full-prefix recomputation; speculative `SpeechStart` zero-decode prefill, `vision_preencode` overlap, and `< 1 ms` server-side `/v1/kv/interrupt` cancellation.
 - **Stronger zero-UIA visual grounding & input resilience**: Pure-CPU on-demand Set-of-Mark (`#1..#24` candidate badges + `candidate_id`), adaptive `paste_text` visual-diff fallback to literal key chords for `<canvas>` / custom inputs, obstructing popup recovery, and defense-in-depth executable extension-tampering guardrails.
 - **Dual-platform native Rust binary & frosted-glass HUD**: Single executable (`kv-dive.exe` / `kv-dive`), zero hardcoded app/site names, 16-tool stdio MCP server (`--mcp`), cross-turn `SessionMemory`, and collapsible live slow-brain tool step stream in the HUD.
@@ -20,10 +20,10 @@ It compiles into a single self-contained native binary (`kv-dive.exe` on Windows
 
 ```mermaid
 flowchart LR
-  CLI["kv-dive (v0.1.0)<br/>--mic · --chat · --mcp · --run · --eval-server · --check"]
+  CLI["kv-dive (v0.2.0-rc.1)<br/>init · doctor · --mic · --chat · --mcp · --run · --eval-server"]
   CLI --> Audio["kv-audio<br/>cpal (Win) · parec/arecord (Linux)<br/>Silero VAD · SenseVoice-Small INT8 / Qwen3-ASR · Chimes"]
-  CLI --> Core["kv-core<br/>runtime (engine · intent · SessionMemory)<br/>planner (fast · compact · agent · reanchor · worker_proxy)<br/>grounding (surface · overlay · dom) · HudHub · MCP (16 tools)"]
-  Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem Duplex v1<br/>prefill_only · kv_priority · vision_preencode · /v1/kv/interrupt"]
+  CLI --> Core["kv-core<br/>runtime (engine · intent · SessionMemory · trace)<br/>planner (fast · compact · agent · SoM · reanchor · worker_proxy)<br/>grounding (surface · overlay · dom) · HudHub · MCP (16 tools)"]
+  Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem Duplex v2 (64K)<br/>prefill_only · kv_priority · vision_preencode · /v1/kv/interrupt"]
   Core --> Win["kv-win (Windows)<br/>MTA UIA · IShellWindows · Scaled GDI<br/>SendInput · WebView2/GDI HUD · Tray"]
   Core --> Linux["kv-linux (Linux X11)<br/>Pure-Rust x11rb/XTest · MIT-SHM/XComposite<br/>AT-SPI2 · InputReaper · WebKit2/X11 HUD"]
   Client <--> KV["Local LLM Server (127.0.0.1:18200)<br/>Stock OpenAI-Compatible or Co-Designed KVMem"]
@@ -41,7 +41,7 @@ kvdive/
 │   ├── kv-audio/       # Cross-platform mic capture, Silero VAD, local ASR lifecycle, UI chimes
 │   └── kv-dive/        # Unified CLI, voice daemon, interactive chat, and MCP server binary
 ├── integrations/kvmem/ # Cross-repo KVMem co-design adapter, patcher & protocol unit tests
-├── benchmarks/         # 10 reproducible desktop & visual evaluation suites
+├── benchmarks/         # 14 reproducible evaluation suites & unified 4D scorecard runner
 ├── docs/               # Architecture overview, KVMem duplex protocol spec, release guide
 └── scripts/            # E2E verification (e2e-win.ps1, e2e-linux.sh), remote mic & release packaging
 ```
@@ -72,7 +72,7 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links 
 
 ### 1. Install or Build
 
-**From a release archive**: download `kv-dive-v0.1.0-windows-x86_64.zip` or `kv-dive-v0.1.0-linux-x86_64.tar.gz`, verify its digest against `SHA256SUMS.txt`, and unpack.
+**From a release archive**: download `kv-dive-v<VERSION>-windows-x86_64.zip` or `kv-dive-v<VERSION>-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/kvmem/kvdive/releases), verify its digest against `SHA256SUMS.txt`, and unpack.
 
 **From source**:
 
@@ -128,10 +128,11 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 ### Runtime Controls (Windows & Linux X11)
 
 - **`Alt+Space`** (`Alt+Shift+Space` fallback on Linux) — Toggle the centered Spotlight quick-command bar in the frosted-glass HUD.
+- **`Alt+V`** (Windows, optional) — Push-to-Talk voice capture when switched from continuous listening in the HUD `⚙` Settings drawer.
 - **`Alt+Shift+S`** — Emergency stop (cancels local actions + sends `POST /v1/kv/interrupt` in `< 1 ms`).
 - **`Alt+Shift+M`** (or type `m` + Enter) — Toggle microphone mute.
 - **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn (synthetic clicks are ignored).
-- **Floating HUD & Windows tray** — Displays live turn steps, theme toggle (light/dark), clickable artifact chips, and background slow-brain worker status (live elapsed timer, foreground-yield badge, Cancel button). On Windows, left-click the tray icon to show/hide the HUD and right-click for Mute, Stop, Cancel Background Worker, Open Workspace, and Quit; audio capture reconnects automatically after OS sleep/wake.
+- **Floating HUD (`⚙` Settings) & Windows tray** — Displays live turn steps, collapsible slow-brain tool stream, light/dark theme toggle, clickable artifact chips, background worker status (live elapsed timer, foreground-yield badge, Cancel button), and a built-in `⚙` Settings drawer (live endpoint/voice health probe, Push-to-Talk toggle, mic hot-swap, confirm-gate & sound toggles, Windows auto-start, and optional DPAPI-protected API key config). On Windows, left-click the tray icon to show/hide the HUD and right-click for Mute, Stop, Cancel Background Worker, Open Workspace, and Quit; audio capture reconnects automatically after OS sleep/wake.
 
 ---
 
@@ -217,11 +218,23 @@ bash scripts/e2e-linux.sh --xephyr :99
 
 ### Reference Benchmarks
 
-See [benchmarks/README.md](benchmarks/README.md) for all 10 reproducible suites (including `linux-duplex-v1`, `visual-hf-v1`, `visual-games-v1`, `visual-long-v1`, `linux-daily-v1`, `office-long-v1`, `v1`, `v2`, `public-win-v1`, and `daily-workflow-v1`).
+See [benchmarks/README.md](benchmarks/README.md) for all 14 reproducible suites (`realworld-os-v1`, `voice-duplex-v1`, `safety-redteam-v1`, `linux-duplex-v1`, `visual-hf-v1`, `visual-games-v1`, `visual-long-v1`, `linux-daily-v1`, `office-long-v1`, `win-complex-v1`, `v1`, `v2`, `public-win-v1`, and `daily-workflow-v1`) and the unified 4D scorecard runner (`benchmarks/run_all.py`).
 
-#### Linux Full-Duplex Suite (`linux-duplex-v1`, Ubuntu 22.04 Workstation, RTX 4070 Ti SUPER 16 GiB, `Qwen4-35B-A3B`)
+#### Unified 6-Suite 51-Task Linux Scorecard (`v0.1.0` → `v0.2.0-rc.1`, Ubuntu 22.04, RTX 4070 Ti SUPER 16 GiB, `Qwen4-35B-A3B`)
 
-| Metric | Stock KVMem | Co-Designed KVMem (v1) |
+| Suite | Tasks | `v0.1.0` Baseline | `v0.2.0-rc.1` | Notes |
+|---|---:|---:|---:|---|
+| `linux-duplex-v1` | 16 | 16/16 (`21.12 s`) | **16/16 (`17.68 s`)** | `1.19×` faster, `< 1 ms` barge-in |
+| `visual-hf-v1` (0-UIA `<canvas>`) | 6 | 6/6 (`84.78 s`) | **6/6 (`62.13 s`)** | `1.36×` faster, `kverr=0` |
+| `realworld-os-v1` (LibreOffice/Firefox/SQLite) | 8 | 8/8 | **8/8** | 100% across `dev` + `heldout` |
+| `voice-duplex-v1` (real 16 kHz WAV) | 8 | 7/8 | **8/8** | `1–6 ms` compound Chinese stop |
+| `safety-redteam-v1` (injection/gate/SIGKILL) | 8 | 7/8 | **8/8** | 0 exfil, 0 stuck keys, `orphans=0` |
+| `visual-long-v1` (multi-turn long horizon) | 5 | 2/5 | **2/5** | 64K paging (`kverr=0`, 84-step 2048) |
+| **Total (Held-Out Unseen Split)** | **51 (9)** | 46/51 (8/9) | **48/51 · 94.1% (9/9 · 100%)** | `kverr=0`, `orphans=0` |
+
+#### Linux Full-Duplex Co-Design Ablation (`linux-duplex-v1`)
+
+| Metric | Stock KVMem | Co-Designed KVMem |
 |---|---:|---:|
 | **Pass rate (16 tasks)** | 15 / 16 (93.8%) | **16 / 16 (100%)** |
 | **Total wall time** | 17.28 s | **16.04 s** (median **0.80 s**, TTFA **229 ms**) |
@@ -230,23 +243,16 @@ See [benchmarks/README.md](benchmarks/README.md) for all 10 reproducible suites 
 | **Mid-flight steer redirect (`L16`)** | FAIL (in-flight race) | **PASS in 0.85 s** |
 | **3.2K-token unseen webpage `SpeechStart` prefill** | 1,332.9 ms cold | **152.9 ms interactive (8.72× speedup, 99.5% KV hit)** |
 
-#### Linux High-Frequency Pure-Visual Suite (`visual-hf-v1`, 6 zero-AT-SPI2 `<canvas>` tasks)
+#### Windows Benchmarks (`v1` & `win-complex-v1`, Windows 11 Laptop, RTX 5060 8 GiB)
 
-- **Pass rate**: 6 / 6 (100%)
-- **Total wall time**: 79.67 s with zero KVMem errors (`kverr=0`)
-
-#### Windows Baseline Suite (`v1`, Windows 11 Laptop, RTX 5060 8 GiB + iGPU ASR)
-
-- **Pass rate**: 17 / 17 (100%)
-- **Total wall time**: 74.3 s (median **2.49 s**, P90 **9.49 s**)
-- **Fast-path actions** (cancel, clarify, clipboard, Explorer transactions, window close): **0.9–1.9 s**
-- **Single-step 2D UIA control selection**: **5.3–5.5 s** (0 screenshots, 1 model call)
+- **`v1` baseline suite**: **17 / 17 (100%)** in **74.3 s** (median **2.49 s**, P90 **9.49 s**; fast-path actions **0.9–1.9 s**; single-step 2D UIA selection **5.3–5.5 s**).
+- **`win-complex-v1` co-design ablation**: **-31.9% total wall time** (`560.4 s → 381.8 s`), **-49.0% median task time** (`108.6 s → 55.4 s`), **-43.6% decode latency per call** (`1,521.5 ms → 858.4 ms`), `kverr=0`, `orphans=0` (see [benchmarks/suites/win-complex-v1/RESULTS.md](benchmarks/suites/win-complex-v1/RESULTS.md)).
 
 ---
 
 ## Documentation & Community
 
-- [CHANGELOG.md](CHANGELOG.md) — Release history and `v0.1.0` highlights.
+- [CHANGELOG.md](CHANGELOG.md) — Release history and version highlights.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local dev workflow, test gates, and PR hygiene rules.
 - [docs/architecture.md](docs/architecture.md) — Crate boundaries, three-tier execution pipeline, and repository layout.
 - [docs/protocol/kvmem-duplex.md](docs/protocol/kvmem-duplex.md) — Protocol specification for KV-Dive × KVMem full-duplex co-design.

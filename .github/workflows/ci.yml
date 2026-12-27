@@ -46,8 +46,8 @@ jobs:
           fi
       - name: Run KVMem co-design protocol unit tests
         run: python3 integrations/kvmem/test_codesign.py
-      - name: Run visual-long-v1 verifier self-tests
-        run: python3 benchmarks/suites/visual-long-v1/run.py --verifier-self-test
+      - name: Run offline benchmark verifier self-tests
+        run: python3 benchmarks/run_all.py --self-test
 
   linux:
     name: Linux (x64)

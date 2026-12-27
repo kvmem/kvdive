@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.2.0-rc.1] - 2026-12-27
 
-Release candidate advancing **KV-Dive + KVMem** with a unified 4-Dimensional Computer Use Evaluation System, KVMem Duplex v2 64K sparse paging negotiation, out-of-the-box CLI onboarding/diagnostics, and major modular refactors (developed on `feat/v0.2-product` without altering `v0.1.0`).
+Release candidate advancing **KV-Dive + KVMem** with a unified 4-Dimensional Computer Use Evaluation System, KVMem Duplex v2 64K sparse paging negotiation, out-of-the-box CLI onboarding/diagnostics, Windows HUD Settings/Push-to-Talk polish, and major modular refactors.
 
 ### Added
 
