@@ -273,12 +273,14 @@ mod linux_backend {
         // Prefer PulseAudio / PipeWire parec; fall back to ALSA arecord (zero libasound2-dev needed).
         let mut parec = Command::new("parec");
         parec
+            .env("PULSE_LATENCY_MSEC", "20")
             .args([
                 "--format=s16le",
                 "--rate=16000",
                 "--channels=1",
                 "--raw",
-                "--latency-msec=32",
+                "--latency-msec=20",
+                "--process-time-msec=10",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

@@ -13,12 +13,15 @@ use std::collections::VecDeque;
 
 /// 16 kHz mono frame size matching Silero VAD (`UtteranceDetector`).
 pub const AEC_FRAME_SAMPLES: usize = 512;
-const REF_HIST_LEN: usize = 3584; // 224 ms reference history at 16 kHz
+/// 64 ms mic lookahead during active playback so OS loopback jitter (WASAPI / PulseAudio
+/// `.monitor` arriving up to 64 ms behind the mic callback) stays strictly causal inside `ref_hist`.
+const MIC_LOOKAHEAD: usize = 1024;
+const MAX_DELAY_SAMPLES: usize = 4224; // covers -64 ms .. +200 ms physical speaker->mic lag
 const FILTER_TAPS: usize = 512; // 32 ms linear acoustic tail
+const REF_HIST_LEN: usize = 5632; // 352 ms reference history (MAX_DELAY + FILTER_TAPS + FRAME)
 const DECIM: usize = 4; // 4 kHz coarse delay search (0.25 ms resolution)
-const MAX_DELAY_SAMPLES: usize = 2400; // up to 150 ms speaker->mic path delay
 const PLAYBACK_ACTIVE_RMS: f32 = 0.003;
-const PLAYBACK_HANGOVER_FRAMES: usize = 10; // ~320 ms room reverberation hangover
+const PLAYBACK_HANGOVER_FRAMES: usize = 12; // ~384 ms room reverberation hangover
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EchoSuppressMode {
@@ -88,9 +91,11 @@ pub struct EchoCanceller {
     mode: EchoSuppressMode,
     /// Sliding 16 kHz far-end reference buffer (newest samples at the back).
     ref_hist: Vec<f32>,
+    /// Sliding 16 kHz mic lookahead buffer (`MIC_LOOKAHEAD` samples) for negative-lag tolerance.
+    mic_delay: VecDeque<f32>,
     /// NLMS adaptive FIR weights modeling speaker -> room -> mic path.
     weights: Vec<f32>,
-    /// Estimated acoustic lag (samples) from far-end reference to mic capture.
+    /// Estimated total lag (samples) in `ref_hist` including `MIC_LOOKAHEAD`.
     est_delay: usize,
     /// Smoothed estimate of the linear+nonlinear echo coupling gain (`mic_rms / ref_rms`).
     coupling_gain: f32,
@@ -100,6 +105,13 @@ pub struct EchoCanceller {
     env_hist: VecDeque<(f32, f32)>,
     /// Consecutive double-talk frames (prevents single-frame spikes from triggering falsely).
     dt_streak: usize,
+    /// Echo-only frames observed since last reset (faster initial coupling_gain convergence).
+    echo_frames: usize,
+    /// Whether `est_delay` has locked onto the current speaker -> mic path.
+    delay_locked: bool,
+    /// Candidate delay + consecutive frame streak required before re-locking an already-locked path.
+    relock_candidate: usize,
+    relock_streak: usize,
 }
 
 impl Default for EchoCanceller {
@@ -113,12 +125,17 @@ impl EchoCanceller {
         Self {
             mode,
             ref_hist: vec![0.0; REF_HIST_LEN],
+            mic_delay: VecDeque::from(vec![0.0; MIC_LOOKAHEAD]),
             weights: vec![0.0; FILTER_TAPS],
-            est_delay: 320, // 20 ms typical laptop acoustic + buffer latency
+            est_delay: MIC_LOOKAHEAD + 320, // 20 ms typical laptop acoustic + buffer latency
             coupling_gain: 0.45,
             hangover_frames: 0,
             env_hist: VecDeque::with_capacity(24),
             dt_streak: 0,
+            echo_frames: 0,
+            delay_locked: false,
+            relock_candidate: 0,
+            relock_streak: 0,
         }
     }
 
@@ -137,9 +154,15 @@ impl EchoCanceller {
 
     pub fn reset_state(&mut self) {
         self.weights.fill(0.0);
+        self.mic_delay.clear();
+        self.mic_delay.resize(MIC_LOOKAHEAD, 0.0);
         self.hangover_frames = 0;
         self.env_hist.clear();
         self.dt_streak = 0;
+        self.echo_frames = 0;
+        self.delay_locked = false;
+        self.relock_candidate = 0;
+        self.relock_streak = 0;
     }
 
     /// Process one 512-sample (32 ms @ 16 kHz) mic PCM frame (`s16le`) against `ref_samples`
@@ -211,9 +234,16 @@ impl EchoCanceller {
             self.ref_hist[dst_start + pad..].copy_from_slice(ref_samples);
         }
 
-        let mic_rms = slice_rms(&mic[..n]);
-        // Evaluate far-end activity over the last ~128 ms so delayed room reflections stay covered.
-        let recent_ref_len = (n * 4).min(REF_HIST_LEN);
+        // Maintain continuous mic lookahead ring so playback transitions have zero discontinuity.
+        let mut delayed_mic = Vec::with_capacity(n);
+        for &s in &mic[..n] {
+            self.mic_delay.push_back(s);
+            delayed_mic.push(self.mic_delay.pop_front().unwrap_or(0.0));
+        }
+
+        let raw_mic_rms = slice_rms(&mic[..n]);
+        // Evaluate far-end activity over the last ~192 ms (covers MIC_LOOKAHEAD + room tail).
+        let recent_ref_len = (n * 6).min(REF_HIST_LEN);
         let ref_rms = slice_rms(&self.ref_hist[REF_HIST_LEN - recent_ref_len..]);
         let cur_ref_rms = slice_rms(&self.ref_hist[REF_HIST_LEN - shift..]);
 
@@ -223,11 +253,11 @@ impl EchoCanceller {
                 playback_active: false,
                 suppressed: false,
                 double_talk: false,
-                est_delay_samples: self.est_delay,
+                est_delay_samples: self.est_delay.saturating_sub(MIC_LOOKAHEAD),
                 max_corr: 0.0,
-                mic_rms,
+                mic_rms: raw_mic_rms,
                 ref_rms,
-                out_rms: mic_rms,
+                out_rms: raw_mic_rms,
             };
         }
 
@@ -239,20 +269,25 @@ impl EchoCanceller {
 
         let playback_active = ref_rms >= PLAYBACK_ACTIVE_RMS || self.hangover_frames > 0;
         if !playback_active {
-            // Speakers silent: pass mic untouched for zero quality or CPU impact.
+            // Speakers silent: pass live mic untouched for zero latency, quality, or CPU impact.
             out[..n].copy_from_slice(&mic[..n]);
             self.dt_streak = 0;
             return AecFrameStats {
                 playback_active: false,
                 suppressed: false,
                 double_talk: false,
-                est_delay_samples: self.est_delay,
+                est_delay_samples: self.est_delay.saturating_sub(MIC_LOOKAHEAD),
                 max_corr: 0.0,
-                mic_rms,
+                mic_rms: raw_mic_rms,
                 ref_rms,
-                out_rms: mic_rms,
+                out_rms: raw_mic_rms,
             };
         }
+
+        // During active playback, align against the 64 ms lookahead mic frame so OS loopback
+        // callbacks arriving slightly behind the mic stream stay strictly causal.
+        let mic = delayed_mic.as_slice();
+        let mic_rms = slice_rms(mic);
 
         // Track short-term energy envelope history for non-linear echo detection.
         if self.env_hist.len() >= 18 {
@@ -260,25 +295,60 @@ impl EchoCanceller {
         }
         self.env_hist.push_back((mic_rms, cur_ref_rms.max(ref_rms * 0.5)));
 
-        // Step 1: Coarse 4x-decimated cross-correlation to track speaker -> mic acoustic lag.
-        let (best_lag, max_corr) = self.estimate_lag_and_corr(&mic[..n]);
-        if max_corr >= 0.28 {
-            // Smooth lag tracking (snap immediately if correlation is strong and lag jumped).
-            let diff = best_lag.abs_diff(self.est_delay);
-            if diff > 48 && max_corr >= 0.42 {
-                self.est_delay = best_lag;
-                // Re-centering a large lag shift invalidates old tap positions.
-                self.weights.fill(0.0);
-            } else if diff <= 48 {
-                self.est_delay = ((self.est_delay * 3 + best_lag) / 4).min(MAX_DELAY_SAMPLES);
-            }
-        }
+        // Step 1: Coarse 4x-decimated cross-correlation to lock speaker -> mic acoustic lag.
+        // Once locked, keep `delay_base` completely stationary so the 512-tap (32 ms) FIR filter
+        // never loses tap alignment due to 1..10 sample jitter or periodic vowel pitch harmonics.
+        let cur_delay_base = self
+            .est_delay
+            .saturating_sub(64)
+            .min(REF_HIST_LEN - FILTER_TAPS - n);
+        let (best_lag, global_corr, window_corr) =
+            self.estimate_lag_and_corr(&mic[..n], cur_delay_base);
 
-        // Align tap 0 slightly ahead of estimated peak so early reflections + jitter sit inside
-        // the 512-tap (32 ms) FIR window.
+        if !self.delay_locked {
+            if global_corr >= 0.45 {
+                self.est_delay = best_lag.min(MAX_DELAY_SAMPLES);
+                self.delay_locked = true;
+                self.weights.fill(0.0);
+                self.echo_frames = 0;
+                self.relock_streak = 0;
+            }
+        } else if self.dt_streak == 0 && window_corr < 0.35 && global_corr >= 0.72 {
+            // Require 4 consistent consecutive frames at the same new lag before re-locking
+            // so a single double-talk correlation fluke never wipes converged FIR weights.
+            let win_lo = cur_delay_base;
+            let win_hi = cur_delay_base + FILTER_TAPS.saturating_sub(64);
+            if best_lag < win_lo || best_lag > win_hi {
+                if self.relock_streak > 0 && best_lag.abs_diff(self.relock_candidate) <= 32 {
+                    self.relock_streak += 1;
+                } else {
+                    self.relock_candidate = best_lag;
+                    self.relock_streak = 1;
+                }
+                if self.relock_streak >= 4 {
+                    self.est_delay = best_lag.min(MAX_DELAY_SAMPLES);
+                    self.weights.fill(0.0);
+                    self.echo_frames = 0;
+                    self.relock_streak = 0;
+                }
+            } else {
+                self.relock_streak = 0;
+            }
+        } else {
+            self.relock_streak = 0;
+        }
+        // Once locked onto the physical path, use in-window correlation so distant unrelated
+        // lags on periodic vowels cannot create spurious high correlation during double-talk.
+        let max_corr = if self.delay_locked && self.echo_frames >= 2 {
+            window_corr
+        } else {
+            global_corr.max(window_corr)
+        };
+
+        // Align tap 64 to estimated direct-path peak (4 ms pre-cursor + 28 ms room reverb tail).
         let delay_base = self
             .est_delay
-            .saturating_sub(32)
+            .saturating_sub(64)
             .min(REF_HIST_LEN - FILTER_TAPS - n);
 
         // Step 2: Dry-run linear prediction first to estimate residual energy & double-talk.
@@ -299,12 +369,27 @@ impl EchoCanceller {
         let pre_err_rms = (err_sq / n as f64).sqrt() as f32;
 
         // Estimate whether a near-field user is speaking simultaneously (double-talk).
-        let expected_echo_rms = (self.coupling_gain * ref_rms).max(0.008);
+        // Use the delay-aligned reference frame energy so syllable offsets stay aligned without
+        // letting stale peaks inflate expected_echo during far-end pauses.
+        let aligned_start = (REF_HIST_LEN - n).saturating_sub(self.est_delay);
+        let aligned_ref_rms = slice_rms(&self.ref_hist[aligned_start..aligned_start + n]);
+        let eff_ref_rms = aligned_ref_rms.max(ref_rms * 0.50);
+        let expected_echo_rms = (self.coupling_gain * eff_ref_rms).max(0.008);
         let env_corr = self.envelope_correlation();
-        let strong_uncorrelated_voice =
-            pre_err_rms > expected_echo_rms * 1.45 && pre_err_rms > 0.022 && max_corr < 0.62;
-        let double_talk = strong_uncorrelated_voice
-            || (pre_err_rms > pred_rms * 1.35 && pre_err_rms > expected_echo_rms * 1.25 && pre_err_rms > 0.025);
+
+        // Never freeze NLMS on strong linear correlation with speaker reference — otherwise
+        // high speaker-to-mic coupling (>0.56x) on cold start (pred_rms == 0) deadlocks adaptation,
+        // and any frame with max_corr >= 0.82 is mathematically echo-dominated.
+        let strong_uncorrelated_voice = pre_err_rms > expected_echo_rms * 1.45
+            && pre_err_rms > 0.022
+            && max_corr < 0.62;
+        let post_filter_double_talk = self.echo_frames >= 6
+            && pred_rms >= 0.006
+            && max_corr < 0.78
+            && pre_err_rms > pred_rms * 0.80
+            && pre_err_rms > expected_echo_rms * 0.70
+            && pre_err_rms > 0.022;
+        let double_talk = strong_uncorrelated_voice || post_filter_double_talk;
 
         if double_talk {
             self.dt_streak = self.dt_streak.saturating_add(1);
@@ -342,17 +427,19 @@ impl EchoCanceller {
                 }
             }
             let post_err_rms = (err2_sq / n as f64).sqrt() as f32;
-            // Update slow acoustic coupling gain tracker only during echo-only frames.
-            if ref_rms > 0.01 && mic_rms > 0.004 {
-                let instant_gain = (mic_rms / ref_rms).clamp(0.05, 2.5);
-                self.coupling_gain = self.coupling_gain * 0.94 + instant_gain * 0.06;
+            // Update acoustic coupling gain tracker during echo-only frames (faster on cold start).
+            if eff_ref_rms > 0.01 && mic_rms > 0.004 {
+                let instant_gain = (mic_rms / eff_ref_rms).clamp(0.05, 2.5);
+                let alpha = if self.echo_frames < 10 { 0.20 } else { 0.06 };
+                self.coupling_gain = self.coupling_gain * (1.0 - alpha) + instant_gain * alpha;
+                self.echo_frames = self.echo_frames.saturating_add(1);
             }
             let erle = mic_rms / (post_err_rms + 1e-6);
             return self.apply_residual_gate(
                 out,
                 n,
                 mic_rms,
-                ref_rms,
+                eff_ref_rms,
                 post_err_rms,
                 erle,
                 max_corr,
@@ -366,7 +453,7 @@ impl EchoCanceller {
             out,
             n,
             mic_rms,
-            ref_rms,
+            eff_ref_rms,
             pre_err_rms,
             erle,
             max_corr,
@@ -397,16 +484,17 @@ impl EchoCanceller {
                 !(double_talk && err_rms > expected_echo * 1.35 && err_rms > 0.028)
             }
             EchoSuppressMode::Aec => {
-                if double_talk && (self.dt_streak >= 1 && err_rms > expected_echo * 1.25) {
+                if double_talk && self.dt_streak >= 1 && err_rms > 0.022 {
                     false
                 } else {
                     // Suppress frame if any strong echo signature is present and residual does not
                     // clearly exceed the expected room-echo floor:
-                    // 1) Linear NLMS reduced energy significantly (ERLE >= 1.45) or strong waveform corr.
-                    // 2) Residual sits under the expected echo floor while playback is active.
-                    // 3) Envelope tightly follows speaker playback (catches non-linear speaker distortion).
-                    let linear_echo = (max_corr >= 0.28 || erle >= 1.45)
-                        && err_rms < expected_echo * 1.15;
+                    // 1) Strong linear waveform correlation during non-double-talk (covers cold start).
+                    // 2) Linear NLMS reduced energy significantly (ERLE >= 1.45) or moderate corr.
+                    // 3) Residual sits under the expected echo floor while playback is active.
+                    // 4) Envelope tightly follows speaker playback (catches non-linear speaker distortion).
+                    let linear_echo = (max_corr >= 0.52 && !double_talk)
+                        || ((max_corr >= 0.28 || erle >= 1.45) && err_rms < expected_echo * 1.15);
                     let low_residual_under_playback =
                         err_rms < expected_echo * 0.85 || err_rms < 0.014;
                     let envelope_echo = env_corr >= 0.55 && err_rms < expected_echo * 1.20;
@@ -426,7 +514,7 @@ impl EchoCanceller {
             playback_active: true,
             suppressed: suppress,
             double_talk,
-            est_delay_samples: self.est_delay,
+            est_delay_samples: self.est_delay.saturating_sub(MIC_LOOKAHEAD),
             max_corr,
             mic_rms,
             ref_rms,
@@ -434,10 +522,10 @@ impl EchoCanceller {
         }
     }
 
-    fn estimate_lag_and_corr(&self, mic: &[f32]) -> (usize, f32) {
+    fn estimate_lag_and_corr(&self, mic: &[f32], cur_delay_base: usize) -> (usize, f32, f32) {
         let m_len = mic.len() / DECIM;
         if m_len < 16 {
-            return (self.est_delay, 0.0);
+            return (self.est_delay, 0.0, 0.0);
         }
         let mut m_dec = [0.0f32; AEC_FRAME_SAMPLES / DECIM];
         let mut m_energy = 0.0f32;
@@ -448,7 +536,7 @@ impl EchoCanceller {
             m_energy += v * v;
         }
         if m_energy < 1e-6 {
-            return (self.est_delay, 0.0);
+            return (self.est_delay, 0.0, 0.0);
         }
         let h_len = REF_HIST_LEN / DECIM;
         let mut r_dec = [0.0f32; REF_HIST_LEN / DECIM];
@@ -462,8 +550,11 @@ impl EchoCanceller {
         }
 
         let max_lag_d = (MAX_DELAY_SAMPLES / DECIM).min(h_len.saturating_sub(m_len + 1));
+        let win_lo_d = cur_delay_base / DECIM;
+        let win_hi_d = (cur_delay_base + FILTER_TAPS.saturating_sub(64)) / DECIM;
         let mut best_lag_d = self.est_delay / DECIM;
         let mut best_corr = 0.0f32;
+        let mut window_corr = 0.0f32;
 
         for lag in 0..=max_lag_d {
             let start = h_len - m_len - lag;
@@ -478,12 +569,16 @@ impl EchoCanceller {
                 continue;
             }
             let corr = dot.abs() / (m_energy * r_energy).sqrt();
-            if corr > best_corr {
+            if lag >= win_lo_d && lag <= win_hi_d && corr > window_corr {
+                window_corr = corr;
+            }
+            // Prefer the earliest lag among near-ties (within 0.02) to resist periodic vowel aliasing.
+            if corr > best_corr + 0.02 {
                 best_corr = corr;
                 best_lag_d = lag;
             }
         }
-        (best_lag_d * DECIM, best_corr)
+        (best_lag_d * DECIM, best_corr, window_corr)
     }
 
     fn envelope_correlation(&self) -> f32 {
@@ -611,8 +706,9 @@ mod tests {
             active_frames
         );
         assert!(
-            aec.est_delay.abs_diff(420) <= 64,
-            "delay tracker missed 420 samples, got {}",
+            aec.est_delay.saturating_sub(MIC_LOOKAHEAD).abs_diff(420) <= 64,
+            "delay tracker missed 420 samples, got {} (raw {})",
+            aec.est_delay.saturating_sub(MIC_LOOKAHEAD),
             aec.est_delay
         );
     }
@@ -670,5 +766,129 @@ mod tests {
         assert!(!stats.playback_active);
         assert!(!stats.suppressed);
         assert_eq!(&out[..], &near[..AEC_FRAME_SAMPLES]);
+    }
+
+    #[test]
+    fn cold_start_high_gain_speaker_bleed_converges_without_deadlock() {
+        // Regression test: loud laptop speakers next to built-in mic (0.85x coupling > 0.45 initial)
+        // must not trigger false double-talk on frame 0 when NLMS weights start at 0.
+        let total = AEC_FRAME_SAMPLES * 45;
+        let far = synth_speech_like(total, 0.7, 0.50);
+        let mut mic = vec![0.0f32; total];
+        let delay = 640; // 40 ms delay
+        for i in 0..total {
+            if i >= delay {
+                mic[i] += 0.85 * far[i - delay];
+            }
+            if i >= delay + 29 {
+                mic[i] += 0.18 * far[i - delay - 29];
+            }
+            mic[i] = mic[i].clamp(-0.98, 0.98);
+        }
+
+        let mut aec = EchoCanceller::new(EchoSuppressMode::Aec);
+        let mut out = vec![0.0f32; AEC_FRAME_SAMPLES];
+        let mut suppressed = 0usize;
+        let mut checked = 0usize;
+        for frame_idx in 0..45 {
+            let s = frame_idx * AEC_FRAME_SAMPLES;
+            let stats = aec.process_f32(
+                &mic[s..s + AEC_FRAME_SAMPLES],
+                &far[s..s + AEC_FRAME_SAMPLES],
+                &mut out,
+            );
+            if frame_idx >= 4 {
+                checked += 1;
+                if stats.suppressed || stats.out_rms < 0.02 {
+                    suppressed += 1;
+                }
+            }
+        }
+        assert!(
+            suppressed >= checked - 1,
+            "high-gain cold-start bleed deadlocked: {}/{}",
+            suppressed,
+            checked
+        );
+        assert!(
+            aec.coupling_gain > 0.65,
+            "coupling_gain should adapt upward from 0.45, got {}",
+            aec.coupling_gain
+        );
+    }
+
+    #[test]
+    fn sustained_periodic_vowel_does_not_alias_delay_or_leak_echo() {
+        // Regression test: real Mandarin vowels are quasi-periodic (~200 Hz); once locked,
+        // delay_base must stay stationary instead of jumping to pitch harmonics and wiping weights.
+        let total = AEC_FRAME_SAMPLES * 60;
+        let mut far = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = i as f32 / 16000.0;
+            let env = (0.65 + 0.35 * (2.0 * PI * 2.5 * t).sin()).max(0.0);
+            let f0 = 200.0 + 4.0 * (2.0 * PI * 0.8 * t).sin();
+            let v = (2.0 * PI * f0 * t).sin() * 0.55
+                + (2.0 * PI * (f0 * 2.0) * t + 0.4).sin() * 0.30
+                + (2.0 * PI * (f0 * 3.0) * t + 0.9).sin() * 0.15;
+            far.push((v * env * 0.50).clamp(-0.95, 0.95));
+        }
+        let mic = simulate_room_echo(&far, 400);
+
+        let mut aec = EchoCanceller::new(EchoSuppressMode::Aec);
+        let mut out = vec![0.0f32; AEC_FRAME_SAMPLES];
+        let mut leaked = 0usize;
+        for frame_idx in 0..60 {
+            let s = frame_idx * AEC_FRAME_SAMPLES;
+            let st = aec.process_f32(
+                &mic[s..s + AEC_FRAME_SAMPLES],
+                &far[s..s + AEC_FRAME_SAMPLES],
+                &mut out,
+            );
+            if frame_idx >= 5 && !st.suppressed && st.out_rms > 0.015 {
+                leaked += 1;
+            }
+        }
+        assert_eq!(
+            leaked, 0,
+            "periodic vowel echo leaked on {} frames (est_delay={})",
+            leaked, aec.est_delay
+        );
+    }
+
+    #[test]
+    fn suppresses_speaker_bleed_when_loopback_arrives_behind_mic() {
+        // Regression test: OS loopback callback arriving 25 ms (400 samples) AFTER mic capture
+        // (negative physical lag) must still be cancelled thanks to MIC_LOOKAHEAD.
+        let total = AEC_FRAME_SAMPLES * 45;
+        let far = synth_speech_like(total, 0.4, 0.55);
+        // Simulate loopback delayed by 400 samples relative to mic echo
+        let mut ref_delayed = vec![0.0f32; total];
+        ref_delayed[400..].copy_from_slice(&far[..total - 400]);
+        let mic = simulate_room_echo(&far, 48); // only 3 ms air travel, so ref arrives 22 ms AFTER mic!
+
+        let mut aec = EchoCanceller::new(EchoSuppressMode::Aec);
+        let mut out = vec![0.0f32; AEC_FRAME_SAMPLES];
+        let mut suppressed = 0usize;
+        let mut checked = 0usize;
+        for frame_idx in 0..45 {
+            let s = frame_idx * AEC_FRAME_SAMPLES;
+            let st = aec.process_f32(
+                &mic[s..s + AEC_FRAME_SAMPLES],
+                &ref_delayed[s..s + AEC_FRAME_SAMPLES],
+                &mut out,
+            );
+            if frame_idx >= 6 {
+                checked += 1;
+                if st.suppressed || st.out_rms < 0.02 {
+                    suppressed += 1;
+                }
+            }
+        }
+        assert!(
+            suppressed >= checked - 1,
+            "negative-lag OS loopback echo was not suppressed: {}/{}",
+            suppressed,
+            checked
+        );
     }
 }

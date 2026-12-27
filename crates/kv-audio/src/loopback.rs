@@ -296,17 +296,19 @@ pub fn spawn_loopback_capture(
                 };
                 let parent_pid = std::process::id() as std::ffi::c_int;
                 let mut cmd = Command::new("parec");
-                cmd.args([
-                    "--format=s16le",
-                    "--rate=16000",
-                    "--channels=1",
-                    "--raw",
-                    "--latency-msec=32",
-                    "-d",
-                    &monitor,
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                cmd.env("PULSE_LATENCY_MSEC", "20")
+                    .args([
+                        "--format=s16le",
+                        "--rate=16000",
+                        "--channels=1",
+                        "--raw",
+                        "--latency-msec=20",
+                        "--process-time-msec=10",
+                        "-d",
+                        &monitor,
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
                 unsafe {
                     cmd.pre_exec(move || {
                         const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
