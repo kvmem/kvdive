@@ -366,7 +366,7 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             cfg.model = model.clone();
         }
     }
-    if !env_is_set(&["KVMEM_API_KEY", "OPENAI_API_KEY"]) {
+    if !env_is_set(&["KVMEM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
         if let Some(ref raw_key) = prefs.api_key {
             if let Some(plain) = platform_unprotect_secret(raw_key) {
                 cfg.api_key = Some(plain);

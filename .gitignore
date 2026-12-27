@@ -2,6 +2,9 @@
 /target/
 **/target/
 /dist/
+# Project-local Rust toolchain and Cargo registry
+/.cargo/
+/.rustup/
 
 # Local runtime models, binaries & audio assets
 audio/

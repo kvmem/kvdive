@@ -5,6 +5,7 @@
 //! source of truth instead of scattered ad-hoc `std::env::var` lookups.
 
 use crate::types::EngineConfig;
+use kv_client::LlmApiMode;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -12,6 +13,7 @@ pub struct RuntimeConfigSnapshot {
     pub version: String,
     pub kvmem_url: String,
     pub model: String,
+    pub api_mode: String,
     pub allow_desktop_apps: bool,
     pub allow_system_input: bool,
     pub confirm_destructive: bool,
@@ -122,6 +124,7 @@ impl RuntimeConfigSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             kvmem_url: cfg.kvmem_url.clone(),
             model: cfg.model.clone(),
+            api_mode: LlmApiMode::from_env().as_str().to_string(),
             allow_desktop_apps: cfg.allow_apps,
             allow_system_input: cfg.allow_system_input,
             confirm_destructive: cfg.confirm_destructive,
