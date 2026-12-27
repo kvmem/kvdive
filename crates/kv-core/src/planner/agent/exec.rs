@@ -105,6 +105,19 @@ async fn capture_window_gray_fast(
     }
 }
 
+fn elevated_input_error(w: &WindowInfo) -> Option<String> {
+    if !w.elevated {
+        return None;
+    }
+    Some(format!(
+        "error: target window '{}' is running with elevated Administrator privileges (Windows UAC/UIPI), which blocks synthetic mouse/keyboard input from a non-elevated assistant. Tell the user clearly to complete that step manually or restart KV-Dive as Administrator.",
+        w.title
+    ))
+}
+
+fn should_route_paste_via_literal_keys(visual_only_window: bool, text: &str) -> bool {
+    visual_only_window && !text.is_empty() && text.chars().count() <= 64
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -561,6 +574,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -872,6 +888,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -999,6 +1018,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if !w.active {
                 let _ = backend.window_action(&w, WindowAction::Focus).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1011,7 +1033,7 @@ pub(super) async fn execute_agent_tool(
                 .control
                 .as_deref()
                 .is_some_and(|c| !matches!(c, "ControlType.Edit" | "ControlType.Document"));
-            if known_non_text_focus {
+            if known_non_text_focus && !visual_only_window {
                 if let Ok(snap) = backend.read_uia(&w, 120, 12, false).await {
                     if let Some(doc) = snap
                         .elements
@@ -1028,60 +1050,71 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
-            let probe_visual_paste = last_visual.is_some_and(|f| f.window_id == w.id)
-                || w.control.is_none();
-            let before_paste_gray = if probe_visual_paste && text.len() <= 64 {
-                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
-            } else {
-                None
-            };
-            let mut ok = backend.paste_text(&w, text).await.unwrap_or(false);
+            // Pure visual/canvas windows (0 interactive UIA controls) often ignore clipboard Ctrl+V
+            // while handling direct keystrokes reliably. Route short text directly via `\0lit:`;
+            // otherwise paste and fall back to literal ASCII chords if visual diff shows no change.
             let mut fallback_typed = false;
-            let mut visual_changed = ok;
-            if let Some((bw, bh, ref bgray)) = before_paste_gray {
-                tokio::time::sleep(Duration::from_millis(55)).await;
-                let paste_changed = if let Some((aw, ah, agray)) =
+            let mut visual_changed;
+            let mut ok;
+            if should_route_paste_via_literal_keys(visual_only_window, text) {
+                let lit = vec![(format!("\0lit:{}", text), vec![])];
+                ok = backend.send_keys(&w, &lit).await.unwrap_or(false);
+                fallback_typed = ok;
+                visual_changed = ok;
+            } else {
+                let probe_visual_paste =
+                    last_visual.is_some_and(|f| f.window_id == w.id) || w.control.is_none();
+                let before_paste_gray = if probe_visual_paste && text.len() <= 64 {
                     capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
-                {
-                    if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
-                        let ref_frame = LastVisualFrame {
-                            window_id: w.id.clone(),
-                            width: bw,
-                            height: bh,
-                            gray: bgray.clone(),
-                            captured_at: Instant::now(),
-                        };
-                        frame_visual_diff_mad(&ref_frame, &aligned, bw, bh) >= 0.25
+                } else {
+                    None
+                };
+                ok = backend.paste_text(&w, text).await.unwrap_or(false);
+                visual_changed = ok;
+                if let Some((bw, bh, ref bgray)) = before_paste_gray {
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    let paste_changed = if let Some((aw, ah, agray)) =
+                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    {
+                        if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
+                            let ref_frame = LastVisualFrame {
+                                window_id: w.id.clone(),
+                                width: bw,
+                                height: bh,
+                                gray: bgray.clone(),
+                                captured_at: Instant::now(),
+                            };
+                            frame_visual_diff_mad(&ref_frame, &aligned, bw, bh) >= 0.25
+                        } else {
+                            true
+                        }
                     } else {
                         true
-                    }
-                } else {
-                    true
-                };
-                visual_changed = paste_changed;
-                // Adaptive fallback for pure `<canvas>` or custom inputs that ignore Ctrl+V:
-                // if clipboard paste caused zero visual change on short printable ASCII text,
-                // type the literal characters via key events so `keydown` listeners receive them.
-                if (!ok || !paste_changed) && text.len() <= 64 {
-                    if let Some(chords) = assemble_literal_char_chords(text) {
-                        if backend.send_keys(&w, &chords).await.unwrap_or(false) {
-                            ok = true;
-                            fallback_typed = true;
-                            tokio::time::sleep(Duration::from_millis(45)).await;
-                            if let Some((aw, ah, agray)) =
-                                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
-                            {
-                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
+                    };
+                    visual_changed = paste_changed;
+                    if (!ok || !paste_changed) && text.len() <= 64 {
+                        if let Some(chords) = assemble_literal_char_chords(text) {
+                            if backend.send_keys(&w, &chords).await.unwrap_or(false) {
+                                ok = true;
+                                fallback_typed = true;
+                                tokio::time::sleep(Duration::from_millis(45)).await;
+                                if let Some((aw, ah, agray)) =
+                                    capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
                                 {
-                                    let ref_frame = LastVisualFrame {
-                                        window_id: w.id.clone(),
-                                        width: bw,
-                                        height: bh,
-                                        gray: bgray.clone(),
-                                        captured_at: Instant::now(),
-                                    };
-                                    visual_changed =
-                                        frame_visual_diff_mad(&ref_frame, &aligned, bw, bh) >= 0.25;
+                                    if let Some(aligned) =
+                                        resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                    {
+                                        let ref_frame = LastVisualFrame {
+                                            window_id: w.id.clone(),
+                                            width: bw,
+                                            height: bh,
+                                            gray: bgray.clone(),
+                                            captured_at: Instant::now(),
+                                        };
+                                        visual_changed =
+                                            frame_visual_diff_mad(&ref_frame, &aligned, bw, bh)
+                                                >= 0.25;
+                                    }
                                 }
                             }
                         }
@@ -1142,6 +1175,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             let delta = if dir == "up" { lines } else { -lines };
             let ok = backend.scroll_window(&w, delta).await.unwrap_or(false);
             tokio::time::sleep(Duration::from_millis(90)).await;
@@ -1336,6 +1372,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             // Cross-turn stale-coordinate guard: in multi-turn sessions, require a fresh
             // screenshot in THIS turn before blind visual clicks (UIA @(x,y) points from
             // this turn's [Visible controls] remain allowed without an extra screenshot).
@@ -1762,6 +1801,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
             if require_fresh_screenshot {
                 return (
                     "error: no live screenshot captured in this turn yet — call screenshot(full_screen=false, window_id=...) first so drag_point reads fresh 0..1000 coordinates from the top/left 100..900 rulers instead of guessing from an earlier turn.".into(),
@@ -2888,5 +2930,28 @@ mod tests {
         assert!(should_refine_target(Some(true), "Export Now", false));
         assert!(should_refine_target(None, "Export Now", false));
         assert!(!should_refine_target(None, "empty canvas area", false));
+    }
+
+    #[test]
+    fn elevated_window_blocks_synthetic_input_with_clear_uac_error() {
+        let mut w = WindowInfo {
+            title: "System Utility".into(),
+            elevated: false,
+            ..Default::default()
+        };
+        assert!(elevated_input_error(&w).is_none());
+        w.elevated = true;
+        let err = elevated_input_error(&w).expect("expected UAC error");
+        assert!(err.contains("UAC/UIPI"));
+        assert!(err.contains("Administrator"));
+    }
+
+    #[test]
+    fn visual_canvas_short_paste_routes_via_literal_keys() {
+        assert!(should_route_paste_via_literal_keys(true, "Hello Canvas"));
+        assert!(!should_route_paste_via_literal_keys(false, "Hello Canvas"));
+        assert!(!should_route_paste_via_literal_keys(true, ""));
+        let long_text = "a".repeat(80);
+        assert!(!should_route_paste_via_literal_keys(true, &long_text));
     }
 }

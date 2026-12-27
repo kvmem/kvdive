@@ -612,7 +612,7 @@ fn try_paste_preserving_clipboard(target: &WindowInfo, text: &str) -> bool {
     }
     std::thread::sleep(Duration::from_millis(24));
     let pasted = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
-    std::thread::sleep(Duration::from_millis(95));
+    std::thread::sleep(Duration::from_millis(160));
     match snap {
         ClipboardSnapshot::Text(prev) => {
             let _ = set_clipboard_unicode(&prev);
@@ -678,9 +678,11 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                     } else {
                         send_unicode_scalar(ch);
                     }
-                    std::thread::sleep(Duration::from_millis(7));
+                    // >= 1 frame (18ms) prevents Win11 WinUI 3 TextInputHost from overwriting
+                    // pending VK_PACKET slots before TranslateMessage drains the previous char.
+                    std::thread::sleep(Duration::from_millis(18));
                 }
-                std::thread::sleep(Duration::from_millis(24));
+                std::thread::sleep(Duration::from_millis(28));
                 continue;
             }
         }
@@ -713,9 +715,11 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                     } else {
                         send_unicode_scalar(ch);
                     }
-                    std::thread::sleep(Duration::from_millis(7));
+                    // >= 1 frame (18ms) prevents Win11 WinUI 3 TextInputHost from overwriting
+                    // pending VK_PACKET slots before TranslateMessage drains the previous char.
+                    std::thread::sleep(Duration::from_millis(18));
                 }
-                std::thread::sleep(Duration::from_millis(24));
+                std::thread::sleep(Duration::from_millis(28));
                 continue;
             }
             return false;

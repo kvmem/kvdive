@@ -24,11 +24,23 @@ pub fn format_context_hint(focused: Option<&WindowInfo>, others: &[WindowInfo]) 
         if let Some(dir) = &f.folder {
             s.push_str(&format!(" folder=\"{}\"", dir));
         }
+        if !f.selected_files.is_empty() {
+            let sel: Vec<String> = f
+                .selected_files
+                .iter()
+                .take(8)
+                .map(|p| format!("\"{}\"", p))
+                .collect();
+            s.push_str(&format!(" selected_files=[{}]", sel.join(", ")));
+        }
         if let Some(fp) = &f.doc_path {
             s.push_str(&format!(" file=\"{}\"", fp));
             if is_file_write_locked(fp) {
                 s.push_str(" locked=true");
             }
+        }
+        if f.elevated {
+            s.push_str(" elevated=true(UAC_BLOCKS_INPUT)");
         }
         s.push(']');
         parts.push(s);
@@ -49,6 +61,9 @@ pub fn format_context_hint(focused: Option<&WindowInfo>, others: &[WindowInfo]) 
                     if is_file_write_locked(fp) {
                         item.push_str(" locked=true");
                     }
+                }
+                if w.elevated {
+                    item.push_str(" elevated=true");
                 }
                 item.push(')');
                 item
@@ -426,5 +441,32 @@ pub(crate) async fn resolve_window_arg(
         rows.into_iter().find(|w| w.id == id)
     } else {
         rows.into_iter().find(|w| w.active && !w.min)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_context_hint_includes_selected_files_and_elevation() {
+        let focused = WindowInfo {
+            id: "42".into(),
+            pid: 900,
+            name: "explorer".into(),
+            title: "Docs".into(),
+            active: true,
+            folder: Some("D:\\work\\docs".into()),
+            selected_files: vec![
+                "D:\\work\\docs\\report.pdf".into(),
+                "D:\\work\\docs\\notes.md".into(),
+            ],
+            elevated: true,
+            ..Default::default()
+        };
+        let hint = format_context_hint(Some(&focused), &[]);
+        assert!(hint.contains("folder=\"D:\\work\\docs\""));
+        assert!(hint.contains("selected_files=[\"D:\\work\\docs\\report.pdf\", \"D:\\work\\docs\\notes.md\"]"));
+        assert!(hint.contains("elevated=true(UAC_BLOCKS_INPUT)"));
     }
 }

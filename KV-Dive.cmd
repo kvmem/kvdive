@@ -70,16 +70,22 @@ if /I "%~1"=="--eval-server" (
 )
 tasklist /FI "IMAGENAME eq kv-dive.exe" /NH | find /I "kv-dive.exe" >nul
 if not errorlevel 1 (
-  echo Another KV-Dive instance is already running. Exit it before starting a new one.
-  pause
+  echo Another KV-Dive instance is already running. Use the system tray icon to control or exit it.
+  if not "%~1"=="" exit /b 1
+  timeout /t 3 >nul
   exit /b 1
 )
+if /I "%~1"=="--console" goto console_run
+if /I "%~1"=="--listen" goto console_run
+if /I "%~1"=="--mic" goto console_run
+
+REM Default double-click launch: run cleanly in background without keeping a black console window open.
+set "LOGDIR=%LOCALAPPDATA%\KV-Dive"
+if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
+powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath '%BIN%' -ArgumentList '--mic' -WorkingDirectory '%~dp0' -WindowStyle Hidden -RedirectStandardOutput '%LOGDIR%\kvdive.stdout.log' -RedirectStandardError '%LOGDIR%\kvdive.stderr.log'"
+exit /b %ERRORLEVEL%
+
+:console_run
 echo KV-Dive (Native Rust) - Local voice desktop assistant
-if /I "%~1"=="--listen" goto listen
-if /I "%~1"=="--mic" goto listen
-choice /M "Start local microphone voice control"
-if errorlevel 2 exit /b 0
-if not errorlevel 1 exit /b 1
-:listen
 "%BIN%" --mic
 if errorlevel 1 pause

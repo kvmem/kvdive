@@ -16,6 +16,71 @@ const MAX_HISTORY_ENTRIES: usize = 6;
 const COLLAPSE_SHORT_MS: u64 = 2200;
 const COLLAPSE_RICH_MS: u64 = 8000;
 
+/// Runtime settings snapshot surfaced to the HUD Settings drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudSettingsState {
+    pub kvmem_url: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub endpoint_ok: bool,
+    pub endpoint_detail: String,
+    pub voice_available: bool,
+    pub voice_backend: String,
+    pub voice_mode: String,
+    pub ptt_shortcut: String,
+    pub input_device: String,
+    pub active_mic_name: String,
+    pub available_mics: Vec<String>,
+    pub confirm_destructive: bool,
+    pub sound_enabled: bool,
+    pub autostart_supported: bool,
+    pub autostart_enabled: bool,
+}
+
+impl Default for HudSettingsState {
+    fn default() -> Self {
+        Self {
+            kvmem_url: "http://127.0.0.1:18200".into(),
+            model: "qwen4-35b-a3b".into(),
+            has_api_key: false,
+            endpoint_ok: false,
+            endpoint_detail: "检测中…".into(),
+            voice_available: false,
+            voice_backend: "文字模式".into(),
+            voice_mode: "continuous".into(),
+            ptt_shortcut: "Alt+V".into(),
+            input_device: String::new(),
+            active_mic_name: String::new(),
+            available_mics: Vec::new(),
+            confirm_destructive: true,
+            sound_enabled: true,
+            autostart_supported: cfg!(windows),
+            autostart_enabled: false,
+        }
+    }
+}
+
+/// Partial update sent by the HUD Settings drawer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudSettingsPatch {
+    #[serde(default)]
+    pub voice_mode: Option<String>,
+    #[serde(default)]
+    pub input_device: Option<String>,
+    #[serde(default)]
+    pub confirm_destructive: Option<bool>,
+    #[serde(default)]
+    pub sound_enabled: Option<bool>,
+    #[serde(default)]
+    pub autostart_enabled: Option<bool>,
+    #[serde(default)]
+    pub kvmem_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
 /// Unified user/system HUD signal shared across Windows and Linux runtimes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HudSignal {
@@ -27,6 +92,10 @@ pub enum HudSignal {
     OpenWorkspace,
     OpenFile(String),
     SubmitPrompt(String),
+    PttState(bool),
+    ToggleAutostart,
+    UpdateSettings(HudSettingsPatch),
+    ProbeHealth,
     PowerResume,
     Quit,
 }
@@ -80,6 +149,7 @@ pub struct HudSnapshot {
     pub spotlight_open: bool,
     pub spotlight_shortcut: String,
     pub sound_enabled: bool,
+    pub settings: HudSettingsState,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +165,8 @@ pub enum HudUiAction {
     ConfirmDecision { decision: String },
     DrawerChanged { open: bool },
     SpotlightChanged { open: bool },
+    UpdateSettings(HudSettingsPatch),
+    ProbeHealth,
     Quit,
 }
 
@@ -125,6 +197,7 @@ struct HudHubInner {
     spotlight_open: bool,
     spotlight_shortcut: String,
     sound_enabled: bool,
+    settings: HudSettingsState,
 }
 
 impl Default for HudHubInner {
@@ -150,6 +223,7 @@ impl Default for HudHubInner {
             spotlight_open: false,
             spotlight_shortcut: "Alt+Space".into(),
             sound_enabled: true,
+            settings: HudSettingsState::default(),
         }
     }
 }
@@ -543,8 +617,18 @@ impl HudHub {
 
     pub fn set_sound_enabled(&self, enabled: bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.sound_enabled != enabled {
+        if g.sound_enabled != enabled || g.settings.sound_enabled != enabled {
             g.sound_enabled = enabled;
+            g.settings.sound_enabled = enabled;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_settings(&self, settings: HudSettingsState) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.settings != settings || g.sound_enabled != settings.sound_enabled {
+            g.sound_enabled = settings.sound_enabled;
+            g.settings = settings;
             self.bump(&mut g);
         }
     }
@@ -618,6 +702,7 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         spotlight_open: g.spotlight_open,
         spotlight_shortcut: g.spotlight_shortcut.clone(),
         sound_enabled: g.sound_enabled,
+        settings: g.settings.clone(),
     }
 }
 
@@ -793,6 +878,12 @@ async fn handle_http_conn(
                             let _ = ver_tx.send(g.seq);
                         }
                     }
+                    HudUiAction::UpdateSettings(patch) => {
+                        let _ = signal_tx.send(HudSignal::UpdateSettings(patch));
+                    }
+                    HudUiAction::ProbeHealth => {
+                        let _ = signal_tx.send(HudSignal::ProbeHealth);
+                    }
                     HudUiAction::Quit => {
                         let _ = signal_tx.send(HudSignal::Quit);
                     }
@@ -943,6 +1034,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sig, HudSignal::SubmitPrompt("打开计算器".into()));
+
+        // Settings update + health probe actions
+        let r_set = client
+            .post(format!(
+                "http://127.0.0.1:{}/api/action?token={}",
+                hub.port(),
+                hub.token()
+            ))
+            .json(&serde_json::json!({
+                "type": "update_settings",
+                "voice_mode": "ptt",
+                "confirm_destructive": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_set.status(), 200);
+        let sig2 = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig2,
+            HudSignal::UpdateSettings(HudSettingsPatch {
+                voice_mode: Some("ptt".into()),
+                confirm_destructive: Some(false),
+                ..Default::default()
+            })
+        );
+
+        let r_probe = client
+            .post(format!(
+                "http://127.0.0.1:{}/api/action?token={}",
+                hub.port(),
+                hub.token()
+            ))
+            .json(&serde_json::json!({ "type": "probe_health" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_probe.status(), 200);
+        let sig3 = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig3, HudSignal::ProbeHealth);
 
         hub.shutdown();
     }

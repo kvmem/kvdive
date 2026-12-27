@@ -6,7 +6,11 @@ use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
 use kv_audio::{VoiceEvent, VoicePipeline};
 use kv_client::KvMemClient;
+use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
 use kv_core::mcp::McpServer;
+use kv_core::prefs::{
+    default_settings_write_path, save_preferences_patch, Preferences, PreferencesPatch,
+};
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
 use kv_core::types::{DesktopBackend, EngineConfig, HudEvent, WorkerHudStatus};
@@ -146,8 +150,8 @@ pub async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
 
 pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
     let audio_dir = find_audio_dir();
-    let kv = KvMemClient::new(&cfg.kvmem_url, true, false);
-    let kv_ok = kv.is_idle(Duration::from_secs(3)).await.is_ok();
+    let kv = KvMemClient::new(&cfg.kvmem_url, true, false).with_api_key(cfg.api_key.clone());
+    let kv_ok = kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false);
     let caps = if kv_ok {
         kv.probe_capabilities().await
     } else {
@@ -293,13 +297,342 @@ fn format_turn_banner(res: &kv_core::runtime::engine::TurnOutcome) -> String {
     )
 }
 
+#[cfg(windows)]
+fn platform_autostart_supported() -> bool {
+    true
+}
+#[cfg(not(windows))]
+fn platform_autostart_supported() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn platform_is_autostart_enabled() -> bool {
+    kv_win::is_autostart_enabled()
+}
+#[cfg(not(windows))]
+fn platform_is_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn platform_set_autostart_enabled(enabled: bool) -> Result<()> {
+    kv_win::set_autostart_enabled(enabled)
+}
+#[cfg(not(windows))]
+fn platform_set_autostart_enabled(_enabled: bool) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn platform_protect_secret(plain: &str) -> Result<String> {
+    kv_win::protect_secret_dpapi(plain)
+}
+#[cfg(not(windows))]
+fn platform_protect_secret(plain: &str) -> Result<String> {
+    Ok(plain.trim().to_string())
+}
+
+#[cfg(windows)]
+fn platform_unprotect_secret(stored: &str) -> Option<String> {
+    kv_win::unprotect_secret_dpapi(stored)
+}
+#[cfg(not(windows))]
+fn platform_unprotect_secret(stored: &str) -> Option<String> {
+    let t = stored.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+pub fn env_is_set(keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> EngineConfig {
+    if !env_is_set(&["KVMEM_URL", "DIVE_KVMEM_URL"]) {
+        if let Some(ref url) = prefs.kvmem_url {
+            cfg.kvmem_url = url.clone();
+        }
+    }
+    if !env_is_set(&["KVMEM_MODEL", "DIVE_MODEL"]) {
+        if let Some(ref model) = prefs.model {
+            cfg.model = model.clone();
+        }
+    }
+    if !env_is_set(&["KVMEM_API_KEY", "OPENAI_API_KEY"]) {
+        if let Some(ref raw_key) = prefs.api_key {
+            if let Some(plain) = platform_unprotect_secret(raw_key) {
+                cfg.api_key = Some(plain);
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_CONFIRM_GATE"]) {
+        if let Some(confirm) = prefs.confirm_destructive {
+            cfg.confirm_destructive = confirm;
+        }
+    }
+    cfg
+}
+
+struct RuntimeSettingsCtx {
+    settings_path: PathBuf,
+    voice_available: bool,
+    voice_backend: String,
+    voice_mode: String,
+    input_device: Option<String>,
+    active_mic_name: String,
+    available_mics: Vec<String>,
+    endpoint_ok: bool,
+    endpoint_detail: String,
+}
+
+impl RuntimeSettingsCtx {
+    fn new(prefs: &Preferences) -> Self {
+        let mics = list_inputs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let voice_mode = prefs
+            .voice_mode
+            .clone()
+            .filter(|m| m == "ptt" || m == "continuous")
+            .unwrap_or_else(|| "continuous".into());
+        Self {
+            settings_path: default_settings_write_path(prefs.source_path.as_deref()),
+            voice_available: false,
+            voice_backend: "文字模式".into(),
+            voice_mode,
+            input_device: prefs.input_device.clone(),
+            active_mic_name: String::new(),
+            available_mics: mics,
+            endpoint_ok: false,
+            endpoint_detail: "检测中…".into(),
+        }
+    }
+
+    fn refresh_mics(&mut self) {
+        if let Ok(list) = list_inputs() {
+            self.available_mics = list.into_iter().map(|(name, _)| name).collect();
+        }
+    }
+
+    async fn probe_endpoint(&mut self, engine: &DesktopEngine) -> bool {
+        match engine.kv().probe_health(Duration::from_secs(3)).await {
+            Ok(true) => {
+                let caps = engine.capabilities().await;
+                self.endpoint_ok = true;
+                self.endpoint_detail = if caps.has_codesign() {
+                    if caps.vision_supported() {
+                        "已连接 · KVMem 全双工协同".into()
+                    } else {
+                        "已连接 · KVMem 协同（纯文本）".into()
+                    }
+                } else if caps.vision_supported() {
+                    "已连接 · 标准多模态端点".into()
+                } else {
+                    "已连接 · 纯文本模式".into()
+                };
+                true
+            }
+            Ok(false) => {
+                self.endpoint_ok = false;
+                self.endpoint_detail = "端点无响应（点开 ⚙ 可重连或切换远端）".into();
+                false
+            }
+            Err(e) => {
+                self.endpoint_ok = false;
+                let msg = e.to_string();
+                if msg.contains("401") || msg.contains("403") {
+                    self.endpoint_detail = "API Key 无效或无权限（请在 ⚙ 中检查）".into();
+                } else {
+                    self.endpoint_detail = "未连接（请启动本地推理或在 ⚙ 中配置端点）".into();
+                }
+                false
+            }
+        }
+    }
+
+    fn to_hud_state(&self, engine: &DesktopEngine) -> HudSettingsState {
+        HudSettingsState {
+            kvmem_url: engine.current_kvmem_url(),
+            model: engine.current_model(),
+            has_api_key: engine.has_api_key(),
+            endpoint_ok: self.endpoint_ok,
+            endpoint_detail: self.endpoint_detail.clone(),
+            voice_available: self.voice_available,
+            voice_backend: self.voice_backend.clone(),
+            voice_mode: self.voice_mode.clone(),
+            ptt_shortcut: "Alt+V".into(),
+            input_device: self.input_device.clone().unwrap_or_default(),
+            active_mic_name: self.active_mic_name.clone(),
+            available_mics: self.available_mics.clone(),
+            confirm_destructive: engine.confirm_destructive(),
+            sound_enabled: kv_audio::is_sound_enabled(),
+            autostart_supported: platform_autostart_supported(),
+            autostart_enabled: platform_is_autostart_enabled(),
+        }
+    }
+
+    fn sync_to_hud(&self, engine: &DesktopEngine, hud: &HudHandle) {
+        hud.set_settings(self.to_hud_state(engine));
+    }
+
+    fn ready_detail(&self) -> String {
+        if !self.voice_available {
+            "按 Alt+Space 输入指令（文字模式）".into()
+        } else if self.voice_mode == "ptt" {
+            "按住 Alt+V 说话 · Alt+Space 文字输入".into()
+        } else {
+            "等待语音指令…".into()
+        }
+    }
+
+    async fn apply_patch(
+        &mut self,
+        patch: HudSettingsPatch,
+        engine: &Arc<DesktopEngine>,
+        hud: &HudHandle,
+        voice: Option<&VoicePipeline>,
+    ) {
+        let mut pref_patch = PreferencesPatch::default();
+
+        if let Some(ref vm) = patch.voice_mode {
+            let norm = if vm.eq_ignore_ascii_case("ptt") {
+                "ptt".to_string()
+            } else {
+                "continuous".to_string()
+            };
+            self.voice_mode = norm.clone();
+            let is_ptt = norm == "ptt";
+            if let Some(v) = voice {
+                v.set_ptt_mode(is_ptt);
+            }
+            hud.set_ptt_mode(is_ptt && self.voice_available);
+            pref_patch.voice_mode = Some(norm);
+        }
+
+        if let Some(ref dev) = patch.input_device {
+            let cleaned = dev.trim().to_string();
+            let next_dev = if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            };
+            self.input_device = next_dev.clone();
+            if let Some(v) = voice {
+                v.set_input_device(next_dev.clone());
+            }
+            pref_patch.input_device = Some(next_dev);
+        }
+
+        if let Some(confirm) = patch.confirm_destructive {
+            engine.set_confirm_destructive(confirm);
+            pref_patch.confirm_destructive = Some(confirm);
+        }
+
+        if let Some(sound) = patch.sound_enabled {
+            kv_audio::set_sound_enabled(sound);
+            hud.set_sound_enabled(sound);
+            pref_patch.sound_enabled = Some(sound);
+        }
+
+        if let Some(auto_en) = patch.autostart_enabled {
+            if let Err(e) = platform_set_autostart_enabled(auto_en) {
+                eprintln!("[设置] 更新开机自启失败：{}", e);
+            }
+        }
+
+        let mut endpoint_changed = false;
+        let next_url = patch
+            .kvmem_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let next_model = patch
+            .model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let next_key_opt: Option<Option<String>> = match patch.api_key {
+            Some(ref raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(t.to_string()))
+                }
+            }
+            None => None,
+        };
+
+        if next_url.is_some() || next_model.is_some() || next_key_opt.is_some() {
+            endpoint_changed = true;
+            if let Some(ref u) = next_url {
+                pref_patch.kvmem_url = Some(u.clone());
+            }
+            if let Some(ref m) = next_model {
+                pref_patch.model = Some(m.clone());
+            }
+            if let Some(ref k_opt) = next_key_opt {
+                match k_opt {
+                    Some(plain) => match platform_protect_secret(plain) {
+                        Ok(enc) => pref_patch.api_key = Some(Some(enc)),
+                        Err(e) => {
+                            eprintln!("[设置] DPAPI 加密 API Key 失败：{}", e);
+                        }
+                    },
+                    None => {
+                        pref_patch.api_key = Some(None);
+                    }
+                }
+            }
+            engine
+                .reconfigure_endpoint(next_url, next_model, next_key_opt)
+                .await;
+        }
+
+        if let Err(e) = save_preferences_patch(&self.settings_path, &pref_patch) {
+            eprintln!("[设置] 写入 {} 失败：{}", self.settings_path.display(), e);
+        }
+
+        if endpoint_changed {
+            self.endpoint_detail = "正在重连…".into();
+            self.sync_to_hud(engine, hud);
+            let ok = self.probe_endpoint(engine).await;
+            if ok {
+                let eng_bg = engine.clone();
+                tokio::spawn(async move {
+                    let _ = eng_bg.warm().await;
+                });
+                if !voice.is_some_and(|v| v.is_muted()) {
+                    hud_state(hud, "ready", "KV-Dive 就绪", &self.ready_detail());
+                }
+            } else {
+                hud_state(hud, "error", "模型端点未连接", &self.endpoint_detail);
+            }
+        }
+        self.sync_to_hud(engine, hud);
+    }
+}
+
 pub async fn run_chat_mode(
     engine: Arc<DesktopEngine>,
     hud: HudHandle,
     mut sig_rx: mpsc::UnboundedReceiver<HudSignal>,
+    prefs: Preferences,
 ) -> Result<()> {
+    let mut settings_ctx = RuntimeSettingsCtx::new(&prefs);
     hud_state(&hud, "transcribing", "KV-Dive 启动中", "正在预热模型…");
+    settings_ctx.sync_to_hud(&engine, &hud);
     let warm_ms = engine.warm().await;
+    let ep_ok = settings_ctx.probe_endpoint(&engine).await;
+    settings_ctx.sync_to_hud(&engine, &hud);
     let caps = engine.capabilities().await;
     let proxy_info = engine
         .worker_proxy_url()
@@ -313,7 +646,11 @@ pub async fn run_chat_mode(
         proxy_info
     );
     println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；空行退出。");
-    hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
+    if ep_ok {
+        hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
+    } else {
+        hud_state(&hud, "error", "模型端点未连接", &settings_ctx.endpoint_detail);
+    }
 
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
@@ -409,6 +746,14 @@ pub async fn run_chat_mode(
                         let next = !kv_audio::is_sound_enabled();
                         kv_audio::set_sound_enabled(next);
                         hud.set_sound_enabled(next);
+                        let _ = save_preferences_patch(
+                            &settings_ctx.settings_path,
+                            &PreferencesPatch {
+                                sound_enabled: Some(next),
+                                ..Default::default()
+                            },
+                        );
+                        settings_ctx.sync_to_hud(&engine, &hud);
                     }
                     HudSignal::CancelWorkers => {
                         let ids = engine.cancel_workers(None).await;
@@ -432,6 +777,36 @@ pub async fn run_chat_mode(
                     HudSignal::SubmitPrompt(text) => {
                         let _ = stdin_tx.send(text);
                     }
+                    HudSignal::PttState(_) => {}
+                    HudSignal::ToggleAutostart => {
+                        let next = !platform_is_autostart_enabled();
+                        if let Err(e) = platform_set_autostart_enabled(next) {
+                            eprintln!("[托盘] 更新开机自启失败：{}", e);
+                        }
+                        settings_ctx.sync_to_hud(&engine, &hud);
+                    }
+                    HudSignal::UpdateSettings(patch) => {
+                        settings_ctx.apply_patch(patch, &engine, &hud, None).await;
+                    }
+                    HudSignal::ProbeHealth => {
+                        engine.kv().reset_capabilities().await;
+                        let ok = settings_ctx.probe_endpoint(&engine).await;
+                        settings_ctx.sync_to_hud(&engine, &hud);
+                        if ok {
+                            let eng_bg = engine.clone();
+                            tokio::spawn(async move {
+                                let _ = eng_bg.warm().await;
+                            });
+                            hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
+                        } else {
+                            hud_state(
+                                &hud,
+                                "error",
+                                "模型端点未连接",
+                                &settings_ctx.endpoint_detail,
+                            );
+                        }
+                    }
                     HudSignal::PowerResume => {}
                     HudSignal::Quit => {
                         println!("[托盘] 正在退出 KV-Dive…");
@@ -451,37 +826,84 @@ pub async fn run_mic_mode(
     engine: Arc<DesktopEngine>,
     hud: HudHandle,
     mut sig_rx: mpsc::UnboundedReceiver<HudSignal>,
-    input_device: Option<String>,
+    prefs: Preferences,
 ) -> Result<()> {
     let audio_dir = find_audio_dir();
+    let mut settings_ctx = RuntimeSettingsCtx::new(&prefs);
     hud_state(
         &hud,
         "transcribing",
         "KV-Dive 启动中",
         "正在预热模型与语音识别…",
     );
+    settings_ctx.sync_to_hud(&engine, &hud);
     println!("KV-Dive Rust 原生语音助手启动中…");
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceEvent>();
     let warm_fut = engine.warm();
-    let voice_fut = VoicePipeline::start(audio_dir, input_device, ev_tx);
+    let voice_fut = VoicePipeline::start(audio_dir, prefs.input_device.clone(), ev_tx);
     let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
-    let voice = voice_res?;
+    let voice: Option<VoicePipeline> = match voice_res {
+        Ok(v) => {
+            settings_ctx.voice_available = true;
+            settings_ctx.voice_backend = v.backend_name().to_string();
+            let ptt_on = settings_ctx.voice_mode == "ptt";
+            v.set_ptt_mode(ptt_on);
+            hud.set_ptt_mode(ptt_on);
+            Some(v)
+        }
+        Err(e) => {
+            settings_ctx.voice_available = false;
+            settings_ctx.voice_backend = "仅文字模式".into();
+            hud.set_ptt_mode(false);
+            eprintln!(
+                "[提示] 本地语音未启用（{}），已自动切换为文字快捷模式：按 Alt+Space 呼出指令栏，或运行 scripts\\setup-win.ps1 安装语音模型。",
+                e
+            );
+            None
+        }
+    };
 
+    let ep_ok = settings_ctx.probe_endpoint(&engine).await;
+    settings_ctx.sync_to_hud(&engine, &hud);
     let caps = engine.capabilities().await;
     let proxy_info = engine
         .worker_proxy_url()
         .await
         .map(|u| format!("，慢脑让路代理={}", u))
         .unwrap_or_default();
-    println!(
-        "就绪（预热 {}ms，ASR={}，KVMem 协同={}{}）！直接说话即可控制电脑；按 Alt+Shift+M 或输入 m 回车静音；Alt+Shift+S 紧急停止；右键系统托盘可切换胶囊/取消后台；直接按回车退出。",
-        warm_ms,
-        voice.backend_name(),
-        if caps.has_codesign() { "ON" } else { "STOCK" },
-        proxy_info
-    );
-    hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+    if let Some(ref v) = voice {
+        println!(
+            "就绪（预热 {}ms，ASR={}，模式={}，KVMem 协同={}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+M 静音；Alt+Shift+S 紧急停止；右键系统托盘可切换自启/胶囊；直接按回车退出。",
+            warm_ms,
+            v.backend_name(),
+            settings_ctx.voice_mode,
+            if caps.has_codesign() { "ON" } else { "STOCK" },
+            proxy_info,
+            if settings_ctx.voice_mode == "ptt" {
+                "按住 Alt+V 说话"
+            } else {
+                "直接说话即可控制电脑"
+            }
+        );
+    } else {
+        println!(
+            "就绪（预热 {}ms，仅文字模式，KVMem 协同={}{}）！按 Alt+Space 呼出快捷指令栏或直接在此输入指令；Alt+Shift+S 紧急停止；直接按回车退出。",
+            warm_ms,
+            if caps.has_codesign() { "ON" } else { "STOCK" },
+            proxy_info
+        );
+    }
+    if ep_ok {
+        hud_state(&hud, "ready", "KV-Dive 就绪", &settings_ctx.ready_detail());
+    } else {
+        hud_state(
+            &hud,
+            "error",
+            "模型端点未连接",
+            &settings_ctx.endpoint_detail,
+        );
+    }
 
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
@@ -497,6 +919,7 @@ pub async fn run_mic_mode(
     });
 
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+    let voice_ev_open = voice.is_some();
 
     loop {
         tokio::select! {
@@ -505,14 +928,18 @@ pub async fn run_mic_mode(
                     break;
                 }
                 if line.eq_ignore_ascii_case("m") || line.eq_ignore_ascii_case("mute") {
-                    let next = !voice.is_muted();
-                    voice.set_muted(next);
-                    if next {
-                        println!("[状态] 已静音（再次输入 m 或按 Alt+Shift+M 恢复）");
-                        hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                    if let Some(ref v) = voice {
+                        let next = !v.is_muted();
+                        v.set_muted(next);
+                        if next {
+                            println!("[状态] 已静音（再次输入 m 或按 Alt+Shift+M 恢复）");
+                            hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                        } else {
+                            println!("[状态] 已恢复监听");
+                            hud_state(&hud, "ready", "KV-Dive 就绪", &settings_ctx.ready_detail());
+                        }
                     } else {
-                        println!("[状态] 已恢复监听");
-                        hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                        println!("[状态] 当前为文字模式（未加载本地语音），按 Alt+Space 呼出指令栏");
                     }
                 } else {
                     if let Some(h) = active_task.take() {
@@ -548,20 +975,85 @@ pub async fn run_mic_mode(
                         hud_state(&hud, "ready", "已停止", "等待下一条指令");
                     }
                     HudSignal::Mute => {
-                        let next = !voice.is_muted();
-                        voice.set_muted(next);
-                        if next {
-                            println!("[快捷键] 已静音（Alt+Shift+M 恢复）");
-                            hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                        if let Some(ref v) = voice {
+                            let next = !v.is_muted();
+                            v.set_muted(next);
+                            if next {
+                                println!("[快捷键] 已静音（Alt+Shift+M 恢复）");
+                                hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
+                            } else {
+                                println!("[快捷键] 已恢复监听");
+                                hud_state(&hud, "ready", "KV-Dive 就绪", &settings_ctx.ready_detail());
+                            }
                         } else {
-                            println!("[快捷键] 已恢复监听");
-                            hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                            hud_state(&hud, "ready", "文字模式", "按 Alt+Space 输入指令");
                         }
                     }
                     HudSignal::ToggleSound => {
                         let next = !kv_audio::is_sound_enabled();
                         kv_audio::set_sound_enabled(next);
                         hud.set_sound_enabled(next);
+                        let _ = save_preferences_patch(
+                            &settings_ctx.settings_path,
+                            &PreferencesPatch {
+                                sound_enabled: Some(next),
+                                ..Default::default()
+                            },
+                        );
+                        settings_ctx.sync_to_hud(&engine, &hud);
+                    }
+                    HudSignal::PttState(active) => {
+                        if let Some(ref v) = voice {
+                            v.set_ptt_active(active);
+                            let is_busy = active_task
+                                .as_ref()
+                                .map(|h| !h.is_finished())
+                                .unwrap_or(false);
+                            if active && !v.is_muted() && !is_busy {
+                                let _ = engine.on_speech_start().await;
+                                kv_audio::play_chime_async(kv_audio::ChimeKind::ListenStart);
+                                hud_state(&hud, "listening", "按住说话中…", "松开 Alt+V 开始执行");
+                            }
+                        }
+                    }
+                    HudSignal::ToggleAutostart => {
+                        let next = !platform_is_autostart_enabled();
+                        if let Err(e) = platform_set_autostart_enabled(next) {
+                            eprintln!("[托盘] 更新开机自启失败：{}", e);
+                        } else {
+                            println!(
+                                "[托盘] 开机自启已{}",
+                                if next { "开启" } else { "关闭" }
+                            );
+                        }
+                        settings_ctx.sync_to_hud(&engine, &hud);
+                    }
+                    HudSignal::UpdateSettings(patch) => {
+                        settings_ctx
+                            .apply_patch(patch, &engine, &hud, voice.as_ref())
+                            .await;
+                    }
+                    HudSignal::ProbeHealth => {
+                        settings_ctx.refresh_mics();
+                        engine.kv().reset_capabilities().await;
+                        let ok = settings_ctx.probe_endpoint(&engine).await;
+                        settings_ctx.sync_to_hud(&engine, &hud);
+                        if ok {
+                            let eng_bg = engine.clone();
+                            tokio::spawn(async move {
+                                let _ = eng_bg.warm().await;
+                            });
+                            if !voice.as_ref().is_some_and(|v| v.is_muted()) {
+                                hud_state(&hud, "ready", "KV-Dive 就绪", &settings_ctx.ready_detail());
+                            }
+                        } else {
+                            hud_state(
+                                &hud,
+                                "error",
+                                "模型端点未连接",
+                                &settings_ctx.endpoint_detail,
+                            );
+                        }
                     }
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
@@ -627,20 +1119,24 @@ pub async fn run_mic_mode(
                         }
                     }
                     HudSignal::PowerResume => {
-                        println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与 KVMem…");
-                        hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与本地推理…");
+                        println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与模型端点…");
+                        hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与推理连接…");
                         tokio::time::sleep(Duration::from_millis(1200)).await;
-                        voice.restart_capture();
-                        let kv_ok = engine.kv().is_idle(Duration::from_secs(3)).await.is_ok();
+                        if let Some(ref v) = voice {
+                            v.restart_capture();
+                        }
+                        settings_ctx.refresh_mics();
+                        engine.kv().reset_capabilities().await;
+                        let kv_ok = settings_ctx.probe_endpoint(&engine).await;
+                        settings_ctx.sync_to_hud(&engine, &hud);
                         if kv_ok {
-                            let _ = engine.capabilities().await;
-                            if voice.is_muted() {
+                            if voice.as_ref().is_some_and(|v| v.is_muted()) {
                                 hud_state(&hud, "muted", "KV-Dive 已静音", "按 Alt+Shift+M 恢复监听");
                             } else {
                                 hud_state(&hud, "ready", "KV-Dive 就绪", "唤醒重连完成，等待指令…");
                             }
                         } else {
-                            hud_state(&hud, "error", "KVMem 未就绪", "请检查本地推理服务");
+                            hud_state(&hud, "error", "模型端点未连接", &settings_ctx.endpoint_detail);
                         }
                     }
                     HudSignal::Quit => {
@@ -649,10 +1145,13 @@ pub async fn run_mic_mode(
                     }
                 }
             }
-            Some(ev) = ev_rx.recv() => {
+            Some(ev) = ev_rx.recv(), if voice_ev_open => {
                 match ev {
                     VoiceEvent::MicReady(name) => {
                         println!("[麦克风] 已连接：{}", name);
+                        settings_ctx.active_mic_name = name;
+                        settings_ctx.refresh_mics();
+                        settings_ctx.sync_to_hud(&engine, &hud);
                     }
                     VoiceEvent::SpeechStart => {
                         let is_busy = active_task
@@ -661,7 +1160,8 @@ pub async fn run_mic_mode(
                             .unwrap_or(false);
                         if !is_busy {
                             let _ = engine.on_speech_start().await;
-                            if !voice.is_muted() {
+                            let is_ptt = voice.as_ref().is_some_and(|v| v.is_ptt_mode());
+                            if !is_ptt && !voice.as_ref().is_some_and(|v| v.is_muted()) {
                                 kv_audio::play_chime_async(kv_audio::ChimeKind::ListenStart);
                             }
                             hud_state(&hud, "listening", "正在聆听…", "请说出你的指令");
@@ -712,7 +1212,7 @@ pub async fn run_mic_mode(
                         if is_busy {
                             engine.set_soft_hold(false);
                         } else {
-                            hud_state(&hud, "ready", "KV-Dive 就绪", "等待语音指令…");
+                            hud_state(&hud, "ready", "KV-Dive 就绪", &settings_ctx.ready_detail());
                         }
                     }
                     VoiceEvent::Error(e) => {
@@ -784,7 +1284,9 @@ pub async fn run_mic_mode(
 
     worker_poller.abort();
     let _ = engine.stop_and_reset_all("mic_exit").await;
-    voice.close().await;
+    if let Some(ref v) = voice {
+        v.close().await;
+    }
     hud.close();
     Ok(())
 }
@@ -823,6 +1325,10 @@ pub async fn run_mcp_mode(
                 HudSignal::SubmitPrompt(_)
                 | HudSignal::Mute
                 | HudSignal::ToggleSound
+                | HudSignal::PttState(_)
+                | HudSignal::ToggleAutostart
+                | HudSignal::UpdateSettings(_)
+                | HudSignal::ProbeHealth
                 | HudSignal::CancelWorkers
                 | HudSignal::PowerResume
                 | HudSignal::Quit => {}

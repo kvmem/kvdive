@@ -301,10 +301,18 @@ pub struct TurnOutcome {
     pub profile: TurnProfile,
 }
 
+struct LiveConfigOverrides {
+    kvmem_url: String,
+    model: String,
+    api_key: Option<String>,
+    confirm_destructive: bool,
+}
+
 pub struct DesktopEngine {
     backend: Arc<dyn DesktopBackend>,
     kv: KvMemClient,
     cfg: EngineConfig,
+    live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     tracker: Mutex<TurnTracker>,
     memory: Mutex<SessionMemory>,
     agent: Mutex<AgentSession>,
@@ -323,12 +331,20 @@ pub struct DesktopEngine {
 
 impl DesktopEngine {
     pub fn new(backend: Arc<dyn DesktopBackend>, cfg: EngineConfig) -> Self {
-        let kv = KvMemClient::new(&cfg.kvmem_url, cfg.kvcache_enabled, true);
+        let kv = KvMemClient::new(&cfg.kvmem_url, cfg.kvcache_enabled, true)
+            .with_api_key(cfg.api_key.clone());
         let async_worker = Arc::new(AtomicBool::new(cfg.async_worker));
+        let live_cfg = std::sync::RwLock::new(LiveConfigOverrides {
+            kvmem_url: cfg.kvmem_url.clone(),
+            model: cfg.model.clone(),
+            api_key: cfg.api_key.clone(),
+            confirm_destructive: cfg.confirm_destructive,
+        });
         Self {
             backend,
             kv,
             cfg,
+            live_cfg,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Mutex::new(SessionMemory::new()),
             agent: Mutex::new(AgentSession::new()),
@@ -344,6 +360,80 @@ impl DesktopEngine {
             prewarm_handle: Mutex::new(None),
             activity_sink: None,
         }
+    }
+
+    fn effective_cfg(&self) -> EngineConfig {
+        let mut c = self.cfg.clone();
+        if let Ok(g) = self.live_cfg.read() {
+            c.kvmem_url = g.kvmem_url.clone();
+            c.model = g.model.clone();
+            c.api_key = g.api_key.clone();
+            c.confirm_destructive = g.confirm_destructive;
+        }
+        c
+    }
+
+    pub fn confirm_destructive(&self) -> bool {
+        self.live_cfg
+            .read()
+            .map(|g| g.confirm_destructive)
+            .unwrap_or(self.cfg.confirm_destructive)
+    }
+
+    pub fn set_confirm_destructive(&self, enabled: bool) {
+        if let Ok(mut g) = self.live_cfg.write() {
+            g.confirm_destructive = enabled;
+        }
+    }
+
+    pub fn current_kvmem_url(&self) -> String {
+        self.live_cfg
+            .read()
+            .map(|g| g.kvmem_url.clone())
+            .unwrap_or_else(|_| self.cfg.kvmem_url.clone())
+    }
+
+    pub fn current_model(&self) -> String {
+        self.live_cfg
+            .read()
+            .map(|g| g.model.clone())
+            .unwrap_or_else(|_| self.cfg.model.clone())
+    }
+
+    pub fn has_api_key(&self) -> bool {
+        self.kv.has_api_key()
+    }
+
+    /// Hot-reconfigure endpoint URL, model name, and optional API key without restarting.
+    pub async fn reconfigure_endpoint(
+        &self,
+        kvmem_url: Option<String>,
+        model: Option<String>,
+        api_key: Option<Option<String>>,
+    ) {
+        let (next_url, next_key) = {
+            let mut g = self.live_cfg.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(url) = kvmem_url {
+                let norm = url.trim().trim_end_matches('/').to_string();
+                if !norm.is_empty() {
+                    g.kvmem_url = norm;
+                }
+            }
+            if let Some(m) = model {
+                let norm = m.trim().to_string();
+                if !norm.is_empty() {
+                    g.model = norm;
+                }
+            }
+            if let Some(k_opt) = api_key {
+                g.api_key = k_opt
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+            (g.kvmem_url.clone(), g.api_key.clone())
+        };
+        *self.prewarmed_screen.lock().await = None;
+        self.kv.reconfigure(next_url, next_key).await;
     }
 
     pub fn with_activity_sink(mut self, sink: ActivitySink) -> Self {
@@ -496,12 +586,13 @@ impl DesktopEngine {
 
     pub async fn warm(&self) -> u64 {
         let t0 = Instant::now();
+        let cfg = self.effective_cfg();
         let _ = self.ensure_worker_proxy().await;
         let _ = self.kv.probe_capabilities().await;
         let cancel = CancellationToken::new();
-        warm_fast(&self.kv, &self.cfg, cancel.clone()).await;
-        warm_compact(&self.kv, &self.cfg, cancel.clone()).await;
-        AgentSession::warm(&self.kv, &self.cfg, cancel).await;
+        warm_fast(&self.kv, &cfg, cancel.clone()).await;
+        warm_compact(&self.kv, &cfg, cancel.clone()).await;
+        AgentSession::warm(&self.kv, &cfg, cancel).await;
         t0.elapsed().as_millis() as u64
     }
 
@@ -523,7 +614,7 @@ impl DesktopEngine {
         }
         let backend = self.backend.clone();
         let kv = self.kv.clone();
-        let cfg = self.cfg.clone();
+        let cfg = self.effective_cfg();
         let slot = self.prewarmed_screen.clone();
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let agent_sys = AgentSession::system_prompt(&cfg, include_vision);
@@ -666,6 +757,7 @@ impl DesktopEngine {
             };
         }
 
+        let cfg = self.effective_cfg();
         let _ = self.ensure_worker_proxy().await;
         let _fg_permit = self.foreground_gate.enter_foreground();
         self.kv.begin_turn_stats().await;
@@ -767,7 +859,7 @@ impl DesktopEngine {
         let fast_res = route_fast_with_rows(
             self.backend.as_ref(),
             &self.kv,
-            &self.cfg,
+            &cfg,
             fast_text,
             cached_rows,
             fast_memory.as_ref(),
@@ -827,7 +919,7 @@ impl DesktopEngine {
                 match run_compact_loop(
                     self.backend.as_ref(),
                     &self.kv,
-                    &self.cfg,
+                    &cfg,
                     &window,
                     compact_task,
                     prewarmed,
@@ -891,7 +983,7 @@ impl DesktopEngine {
                             .run_turn(
                                 self.backend.as_ref(),
                                 &self.kv,
-                                &self.cfg,
+                                &cfg,
                                 &classified.prompt,
                                 handoff.as_deref(),
                                 handoff_image,
@@ -956,7 +1048,7 @@ impl DesktopEngine {
                     .run_turn(
                         self.backend.as_ref(),
                         &self.kv,
-                        &self.cfg,
+                        &cfg,
                         &classified.prompt,
                         None,
                         None,

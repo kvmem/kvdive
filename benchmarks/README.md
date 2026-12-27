@@ -18,6 +18,7 @@ Reproducible real-desktop evaluation suites measuring end-to-end correctness (in
 - `suites/v1/` — **17-task Windows desktop baseline suite** covering fast routing, Explorer folder transactions, multi-step UIA control, and browser workflows.
 - `suites/v2/` — **35-task Windows desktop & full-duplex suite** (`E01`–`E35`) expanding `v1` with 2D card grids, long-page search, cross-app flows, zero-UIA canvas/form controls, and live mid-flight barge-in / steer / backchannel / manual-takeover tasks.
 - `suites/public-win-v1/` — **20-task public daily-use Windows office & file suite** (`P01`–`P20`) drawn from WindowsWorld, WorldGUI, and WindowsAgentArena with pure-Python procedural OOXML (`.docx`/`.xlsx`/`.pptx`) fixtures and deterministic disk verification.
+- `suites/win-complex-v1/` — **Complex Windows desktop & KVMem micro-benchmark suite** (`fixtures.py`, `run.py`, `kvmem_microbench.py`, `PROTOCOL.md`, `RESULTS.md`) measuring multi-step Windows productivity workflows, interactive `kv_pin` cache preservation, and pure-GUI token/compaction budgets.
 - `fixtures/` — Deterministic local test fixtures shared across suites (`linux_grid_app.py`, `linux_tabs_app.py`, plus HTML test fixtures).
 - `results/` — Local JSON reports written at runtime (**gitignored**; never commit run artifacts).
 

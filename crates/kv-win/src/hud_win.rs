@@ -52,10 +52,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
     SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_UPDATE: u32 = WM_APP + 1;
@@ -69,6 +69,7 @@ const WM_TRAY_ICON: u32 = WM_APP + 8;
 const WM_HUD_BALLOON: u32 = WM_APP + 9;
 const WM_HUD_WHEEL: u32 = WM_APP + 10;
 pub(crate) const WM_HUD_SHOW_MENU: u32 = WM_APP + 11;
+const WM_HUD_PTT: u32 = WM_APP + 12;
 
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
@@ -83,6 +84,7 @@ const MENU_OPEN_WORKSPACE: u32 = 1005;
 const MENU_QUIT: u32 = 1006;
 const MENU_TOGGLE_DRAWER: u32 = 1007;
 const MENU_SPOTLIGHT: u32 = 1008;
+const MENU_AUTOSTART: u32 = 1009;
 
 const TIMER_ANIM: usize = 101;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
@@ -143,6 +145,8 @@ static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAWER_PINNED: AtomicBool = AtomicBool::new(false);
 static HUD_UPDATE_QUEUED: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+static PTT_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
+static PTT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 unsafe impl Send for HudRuntimeWindows {}
 
@@ -511,6 +515,20 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         PCWSTR(h_ws.as_ptr()),
     );
 
+    let auto_on = crate::win_system::is_autostart_enabled();
+    let h_auto = HSTRING::from("开机自动启动");
+    let auto_flags = if auto_on {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(
+        hmenu,
+        auto_flags,
+        MENU_AUTOSTART as usize,
+        PCWSTR(h_auto.as_ptr()),
+    );
+
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let h_quit = HSTRING::from("退出 KV-Dive");
@@ -577,6 +595,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             tick_visuals(hwnd);
         }
         MENU_OPEN_WORKSPACE => emit_hud_signal(HudSignal::OpenWorkspace),
+        MENU_AUTOSTART => emit_hud_signal(HudSignal::ToggleAutostart),
         MENU_QUIT => emit_hud_signal(HudSignal::Quit),
         _ => {}
     }
@@ -681,16 +700,56 @@ unsafe fn set_hud_interactive(hwnd: HWND, wins: &mut HudRuntimeWindows, interact
 }
 
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == 0 && lp.0 != 0 && (wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN) {
+    let msg = wp.0 as u32;
+    if code == 0 && lp.0 != 0 {
         let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let injected = (info.flags.0 & 0x10) != 0;
         if !injected {
-            if let Some(h) = GLOBAL_HUD_HWND
+            let hud_h = GLOBAL_HUD_HWND
                 .get()
                 .and_then(|m| m.lock().ok())
                 .map(|g| *g)
-            {
-                if h != 0 {
+                .unwrap_or(0);
+            if hud_h != 0 {
+                // Push-to-Talk (hold Alt+V) when PTT mode is enabled.
+                if PTT_MODE_ENABLED.load(Ordering::Relaxed) {
+                    let is_v = info.vkCode == b'V' as u32;
+                    let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
+                    let alt_down = (info.flags.0 & 0x20) != 0;
+                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_v && alt_down {
+                        if !PTT_ACTIVE.swap(true, Ordering::SeqCst) {
+                            let _ = PostMessageW(
+                                HWND(hud_h as *mut core::ffi::c_void),
+                                WM_HUD_PTT,
+                                WPARAM(1),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                        && PTT_ACTIVE.load(Ordering::Relaxed)
+                        && (is_v || is_alt)
+                    {
+                        if PTT_ACTIVE.swap(false, Ordering::SeqCst) {
+                            let _ = PostMessageW(
+                                HWND(hud_h as *mut core::ffi::c_void),
+                                WM_HUD_PTT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        if is_v {
+                            return LRESULT(1);
+                        }
+                    }
+                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                        && (is_alt || PTT_ACTIVE.load(Ordering::Relaxed))
+                    {
+                        return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                    }
+                }
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     // Double-Escape instant stop (Esc x2 within 450 ms)
                     if info.vkCode == VK_ESCAPE_CODE {
                         let now = HOOK_BOOT_TIME
@@ -701,7 +760,7 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
                             LAST_ESC_MS.store(0, Ordering::SeqCst);
                             let _ = PostMessageW(
-                                HWND(h as *mut core::ffi::c_void),
+                                HWND(hud_h as *mut core::ffi::c_void),
                                 WM_DOUBLE_ESC,
                                 WPARAM(0),
                                 LPARAM(0),
@@ -713,7 +772,7 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         && !CONFIRM_ACTIVE.load(Ordering::Relaxed)
                     {
                         let _ = PostMessageW(
-                            HWND(h as *mut core::ffi::c_void),
+                            HWND(hud_h as *mut core::ffi::c_void),
                             WM_PHYSICAL_INPUT,
                             WPARAM(0),
                             LPARAM(0),
@@ -3379,6 +3438,10 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             show_tray_menu(hwnd);
             LRESULT(0)
         }
+        WM_HUD_PTT => {
+            emit_hud_signal(HudSignal::PttState(wp.0 != 0));
+            LRESULT(0)
+        }
         WM_HUD_BALLOON => {
             if let Some((title, body)) = lock_balloon().take() {
                 if let Some(wins) = GLOBAL_WINDOWS
@@ -3686,6 +3749,8 @@ impl HudHandle {
         DRAWER_PINNED.store(false, Ordering::SeqCst);
         HUD_UPDATE_QUEUED.store(false, Ordering::SeqCst);
         PENDING_WHEEL_DELTA.store(0, Ordering::SeqCst);
+        PTT_MODE_ENABLED.store(false, Ordering::SeqCst);
+        PTT_ACTIVE.store(false, Ordering::SeqCst);
         LAST_ESC_MS.store(0, Ordering::SeqCst);
         let _ = HOOK_BOOT_TIME.get_or_init(Instant::now);
         *lock_halo() = None;
@@ -3982,6 +4047,21 @@ impl HudHandle {
     pub fn set_sound_enabled(&self, enabled: bool) {
         if let Some(ref hub) = self.hub {
             hub.set_sound_enabled(enabled);
+        }
+    }
+
+    /// Push live runtime settings & health state to the HUD Settings drawer.
+    pub fn set_settings(&self, settings: kv_core::hud_hub::HudSettingsState) {
+        if let Some(ref hub) = self.hub {
+            hub.set_settings(settings);
+        }
+    }
+
+    /// Enable or disable global `Alt+V` Push-to-Talk key capture in the Windows keyboard hook.
+    pub fn set_ptt_mode(&self, enabled: bool) {
+        PTT_MODE_ENABLED.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            PTT_ACTIVE.store(false, Ordering::SeqCst);
         }
     }
 

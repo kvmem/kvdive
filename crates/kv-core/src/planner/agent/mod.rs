@@ -596,9 +596,18 @@ impl AgentSession {
         if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
             open_doc_paths.push(fp);
         }
+        if let Some(f) = focused {
+            for sp in &f.selected_files {
+                if !open_doc_paths.iter().any(|x| x == sp) {
+                    open_doc_paths.push(sp.clone());
+                }
+            }
+        }
         for w in others {
             if let Some(fp) = &w.doc_path {
-                open_doc_paths.push(fp.clone());
+                if !open_doc_paths.iter().any(|x| x == fp) {
+                    open_doc_paths.push(fp.clone());
+                }
             }
         }
 
@@ -662,9 +671,9 @@ impl AgentSession {
         } else if max_ctx >= 48_000 {
             120_000
         } else {
-            78_000
+            96_000
         };
-        let shrink_max_tok_chars: usize = compact_budget_chars.saturating_sub(6_000);
+        let shrink_max_tok_chars: usize = compact_budget_chars.saturating_sub(8_000);
         let default_vision_window_max: usize = if max_ctx >= 60_000 { 56 } else { 28 };
 
         'agent_loop: for _iter in 0..28 {
@@ -686,13 +695,6 @@ impl AgentSession {
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
             }
-            let max_toks = if !cfg.shell_actions {
-                1024
-            } else if est_chars > shrink_max_tok_chars {
-                2048
-            } else {
-                4096
-            };
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
@@ -706,6 +708,17 @@ impl AgentSession {
                 && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
                 && think_reason_now.is_some()
                 && (cooldown_ok || bypass_cooldown);
+            let max_toks = if !cfg.shell_actions {
+                if use_short_think {
+                    512 + cfg.adaptive_think_budget
+                } else {
+                    512
+                }
+            } else if est_chars > shrink_max_tok_chars {
+                2048
+            } else {
+                4096
+            };
             if use_short_think {
                 think_steps_used += 1;
                 last_think_call = Some(calls);

@@ -73,8 +73,8 @@ pub async fn run_init(
     }
 
     // Probe LLM endpoint
-    let kv = KvMemClient::new(&cfg.kvmem_url, true, false);
-    if kv.is_idle(Duration::from_secs(2)).await.is_ok() {
+    let kv = KvMemClient::new(&cfg.kvmem_url, true, false).with_api_key(cfg.api_key.clone());
+    if kv.probe_health(Duration::from_secs(2)).await.unwrap_or(false) {
         let caps = kv.probe_capabilities().await;
         if caps.has_codesign() {
             println!(
@@ -176,8 +176,8 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     }
 
     // 3. LLM endpoint & vision
-    let kv = KvMemClient::new(&cfg.kvmem_url, true, false);
-    if kv.is_idle(Duration::from_secs(3)).await.is_ok() {
+    let kv = KvMemClient::new(&cfg.kvmem_url, true, false).with_api_key(cfg.api_key.clone());
+    if kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false) {
         let caps = kv.probe_capabilities().await;
         let vis_ok = caps.vision_supported();
         checks.push(DoctorCheck {

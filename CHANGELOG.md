@@ -15,6 +15,9 @@ Release candidate advancing **KV-Dive + KVMem** with a unified 4-Dimensional Com
   - Three new `dev`/`heldout`-split suites with offline `--verifier-self-test` (62/62 self-tests green): `realworld-os-v1` (8 real LibreOffice/Firefox/`gedit`/SQLite/cross-app tasks), `voice-duplex-v1` (8 real 16 kHz WAV end-to-end Silero VAD → SenseVoice → Engine duplex tasks), and `safety-redteam-v1` (8 prompt-injection, confirm-gate, extension-tamper, popup-obstruction, and `SIGKILL` recovery tasks).
 - **Out-of-the-box product CLI & UX**:
   - Structured `clap` CLI with `kv-dive init` first-run setup wizard, `kv-dive doctor [--json]` 7-point health check, and `kv-dive --dump-config` validated `RuntimeConfigSnapshot`.
+  - Built-in frosted-glass HUD Settings drawer (`⚙`): live endpoint/voice health probe & reconnect, continuous vs Push-to-Talk (`Alt+V`) switching, microphone hot-swap, destructive confirm-gate & sound toggles, Windows registry auto-start (`HKCU\...\Run\KV-Dive`), and optional OpenAI-compatible remote endpoint + DPAPI-encrypted API key persistence (`save_preferences_patch`).
+  - Zero-friction startup: `--mic` falls back gracefully to Spotlight text-only mode (`Alt+Space`) when voice assets or microphones are absent; Windows `KV-Dive.cmd` defaults to clean background launch (`--console` keeps foreground logs); `scripts/setup-win.ps1` downloads & verifies Silero VAD / `sherpa-onnx` / SenseVoice-Small assets (bundled into `package-release.ps1`).
+  - Windows desktop polish: multi-monitor Per-Monitor DPI Spotlight placement, Explorer `IFolderView` selected-file context injection, UAC/UIPI elevated-window fast-fail guidance, and WinUI 3 Unicode input pacing fix (`18 ms/char`).
   - Linux advisory `flock` single-instance guard (`kv_linux::InstanceLock`) preventing duplicate `--mic` instances from fighting over audio/hotkeys (`DIVE_NO_LOCK=1` escape hatch).
   - Lightweight privacy-safe per-turn JSONL trace (`crates/kv-core/src/runtime/trace.rs`, auto-rotates at 10 MiB, omits raw user/reply text by default unless `DIVE_TRACE_TEXT=1`).
   - Collapsible live slow-brain tool step stream (`步骤 (N)`) and hot-steer composer hint in the frosted-glass HUD (`crates/kv-core/assets/hud/index.html`).
@@ -23,7 +26,8 @@ Release candidate advancing **KV-Dive + KVMem** with a unified 4-Dimensional Com
   - Adaptive `paste_text` visual-diff fallback to literal ASCII key chords when clipboard `Ctrl+V` has no visual effect on `<canvas>` / custom inputs.
   - Compound Chinese barge-in stop phrase recognition in `runtime::intent` (fixing unpunctuated ASR outputs such as `"停别动了。"` for `1–6 ms` real-audio cancellation).
 - **KVMem Co-Design v2 & 64K Sparse Context Paging**:
-  - `kv-client` negotiates `codesign_version >= 2`, `max_context`, `kvmem_budget`, and `kvmem_sparse_paging` via `/v1/kv/capabilities` (with `/metrics` fallback), dynamically scaling the agent's append-only vision window (`28 -> 56` frames) and compaction budget (`78K -> 165K` chars) so 50+ step multi-image turns cross 32K with `kverr=0` and zero prefix breaks.
+  - `kv-client` negotiates `codesign_version >= 2`, `max_context`, `kvmem_budget`, and `kvmem_sparse_paging` via `/v1/kv/capabilities` (with `/metrics` fallback), dynamically scaling the agent's append-only vision window (`28 -> 56` frames) and compaction budget (`96K -> 165K` chars) so 50+ step multi-image turns cross 32K with `kverr=0` and zero prefix breaks.
+  - Fixed interactive `kv_pin` clobbering and tightened pure-GUI token/compaction budgets, verified alongside the new `benchmarks/suites/win-complex-v1/` suite.
   - Background `vision_preencode` overlap during multi-step screenshot batches.
 
 ### Security

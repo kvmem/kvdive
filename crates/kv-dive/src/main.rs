@@ -7,8 +7,9 @@ use anyhow::Result;
 use clap::Parser;
 use cli::eval::{run_eval_server, EvalBackendWrapper, EvalConfirmState};
 use cli::modes::{
-    find_audio_dir, make_activity_sink, run_chat_mode, run_check, run_mcp_mode, run_mic_mode,
-    run_test_audio, wire_worker_completion_sink, worker_terminal_env_override,
+    apply_prefs_to_config, env_is_set, find_audio_dir, make_activity_sink, run_chat_mode,
+    run_check, run_mcp_mode, run_mic_mode, run_test_audio, wire_worker_completion_sink,
+    worker_terminal_env_override,
 };
 use cli::setup::{run_doctor, run_init};
 use cli::{CliArgs, CliCommand};
@@ -59,12 +60,20 @@ async fn async_main(args: CliArgs) -> Result<()> {
     }
 
     let prefs = load_preferences(None);
-    let cfg = EngineConfig::from_env_and_prefs(
-        prefs.defaults.clone(),
-        prefs.allow_apps,
-        prefs.allow_system_input,
-    )
-    .with_worker(prefs.worker.clone());
+    if !env_is_set(&["DIVE_SOUND"]) {
+        if let Some(sound) = prefs.sound_enabled {
+            kv_audio::set_sound_enabled(sound);
+        }
+    }
+    let cfg = apply_prefs_to_config(
+        EngineConfig::from_env_and_prefs(
+            prefs.defaults.clone(),
+            prefs.allow_apps,
+            prefs.allow_system_input,
+        )
+        .with_worker(prefs.worker.clone()),
+        &prefs,
+    );
 
     if args.dump_config {
         let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
@@ -171,10 +180,11 @@ async fn async_main(args: CliArgs) -> Result<()> {
         let sink = make_activity_sink(hud.clone());
         let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
         wire_worker_completion_sink(&engine, hud.clone()).await;
-        return run_chat_mode(engine, hud, sig_rx).await;
+        return run_chat_mode(engine, hud, sig_rx, prefs).await;
     }
 
-    // Default interactive full-duplex voice mode (`--mic`).
+    // Default interactive full-duplex voice mode (`--mic`), falling back cleanly to
+    // Spotlight text-only mode if local voice assets or microphones are absent.
     #[cfg(target_os = "linux")]
     let _instance_lock = if std::env::var("DIVE_NO_LOCK").as_deref() != Ok("1") {
         Some(kv_linux::InstanceLock::acquire_default()?)
@@ -194,7 +204,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
     let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
     wire_worker_completion_sink(&engine, hud.clone()).await;
 
-    run_mic_mode(engine, hud, sig_rx, prefs.input_device).await
+    run_mic_mode(engine, hud, sig_rx, prefs).await
 }
 
 #[cfg(target_os = "linux")]
