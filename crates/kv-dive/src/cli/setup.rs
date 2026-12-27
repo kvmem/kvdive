@@ -73,23 +73,29 @@ pub async fn run_init(
     }
 
     // Probe LLM endpoint
-    let kv = KvMemClient::new(&cfg.kvmem_url, true, false).with_api_key(cfg.api_key.clone());
+    let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
+        .with_api_key(cfg.api_key.clone());
     if kv.probe_health(Duration::from_secs(2)).await.unwrap_or(false) {
         let caps = kv.probe_capabilities().await;
         if caps.has_codesign() {
             println!(
-                "  [OK] Local LLM ({}) reachable — KVMem Full-Duplex Co-Design v{} active!",
+                "  [OK] LLM endpoint ({}) reachable — KVMem Full-Duplex Co-Design v{} active!",
                 cfg.kvmem_url, caps.codesign_version
             );
         } else {
             println!(
-                "  [OK] Local LLM ({}) reachable (standard OpenAI-compatible mode).",
-                cfg.kvmem_url
+                "  [OK] LLM endpoint ({}) reachable ({} mode).",
+                cfg.kvmem_url,
+                cfg.api_mode.display_label()
             );
         }
     } else {
-        println!("  [WARN] Local LLM ({}) is not reachable yet.", cfg.kvmem_url);
-        println!("         Start KVMem (or set KVMEM_URL to any OpenAI-compatible multimodal server).");
+        println!(
+            "  [WARN] LLM endpoint ({} · {}) is not reachable yet.",
+            cfg.kvmem_url,
+            cfg.api_mode.display_label()
+        );
+        println!("         Start local KVMem or configure KVMEM_URL + DIVE_API_MODE (openai_compatible / openai_responses / anthropic_messages).");
     }
 
     // Check optional local voice assets
@@ -176,7 +182,8 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     }
 
     // 3. LLM endpoint & vision
-    let kv = KvMemClient::new(&cfg.kvmem_url, true, false).with_api_key(cfg.api_key.clone());
+    let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
+        .with_api_key(cfg.api_key.clone());
     if kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false) {
         let caps = kv.probe_capabilities().await;
         let vis_ok = caps.vision_supported();
@@ -184,8 +191,9 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
             id: "llm_endpoint".into(),
             status: if vis_ok { "ok".into() } else { "warn".into() },
             summary: format!(
-                "{} reachable (codesign=v{}, prefill_only={}, interrupt={}, vision_preencode={}, vision={})",
+                "{} reachable (api_mode={}, codesign=v{}, prefill_only={}, interrupt={}, vision_preencode={}, vision={})",
                 cfg.kvmem_url,
+                cfg.api_mode.as_str(),
                 caps.codesign_version,
                 caps.prefill_only,
                 caps.server_interrupt,
@@ -202,8 +210,12 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
         checks.push(DoctorCheck {
             id: "llm_endpoint".into(),
             status: "fail".into(),
-            summary: format!("LLM endpoint {} unreachable", cfg.kvmem_url),
-            fix: Some("Start local KVMem on 127.0.0.1:18200 or set KVMEM_URL".into()),
+            summary: format!(
+                "LLM endpoint {} unreachable (api_mode={})",
+                cfg.kvmem_url,
+                cfg.api_mode.as_str()
+            ),
+            fix: Some("Start local KVMem on 127.0.0.1:18200 or configure KVMEM_URL, DIVE_API_MODE, and API key".into()),
         });
     }
 

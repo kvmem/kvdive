@@ -18,6 +18,7 @@ param(
   [switch]$EnableAutostart,
   [switch]$NonInteractive,
   [string]$EndpointUrl = "",
+  [string]$ApiMode = "",
   [string]$Model = "",
   [string]$ApiKey = "",
   [string]$AudioDir = ""
@@ -181,6 +182,11 @@ if ($EndpointUrl) {
   $settings["kvmemUrl"] = $EndpointUrl.TrimEnd("/")
 } elseif (-not $settings.Contains("kvmemUrl")) {
   $settings["kvmemUrl"] = "http://127.0.0.1:18200"
+}
+if ($ApiMode) {
+  $settings["apiMode"] = $ApiMode.Trim()
+} elseif (-not $settings.Contains("apiMode")) {
+  $settings["apiMode"] = "openai_compatible"
 }
 if ($Model) {
   $settings["model"] = $Model.Trim()

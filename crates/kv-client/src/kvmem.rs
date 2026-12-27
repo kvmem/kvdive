@@ -1,3 +1,8 @@
+use crate::anthropic;
+use crate::openai_responses;
+use crate::protocol::{
+    extract_error_message, is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode,
+};
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -8,70 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-
-/// Wire protocol used for regular model turns.
-///
-/// `OpenAiCompatible` is the default and preserves the existing local KVMem and
-/// OpenAI-compatible `/v1/chat/completions` behavior. The other modes translate
-/// the internal chat payload into the provider's native request format while
-/// keeping the planner-facing `ChatResult` unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmApiMode {
-    OpenAiCompatible,
-    OpenAiResponses,
-    AnthropicMessages,
-}
-
-impl Default for LlmApiMode {
-    fn default() -> Self {
-        Self::OpenAiCompatible
-    }
-}
-
-impl LlmApiMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenAiCompatible => "openai_compatible",
-            Self::OpenAiResponses => "openai_responses",
-            Self::AnthropicMessages => "anthropic_messages",
-        }
-    }
-
-    /// Parse the user-facing aliases accepted by environment variables and
-    /// settings files. Unknown values deliberately fall back to the historical
-    /// OpenAI-compatible mode.
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "responses" | "openai_responses" | "openai-response" | "openai_responses_api" => {
-                Self::OpenAiResponses
-            }
-            "anthropic" | "messages" | "anthropic_messages" | "anthropic-response" => {
-                Self::AnthropicMessages
-            }
-            "openai_compatible" | "openai-compatible" | "chat_completions" | "chat-completions"
-            | "openai" => Self::OpenAiCompatible,
-            _ => Self::OpenAiCompatible,
-        }
-    }
-
-    pub fn from_env() -> Self {
-        [
-            "DIVE_API_MODE",
-            "DIVE_LLM_API_MODE",
-            "KVMEM_API_MODE",
-            "KVDIVE_API_MODE",
-        ]
-            .iter()
-            .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
-            .map(|v| Self::parse(&v))
-            .unwrap_or_default()
-    }
-
-    pub fn supports_kvmem_extensions(self) -> bool {
-        matches!(self, Self::OpenAiCompatible)
-    }
-}
 
 pub const LANE_FAST: &str = "dive-fast";
 pub const LANE_COMPACT: &str = "dive-compact";
@@ -258,10 +199,11 @@ struct CacheState {
 
 #[derive(Clone)]
 pub struct KvMemClient {
-    http: Client,
+    http_direct: Client,
+    http_proxied: Client,
     base_url: Arc<std::sync::RwLock<String>>,
     api_key: Arc<std::sync::RwLock<Option<String>>>,
-    api_mode: LlmApiMode,
+    api_mode: Arc<std::sync::RwLock<LlmApiMode>>,
     enabled: bool,
     keepalive_enabled: bool,
     state: Arc<Mutex<CacheState>>,
@@ -283,18 +225,23 @@ impl KvMemClient {
         keepalive_enabled: bool,
         api_mode: LlmApiMode,
     ) -> Self {
-        let http = Client::builder()
+        let http_direct = Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .build()
-            .expect("reqwest client");
+            .expect("reqwest direct client");
+        let http_proxied = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .expect("reqwest proxied client");
         Self {
-            http,
+            http_direct,
+            http_proxied,
             base_url: Arc::new(std::sync::RwLock::new(
                 base_url.into().trim_end_matches('/').to_string(),
             )),
             api_key: Arc::new(std::sync::RwLock::new(None)),
-            api_mode,
+            api_mode: Arc::new(std::sync::RwLock::new(api_mode)),
             enabled,
             keepalive_enabled,
             state: Arc::new(Mutex::new(CacheState::default())),
@@ -317,6 +264,9 @@ impl KvMemClient {
 
     pub fn api_mode(&self) -> LlmApiMode {
         self.api_mode
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
     }
 
     pub fn base_url(&self) -> String {
@@ -324,6 +274,15 @@ impl KvMemClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    fn http_client(&self) -> &Client {
+        let base = self.base_url();
+        if is_loopback_url(&base) {
+            &self.http_direct
+        } else {
+            &self.http_proxied
+        }
     }
 
     pub fn has_api_key(&self) -> bool {
@@ -344,17 +303,11 @@ impl KvMemClient {
     }
 
     fn endpoint_url(&self, path: &str) -> String {
-        let base = self.base_url();
-        let path = format!("/{}", path.trim_start_matches('/'));
-        if base.ends_with("/v1") && path.starts_with("/v1/") {
-            format!("{}{}", base, &path[3..])
-        } else {
-            format!("{}{}", base, path)
-        }
+        join_endpoint_url(&self.base_url(), path)
     }
 
-    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self.api_mode {
+    fn apply_auth(&self, mode: LlmApiMode, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match mode {
             LlmApiMode::AnthropicMessages => {
                 let req = req.header("anthropic-version", "2023-06-01");
                 if let Some(key) = self
@@ -369,13 +322,26 @@ impl KvMemClient {
                     req
                 }
             }
-            _ => req.header("authorization", self.auth_header()),
+            LlmApiMode::OpenAiCompatible | LlmApiMode::OpenAiResponses => {
+                req.header("authorization", self.auth_header())
+            }
         }
     }
 
-    /// Hot-reconfigure endpoint URL and optional Bearer API key at runtime (e.g. from the
-    /// HUD Settings drawer) and invalidate cached capabilities and warm KV anchors.
+    /// Hot-reconfigure endpoint URL and optional API key at runtime (e.g. from the
+    /// HUD Settings drawer) while preserving the current wire protocol mode.
     pub async fn reconfigure(&self, base_url: impl Into<String>, api_key: Option<String>) {
+        self.reconfigure_with_mode(base_url, api_key, None).await;
+    }
+
+    /// Hot-reconfigure endpoint URL, optional API key, and optional wire protocol mode
+    /// at runtime, invalidating cached capabilities and warm KV anchors.
+    pub async fn reconfigure_with_mode(
+        &self,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        api_mode: Option<LlmApiMode>,
+    ) {
         let normalized = base_url.into().trim().trim_end_matches('/').to_string();
         if !normalized.is_empty() {
             if let Ok(mut g) = self.base_url.write() {
@@ -386,6 +352,11 @@ impl KvMemClient {
             *g = api_key
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+        }
+        if let Some(mode) = api_mode {
+            if let Ok(mut g) = self.api_mode.write() {
+                *g = mode;
+            }
         }
         let mut st = self.state.lock().await;
         st.caps = ServerCapabilities::default();
@@ -402,29 +373,57 @@ impl KvMemClient {
     }
 
     /// Check whether either a local KVMem server (`/health` / `/metrics`) or a standard
-    /// remote OpenAI-compatible endpoint (`/v1/models`) is reachable and authorized.
+    /// remote endpoint (`/v1/models`) is reachable and authorized.
     pub async fn probe_health(&self, timeout: Duration) -> Result<bool> {
-        if matches!(self.api_mode, LlmApiMode::AnthropicMessages) {
-            let resp = self
-                .apply_auth(self.http.get(self.endpoint_url("/v1/models")))
-                .timeout(timeout)
-                .send()
-                .await
-                .context("Anthropic endpoint unreachable")?;
-            let status = resp.status();
-            if status.is_success() || status.as_u16() == 404 {
-                // Anthropic does not expose a portable health endpoint. A 404 here
-                // still proves that TLS, DNS and authentication routing worked.
-                return Ok(true);
+        let mode = self.api_mode();
+        let http = self.http_client();
+        match mode {
+            LlmApiMode::AnthropicMessages => {
+                let resp = self
+                    .apply_auth(mode, http.get(self.endpoint_url("/v1/models")))
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .context("Anthropic endpoint unreachable")?;
+                let status = resp.status();
+                if status.is_success() || status.as_u16() == 404 {
+                    // Anthropic gateways may not expose `/v1/models`; a 404 still confirms
+                    // TLS, DNS, and routing worked without an auth failure.
+                    return Ok(true);
+                }
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    return Err(anyhow!("API key rejected (HTTP {})", status.as_u16()));
+                }
+                return Ok(false);
             }
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(anyhow!("API key rejected (HTTP {})", status.as_u16()));
+            LlmApiMode::OpenAiResponses => {
+                if let Ok(resp) = self
+                    .apply_auth(mode, http.get(self.endpoint_url("/v1/models")))
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    let st = resp.status();
+                    if st.is_success() {
+                        return Ok(true);
+                    }
+                    if st.as_u16() == 401 || st.as_u16() == 403 {
+                        return Err(anyhow!("API key rejected (HTTP {})", st.as_u16()));
+                    }
+                }
+                let resp = self
+                    .apply_auth(mode, http.get(self.endpoint_url("/health")))
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .context("OpenAI Responses endpoint unreachable")?;
+                return Ok(resp.status().is_success());
             }
-            return Ok(false);
+            LlmApiMode::OpenAiCompatible => {}
         }
 
         if let Ok(resp) = self
-            .apply_auth(self.http.get(self.endpoint_url("/health")))
+            .apply_auth(mode, http.get(self.endpoint_url("/health")))
             .timeout(timeout)
             .send()
             .await
@@ -434,7 +433,7 @@ impl KvMemClient {
             }
         }
         if let Ok(resp) = self
-            .apply_auth(self.http.get(self.endpoint_url("/v1/models")))
+            .apply_auth(mode, http.get(self.endpoint_url("/v1/models")))
             .timeout(timeout)
             .send()
             .await
@@ -448,7 +447,7 @@ impl KvMemClient {
             }
         }
         let resp = self
-            .apply_auth(self.http.get(self.endpoint_url("/metrics")))
+            .apply_auth(mode, http.get(self.endpoint_url("/metrics")))
             .timeout(timeout)
             .send()
             .await
@@ -460,7 +459,7 @@ impl KvMemClient {
     /// support (`kv_priority`, `prefill_only`, `/v1/kv/interrupt`, pin registry).
     /// Stock KVMem and standard OpenAI endpoints return 404 and degrade cleanly.
     pub async fn probe_capabilities(&self) -> ServerCapabilities {
-        if !self.enabled || !self.api_mode.supports_kvmem_extensions() {
+        if !self.enabled || !self.api_mode().supports_kvmem_extensions() {
             return ServerCapabilities {
                 probed: true,
                 ..Default::default()
@@ -473,8 +472,8 @@ impl KvMemClient {
             }
         }
         let mut caps = ServerCapabilities::default();
-        if let Ok(resp) = self
-            .http
+        let http = self.http_client();
+        if let Ok(resp) = http
             .get(self.endpoint_url("/v1/kv/capabilities"))
             .header("authorization", self.auth_header())
             .timeout(Duration::from_millis(2500))
@@ -515,8 +514,7 @@ impl KvMemClient {
         // Fallback: probe `/metrics` for KVMem duplex deployments exposing
         // `engine.duplex_protocol` / `engine.vision_preencode` without `/v1/kv/capabilities`.
         if caps.codesign_version == 0 {
-            if let Ok(resp) = self
-                .http
+            if let Ok(resp) = http
                 .get(self.endpoint_url("/metrics"))
                 .header("authorization", self.auth_header())
                 .timeout(Duration::from_millis(1500))
@@ -531,8 +529,7 @@ impl KvMemClient {
             }
         }
         // Probe `/health` to discover whether the multimodal vision encoder is loaded.
-        if let Ok(resp) = self
-            .http
+        if let Ok(resp) = http
             .get(self.endpoint_url("/health"))
             .header("authorization", self.auth_header())
             .timeout(Duration::from_millis(1500))
@@ -594,11 +591,11 @@ impl KvMemClient {
     }
 
     pub async fn is_idle(&self, timeout: Duration) -> Result<bool> {
-        if !self.api_mode.supports_kvmem_extensions() {
+        if !self.api_mode().supports_kvmem_extensions() {
             return Ok(true);
         }
         let resp = self
-            .http
+            .http_client()
             .get(self.endpoint_url("/metrics"))
             .header("authorization", self.auth_header())
             .timeout(timeout)
@@ -634,11 +631,11 @@ impl KvMemClient {
     pub async fn interrupt_server(&self, scope: &str, reason: &str) -> u64 {
         let t0 = Instant::now();
         self.cancel_background().await;
-        let has_interrupt = self.api_mode.supports_kvmem_extensions()
+        let has_interrupt = self.api_mode().supports_kvmem_extensions()
             && self.state.lock().await.caps.server_interrupt;
         if has_interrupt {
             let _ = self
-                .http
+                .http_client()
                 .post(self.endpoint_url("/v1/kv/interrupt"))
                 .header("authorization", self.auth_header())
                 .timeout(Duration::from_millis(600))
@@ -762,7 +759,7 @@ impl KvMemClient {
         window_title: &str,
         screen_user_msg: String,
     ) -> Result<PrefillResult> {
-        if !self.api_mode.supports_kvmem_extensions() {
+        if !self.api_mode().supports_kvmem_extensions() {
             return Ok(PrefillResult::default());
         }
         let caps = self.probe_capabilities().await;
@@ -799,7 +796,7 @@ impl KvMemClient {
             ]
         });
         let req = self
-            .http
+            .http_client()
             .post(self.endpoint_url("/v1/chat/completions"))
             .header("authorization", self.auth_header())
             .header("content-type", "application/json")
@@ -901,7 +898,7 @@ impl KvMemClient {
         window_title: &str,
         context_msg: String,
     ) -> Result<PrefillResult> {
-        if !self.api_mode.supports_kvmem_extensions() {
+        if !self.api_mode().supports_kvmem_extensions() {
             return Ok(PrefillResult::default());
         }
         let caps = self.probe_capabilities().await;
@@ -944,7 +941,7 @@ impl KvMemClient {
             "messages": msgs,
         });
         let req = self
-            .http
+            .http_client()
             .post(self.endpoint_url("/v1/chat/completions"))
             .header("authorization", self.auth_header())
             .header("content-type", "application/json")
@@ -1040,7 +1037,7 @@ impl KvMemClient {
         image_data_url: &str,
         cancel: CancellationToken,
     ) -> Result<bool> {
-        if !self.api_mode.supports_kvmem_extensions() {
+        if !self.api_mode().supports_kvmem_extensions() {
             return Ok(false);
         }
         let caps = self.probe_capabilities().await;
@@ -1048,7 +1045,7 @@ impl KvMemClient {
             return Ok(false);
         }
         let req = self
-            .http
+            .http_client()
             .post(self.endpoint_url("/v1/vision/preencode"))
             .header("authorization", self.auth_header())
             .header("content-type", "application/json")
@@ -1078,7 +1075,7 @@ impl KvMemClient {
         max_tokens: u32,
         cancel: CancellationToken,
     ) -> Result<bool> {
-        if !self.enabled || !self.api_mode.supports_kvmem_extensions() {
+        if !self.enabled || !self.api_mode().supports_kvmem_extensions() {
             return Ok(false);
         }
         let caps = self.probe_capabilities().await;
@@ -1142,7 +1139,7 @@ impl KvMemClient {
     /// 2) Send cheap background pings (zero-decode `prefill_only` when co-designed KVMem is active)
     ///    to keep aged anchor lanes warm without stalling interactive turns.
     pub fn schedule_keepalive(&self, model: String, delay_ms: u64) {
-        if !self.enabled || !self.keepalive_enabled || !self.api_mode.supports_kvmem_extensions() {
+        if !self.enabled || !self.keepalive_enabled || !self.api_mode().supports_kvmem_extensions() {
             return;
         }
         let client = self.clone();
@@ -1297,12 +1294,15 @@ impl KvMemClient {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<ChatResult> {
-        match self.api_mode {
+        match self.api_mode() {
             LlmApiMode::OpenAiCompatible => {
                 self.complete_json_raw_openai_compatible(payload, timeout, cancel)
                     .await
             }
-            _ => self.complete_json_raw_provider(payload, timeout, cancel).await,
+            mode => {
+                self.complete_json_raw_provider(mode, payload, timeout, cancel)
+                    .await
+            }
         }
     }
 
@@ -1314,7 +1314,7 @@ impl KvMemClient {
     ) -> Result<ChatResult> {
         let t0 = Instant::now();
         let req = self
-            .http
+            .http_client()
             .post(self.endpoint_url("/v1/chat/completions"))
             .header("authorization", self.auth_header())
             .header("content-type", "application/json")
@@ -1331,14 +1331,14 @@ impl KvMemClient {
             return Err(anyhow!(
                 "KVMem HTTP {}: {}",
                 status,
-                &body[..body.len().min(200)]
+                truncate_utf8(&body, 200)
             ));
         }
         let body: Value = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
             b = resp.json() => b.context("KVMem invalid JSON")?,
         };
-        if let Some(err_msg) = extract_sse_error_message(&body) {
+        if let Some(err_msg) = extract_error_message(&body) {
             return Err(anyhow!("KVMem engine error: {}", err_msg));
         }
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1364,23 +1364,23 @@ impl KvMemClient {
 
     async fn complete_json_raw_provider(
         &self,
+        mode: LlmApiMode,
         payload: &Value,
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<ChatResult> {
         let t0 = Instant::now();
-        let request = match self.api_mode {
-            LlmApiMode::OpenAiResponses => openai_responses_request(payload, false),
-            LlmApiMode::AnthropicMessages => anthropic_messages_request(payload, false),
-            LlmApiMode::OpenAiCompatible => payload.clone(),
-        };
-        let path = match self.api_mode {
-            LlmApiMode::OpenAiResponses => "/v1/responses",
-            LlmApiMode::AnthropicMessages => "/v1/messages",
-            LlmApiMode::OpenAiCompatible => "/v1/chat/completions",
+        let (path, request) = match mode {
+            LlmApiMode::OpenAiResponses => {
+                ("/v1/responses", openai_responses::build_request(payload, false))
+            }
+            LlmApiMode::AnthropicMessages => {
+                ("/v1/messages", anthropic::build_request(payload, false))
+            }
+            LlmApiMode::OpenAiCompatible => unreachable!(),
         };
         let req = self
-            .apply_auth(self.http.post(self.endpoint_url(path)))
+            .apply_auth(mode, self.http_client().post(self.endpoint_url(path)))
             .header("content-type", "application/json")
             .timeout(timeout)
             .json(&request)
@@ -1395,19 +1395,19 @@ impl KvMemClient {
             return Err(anyhow!(
                 "LLM HTTP {}: {}",
                 status,
-                &body[..body.len().min(500)]
+                truncate_utf8(&body, 500)
             ));
         }
         let body: Value = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
             b = resp.json() => b.context("LLM invalid JSON")?,
         };
-        if let Some(err_msg) = extract_sse_error_message(&body) {
+        if let Some(err_msg) = extract_error_message(&body) {
             return Err(anyhow!("LLM engine error: {}", err_msg));
         }
-        let result = match self.api_mode {
-            LlmApiMode::OpenAiResponses => parse_openai_responses_result(&body),
-            LlmApiMode::AnthropicMessages => parse_anthropic_result(&body),
+        let result = match mode {
+            LlmApiMode::OpenAiResponses => openai_responses::parse_response(&body),
+            LlmApiMode::AnthropicMessages => anthropic::parse_response(&body),
             LlmApiMode::OpenAiCompatible => unreachable!(),
         }?;
         let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1444,13 +1444,27 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
-        if !matches!(self.api_mode, LlmApiMode::OpenAiCompatible) {
-            return self
-                .complete_stream_with_progress_provider(payload, timeout, cancel, on_progress)
-                .await;
+        match self.api_mode() {
+            LlmApiMode::OpenAiCompatible => {
+                self.complete_stream_with_progress_openai_compatible(
+                    payload,
+                    timeout,
+                    cancel,
+                    on_progress,
+                )
+                .await
+            }
+            mode => {
+                self.complete_stream_with_progress_provider(
+                    mode,
+                    payload,
+                    timeout,
+                    cancel,
+                    on_progress,
+                )
+                .await
+            }
         }
-        self.complete_stream_with_progress_openai_compatible(payload, timeout, cancel, on_progress)
-            .await
     }
 
     async fn complete_stream_with_progress_openai_compatible<F>(
@@ -1470,7 +1484,7 @@ impl KvMemClient {
         self.enrich_codesign_fields(&mut p).await;
         let t0 = Instant::now();
         let send_fut = self
-            .http
+            .http_client()
             .post(self.endpoint_url("/v1/chat/completions"))
             .header("authorization", self.auth_header())
             .header("content-type", "application/json")
@@ -1524,7 +1538,7 @@ impl KvMemClient {
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
-                if let Some(err_msg) = extract_sse_error_message(&v) {
+                if let Some(err_msg) = extract_error_message(&v) {
                     stream_error = Some(err_msg);
                     continue;
                 }
@@ -1645,6 +1659,7 @@ impl KvMemClient {
 
     async fn complete_stream_with_progress_provider<F>(
         &self,
+        mode: LlmApiMode,
         payload: &Value,
         timeout: Duration,
         cancel: CancellationToken,
@@ -1653,19 +1668,19 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
+        self.cancel_background().await;
         let t0 = Instant::now();
-        let request = match self.api_mode {
-            LlmApiMode::OpenAiResponses => openai_responses_request(payload, true),
-            LlmApiMode::AnthropicMessages => anthropic_messages_request(payload, true),
-            LlmApiMode::OpenAiCompatible => unreachable!(),
-        };
-        let path = match self.api_mode {
-            LlmApiMode::OpenAiResponses => "/v1/responses",
-            LlmApiMode::AnthropicMessages => "/v1/messages",
+        let (path, request) = match mode {
+            LlmApiMode::OpenAiResponses => {
+                ("/v1/responses", openai_responses::build_request(payload, true))
+            }
+            LlmApiMode::AnthropicMessages => {
+                ("/v1/messages", anthropic::build_request(payload, true))
+            }
             LlmApiMode::OpenAiCompatible => unreachable!(),
         };
         let req = self
-            .apply_auth(self.http.post(self.endpoint_url(path)))
+            .apply_auth(mode, self.http_client().post(self.endpoint_url(path)))
             .header("content-type", "application/json")
             .timeout(timeout)
             .json(&request)
@@ -1680,25 +1695,17 @@ impl KvMemClient {
             return Err(anyhow!(
                 "LLM stream HTTP {}: {}",
                 status,
-                &body[..body.len().min(500)]
+                truncate_utf8(&body, 500)
             ));
         }
 
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
         let mut event_name = String::new();
-        let mut content = String::new();
-        let mut usage = Usage::default();
-        let mut finish_reason = None;
-        let mut ttft_ms = 0;
-        let mut stream_error = None;
-        let mut saw_done = false;
+        let mut ttft_ms = 0u64;
         let mut last_progress_at = Instant::now();
-        let mut active_tool_name = String::new();
-        let mut total_args_bytes = 0usize;
-        let total_reasoning_bytes = 0usize;
-        let mut final_response: Option<Value> = None;
-        let mut tool_map: HashMap<String, (String, String, String)> = HashMap::new();
+        let mut oa_acc = openai_responses::SseAccumulator::default();
+        let mut an_acc = anthropic::SseAccumulator::default();
 
         loop {
             let next = tokio::select! {
@@ -1723,252 +1730,89 @@ impl KvMemClient {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
-                    saw_done = true;
+                    match mode {
+                        LlmApiMode::OpenAiResponses => oa_acc.saw_done = true,
+                        LlmApiMode::AnthropicMessages => an_acc.saw_done = true,
+                        LlmApiMode::OpenAiCompatible => unreachable!(),
+                    }
                     break;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
-                if let Some(err_msg) = extract_sse_error_message(&v) {
-                    stream_error = Some(err_msg);
-                }
                 let kind = v["type"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .or_else(|| (!event_name.is_empty()).then_some(event_name.as_str()))
                     .unwrap_or("");
-
-                match self.api_mode {
-                    LlmApiMode::OpenAiResponses => match kind {
-                        "response.output_text.delta" => {
-                            if let Some(delta) = v["delta"].as_str() {
-                                if ttft_ms == 0 {
-                                    ttft_ms = t0.elapsed().as_millis() as u64;
-                                }
-                                content.push_str(delta);
+                let (produced_token, saw_done, tool_name, args_bytes, content_bytes, reasoning_bytes) =
+                    match mode {
+                        LlmApiMode::OpenAiResponses => {
+                            if let Some(err_msg) = extract_error_message(&v) {
+                                oa_acc.stream_error = Some(err_msg);
                             }
+                            let tok = oa_acc.on_event(kind, &v);
+                            (
+                                tok,
+                                oa_acc.saw_done,
+                                oa_acc.active_tool_name.clone(),
+                                oa_acc.total_args_bytes,
+                                oa_acc.content.len(),
+                                oa_acc.total_reasoning_bytes,
+                            )
                         }
-                        "response.output_item.added" => {
-                            let item = &v["item"];
-                            if item["type"].as_str() == Some("function_call") {
-                                let key = item["id"]
-                                    .as_str()
-                                    .or_else(|| item["call_id"].as_str())
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| {
-                                        v["output_index"].as_u64().unwrap_or(0).to_string()
-                                    });
-                                let entry = tool_map.entry(key).or_default();
-                                if let Some(id) = item["call_id"]
-                                    .as_str()
-                                    .or_else(|| item["id"].as_str())
-                                {
-                                    entry.0 = id.to_string();
-                                }
-                                if let Some(name) = item["name"].as_str() {
-                                    entry.1 = name.to_string();
-                                    active_tool_name = entry.1.clone();
-                                }
-                                if let Some(args) = item["arguments"].as_str() {
-                                    entry.2 = args.to_string();
-                                    total_args_bytes += args.len();
-                                }
+                        LlmApiMode::AnthropicMessages => {
+                            if let Some(err_msg) = extract_error_message(&v) {
+                                an_acc.stream_error = Some(err_msg);
                             }
+                            let tok = an_acc.on_event(kind, &v);
+                            (
+                                tok,
+                                an_acc.saw_done,
+                                an_acc.active_tool_name.clone(),
+                                an_acc.total_args_bytes,
+                                an_acc.content.len(),
+                                an_acc.total_reasoning_bytes,
+                            )
                         }
-                        "response.function_call_arguments.delta" => {
-                            let key = v["item_id"]
-                                .as_str()
-                                .or_else(|| v["output_index"].as_u64().map(|_| "0"))
-                                .unwrap_or("0")
-                                .to_string();
-                            let entry = tool_map.entry(key).or_default();
-                            if let Some(name) = v["name"].as_str() {
-                                entry.1 = name.to_string();
-                                active_tool_name = entry.1.clone();
-                            }
-                            if let Some(delta) = v["delta"].as_str() {
-                                if ttft_ms == 0 {
-                                    ttft_ms = t0.elapsed().as_millis() as u64;
-                                }
-                                entry.2.push_str(delta);
-                                total_args_bytes += delta.len();
-                            }
-                        }
-                        "response.function_call_arguments.done" => {
-                            let key = v["item_id"].as_str().unwrap_or("0").to_string();
-                            let has_arguments = {
-                                let entry = tool_map.entry(key).or_default();
-                                if let Some(name) = v["name"].as_str() {
-                                    entry.1 = name.to_string();
-                                    active_tool_name = entry.1.clone();
-                                }
-                                if let Some(args) = v["arguments"].as_str() {
-                                    entry.2 = args.to_string();
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if has_arguments {
-                                total_args_bytes = tool_map.values().map(|(_, _, a)| a.len()).sum();
-                            }
-                        }
-                        "response.completed" => {
-                            final_response = v["response"].as_object().map(|_| v["response"].clone());
-                            saw_done = true;
-                        }
-                        "response.failed" | "response.incomplete" => {
-                            if stream_error.is_none() {
-                                stream_error = Some(v.to_string());
-                            }
-                            saw_done = true;
-                        }
-                        _ => {}
-                    },
-                    LlmApiMode::AnthropicMessages => match kind {
-                        "message_start" => {
-                            if let Some(u) = v["message"]["usage"].as_object() {
-                                usage.prompt_tokens = u
-                                    .get("input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                                usage.cached_tokens = u
-                                    .get("cache_read_input_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                            }
-                        }
-                        "content_block_start" => {
-                            let idx = v["index"].as_u64().unwrap_or(0) as usize;
-                            let block = &v["content_block"];
-                            match block["type"].as_str().unwrap_or("") {
-                                "tool_use" => {
-                                    let id = block["id"].as_str().unwrap_or("").to_string();
-                                    let name = block["name"].as_str().unwrap_or("").to_string();
-                                    let args = String::new();
-                                    active_tool_name = name.clone();
-                                    total_args_bytes += args.len();
-                                    tool_map.insert(idx.to_string(), (id, name, args));
-                                }
-                                "text" => {
-                                    // Text blocks are accumulated directly in `content`.
-                                }
-                                _ => {}
-                            }
-                        }
-                        "content_block_delta" => {
-                            let idx = v["index"].as_u64().unwrap_or(0) as usize;
-                            let delta = &v["delta"];
-                            match delta["type"].as_str().unwrap_or("") {
-                                "text_delta" => {
-                                    if let Some(text) = delta["text"].as_str() {
-                                        if ttft_ms == 0 {
-                                            ttft_ms = t0.elapsed().as_millis() as u64;
-                                        }
-                                        content.push_str(text);
-                                    }
-                                }
-                                "input_json_delta" => {
-                                    let entry = tool_map.entry(idx.to_string()).or_default();
-                                    if let Some(partial) = delta["partial_json"].as_str() {
-                                        if ttft_ms == 0 {
-                                            ttft_ms = t0.elapsed().as_millis() as u64;
-                                        }
-                                        entry.2.push_str(partial);
-                                        total_args_bytes += partial.len();
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        "message_delta" => {
-                            finish_reason = v["delta"]["stop_reason"].as_str().map(str::to_string);
-                            if let Some(u) = v["usage"].as_object() {
-                                usage.completion_tokens = u
-                                    .get("output_tokens")
-                                    .and_then(Value::as_u64)
-                                    .unwrap_or(0);
-                            }
-                        }
-                        "message_stop" => saw_done = true,
-                        _ => {}
-                    },
-                    LlmApiMode::OpenAiCompatible => unreachable!(),
+                        LlmApiMode::OpenAiCompatible => unreachable!(),
+                    };
+                if produced_token && ttft_ms == 0 {
+                    ttft_ms = t0.elapsed().as_millis() as u64;
                 }
                 if !saw_done
                     && last_progress_at.elapsed() >= Duration::from_millis(350)
-                    && (total_args_bytes >= 120 || content.len() >= 60 || total_reasoning_bytes >= 80)
+                    && (args_bytes >= 120 || content_bytes >= 60 || reasoning_bytes >= 80)
                 {
                     last_progress_at = Instant::now();
                     on_progress(StreamProgress {
-                        tool_name: active_tool_name.clone(),
-                        args_bytes: total_args_bytes,
-                        content_bytes: content.len(),
-                        reasoning_bytes: total_reasoning_bytes,
+                        tool_name,
+                        args_bytes,
+                        content_bytes,
+                        reasoning_bytes,
                         elapsed_ms: t0.elapsed().as_millis() as u64,
                     });
                 }
                 event_name.clear();
             }
-            if saw_done {
+            let done = match mode {
+                LlmApiMode::OpenAiResponses => oa_acc.saw_done,
+                LlmApiMode::AnthropicMessages => an_acc.saw_done,
+                LlmApiMode::OpenAiCompatible => unreachable!(),
+            };
+            if done {
                 break;
             }
         }
 
-        if let Some(response) = final_response {
-            if let Ok(parsed) = parse_openai_responses_result(&response) {
-                if content.is_empty() {
-                    content = parsed.content;
-                }
-                if usage.prompt_tokens == 0 && usage.completion_tokens == 0 {
-                    usage = parsed.usage;
-                }
-                if finish_reason.is_none() {
-                    finish_reason = parsed.finish_reason;
-                }
-                if tool_map.is_empty() {
-                    for tc in parsed.tool_calls {
-                        tool_map.insert(tc.id.clone(), (tc.id, tc.name, tc.arguments));
-                    }
-                }
-            }
-        }
-        if let Some(err_msg) = stream_error {
-            if content.is_empty() && tool_map.is_empty() {
-                return Err(anyhow!("LLM engine error: {}", err_msg));
-            }
-        }
-        let tool_calls = tool_map
-            .into_iter()
-            .filter_map(|(_, (id, name, arguments))| {
-                if name.is_empty() {
-                    None
-                } else {
-                    Some(ToolCall {
-                        id: if id.is_empty() { "call_0".into() } else { id },
-                        name,
-                        arguments: if arguments.is_empty() { "{}".into() } else { arguments },
-                    })
-                }
-            })
-            .collect::<Vec<_>>();
-        if !saw_done && content.is_empty() && tool_calls.is_empty() {
-            return Err(anyhow!("Truncated SSE stream"));
-        }
-        if content.is_empty() && tool_calls.is_empty() && usage.completion_tokens == 0 {
-            return Err(anyhow!("LLM empty completion (0 output tokens)"));
-        }
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        let ttft_ms = if ttft_ms == 0 { elapsed_ms } else { ttft_ms };
-        self.record_call_usage(&usage, ttft_ms).await;
-        Ok(ChatResult {
-            content,
-            tool_calls,
-            usage,
-            finish_reason,
-            elapsed_ms,
-            ttft_ms,
-        })
+        let result = match mode {
+            LlmApiMode::OpenAiResponses => oa_acc.finish(elapsed_ms, ttft_ms)?,
+            LlmApiMode::AnthropicMessages => an_acc.finish(elapsed_ms, ttft_ms)?,
+            LlmApiMode::OpenAiCompatible => unreachable!(),
+        };
+        self.record_call_usage(&result.usage, result.ttft_ms).await;
+        Ok(result)
     }
 }
 
@@ -2001,348 +1845,6 @@ fn parse_tool_calls(v: &Value) -> Vec<ToolCall> {
             })
         })
         .collect()
-}
-
-fn message_parts_to_responses(content: &Value) -> Value {
-    if let Some(text) = content.as_str() {
-        return json!([{"type": "input_text", "text": text}]);
-    }
-    let Some(parts) = content.as_array() else {
-        return json!([]);
-    };
-    let converted = parts
-        .iter()
-        .filter_map(|part| match part["type"].as_str().unwrap_or("text") {
-            "text" | "input_text" => Some(json!({
-                "type": "input_text",
-                "text": part["text"].as_str().unwrap_or("")
-            })),
-            "image_url" | "input_image" => {
-                let image_url = part["image_url"]["url"]
-                    .as_str()
-                    .or_else(|| part["image_url"].as_str())
-                    .unwrap_or("");
-                Some(json!({"type": "input_image", "image_url": image_url}))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    Value::Array(converted)
-}
-
-fn openai_responses_tool(tool: &Value) -> Option<Value> {
-    let function = tool.get("function").unwrap_or(tool);
-    let name = function["name"].as_str()?.to_string();
-    let mut out = json!({
-        "type": "function",
-        "name": name,
-        "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object"}))
-    });
-    if let Some(description) = function["description"].as_str() {
-        out["description"] = Value::String(description.to_string());
-    }
-    if let Some(strict) = function["strict"].as_bool() {
-        out["strict"] = Value::Bool(strict);
-    }
-    Some(out)
-}
-
-fn openai_responses_request(payload: &Value, stream: bool) -> Value {
-    let mut out = json!({
-        "model": payload["model"].as_str().unwrap_or(""),
-        "input": [],
-        "stream": stream,
-    });
-    if let Some(v) = payload["temperature"].as_f64() {
-        out["temperature"] = json!(v);
-    }
-    if let Some(v) = payload["max_tokens"].as_u64() {
-        out["max_output_tokens"] = json!(v);
-    }
-    if let Some(format) = payload["response_format"].as_object() {
-        if format.get("type").and_then(|v| v.as_str()) == Some("json_object") {
-            out["text"] = json!({"format": {"type": "json_object"}});
-        }
-    }
-    if let Some(tools) = payload["tools"].as_array() {
-        out["tools"] = Value::Array(tools.iter().filter_map(openai_responses_tool).collect());
-    }
-    let mut input = Vec::new();
-    if let Some(messages) = payload["messages"].as_array() {
-        for message in messages {
-            let role = message["role"].as_str().unwrap_or("user");
-            if role == "tool" {
-                let call_id = message["tool_call_id"]
-                    .as_str()
-                    .or_else(|| message["id"].as_str())
-                    .unwrap_or("");
-                input.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": value_to_text(&message["content"])
-                }));
-                continue;
-            }
-            let mut content_parts = message_parts_to_responses(&message["content"]);
-            if content_parts.as_array().is_some_and(|a| a.is_empty()) {
-                content_parts = json!([{"type": "input_text", "text": ""}]);
-            }
-            input.push(json!({
-                "role": role,
-                "content": content_parts,
-            }));
-            if let Some(tool_calls) = message["tool_calls"].as_array() {
-                for call in tool_calls {
-                    let function = &call["function"];
-                    input.push(json!({
-                        "type": "function_call",
-                        "call_id": call["id"].as_str().unwrap_or(""),
-                        "name": function["name"].as_str().unwrap_or(""),
-                        "arguments": function["arguments"].as_str().unwrap_or("{}")
-                    }));
-                }
-            }
-        }
-    }
-    out["input"] = Value::Array(input);
-    out
-}
-
-fn anthropic_image_source(url: &str) -> Value {
-    if let Some(rest) = url.strip_prefix("data:") {
-        if let Some((media_type, data)) = rest.split_once(";base64,") {
-            return json!({"type": "base64", "media_type": media_type, "data": data});
-        }
-    }
-    json!({"type": "url", "url": url})
-}
-
-fn message_parts_to_anthropic(content: &Value) -> Value {
-    if let Some(text) = content.as_str() {
-        return json!([{"type": "text", "text": text}]);
-    }
-    let Some(parts) = content.as_array() else {
-        return json!([]);
-    };
-    Value::Array(
-        parts
-            .iter()
-            .filter_map(|part| match part["type"].as_str().unwrap_or("text") {
-                "text" | "input_text" => Some(json!({
-                    "type": "text",
-                    "text": part["text"].as_str().unwrap_or("")
-                })),
-                "image_url" | "input_image" => {
-                    let url = part["image_url"]["url"]
-                        .as_str()
-                        .or_else(|| part["image_url"].as_str())
-                        .unwrap_or("");
-                    Some(json!({"type": "image", "source": anthropic_image_source(url)}))
-                }
-                _ => None,
-            })
-            .collect(),
-    )
-}
-
-fn anthropic_tool(tool: &Value) -> Option<Value> {
-    let function = tool.get("function").unwrap_or(tool);
-    let name = function["name"].as_str()?.to_string();
-    let mut out = json!({
-        "name": name,
-        "input_schema": function.get("parameters").cloned().unwrap_or_else(|| json!({"type":"object"}))
-    });
-    if let Some(description) = function["description"].as_str() {
-        out["description"] = Value::String(description.to_string());
-    }
-    Some(out)
-}
-
-fn anthropic_messages_request(payload: &Value, stream: bool) -> Value {
-    let mut system_parts = Vec::new();
-    let mut messages = Vec::new();
-    if let Some(items) = payload["messages"].as_array() {
-        for message in items {
-            let role = message["role"].as_str().unwrap_or("user");
-            if role == "system" {
-                let text = value_to_text(&message["content"]);
-                if !text.is_empty() {
-                    system_parts.push(text);
-                }
-                continue;
-            }
-            if role == "tool" {
-                messages.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": message["tool_call_id"].as_str().unwrap_or(""),
-                        "content": value_to_text(&message["content"])
-                    }]
-                }));
-                continue;
-            }
-            let mut content = message_parts_to_anthropic(&message["content"])
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if let Some(tool_calls) = message["tool_calls"].as_array() {
-                for call in tool_calls {
-                    let function = &call["function"];
-                    let input = serde_json::from_str::<Value>(
-                        function["arguments"].as_str().unwrap_or("{}"),
-                    )
-                    .unwrap_or_else(|_| json!({}));
-                    content.push(json!({
-                        "type": "tool_use",
-                        "id": call["id"].as_str().unwrap_or(""),
-                        "name": function["name"].as_str().unwrap_or(""),
-                        "input": input
-                    }));
-                }
-            }
-            if content.is_empty() {
-                content.push(json!({"type":"text", "text":""}));
-            }
-            messages.push(json!({"role": if role == "assistant" { "assistant" } else { "user" }, "content": content}));
-        }
-    }
-    // Anthropic accepts adjacent turns with the same role, but combining them
-    // keeps a history with several tool results valid for stricter gateways.
-    let mut normalized_messages = Vec::new();
-    for message in messages {
-        let can_merge = normalized_messages.last().is_some_and(|last: &Value| {
-            last["role"].as_str() == message["role"].as_str()
-        });
-        if can_merge {
-            let last = normalized_messages.last_mut().expect("checked above");
-            if let (Some(existing), Some(incoming)) = (
-                last["content"].as_array_mut(),
-                message["content"].as_array(),
-            ) {
-                existing.extend(incoming.iter().cloned());
-                continue;
-            }
-        }
-        normalized_messages.push(message);
-    }
-    let mut out = json!({
-        "model": payload["model"].as_str().unwrap_or(""),
-        "max_tokens": payload["max_tokens"].as_u64().unwrap_or(4096),
-        "messages": normalized_messages,
-        "stream": stream,
-    });
-    if !system_parts.is_empty() {
-        out["system"] = Value::String(system_parts.join("\n\n"));
-    }
-    if payload["response_format"]["type"].as_str() == Some("json_object") {
-        let suffix = "Respond with a single valid JSON object and no markdown fences.";
-        let current = out["system"].as_str().unwrap_or("");
-        out["system"] = Value::String(if current.is_empty() {
-            suffix.to_string()
-        } else {
-            format!("{}\n\n{}", current, suffix)
-        });
-    }
-    if let Some(v) = payload["temperature"].as_f64() {
-        out["temperature"] = json!(v);
-    }
-    if let Some(tools) = payload["tools"].as_array() {
-        out["tools"] = Value::Array(tools.iter().filter_map(anthropic_tool).collect());
-    }
-    out
-}
-
-fn value_to_text(value: &Value) -> String {
-    if let Some(s) = value.as_str() {
-        s.to_string()
-    } else if value.is_null() {
-        String::new()
-    } else {
-        value.to_string()
-    }
-}
-
-fn parse_openai_responses_result(body: &Value) -> Result<ChatResult> {
-    let mut content = body["output_text"].as_str().unwrap_or("").to_string();
-    let mut tool_calls = Vec::new();
-    if let Some(output) = body["output"].as_array() {
-        for item in output {
-            match item["type"].as_str().unwrap_or("") {
-                "message" => {
-                    if let Some(parts) = item["content"].as_array() {
-                        for part in parts {
-                            if let Some(text) = part["text"].as_str() {
-                                content.push_str(text);
-                            }
-                        }
-                    }
-                }
-                "function_call" => tool_calls.push(ToolCall {
-                    id: item["call_id"]
-                        .as_str()
-                        .or_else(|| item["id"].as_str())
-                        .unwrap_or("call_0")
-                        .to_string(),
-                    name: item["name"].as_str().unwrap_or("").to_string(),
-                    arguments: item["arguments"].as_str().unwrap_or("{}").to_string(),
-                }),
-                _ => {}
-            }
-        }
-    }
-    let usage = Usage {
-        prompt_tokens: body["usage"]["input_tokens"]
-            .as_u64()
-            .or_else(|| body["usage"]["prompt_tokens"].as_u64())
-            .unwrap_or(0),
-        completion_tokens: body["usage"]["output_tokens"]
-            .as_u64()
-            .or_else(|| body["usage"]["completion_tokens"].as_u64())
-            .unwrap_or(0),
-        cached_tokens: body["usage"]["input_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0),
-    };
-    Ok(ChatResult {
-        content,
-        tool_calls,
-        usage,
-        finish_reason: body["status"].as_str().map(str::to_string),
-        elapsed_ms: 0,
-        ttft_ms: 0,
-    })
-}
-
-fn parse_anthropic_result(body: &Value) -> Result<ChatResult> {
-    let mut content = String::new();
-    let mut tool_calls = Vec::new();
-    if let Some(blocks) = body["content"].as_array() {
-        for block in blocks {
-            match block["type"].as_str().unwrap_or("") {
-                "text" => content.push_str(block["text"].as_str().unwrap_or("")),
-                "tool_use" => tool_calls.push(ToolCall {
-                    id: block["id"].as_str().unwrap_or("call_0").to_string(),
-                    name: block["name"].as_str().unwrap_or("").to_string(),
-                    arguments: block["input"].to_string(),
-                }),
-                _ => {}
-            }
-        }
-    }
-    let usage = Usage {
-        prompt_tokens: body["usage"]["input_tokens"].as_u64().unwrap_or(0),
-        completion_tokens: body["usage"]["output_tokens"].as_u64().unwrap_or(0),
-        cached_tokens: body["usage"]["cache_read_input_tokens"].as_u64().unwrap_or(0),
-    };
-    Ok(ChatResult {
-        content,
-        tool_calls,
-        usage,
-        finish_reason: body["stop_reason"].as_str().map(str::to_string),
-        elapsed_ms: 0,
-        ttft_ms: 0,
-    })
 }
 
 fn apply_metrics_capabilities(v: &Value, caps: &mut ServerCapabilities) {
@@ -2402,22 +1904,7 @@ pub fn strip_json_fence(raw: &str) -> &str {
     t
 }
 
-fn extract_sse_error_message(v: &Value) -> Option<String> {
-    let err = v.get("error").filter(|e| !e.is_null())?;
-    if let Some(s) = err.as_str() {
-        let t = s.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
-    if let Some(m) = err.get("message").and_then(|x| x.as_str()) {
-        let t = m.trim();
-        if !t.is_empty() {
-            return Some(t.to_string());
-        }
-    }
-    Some(err.to_string())
-}
+
 
 #[cfg(test)]
 mod tests {
@@ -2551,15 +2038,15 @@ mod tests {
     #[test]
     fn extracts_sse_engine_error_payloads() {
         assert_eq!(
-            extract_sse_error_message(&json!({"error": {"message": "mandatory blocks mismatch"}})),
+            extract_error_message(&json!({"error": {"message": "mandatory blocks mismatch"}})),
             Some("mandatory blocks mismatch".into())
         );
         assert_eq!(
-            extract_sse_error_message(&json!({"error": "engine failed"})),
+            extract_error_message(&json!({"error": "engine failed"})),
             Some("engine failed".into())
         );
         assert_eq!(
-            extract_sse_error_message(&json!({"choices": [{"delta": {"content": "ok"}}]})),
+            extract_error_message(&json!({"choices": [{"delta": {"content": "ok"}}]})),
             None
         );
     }
@@ -2772,12 +2259,12 @@ mod tests {
                 ]}
             ]
         });
-        let responses = openai_responses_request(&payload, false);
+        let responses = openai_responses::build_request(&payload, false);
         assert_eq!(responses["max_output_tokens"], 128);
         assert_eq!(responses["input"][1]["content"][1]["type"], "input_image");
         assert_eq!(responses["tools"][0]["name"], "read_file");
 
-        let anthropic = anthropic_messages_request(&payload, true);
+        let anthropic = anthropic::build_request(&payload, true);
         assert_eq!(anthropic["max_tokens"], 128);
         assert!(anthropic["system"].as_str().unwrap().contains("schema"));
         assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
@@ -2786,7 +2273,7 @@ mod tests {
 
     #[test]
     fn parses_responses_and_anthropic_tool_results() {
-        let responses = parse_openai_responses_result(&json!({
+        let responses = openai_responses::parse_response(&json!({
             "status": "completed",
             "output": [
                 {"type": "message", "content": [{"type": "output_text", "text": "hello"}]},
@@ -2799,7 +2286,7 @@ mod tests {
         assert_eq!(responses.tool_calls[0].name, "read_file");
         assert_eq!(responses.usage.cached_tokens, 2);
 
-        let anthropic = parse_anthropic_result(&json!({
+        let anthropic = anthropic::parse_response(&json!({
             "stop_reason": "tool_use",
             "content": [
                 {"type": "text", "text": "working"},
@@ -2810,5 +2297,30 @@ mod tests {
         assert_eq!(anthropic.content, "working");
         assert_eq!(anthropic.tool_calls[0].id, "t1");
         assert_eq!(anthropic.usage.cached_tokens, 1);
+    }
+
+    #[tokio::test]
+    async fn reconfigure_with_mode_switches_protocol_and_resets_cache_state() {
+        let client = KvMemClient::new_with_api_mode(
+            "http://127.0.0.1:18200",
+            true,
+            false,
+            LlmApiMode::OpenAiCompatible,
+        );
+        assert_eq!(client.api_mode(), LlmApiMode::OpenAiCompatible);
+        client
+            .reconfigure_with_mode(
+                "https://api.anthropic.com",
+                Some("ant-key".into()),
+                Some(LlmApiMode::AnthropicMessages),
+            )
+            .await;
+        assert_eq!(client.api_mode(), LlmApiMode::AnthropicMessages);
+        assert_eq!(client.base_url(), "https://api.anthropic.com");
+        assert!(client.has_api_key());
+        // Capabilities on remote Anthropic mode skip KVMem probes
+        let caps = client.probe_capabilities().await;
+        assert!(caps.probed);
+        assert!(!caps.has_codesign());
     }
 }

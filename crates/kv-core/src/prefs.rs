@@ -17,6 +17,7 @@ pub struct Preferences {
     pub echo_suppress: Option<String>,
     pub voice_idle_sec: Option<u64>,
     pub kvmem_url: Option<String>,
+    pub api_mode: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub prompt_hint: String,
@@ -34,6 +35,7 @@ pub struct PreferencesPatch {
     pub echo_suppress: Option<String>,
     pub voice_idle_sec: Option<u64>,
     pub kvmem_url: Option<String>,
+    pub api_mode: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<Option<String>>,
 }
@@ -62,6 +64,8 @@ struct RawSettings {
     voice_idle_sec: Option<u64>,
     #[serde(default, rename = "kvmemUrl")]
     kvmem_url: Option<String>,
+    #[serde(default, rename = "apiMode")]
+    api_mode: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default, rename = "apiKey")]
@@ -220,6 +224,14 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
             );
         }
     }
+    if let Some(ref mode) = patch.api_mode {
+        if let Some(parsed) = kv_client::LlmApiMode::parse_strict(mode) {
+            obj.insert(
+                "apiMode".into(),
+                serde_json::Value::String(parsed.as_str().into()),
+            );
+        }
+    }
     if let Some(ref model) = patch.model {
         let trimmed = model.trim();
         if !trimmed.is_empty() {
@@ -301,6 +313,11 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                     .kvmem_url
                     .map(|s| s.trim().trim_end_matches('/').to_string())
                     .filter(|s| !s.is_empty());
+                let api_mode = parsed
+                    .api_mode
+                    .as_deref()
+                    .and_then(kv_client::LlmApiMode::parse_strict)
+                    .map(|m| m.as_str().to_string());
                 let model = parsed
                     .model
                     .map(|s| s.trim().to_string())
@@ -329,6 +346,7 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                     echo_suppress,
                     voice_idle_sec,
                     kvmem_url,
+                    api_mode,
                     model,
                     api_key,
                     prompt_hint: hints.join(" "),
@@ -402,6 +420,7 @@ mod tests {
                 echo_suppress: Some("gate".into()),
                 voice_idle_sec: Some(240),
                 kvmem_url: Some("https://api.example.com/".into()),
+                api_mode: Some("anthropic_messages".into()),
                 model: Some("demo-vl".into()),
                 api_key: Some(Some("dpapi:abc".into())),
             },
@@ -423,6 +442,7 @@ mod tests {
         assert_eq!(loaded.echo_suppress.as_deref(), Some("gate"));
         assert_eq!(loaded.voice_idle_sec, Some(240));
         assert_eq!(loaded.kvmem_url.as_deref(), Some("https://api.example.com"));
+        assert_eq!(loaded.api_mode.as_deref(), Some("anthropic_messages"));
         assert_eq!(loaded.model.as_deref(), Some("demo-vl"));
         assert_eq!(loaded.api_key.as_deref(), Some("dpapi:abc"));
 

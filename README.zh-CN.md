@@ -151,14 +151,14 @@ flowchart LR
   CLI["kv-dive CLI<br/>init · doctor · --mic · --chat · --mcp · --run"]
   CLI --> Audio["kv-audio<br/>WASAPI/PulseAudio 回采 · 64ms 前瞻 NLMS AEC<br/>Silero VAD · SenseVoice-Small (CPU ONNX) / Qwen3-ASR"]
   CLI --> Core["kv-core<br/>运行引擎 · 意图路由 · 会话记忆 · JSONL Trace<br/>三层规划器 (快轨/控件环/视觉代理+SoM) · 慢脑代理 · 16 工具 MCP"]
-  Core --> Client["kv-client<br/>OpenAI 兼容客户端 &amp; KVMem 全双工 v2 (64K 稀疏分页)"]
+  Core --> Client["kv-client<br/>OpenAI 兼容 / Responses / Anthropic Messages 协议 &amp; KVMem 全双工 v2"]
   Core --> Win["kv-win (Windows)<br/>MTA UIA · 虚拟桌面多屏 DPI · GDI · SendInput · WebView2 HUD"]
   Core --> Linux["kv-linux (Linux X11)<br/>纯 Rust x11rb/XTest · MIT-SHM · AT-SPI2 · InputReaper · WebKit2 HUD"]
-  Client <--> KV["本地多模态推理服务 (127.0.0.1:18200)<br/>KVMem 协同引擎 或 通用 OpenAI 兼容端点"]
+  Client <--> KV["多模态推理后端<br/>本地 KVMem / llama-server / vLLM，或 OpenAI / Anthropic 云端 API"]
 ```
 
 核心仓库结构：
-- `crates/kv-client/`：OpenAI 兼容 HTTP/SSE 与 KVMem 多通道缓存协议
+- `crates/kv-client/`：统一多模态 HTTP/SSE 传输层（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages）与 KVMem 多通道缓存协议
 - `crates/kv-core/`：跨平台智能体内核、三层规划器、视觉重锚、HUD Hub 与 MCP Server
 - `crates/kv-win/` / `crates/kv-linux/`：双端原生桌面感知、键鼠驱动、多屏几何与悬浮窗
 - `crates/kv-audio/`：跨平台录音、系统外放回采、自适应 AEC、Silero VAD 与本地 ASR
@@ -175,8 +175,10 @@ flowchart LR
 
 | 分类 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| **模型端点** | `KVMEM_URL` | `http://127.0.0.1:18200` | 本地或兼容 OpenAI 的多模态模型地址（也支持 `DIVE_KVMEM_URL`） |
+| **模型端点** | `KVMEM_URL` | `http://127.0.0.1:18200` | 本地或云端多模态模型地址（也支持 `DIVE_KVMEM_URL`） |
 | | `KVMEM_MODEL` | `qwen4-35b-a3b` | 请求使用的模型 ID（也支持 `DIVE_MODEL`） |
+| | `DIVE_API_MODE` | `openai_compatible` | 接口协议：`openai_compatible`（默认）/ `openai_responses` / `anthropic_messages`（也可在 `settings.json` 的 `apiMode` 或悬浮窗 `⚙` 中切换） |
+| | `KVMEM_API_KEY` | _(空)_ | 云端接口密钥（OpenAI 模式自动回退 `OPENAI_API_KEY`，Anthropic 模式自动回退 `ANTHROPIC_API_KEY`） |
 | **语音与防误触** | `DIVE_AUDIO_DIR` | `./audio` | 语音模型与 Sherpa 动态库目录 |
 | | `DIVE_VOICE_MODE` | `session` | 触发模式：`session`（语音会话）/ `ptt`（按住 `Alt+V`）/ `continuous` |
 | | `DIVE_ECHO_SUPPRESS` | `aec` | 外放防误触：`aec`（自适应消除）/ `gate`（强抑制）/ `off`（关闭） |

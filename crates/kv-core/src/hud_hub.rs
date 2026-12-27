@@ -16,10 +16,16 @@ const MAX_HISTORY_ENTRIES: usize = 6;
 const COLLAPSE_SHORT_MS: u64 = 2200;
 const COLLAPSE_RICH_MS: u64 = 8000;
 
+fn default_api_mode() -> String {
+    "openai_compatible".into()
+}
+
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSettingsState {
     pub kvmem_url: String,
+    #[serde(default = "default_api_mode")]
+    pub api_mode: String,
     pub model: String,
     pub has_api_key: bool,
     pub endpoint_ok: bool,
@@ -45,6 +51,7 @@ impl Default for HudSettingsState {
     fn default() -> Self {
         Self {
             kvmem_url: "http://127.0.0.1:18200".into(),
+            api_mode: default_api_mode(),
             model: "qwen4-35b-a3b".into(),
             has_api_key: false,
             endpoint_ok: false,
@@ -87,6 +94,8 @@ pub struct HudSettingsPatch {
     pub autostart_enabled: Option<bool>,
     #[serde(default)]
     pub kvmem_url: Option<String>,
+    #[serde(default)]
+    pub api_mode: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]

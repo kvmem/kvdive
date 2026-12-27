@@ -8,15 +8,15 @@
 
 ## 一、部署前选择一种模型方案
 
-KV-Dive 自身（原生桌面驱动 + 悬浮窗 + CPU 语音识别 `SenseVoice-Small`）占 **0 MiB GPU 显存**、约 **300–450 MiB 内存**。你只需要先决定把多模态推理接到哪一种 OpenAI 兼容端点：
+KV-Dive 自身（原生桌面驱动 + 悬浮窗 + CPU 语音识别 `SenseVoice-Small`）占 **0 MiB GPU 显存**、约 **300–450 MiB 内存**。你只需要先决定把多模态推理接到哪一种模型后端（支持 `openai_compatible`、`openai_responses`、`anthropic_messages` 三种协议）：
 
 | 方案 | 适用条件 | 延迟与体验 | 需要准备什么 |
 |---|---|---|---|
-| **方案 A：云端多模态 API（最快上手）** | 无本地显卡 / 轻薄本 | 取决于网络与云端模型 | 任意支持视觉的 OpenAI 兼容 API（如百炼 Qwen-VL、OpenRouter、OpenAI）+ `apiKey` |
+| **方案 A：云端多模态 API（最快上手）** | 无本地显卡 / 轻薄本 | 取决于网络与云端模型 | OpenAI 兼容 API（百炼 Qwen-VL / OpenRouter）、OpenAI Responses（`apiMode: "openai_responses"`）或 Anthropic Messages（`apiMode: "anthropic_messages"`）+ `apiKey` |
 | **方案 B：本地开源推理引擎** | 本机有 8–24 GiB 显存 | 数据完全离线、延迟稳定 | `llama-server`（带 `--mmproj`）或 `vLLM` 加载视觉多模态模型 |
 | **方案 C：KVMem 全双工协同（推荐）** | 本机/内网有 8–16+ GiB NVIDIA GPU | 最快：支持说话瞬间投机预填、64K 稀疏分页与 `< 1 ms` 急停 | 按 [kvmem/kvmem](https://github.com/kvmem/kvmem) 启动多模态服务监听 `:18200` |
 
-> **关键要求**：模型必须支持**图像输入（Vision / Multimodal）**与 **OpenAI `/v1/chat/completions` 流式接口**，否则只能做基础应用开关，无法看屏点击。
+> **关键要求**：模型必须支持**图像输入（Vision / Multimodal）**与流式工具调用。远程 HTTPS 端点会自动尊重系统的 `HTTPS_PROXY` / `HTTP_PROXY` 代理环境变量，本地 `127.0.0.1` / `localhost` 始终直连不走代理。
 
 ---
 
@@ -25,9 +25,13 @@ KV-Dive 自身（原生桌面驱动 + 悬浮窗 + CPU 语音识别 `SenseVoice-S
 ### 方案 A：零本地显卡，直接用云端多模态 API
 
 无需启动本地模型服务，记下以下三个值，在第三步直接传给安装脚本即可：
-- `EndpointUrl`：例如阿里云百炼 `https://dashscope.aliyuncs.com/compatible-mode`（或 OpenRouter `https://openrouter.ai/api`，KV-Dive 会自动补全 `/v1/chat/completions`；直接填带 `/v1` 结尾也可）
-- `Model`：例如 `qwen-vl-max` / `qwen2.5-vl-72b-instruct` / `gpt-4o`
-- `ApiKey`：对应的 `sk-...` 密钥
+- `ApiMode`（可选，默认 `openai_compatible`）：
+  - `openai_compatible`：阿里云百炼、OpenRouter、vLLM、llama-server、本地 KVMem
+  - `openai_responses`：OpenAI 官方 `/v1/responses`（端点填 `https://api.openai.com`）
+  - `anthropic_messages`：Anthropic 官方 `/v1/messages`（端点填 `https://api.anthropic.com`）
+- `EndpointUrl`：例如阿里云百炼 `https://dashscope.aliyuncs.com/compatible-mode`、OpenAI `https://api.openai.com` 或 Anthropic `https://api.anthropic.com`（带或不带 `/v1` 结尾均可）
+- `Model`：例如 `qwen-vl-max` / `gpt-4.1` / `claude-sonnet-4-20250514`
+- `ApiKey`：对应的密钥（也支持环境变量 `KVMEM_API_KEY`，OpenAI 模式自动回退 `OPENAI_API_KEY`，Anthropic 模式自动回退 `ANTHROPIC_API_KEY`）
 
 验证云端端点连通性（替换成你的地址与密钥）：
 
@@ -91,11 +95,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
   -UseMirror -NonInteractive `
   -EndpointUrl "http://127.0.0.1:18200" -Model "qwen4-35b-a3b"
 
-# 场景 2：零本地显卡，直连云端 API + 跳过语音包（纯 Alt+Space 文字模式）
+# 场景 2：零本地显卡，直连云端 API（OpenAI 兼容 / Responses / Anthropic Messages 均支持，这里以百炼和 Anthropic 为例）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
-  -SkipVoice -NonInteractive `
+  -SkipVoice -NonInteractive -ApiMode "openai_compatible" `
   -EndpointUrl "https://dashscope.aliyuncs.com/compatible-mode" `
   -Model "qwen-vl-max" -ApiKey "sk-YOUR_KEY"
+
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
+  -SkipVoice -NonInteractive -ApiMode "anthropic_messages" `
+  -EndpointUrl "https://api.anthropic.com" `
+  -Model "claude-sonnet-4-20250514" -ApiKey "sk-ant-YOUR_KEY"
 ```
 
 脚本会自动完成：
@@ -123,10 +132,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
 bash scripts/setup-linux.sh --mirror --install-deps --non-interactive \
   --endpoint-url "http://127.0.0.1:18200" --model "qwen4-35b-a3b"
 
-# 场景 2：无 sudo 权限、直连云端 API、先跳过语音包（纯 Alt+Space 文字模式）
+# 场景 2：无 sudo 权限、直连云端 API、先跳过语音包（可选 --api-mode openai_compatible / openai_responses / anthropic_messages）
 bash scripts/setup-linux.sh --skip-voice --non-interactive \
+  --api-mode "openai_compatible" \
   --endpoint-url "https://dashscope.aliyuncs.com/compatible-mode" \
   --model "qwen-vl-max" --api-key "sk-YOUR_KEY"
+
+bash scripts/setup-linux.sh --skip-voice --non-interactive \
+  --api-mode "anthropic_messages" \
+  --endpoint-url "https://api.anthropic.com" \
+  --model "claude-sonnet-4-20250514" --api-key "sk-ant-YOUR_KEY"
 ```
 
 脚本会自动完成：

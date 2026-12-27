@@ -83,8 +83,6 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links 
 cargo build --release
 ```
 
-This checkout also supports a project-local toolchain. Run `./scripts/setup-local-rust.sh` once, then use `./scripts/cargo-local.sh build --release`. Both scripts use `.rustup` and `.cargo` under the repository and leave the macOS-wide Rust installation untouched.
-
 ### 2. Initialize & Diagnose Environment
 
 For one-click setup (including automatic download of zero-VRAM `Silero VAD` + `sherpa-onnx v2.0.4` + `SenseVoice-Small` assets and backend recipes for Cloud API / `llama-server` / `vLLM` / KVMem), see [docs/deployment.md](docs/deployment.md):
@@ -156,8 +154,8 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 |---|---|---|
 | `KVMEM_URL` | `http://127.0.0.1:18200` | Local OpenAI-compatible LLM endpoint (`DIVE_KVMEM_URL` also accepted) |
 | `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests (`DIVE_MODEL` also accepted) |
-| `DIVE_API_MODE` | `openai_compatible` | LLM wire protocol. Supported values are `openai_compatible`, `openai_responses`, and `anthropic_messages`. `KVMEM_API_MODE` and `DIVE_LLM_API_MODE` are aliases |
-| `KVMEM_API_KEY` | _(unset)_ | API key for the selected LLM endpoint. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are accepted fallbacks |
+| `DIVE_API_MODE` | `openai_compatible` | LLM wire protocol (`openai_compatible`, `openai_responses`, or `anthropic_messages`; also configurable via `apiMode` in `settings.json` or the HUD `⚙` drawer; aliases: `KVMEM_API_MODE`, `DIVE_LLM_API_MODE`) |
+| `KVMEM_API_KEY` | _(unset)_ | API key for the selected LLM endpoint (falls back to `OPENAI_API_KEY` in OpenAI modes or `ANTHROPIC_API_KEY` in `anthropic_messages` mode) |
 | `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa shared libs, and SenseVoice / `gg/` ASR assets |
 | `DIVE_ASR_BACKEND` | auto | Force ASR backend: `sensevoice` (in-process CPU ONNX) or `qwen3` (`llama-server`) |
 | `DIVE_ASR_LANG` | `auto` | Language hint passed to SenseVoice-Small (`auto`, `zh`, `en`, `ja`, `ko`, `yue`) |

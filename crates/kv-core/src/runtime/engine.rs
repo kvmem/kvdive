@@ -14,7 +14,7 @@ use crate::types::{
     ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, WindowAction,
     WindowInfo,
 };
-use kv_client::{KvMemClient, ServerCapabilities};
+use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -303,6 +303,7 @@ pub struct TurnOutcome {
 
 struct LiveConfigOverrides {
     kvmem_url: String,
+    api_mode: LlmApiMode,
     model: String,
     api_key: Option<String>,
     confirm_destructive: bool,
@@ -331,11 +332,17 @@ pub struct DesktopEngine {
 
 impl DesktopEngine {
     pub fn new(backend: Arc<dyn DesktopBackend>, cfg: EngineConfig) -> Self {
-        let kv = KvMemClient::new(&cfg.kvmem_url, cfg.kvcache_enabled, true)
-            .with_api_key(cfg.api_key.clone());
+        let kv = KvMemClient::new_with_api_mode(
+            &cfg.kvmem_url,
+            cfg.kvcache_enabled,
+            true,
+            cfg.api_mode,
+        )
+        .with_api_key(cfg.api_key.clone());
         let async_worker = Arc::new(AtomicBool::new(cfg.async_worker));
         let live_cfg = std::sync::RwLock::new(LiveConfigOverrides {
             kvmem_url: cfg.kvmem_url.clone(),
+            api_mode: cfg.api_mode,
             model: cfg.model.clone(),
             api_key: cfg.api_key.clone(),
             confirm_destructive: cfg.confirm_destructive,
@@ -366,6 +373,7 @@ impl DesktopEngine {
         let mut c = self.cfg.clone();
         if let Ok(g) = self.live_cfg.read() {
             c.kvmem_url = g.kvmem_url.clone();
+            c.api_mode = g.api_mode;
             c.model = g.model.clone();
             c.api_key = g.api_key.clone();
             c.confirm_destructive = g.confirm_destructive;
@@ -393,6 +401,13 @@ impl DesktopEngine {
             .unwrap_or_else(|_| self.cfg.kvmem_url.clone())
     }
 
+    pub fn current_api_mode(&self) -> LlmApiMode {
+        self.live_cfg
+            .read()
+            .map(|g| g.api_mode)
+            .unwrap_or(self.cfg.api_mode)
+    }
+
     pub fn current_model(&self) -> String {
         self.live_cfg
             .read()
@@ -411,13 +426,28 @@ impl DesktopEngine {
         model: Option<String>,
         api_key: Option<Option<String>>,
     ) {
-        let (next_url, next_key) = {
+        self.reconfigure_endpoint_with_mode(kvmem_url, model, api_key, None)
+            .await;
+    }
+
+    /// Hot-reconfigure endpoint URL, model name, optional API key, and optional wire protocol.
+    pub async fn reconfigure_endpoint_with_mode(
+        &self,
+        kvmem_url: Option<String>,
+        model: Option<String>,
+        api_key: Option<Option<String>>,
+        api_mode: Option<LlmApiMode>,
+    ) {
+        let (next_url, next_key, next_mode) = {
             let mut g = self.live_cfg.write().unwrap_or_else(|e| e.into_inner());
             if let Some(url) = kvmem_url {
                 let norm = url.trim().trim_end_matches('/').to_string();
                 if !norm.is_empty() {
                     g.kvmem_url = norm;
                 }
+            }
+            if let Some(mode) = api_mode {
+                g.api_mode = mode;
             }
             if let Some(m) = model {
                 let norm = m.trim().to_string();
@@ -430,10 +460,12 @@ impl DesktopEngine {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
             }
-            (g.kvmem_url.clone(), g.api_key.clone())
+            (g.kvmem_url.clone(), g.api_key.clone(), g.api_mode)
         };
         *self.prewarmed_screen.lock().await = None;
-        self.kv.reconfigure(next_url, next_key).await;
+        self.kv
+            .reconfigure_with_mode(next_url, next_key, Some(next_mode))
+            .await;
     }
 
     pub fn with_activity_sink(mut self, sink: ActivitySink) -> Self {

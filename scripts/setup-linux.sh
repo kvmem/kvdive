@@ -21,6 +21,7 @@ SKIP_VOICE=0
 INSTALL_DEPS=0
 NON_INTERACTIVE=0
 ENDPOINT_URL=""
+API_MODE=""
 MODEL=""
 API_KEY=""
 AUDIO_DIR=""
@@ -33,7 +34,8 @@ Usage: bash scripts/setup-linux.sh [OPTIONS]
 Options:
   --mirror                Prefer China-friendly mirror (hf-mirror.com) for VAD/ASR models
   --skip-voice            Skip downloading voice assets (~252 MB); Alt+Space text mode still works
-  --endpoint-url URL      OpenAI-compatible multimodal LLM base URL (default: http://127.0.0.1:18200)
+  --endpoint-url URL      Multimodal LLM base URL (default: http://127.0.0.1:18200)
+  --api-mode MODE         Wire protocol: openai_compatible (default), openai_responses, or anthropic_messages
   --model NAME            Model ID sent to the endpoint (default: qwen4-35b-a3b)
   --api-key KEY           Optional API bearer key written to settings.json (chmod 600)
   --audio-dir DIR         Target directory for voice assets (default: <install_root>/audio)
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --install-deps) INSTALL_DEPS=1; shift ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     --endpoint-url) ENDPOINT_URL="${2:-}"; shift 2 ;;
+    --api-mode) API_MODE="${2:-}"; shift 2 ;;
     --model) MODEL="${2:-}"; shift 2 ;;
     --api-key) API_KEY="${2:-}"; shift 2 ;;
     --audio-dir) AUDIO_DIR="${2:-}"; shift 2 ;;
@@ -242,9 +245,9 @@ fi
 
 # 4. Initialize or merge settings.json (preserving existing keys) + ~/KV-Dive-Workspace
 mkdir -p "$(dirname "$SETTINGS_PATH")" "$HOME/KV-Dive-Workspace"
-python3 - "$SETTINGS_PATH" "$ENDPOINT_URL" "$MODEL" "$API_KEY" <<'PY'
+python3 - "$SETTINGS_PATH" "$ENDPOINT_URL" "$API_MODE" "$MODEL" "$API_KEY" <<'PY'
 import json, os, sys
-path, ep, model, api_key = sys.argv[1:5]
+path, ep, api_mode, model, api_key = sys.argv[1:6]
 data = {}
 if os.path.isfile(path):
     try:
@@ -271,6 +274,11 @@ if ep:
     data["kvmemUrl"] = ep.rstrip("/")
 else:
     data.setdefault("kvmemUrl", "http://127.0.0.1:18200")
+
+if api_mode:
+    data["apiMode"] = api_mode.strip()
+else:
+    data.setdefault("apiMode", "openai_compatible")
 
 if model:
     data["model"] = model.strip()

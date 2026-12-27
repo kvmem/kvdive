@@ -5,7 +5,7 @@ use kv_audio::asr::{find_sensevoice_assets, has_qwen_asr_assets};
 use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
 use kv_audio::{EchoSuppressMode, VoiceEvent, VoiceMode, VoicePipeline};
-use kv_client::KvMemClient;
+use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
@@ -150,7 +150,8 @@ pub async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
 
 pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
     let audio_dir = find_audio_dir();
-    let kv = KvMemClient::new(&cfg.kvmem_url, true, false).with_api_key(cfg.api_key.clone());
+    let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
+        .with_api_key(cfg.api_key.clone());
     let kv_ok = kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false);
     let caps = if kv_ok {
         kv.probe_capabilities().await
@@ -180,8 +181,9 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
     #[cfg(windows)]
     println!("  Platform: Windows (Win32/COM/UIA)");
     println!(
-        "  KVMem ({}): {}",
+        "  LLM Endpoint ({} · {}): {}",
         cfg.kvmem_url,
+        cfg.api_mode.display_label(),
         if kv_ok { "OK" } else { "UNREACHABLE" }
     );
     println!(
@@ -356,6 +358,18 @@ pub fn env_is_set(keys: &[&str]) -> bool {
 }
 
 pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> EngineConfig {
+    if !env_is_set(&[
+        "DIVE_API_MODE",
+        "DIVE_LLM_API_MODE",
+        "KVMEM_API_MODE",
+        "KVDIVE_API_MODE",
+    ]) {
+        if let Some(ref mode_str) = prefs.api_mode {
+            if let Some(parsed) = LlmApiMode::parse_strict(mode_str) {
+                cfg.api_mode = parsed;
+            }
+        }
+    }
     if !env_is_set(&["KVMEM_URL", "DIVE_KVMEM_URL"]) {
         if let Some(ref url) = prefs.kvmem_url {
             cfg.kvmem_url = url.clone();
@@ -366,12 +380,20 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             cfg.model = model.clone();
         }
     }
-    if !env_is_set(&["KVMEM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
-        if let Some(ref raw_key) = prefs.api_key {
-            if let Some(plain) = platform_unprotect_secret(raw_key) {
-                cfg.api_key = Some(plain);
-            }
+    // Re-evaluate mode-scoped API key env vars in case `apiMode` came from settings.json,
+    // and fall back to persisted `prefs.api_key` only if no mode-matching env key is set.
+    let mode_key_vars = cfg.api_mode.api_key_env_vars();
+    if let Some(env_key) = mode_key_vars
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+    {
+        cfg.api_key = Some(env_key);
+    } else if let Some(ref raw_key) = prefs.api_key {
+        if let Some(plain) = platform_unprotect_secret(raw_key) {
+            cfg.api_key = Some(plain);
         }
+    } else {
+        cfg.api_key = None;
     }
     if !env_is_set(&["DIVE_CONFIRM_GATE"]) {
         if let Some(confirm) = prefs.confirm_destructive {
@@ -454,17 +476,24 @@ impl RuntimeSettingsCtx {
         match engine.kv().probe_health(Duration::from_secs(3)).await {
             Ok(true) => {
                 let caps = engine.capabilities().await;
+                let mode = engine.current_api_mode();
                 self.endpoint_ok = true;
-                self.endpoint_detail = if caps.has_codesign() {
-                    if caps.vision_supported() {
-                        "已连接 · KVMem 全双工协同".into()
-                    } else {
-                        "已连接 · KVMem 协同（纯文本）".into()
+                self.endpoint_detail = match mode {
+                    LlmApiMode::OpenAiResponses => "已连接 · OpenAI Responses API".into(),
+                    LlmApiMode::AnthropicMessages => "已连接 · Anthropic Messages API".into(),
+                    LlmApiMode::OpenAiCompatible => {
+                        if caps.has_codesign() {
+                            if caps.vision_supported() {
+                                "已连接 · KVMem 全双工协同".into()
+                            } else {
+                                "已连接 · KVMem 协同（纯文本）".into()
+                            }
+                        } else if caps.vision_supported() {
+                            "已连接 · 标准多模态端点".into()
+                        } else {
+                            "已连接 · 纯文本模式".into()
+                        }
                     }
-                } else if caps.vision_supported() {
-                    "已连接 · 标准多模态端点".into()
-                } else {
-                    "已连接 · 纯文本模式".into()
                 };
                 true
             }
@@ -489,6 +518,7 @@ impl RuntimeSettingsCtx {
     fn to_hud_state(&self, engine: &DesktopEngine, voice: Option<&VoicePipeline>) -> HudSettingsState {
         HudSettingsState {
             kvmem_url: engine.current_kvmem_url(),
+            api_mode: engine.current_api_mode().as_str().into(),
             model: engine.current_model(),
             has_api_key: engine.has_api_key(),
             endpoint_ok: self.endpoint_ok,
@@ -622,6 +652,10 @@ impl RuntimeSettingsCtx {
             .kvmem_url
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+        let next_mode = patch
+            .api_mode
+            .as_deref()
+            .and_then(LlmApiMode::parse_strict);
         let next_model = patch
             .model
             .map(|s| s.trim().to_string())
@@ -638,10 +672,17 @@ impl RuntimeSettingsCtx {
             None => None,
         };
 
-        if next_url.is_some() || next_model.is_some() || next_key_opt.is_some() {
+        if next_url.is_some()
+            || next_mode.is_some()
+            || next_model.is_some()
+            || next_key_opt.is_some()
+        {
             endpoint_changed = true;
             if let Some(ref u) = next_url {
                 pref_patch.kvmem_url = Some(u.clone());
+            }
+            if let Some(m) = next_mode {
+                pref_patch.api_mode = Some(m.as_str().into());
             }
             if let Some(ref m) = next_model {
                 pref_patch.model = Some(m.clone());
@@ -660,7 +701,7 @@ impl RuntimeSettingsCtx {
                 }
             }
             engine
-                .reconfigure_endpoint(next_url, next_model, next_key_opt)
+                .reconfigure_endpoint_with_mode(next_url, next_model, next_key_opt, next_mode)
                 .await;
         }
 

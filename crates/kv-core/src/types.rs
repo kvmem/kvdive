@@ -330,6 +330,8 @@ pub struct EngineConfig {
     pub model: String,
     pub kvmem_url: String,
     #[serde(default)]
+    pub api_mode: LlmApiMode,
+    #[serde(default)]
     pub api_key: Option<String>,
     pub defaults: HashMap<String, DefaultApp>,
     pub allow_apps: bool,
@@ -381,20 +383,11 @@ impl EngineConfig {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| "http://127.0.0.1:18200".to_string());
-        let api_key = match LlmApiMode::from_env() {
-            LlmApiMode::AnthropicMessages => [
-                "KVMEM_API_KEY",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-            ],
-            _ => [
-                "KVMEM_API_KEY",
-                "OPENAI_API_KEY",
-                "ANTHROPIC_API_KEY",
-            ],
-        }
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()));
+        let api_mode = LlmApiMode::from_env();
+        let api_key = api_mode
+            .api_key_env_vars()
+            .iter()
+            .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()));
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -442,6 +435,7 @@ impl EngineConfig {
         Self {
             model,
             kvmem_url,
+            api_mode,
             api_key,
             defaults,
             allow_apps,

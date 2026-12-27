@@ -8,15 +8,15 @@ This guide provides a deterministic, non-interactive deployment flow from a fres
 
 ## 1. Choose a Multimodal Model Backend
 
-KV-Dive itself (native desktop driver + floating HUD + CPU `SenseVoice-Small` ASR) uses **0 MiB GPU VRAM** and ~**300–450 MiB RAM**. Pick one OpenAI-compatible vision backend:
+KV-Dive itself (native desktop driver + floating HUD + CPU `SenseVoice-Small` ASR) uses **0 MiB GPU VRAM** and ~**300–450 MiB RAM**. Pick one multimodal vision backend:
 
 | Option | Best For | Requirements |
 |---|---|---|
-| **Option A: Cloud Vision API (Fastest)** | Laptops without a dedicated GPU | Any OpenAI-compatible multimodal API (DashScope Qwen-VL, OpenRouter, OpenAI) + `apiKey` |
+| **Option A: Cloud Vision API (Fastest)** | Laptops without a dedicated GPU | OpenAI-compatible (`/v1/chat/completions`), OpenAI Responses (`apiMode: "openai_responses"`), or Anthropic Messages (`apiMode: "anthropic_messages"`) + `apiKey` |
 | **Option B: Local OpenAI-Compatible Server** | Offline local GPU (8–24 GiB VRAM) | `llama-server` (with `--mmproj`) or `vLLM` serving a vision-capable model |
 | **Option C: Co-Designed KVMem (Recommended)** | Lowest latency & 64K sparse paging on NVIDIA GPU | [kvmem/kvmem](https://github.com/kvmem/kvmem) running with vision enabled on `:18200` |
 
-> **Requirement**: The backend must support **image inputs (vision)** and streaming OpenAI `/v1/chat/completions`.
+> **Requirement**: The backend must support **image inputs (vision)** and streaming responses over one of the three supported protocols (`openai_compatible`, `openai_responses`, `anthropic_messages`). Remote HTTPS endpoints automatically honor system `HTTPS_PROXY` / `HTTP_PROXY` variables, while loopback endpoints (`127.0.0.1` / `localhost`) always connect directly.
 
 ---
 
@@ -80,10 +80,15 @@ curl -sf http://127.0.0.1:18200/v1/kv/capabilities
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
   -NonInteractive -EndpointUrl "http://127.0.0.1:18200" -Model "qwen4-35b-a3b"
 
-# Cloud API + skip voice download (Alt+Space Spotlight text mode ready immediately)
+# Cloud API (OpenAI Responses) + skip voice download (Alt+Space Spotlight text mode ready immediately)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
-  -SkipVoice -NonInteractive `
-  -EndpointUrl "https://api.openai.com" -Model "gpt-4o" -ApiKey "sk-YOUR_KEY"
+  -SkipVoice -NonInteractive -ApiMode "openai_responses" `
+  -EndpointUrl "https://api.openai.com" -Model "gpt-4.1" -ApiKey "sk-YOUR_KEY"
+
+# Cloud API (Anthropic Messages)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
+  -SkipVoice -NonInteractive -ApiMode "anthropic_messages" `
+  -EndpointUrl "https://api.anthropic.com" -Model "claude-sonnet-4-20250514" -ApiKey "sk-ant-YOUR_KEY"
 ```
 
 3. Launch inside an unlocked desktop session via `.\KV-Dive.cmd --mic` (or double-click `KV-Dive.cmd`).
@@ -100,9 +105,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
 bash scripts/setup-linux.sh --install-deps --non-interactive \
   --endpoint-url "http://127.0.0.1:18200" --model "qwen4-35b-a3b"
 
-# Cloud API + skip voice download (no sudo needed; add --mirror in mainland China)
+# Cloud API (OpenAI Responses or Anthropic Messages) + skip voice download (no sudo needed)
 bash scripts/setup-linux.sh --skip-voice --non-interactive \
-  --endpoint-url "https://api.openai.com" --model "gpt-4o" --api-key "sk-YOUR_KEY"
+  --api-mode "openai_responses" \
+  --endpoint-url "https://api.openai.com" --model "gpt-4.1" --api-key "sk-YOUR_KEY"
+
+bash scripts/setup-linux.sh --skip-voice --non-interactive \
+  --api-mode "anthropic_messages" \
+  --endpoint-url "https://api.anthropic.com" --model "claude-sonnet-4-20250514" --api-key "sk-ant-YOUR_KEY"
 ```
 
 3. Launch inside your X11 session:
