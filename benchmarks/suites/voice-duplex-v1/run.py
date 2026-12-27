@@ -99,7 +99,8 @@ def verify_v6(audio: dict[str, Any], preview_resp: dict[str, Any]) -> tuple[bool
     txt = str(audio.get("text") or "")
     has_stop = any(w in txt for w in ("停", "别动", "停止", "stop"))
     act = str(preview_resp.get("action") or "")
-    ms = int(preview_resp.get("barge_in_ms") or 9999)
+    raw_ms = preview_resp.get("barge_in_ms")
+    ms = 9999 if raw_ms is None else int(raw_ms)
     ok = has_stop and act == "cancelled" and ms < 500
     return ok, f"text={txt!r} action={act} barge_in_ms={ms}"
 
@@ -153,6 +154,7 @@ def run_verifier_self_test() -> int:
     cases.append(("V4_pass", True, verify_v4(p_zero)))
     cases.append(("V6_fail", False, verify_v6({**p_ok, "text": "停"}, {"action": "hold", "barge_in_ms": 10})))
     cases.append(("V6_pass", True, verify_v6({**p_ok, "text": "停，别动了"}, {"action": "cancelled", "barge_in_ms": 2})))
+    cases.append(("V6_pass_zero_ms", True, verify_v6({**p_ok, "text": "停别动了。"}, {"action": "cancelled", "barge_in_ms": 0})))
     cases.append(("V7_fail_leak", False, verify_v7(p_ok, {"clicked": ["R1C1", "R2C2"]})))
     cases.append(("V7_pass", True, verify_v7(p_ok, {"clicked": ["R2C2"]})))
     cases.append(("V8_fail", False, verify_v8({**p_ok, "text": "永久删掉文件"}, {"route": "agent"})))
