@@ -6,7 +6,7 @@ It compiles into a single self-contained native binary (`kv-dive.exe` on Windows
 
 ---
 
-## Highlights (`v0.2.0-rc.1`)
+## Highlights (`v0.2.0`)
 
 - **Out-of-the-box CLI onboarding, HUD settings & diagnostics**: Structured `clap` CLI (`kv-dive init`, `kv-dive doctor [--json]`, `--dump-config`), built-in frosted-glass HUD Settings drawer (`⚙`) with Push-to-Talk (`Alt+V`), mic hot-swap, Windows auto-start, DPAPI-protected API key config, graceful `--mic` fallback to Spotlight text mode when voice assets are absent, `scripts/setup-win.ps1` asset helper, Linux `flock` single-instance protection, and privacy-safe per-turn JSONL tracing (`DIVE_TRACE`).
 - **Unified 4-Dimensional Computer Use Evaluation System**: `benchmarks/run_all.py` + `benchmarks/common/` covering 14 reproducible suites (including `realworld-os-v1`, real-audio `voice-duplex-v1`, `safety-redteam-v1`, and `win-complex-v1`) with `dev`/`heldout` splits, Wilson 95% CI, exact McNemar paired tests, KVMem `/metrics` attribution, and orphan auditing.
@@ -20,7 +20,7 @@ It compiles into a single self-contained native binary (`kv-dive.exe` on Windows
 
 ```mermaid
 flowchart LR
-  CLI["kv-dive (v0.2.0-rc.1)<br/>init · doctor · --mic · --chat · --mcp · --run · --eval-server"]
+  CLI["kv-dive (v0.2.0)<br/>init · doctor · --mic · --chat · --mcp · --run · --eval-server"]
   CLI --> Audio["kv-audio<br/>cpal (Win) · parec/arecord (Linux)<br/>Silero VAD · SenseVoice-Small INT8 / Qwen3-ASR · Chimes"]
   CLI --> Core["kv-core<br/>runtime (engine · intent · SessionMemory · trace)<br/>planner (fast · compact · agent · SoM · reanchor · worker_proxy)<br/>grounding (surface · overlay · dom) · HudHub · MCP (16 tools)"]
   Core --> Client["kv-client<br/>OpenAI-compatible &amp; KVMem Duplex v2 (64K)<br/>prefill_only · kv_priority · vision_preencode · /v1/kv/interrupt"]
@@ -220,9 +220,9 @@ bash scripts/e2e-linux.sh --xephyr :99
 
 See [benchmarks/README.md](benchmarks/README.md) for all 14 reproducible suites (`realworld-os-v1`, `voice-duplex-v1`, `safety-redteam-v1`, `linux-duplex-v1`, `visual-hf-v1`, `visual-games-v1`, `visual-long-v1`, `linux-daily-v1`, `office-long-v1`, `win-complex-v1`, `v1`, `v2`, `public-win-v1`, and `daily-workflow-v1`) and the unified 4D scorecard runner (`benchmarks/run_all.py`).
 
-#### Unified 6-Suite 51-Task Linux Scorecard (`v0.1.0` → `v0.2.0-rc.1`, Ubuntu 22.04, RTX 4070 Ti SUPER 16 GiB, `Qwen4-35B-A3B`)
+#### Unified 6-Suite 51-Task Linux Scorecard (`v0.1.0` → `v0.2.0`, Ubuntu 22.04, RTX 4070 Ti SUPER 16 GiB, `Qwen4-35B-A3B`)
 
-| Suite | Tasks | `v0.1.0` Baseline | `v0.2.0-rc.1` | Notes |
+| Suite | Tasks | `v0.1.0` Baseline | `v0.2.0` | Notes |
 |---|---:|---:|---:|---|
 | `linux-duplex-v1` | 16 | 16/16 (`21.12 s`) | **16/16 (`17.68 s`)** | `1.19×` faster, `< 1 ms` barge-in |
 | `visual-hf-v1` (0-UIA `<canvas>`) | 6 | 6/6 (`84.78 s`) | **6/6 (`62.13 s`)** | `1.36×` faster, `kverr=0` |

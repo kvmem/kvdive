@@ -29,12 +29,12 @@ Reproducible real-desktop evaluation suites measuring end-to-end correctness (in
 python3 benchmarks/run_all.py --self-test
 
 # Run the core 6-suite 51-task evaluation and emit 4D Scorecard JSON + Markdown
-python3 benchmarks/run_all.py --suites core --label v0.2.0-rc --bin ./target/release/kv-dive
+python3 benchmarks/run_all.py --suites core --label v0.2.0 --bin ./target/release/kv-dive
 
 # Paired comparison between two frozen scorecards (Wilson 95% CI + exact McNemar p-value)
 python3 benchmarks/run_all.py --compare \
   benchmarks/results/scorecard-v0.1.0-base.json \
-  benchmarks/results/scorecard-v0.2.0-rc.json
+  benchmarks/results/scorecard-v0.2.0.json
 
 # Run a single suite against an isolated Xephyr display
 python3 benchmarks/suites/linux-duplex-v1/run.py --label codesign --xephyr :99

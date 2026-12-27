@@ -4,9 +4,9 @@ All notable changes to KV-Dive are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0-rc.1] - 2026-12-27
+## [0.2.0] - 2026-12-27
 
-Release candidate advancing **KV-Dive + KVMem** with a unified 4-Dimensional Computer Use Evaluation System, KVMem Duplex v2 64K sparse paging negotiation, out-of-the-box CLI onboarding/diagnostics, Windows HUD Settings/Push-to-Talk polish, and major modular refactors.
+Major release advancing **KV-Dive + KVMem** with a unified 4-Dimensional Computer Use Evaluation System, KVMem Duplex v2 64K sparse paging negotiation, out-of-the-box CLI onboarding/diagnostics, Windows HUD Settings/Push-to-Talk polish, and major modular refactors.
 
 ### Added
 
