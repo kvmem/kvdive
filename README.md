@@ -57,6 +57,7 @@ See [docs/architecture.md](docs/architecture.md) for detailed crate boundaries a
   - **Linux (x64, X11)** — Xorg or Xephyr desktop session. Compiles with zero C `-dev` headers; optional `python3-gi` + AT-SPI2 enables UI tree inspection, and optional `gir1.2-webkit2-4.1` (or `4.0`) enables the frosted-glass HUD (falls back cleanly to pure-Rust X11).
 - **Rust toolchain** (when building from source): Rust 1.85+ (`cargo build --release`).
 - **Local LLM server**: An OpenAI-compatible multimodal endpoint at `http://127.0.0.1:18200` (tested with KVMem running `Qwen4-35B-A3B` with `--retained-sessions 8` and vision enabled; override via `KVMEM_URL` and `KVMEM_MODEL`). Works with both stock OpenAI-compatible servers and co-designed KVMem servers (`integrations/kvmem/`).
+- **Remote LLM APIs**: Set `DIVE_API_MODE=openai_responses` for an OpenAI Responses endpoint or `DIVE_API_MODE=anthropic_messages` for an Anthropic Messages endpoint. Set `KVMEM_URL` to the provider base URL, such as `https://api.openai.com` or `https://api.anthropic.com`, and provide the matching API key. The planner keeps one internal chat and tool-call representation while the client translates requests and streaming responses for each protocol.
 - **Local voice assets** (required only for `--mic` / `--test-audio`; not bundled in Git; place under `./audio/` or set `DIVE_AUDIO_DIR`):
   - `audio/silero_vad.onnx`
   - `sherpa-onnx` C-API shared library + matching ONNX Runtime (`libsherpa-onnx-c-api.so` + `libonnxruntime.so` on Linux, `sherpa-onnx-c-api.dll` + `onnxruntime.dll` on Windows)
@@ -79,6 +80,8 @@ See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream project links 
 ```bash
 cargo build --release
 ```
+
+This checkout also supports a project-local toolchain. `./scripts/cargo-local.sh build --release` uses `.rustup` and `.cargo` under the repository and leaves the macOS-wide Rust installation untouched.
 
 ### 2. Initialize & Diagnose Environment
 
@@ -142,6 +145,8 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 |---|---|---|
 | `KVMEM_URL` | `http://127.0.0.1:18200` | Local OpenAI-compatible LLM endpoint (`DIVE_KVMEM_URL` also accepted) |
 | `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests (`DIVE_MODEL` also accepted) |
+| `DIVE_API_MODE` | `openai_compatible` | LLM wire protocol. Supported values are `openai_compatible`, `openai_responses`, and `anthropic_messages`. `KVMEM_API_MODE` and `DIVE_LLM_API_MODE` are aliases |
+| `KVMEM_API_KEY` | _(unset)_ | API key for the selected LLM endpoint. `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are accepted fallbacks |
 | `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa shared libs, and SenseVoice / `gg/` ASR assets |
 | `DIVE_ASR_BACKEND` | auto | Force ASR backend: `sensevoice` (in-process CPU ONNX) or `qwen3` (`llama-server`) |
 | `DIVE_ASR_LANG` | `auto` | Language hint passed to SenseVoice-Small (`auto`, `zh`, `en`, `ja`, `ko`, `yue`) |

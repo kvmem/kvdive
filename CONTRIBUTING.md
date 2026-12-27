@@ -13,6 +13,8 @@ Thank you for your interest in contributing to KV-Dive!
 
 ### Build & Verification Commands
 
+For a repository-local Rust setup, use `./scripts/cargo-local.sh` in place of `cargo`. It reads the toolchain from `.rustup` and the registry cache from `.cargo`, both of which are ignored by Git.
+
 Before opening a pull request, run the full static and test checks on your platform:
 
 ```bash

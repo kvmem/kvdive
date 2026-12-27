@@ -1,5 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use kv_client::LlmApiMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -380,14 +381,20 @@ impl EngineConfig {
                     .filter(|s| !s.trim().is_empty())
             })
             .unwrap_or_else(|| "http://127.0.0.1:18200".to_string());
-        let api_key = std::env::var("KVMEM_API_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("OPENAI_API_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let api_key = match LlmApiMode::from_env() {
+            LlmApiMode::AnthropicMessages => [
+                "KVMEM_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+            ],
+            _ => [
+                "KVMEM_API_KEY",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+            ],
+        }
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()));
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())
