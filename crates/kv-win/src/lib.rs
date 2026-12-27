@@ -30,7 +30,7 @@ pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
 #[cfg(windows)]
 pub use win_system::{
     is_autostart_enabled, is_current_process_elevated, protect_secret_dpapi,
-    set_autostart_enabled, unprotect_secret_dpapi,
+    set_autostart_enabled, unprotect_secret_dpapi, InstanceLock,
 };
 
 #[cfg(not(windows))]
@@ -43,6 +43,14 @@ mod stub {
 
     #[derive(Clone)]
     pub struct HudHandle;
+
+    pub struct InstanceLock;
+
+    impl InstanceLock {
+        pub fn acquire_default() -> Result<Self> {
+            Ok(Self)
+        }
+    }
 
     impl HudHandle {
         pub fn start(_headless: bool, _takeover: bool, _tx: UnboundedSender<HudSignal>) -> Self {
@@ -150,7 +158,7 @@ mod stub {
 }
 
 #[cfg(not(windows))]
-pub use stub::{HudHandle, HudSignal, WinDesktopBackend};
+pub use stub::{HudHandle, HudSignal, InstanceLock, WinDesktopBackend};
 
 #[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {

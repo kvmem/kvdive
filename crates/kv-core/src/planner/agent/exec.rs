@@ -921,6 +921,10 @@ pub(super) async fn execute_agent_tool(
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
+            let is_tab_close = chords.iter().any(|(k, m)| {
+                (k.eq_ignore_ascii_case("w") || k.eq_ignore_ascii_case("f4"))
+                    && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
+            });
             let may_change_window = has_modifier
                 || chords.iter().any(|(k, _)| {
                     matches!(
@@ -977,6 +981,11 @@ pub(super) async fn execute_agent_tool(
                     {
                         break;
                     }
+                }
+                if is_tab_close {
+                    // Browser tab-strip close animation lags window-title updates by ~150ms on
+                    // Windows; wait briefly so attach_ui_diff reads the post-close TabItem list.
+                    tokio::time::sleep(Duration::from_millis(160)).await;
                 }
             }
             let active_window_changed = !after_wid.is_empty() && after_wid != w.id;

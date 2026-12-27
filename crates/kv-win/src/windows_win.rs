@@ -357,15 +357,26 @@ fn extract_existing_file_arg_for_title(cmdline: &str, title: &str) -> Option<Str
 }
 
 /// Query active Explorer folder path AND selected file/folder paths via ShellWindows COM
-/// without spawning PowerShell.
+/// without spawning PowerShell. On Windows 11 tabbed File Explorer, all tabs share the same
+/// top-level `CabinetWClass` HWND, so we match `IShellBrowser::GetWindow()` against the
+/// active `ShellTabWindowClass` child window (first in Z-order) rather than always returning Tab 1.
 fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let need_uninit = hr.is_ok();
+        let active_tab_hwnd = FindWindowExW(
+            target_hwnd,
+            HWND::default(),
+            w!("ShellTabWindowClass"),
+            PCWSTR::null(),
+        )
+        .ok()
+        .filter(|h| !h.0.is_null());
         let res = (|| -> Option<(Option<String>, Vec<String>)> {
             let sw: IShellWindows =
                 CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
             let count = sw.Count().ok()?;
+            let mut fallback: Option<(Option<String>, Vec<String>)> = None;
             for i in 0..count {
                 let idx = VARIANT::from(i);
                 let Ok(disp) = sw.Item(&idx) else { continue };
@@ -382,6 +393,13 @@ fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<Stri
                 let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STOPLEVELBROWSER) else {
                     continue;
                 };
+                let is_active_tab = match active_tab_hwnd {
+                    Some(tab_h) => browser.GetWindow().map(|bh| bh == tab_h).unwrap_or(false),
+                    None => true,
+                };
+                if !is_active_tab && fallback.is_some() {
+                    continue;
+                }
                 let Ok(view) = browser.QueryActiveShellView() else {
                     continue;
                 };
@@ -425,9 +443,14 @@ fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<Stri
                         }
                     }
                 }
-                return Some((folder, selected_files));
+                if is_active_tab {
+                    return Some((folder, selected_files));
+                }
+                if fallback.is_none() {
+                    fallback = Some((folder, selected_files));
+                }
             }
-            None
+            fallback
         })();
         if need_uninit {
             CoUninitialize();

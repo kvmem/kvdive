@@ -439,17 +439,42 @@ pub(crate) async fn attach_ui_diff(
 
     let mut added = Vec::new();
     let mut changed = Vec::new();
+    let mut removed_tabs = Vec::new();
+    let mut live_tabs = Vec::new();
+    let mut tab_mutated = false;
     for (k, row) in cur_rows {
+        let is_tab = row.contains("] TabItem ");
+        if is_tab && live_tabs.len() < 12 {
+            live_tabs.push(row.clone());
+        }
         match last_ctrl_map.get(&k) {
-            None if added.len() < 20 => {
-                added.push(row.clone());
+            None => {
+                if is_tab {
+                    tab_mutated = true;
+                }
+                if added.len() < 20 {
+                    added.push(row.clone());
+                }
             }
-            Some(prev) if prev != &row && changed.len() < 12 => {
-                changed.push(row.clone());
+            Some(prev) if prev != &row => {
+                if is_tab {
+                    tab_mutated = true;
+                }
+                if changed.len() < 12 {
+                    changed.push(row.clone());
+                }
             }
             _ => {}
         }
         next_map.insert(k, row);
+    }
+    for (old_k, old_row) in last_ctrl_map.iter() {
+        if !next_map.contains_key(old_k) && old_row.contains("] TabItem ") {
+            tab_mutated = true;
+            if removed_tabs.len() < 8 {
+                removed_tabs.push(old_row.clone());
+            }
+        }
     }
     *last_ctrl_map = next_map;
     if !added.is_empty() {
@@ -457,6 +482,16 @@ pub(crate) async fn attach_ui_diff(
     }
     if !changed.is_empty() {
         obj.insert("ui_changed".into(), json!(changed));
+    }
+    if !removed_tabs.is_empty() {
+        obj.insert("ui_removed_tabs".into(), json!(removed_tabs));
+    }
+    let title_changed = obj
+        .get("title_changed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !live_tabs.is_empty() && (tab_mutated || title_changed) {
+        obj.insert("open_tabs".into(), json!(live_tabs));
     }
     *out_text = parsed.to_string();
 }
@@ -497,5 +532,43 @@ mod tests {
         assert!(hint.contains("folder=\"D:\\work\\docs\""));
         assert!(hint.contains("selected_files=[\"D:\\work\\docs\\report.pdf\", \"D:\\work\\docs\\notes.md\"]"));
         assert!(hint.contains("elevated=true(UAC_BLOCKS_INPUT)"));
+    }
+
+    #[test]
+    fn project_control_rows_marks_tab_items_consistently_for_open_tabs_tracking() {
+        let mk_tab = |key: &str, name: &str, selected: bool| crate::types::UiaElement {
+            key: key.into(),
+            kind: "TabItem".into(),
+            name: name.into(),
+            value: None,
+            focused: selected,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: false,
+            select_pattern: true,
+            selected,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([0, 0, 180, 34]),
+        };
+        let snap = UiaTreeSnapshot {
+            window_id: "1".into(),
+            title: "Gamma - Browser".into(),
+            bounds: "0,0,1000,700".into(),
+            elements: vec![
+                mk_tab("t1", "Alpha", false),
+                mk_tab("t2", "Gamma", true),
+            ],
+            truncated: false,
+        };
+        let rows = project_control_rows(&snap);
+        let tab_rows: Vec<&String> = rows
+            .iter()
+            .filter_map(|(_, r)| r.contains("] TabItem ").then_some(r))
+            .collect();
+        assert_eq!(tab_rows.len(), 2);
+        assert!(tab_rows[0].contains("Alpha"));
+        assert!(tab_rows[1].contains("selected") && tab_rows[1].contains("Gamma"));
     }
 }

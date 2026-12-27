@@ -86,7 +86,25 @@ try {
   }
 
   if (Test-Path $archivePath) { Remove-Item $archivePath -Force }
-  Compress-Archive -Path $stageDir -DestinationPath $archivePath -CompressionLevel Optimal -Force
+  # Use .NET ZipFile with explicit POSIX '/' separators instead of PowerShell 5.1
+  # Compress-Archive (which writes '\' separators that trigger warnings on macOS/Linux).
+  Add-Type -AssemblyName System.IO.Compression
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zipOut = [IO.Compression.ZipFile]::Open($archivePath, [IO.Compression.ZipArchiveMode]::Create)
+  try {
+    $baseLen = $stageParent.TrimEnd('\', '/').Length + 1
+    foreach ($f in (Get-ChildItem -Path $stageDir -Recurse -File | Sort-Object FullName)) {
+      $relPosix = $f.FullName.Substring($baseLen).Replace('\', '/')
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+        $zipOut,
+        $f.FullName,
+        $relPosix,
+        [IO.Compression.CompressionLevel]::Optimal
+      ) | Out-Null
+    }
+  } finally {
+    $zipOut.Dispose()
+  }
 } finally {
   if (Test-Path $stageParent) {
     Remove-Item -Path $stageParent -Recurse -Force -ErrorAction SilentlyContinue

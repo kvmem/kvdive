@@ -188,9 +188,15 @@ async fn async_main(args: CliArgs) -> Result<()> {
 
     // Default interactive full-duplex voice mode (`--mic`), falling back cleanly to
     // Spotlight text-only mode if local voice assets or microphones are absent.
-    #[cfg(target_os = "linux")]
     let _instance_lock = if std::env::var("DIVE_NO_LOCK").as_deref() != Ok("1") {
-        Some(kv_linux::InstanceLock::acquire_default()?)
+        #[cfg(target_os = "linux")]
+        {
+            Some(kv_linux::InstanceLock::acquire_default()?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Some(kv_win::InstanceLock::acquire_default()?)
+        }
     } else {
         None
     };

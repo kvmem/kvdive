@@ -22,6 +22,8 @@ pub struct Preferences {
     pub api_key: Option<String>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
+    /// Populated when a settings file exists on disk but failed JSON deserialization.
+    pub parse_error: Option<(PathBuf, String)>,
 }
 
 /// Partial update written atomically to `KV-Dive.settings.json` while preserving all
@@ -290,72 +292,89 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
         candidates.push(dir.join("KV-Dive.settings.json"));
         candidates.push(dir.join("settings.json"));
     }
+    let mut first_parse_error: Option<(PathBuf, String)> = None;
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<RawSettings>(&raw) {
-                // Strictly require boolean true (never string "true")
-                let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
-                let allow_system_input = parsed.allow_system_input.as_bool().unwrap_or(false);
-                let input_device = parsed
-                    .input_device
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let voice_mode = parsed
-                    .voice_mode
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s == "session" || s == "continuous" || s == "ptt");
-                let echo_suppress = parsed
-                    .echo_suppress
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s == "aec" || s == "gate" || s == "off");
-                let voice_idle_sec = parsed.voice_idle_sec;
-                let kvmem_url = parsed
-                    .kvmem_url
-                    .map(|s| s.trim().trim_end_matches('/').to_string())
-                    .filter(|s| !s.is_empty());
-                let api_mode = parsed
-                    .api_mode
-                    .as_deref()
-                    .and_then(kv_client::LlmApiMode::parse_strict)
-                    .map(|m| m.as_str().to_string());
-                let model = parsed
-                    .model
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let api_key = parsed
-                    .api_key
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let mut hints = Vec::new();
-                for (role, app) in &parsed.default_apps {
-                    hints.push(format!(
-                        "Default {} application: {} (id: {}).",
-                        role, app.name, app.id
-                    ));
+            match serde_json::from_str::<RawSettings>(&raw) {
+                Ok(parsed) => {
+                    // Strictly require boolean true (never string "true")
+                    let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
+                    let allow_system_input = parsed.allow_system_input.as_bool().unwrap_or(false);
+                    let input_device = parsed
+                        .input_device
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let voice_mode = parsed
+                        .voice_mode
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "session" || s == "continuous" || s == "ptt");
+                    let echo_suppress = parsed
+                        .echo_suppress
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "aec" || s == "gate" || s == "off");
+                    let voice_idle_sec = parsed.voice_idle_sec;
+                    let kvmem_url = parsed
+                        .kvmem_url
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty());
+                    let api_mode = parsed
+                        .api_mode
+                        .as_deref()
+                        .and_then(kv_client::LlmApiMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
+                    let model = parsed
+                        .model
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let api_key = parsed
+                        .api_key
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let mut hints = Vec::new();
+                    for (role, app) in &parsed.default_apps {
+                        hints.push(format!(
+                            "Default {} application: {} (id: {}).",
+                            role, app.name, app.id
+                        ));
+                    }
+                    let worker = parsed.worker.filter(|w| !w.cmd.trim().is_empty());
+                    return Preferences {
+                        allow_apps,
+                        allow_system_input,
+                        defaults: parsed.default_apps,
+                        input_device,
+                        worker,
+                        confirm_destructive: parsed.confirm_destructive,
+                        sound_enabled: parsed.sound_enabled,
+                        voice_mode,
+                        echo_suppress,
+                        voice_idle_sec,
+                        kvmem_url,
+                        api_mode,
+                        model,
+                        api_key,
+                        prompt_hint: hints.join(" "),
+                        source_path: Some(path),
+                        parse_error: None,
+                    };
                 }
-                let worker = parsed.worker.filter(|w| !w.cmd.trim().is_empty());
-                return Preferences {
-                    allow_apps,
-                    allow_system_input,
-                    defaults: parsed.default_apps,
-                    input_device,
-                    worker,
-                    confirm_destructive: parsed.confirm_destructive,
-                    sound_enabled: parsed.sound_enabled,
-                    voice_mode,
-                    echo_suppress,
-                    voice_idle_sec,
-                    kvmem_url,
-                    api_mode,
-                    model,
-                    api_key,
-                    prompt_hint: hints.join(" "),
-                    source_path: Some(path),
-                };
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to parse settings file {}: {}",
+                        path.display(),
+                        e
+                    );
+                    if first_parse_error.is_none() {
+                        first_parse_error = Some((path, e.to_string()));
+                    }
+                }
             }
         }
     }
-    Preferences::default()
+    Preferences {
+        parse_error: first_parse_error,
+        ..Preferences::default()
+    }
 }
 
 #[cfg(test)]
@@ -460,6 +479,23 @@ mod tests {
         assert!(loaded2.input_device.is_none());
         assert!(loaded2.api_key.is_none());
         assert_eq!(loaded2.voice_mode.as_deref(), Some("session"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_fails_closed_and_surfaces_parse_error() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-bad-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("KV-Dive.settings.json");
+        fs::write(&bad_path, r#"{"allowDesktopApps": true, "bad": true,}"#).unwrap();
+
+        let p = load_preferences(Some(&dir));
+        assert!(!p.allow_apps);
+        assert!(!p.allow_system_input);
+        assert!(p.source_path.is_none());
+        let (epath, emsg) = p.parse_error.expect("expected parse_error diagnostic");
+        assert_eq!(epath, bad_path);
+        assert!(!emsg.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
