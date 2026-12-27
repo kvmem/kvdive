@@ -998,11 +998,17 @@ pub async fn run_mic_mode(
 
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let voice_ev_open = voice.is_some();
+    let mut last_loopback_active = voice.as_ref().is_some_and(|v| v.is_loopback_active());
 
     loop {
         tokio::select! {
             _ = idle_tick.tick() => {
                 if let Some(ref v) = voice {
+                    let cur_lb = v.is_loopback_active();
+                    if cur_lb != last_loopback_active {
+                        last_loopback_active = cur_lb;
+                        settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                    }
                     let is_busy = active_task
                         .as_ref()
                         .map(|h| !h.is_finished())

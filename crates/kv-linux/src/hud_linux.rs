@@ -441,6 +441,8 @@ def place_window(w, h, centered=False):
     win.resize(w, h)
     win.move(x, y)
     GLib.idle_add(lambda: (win.move(state["x"], state["y"]), False)[1])
+    if not centered and not state["dragged"]:
+        GLib.timeout_add(35, lambda: (win.move(state["x"], state["y"]), False)[1])
     win.queue_draw()
     emit_rect()
 
