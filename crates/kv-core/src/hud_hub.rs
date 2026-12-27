@@ -27,7 +27,11 @@ pub struct HudSettingsState {
     pub voice_available: bool,
     pub voice_backend: String,
     pub voice_mode: String,
+    pub voice_session_active: bool,
     pub ptt_shortcut: String,
+    pub echo_suppress: String,
+    pub loopback_active: bool,
+    pub voice_idle_sec: u64,
     pub input_device: String,
     pub active_mic_name: String,
     pub available_mics: Vec<String>,
@@ -47,8 +51,12 @@ impl Default for HudSettingsState {
             endpoint_detail: "检测中…".into(),
             voice_available: false,
             voice_backend: "文字模式".into(),
-            voice_mode: "continuous".into(),
+            voice_mode: "session".into(),
+            voice_session_active: false,
             ptt_shortcut: "Alt+V".into(),
+            echo_suppress: "aec".into(),
+            loopback_active: false,
+            voice_idle_sec: 180,
             input_device: String::new(),
             active_mic_name: String::new(),
             available_mics: Vec::new(),
@@ -65,6 +73,10 @@ impl Default for HudSettingsState {
 pub struct HudSettingsPatch {
     #[serde(default)]
     pub voice_mode: Option<String>,
+    #[serde(default)]
+    pub echo_suppress: Option<String>,
+    #[serde(default)]
+    pub voice_idle_sec: Option<u64>,
     #[serde(default)]
     pub input_device: Option<String>,
     #[serde(default)]
@@ -92,6 +104,7 @@ pub enum HudSignal {
     OpenWorkspace,
     OpenFile(String),
     SubmitPrompt(String),
+    ToggleVoiceSession,
     PttState(bool),
     ToggleAutostart,
     UpdateSettings(HudSettingsPatch),
@@ -420,7 +433,7 @@ impl HudHub {
                 g.turn_started = Some(Instant::now());
                 g.final_elapsed_ms = None;
             }
-        } else if matches!(ev.state.as_str(), "muted" | "takeover") {
+        } else if matches!(ev.state.as_str(), "muted" | "standby" | "takeover") {
             g.turn_started = None;
             g.finished_at = None;
             g.audio_level = 0.0;

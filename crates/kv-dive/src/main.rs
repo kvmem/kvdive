@@ -28,6 +28,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    kv_win::init_process_dpi_awareness();
+
     // Instant zero-runtime helper path (~1ms cold start, zero Tokio/audio/KVMem init).
     #[cfg(target_os = "linux")]
     if std::env::args().skip(1).any(|a| a == "--input-reaper") {

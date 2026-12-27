@@ -33,7 +33,7 @@ pub fn state_accent(state: &str) -> Rgba {
         "thinking" => Rgba::new(167, 139, 250, 255),             // Soft Violet #A78BFA
         "acting" => Rgba::new(96, 165, 250, 255),                // Electric Blue #60A5FA
         "confirm" | "takeover" => Rgba::new(251, 146, 60, 255),  // Warm Orange #FB923C
-        "muted" => Rgba::new(148, 163, 184, 255),                // Cool Slate #94A3B8
+        "muted" | "standby" => Rgba::new(148, 163, 184, 255),    // Cool Slate #94A3B8
         "error" => Rgba::new(251, 113, 133, 255),                // Coral Rose #FB7185
         _ => Rgba::new(52, 211, 153, 255),                       // Emerald Mint #34D399
     }

@@ -1,3 +1,4 @@
+use kv_audio::aec::{EchoCanceller, EchoSuppressMode, AEC_FRAME_SAMPLES};
 use kv_audio::asr::{clean_asr_text, encode_wav_pcm16_16k};
 use kv_audio::vad::{UtteranceDetector, VadBackend, VadOutput, VadSegment};
 use std::collections::VecDeque;
@@ -123,6 +124,101 @@ fn wav_and_asr_text_cleaning_edge_cases() {
     assert_eq!(
         u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]),
         3200
+    );
+}
+
+#[test]
+fn speaker_bleed_triggers_vad_without_aec_and_is_blocked_with_aec() {
+    use std::f32::consts::PI;
+
+    let frames = 50usize;
+    let total = AEC_FRAME_SAMPLES * frames;
+    let mut far = vec![0.0f32; total];
+    // Frames 6..34 play rich speech-like audio over speakers, followed by silence to close VAD
+    for (i, slot) in far
+        .iter_mut()
+        .enumerate()
+        .take(AEC_FRAME_SAMPLES * 34)
+        .skip(AEC_FRAME_SAMPLES * 6)
+    {
+        let t = i as f32 / 16000.0;
+        let f0 = 155.0 + 30.0 * (2.0 * PI * 1.9 * t).sin();
+        let env = 0.65 + 0.35 * (2.0 * PI * 3.2 * t).sin();
+        *slot = ((2.0 * PI * f0 * t).sin() * 0.50
+            + (2.0 * PI * (f0 * 2.17) * t + 0.5).sin() * 0.32
+            + (2.0 * PI * (f0 * 3.41) * t + 1.1).sin() * 0.18)
+            * env
+            * 0.55;
+    }
+    // Simulate laptop speaker -> mic acoustic coupling (25 ms delay + 2 room reflections)
+    let delay = 400usize;
+    let mut mic_f = vec![0.0f32; total];
+    for (i, slot) in mic_f.iter_mut().enumerate() {
+        let mut s = 0.0f32;
+        if i >= delay {
+            s += 0.48 * far[i - delay];
+        }
+        if i >= delay + 41 {
+            s += 0.14 * far[i - delay - 41];
+        }
+        *slot = s.clamp(-0.95, 0.95);
+    }
+
+    let to_pcm = |slice: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(slice.len() * 2);
+        for &s in slice {
+            let v = (s * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // 1. Reproduce bug with AEC disabled: speaker playback triggers VAD into a Final utterance!
+    let mut det_off = UtteranceDetector::new(
+        Some(Box::new(SimpleVad::new(3))),
+        Box::new(SimpleVad::new(6)),
+        64,
+        None,
+    );
+    let mut aec_off = EchoCanceller::new(EchoSuppressMode::Off);
+    let mut off_finals = 0usize;
+    for f in 0..frames {
+        let s = f * AEC_FRAME_SAMPLES;
+        let pcm = to_pcm(&mic_f[s..s + AEC_FRAME_SAMPLES]);
+        let (cleaned, _) = aec_off.process_pcm_i16(&pcm, &far[s..s + AEC_FRAME_SAMPLES]);
+        for ev in det_off.feed(&cleaned) {
+            if matches!(ev, VadOutput::Final(_)) {
+                off_finals += 1;
+            }
+        }
+    }
+    assert!(
+        off_finals >= 1,
+        "expected raw speaker bleed to reproduce false VAD wake when AEC is Off"
+    );
+
+    // 2. Verify fix with AEC enabled: identical speaker bleed produces ZERO false VAD utterances!
+    let mut det_on = UtteranceDetector::new(
+        Some(Box::new(SimpleVad::new(3))),
+        Box::new(SimpleVad::new(6)),
+        64,
+        None,
+    );
+    let mut aec_on = EchoCanceller::new(EchoSuppressMode::Aec);
+    let mut on_finals = 0usize;
+    for f in 0..frames {
+        let s = f * AEC_FRAME_SAMPLES;
+        let pcm = to_pcm(&mic_f[s..s + AEC_FRAME_SAMPLES]);
+        let (cleaned, _) = aec_on.process_pcm_i16(&pcm, &far[s..s + AEC_FRAME_SAMPLES]);
+        for ev in det_on.feed(&cleaned) {
+            if matches!(ev, VadOutput::Final(_)) {
+                on_finals += 1;
+            }
+        }
+    }
+    assert_eq!(
+        on_finals, 0,
+        "AEC must prevent speaker playback from triggering false voice commands"
     );
 }
 

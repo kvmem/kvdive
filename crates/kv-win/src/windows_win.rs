@@ -616,8 +616,9 @@ pub fn list_windows_sync(
         };
         let active = h == fg;
         let min = unsafe { IsIconic(h).as_bool() };
-        let bounds =
-            window_rect_dpi(h).map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
+        let bounds = crate::capture_win::clamped_window_rect(h)
+            .or_else(|| window_rect_dpi(h).map(|r| [r.left, r.top, r.right, r.bottom]))
+            .map(|r| format!("{},{},{},{}", r[0], r[1], r[2], r[3]));
         let app_id = window_app_id(h);
         let (folder, selected_files) =
             if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {

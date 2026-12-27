@@ -8,7 +8,7 @@ use kv_core::types::{
     WorkerHudStatus,
 };
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -19,10 +19,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, GetDC, GetDeviceCaps, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, LOGPIXELSX, TRANSPARENT,
+    DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT,
+    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
@@ -44,18 +45,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
-    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON,
-    HTCLIENT, HTTRANSPARENT, ICONINFO, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongW, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
+    UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO,
+    KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
+    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_UPDATE: u32 = WM_APP + 1;
@@ -70,6 +72,7 @@ const WM_HUD_BALLOON: u32 = WM_APP + 9;
 const WM_HUD_WHEEL: u32 = WM_APP + 10;
 pub(crate) const WM_HUD_SHOW_MENU: u32 = WM_APP + 11;
 const WM_HUD_PTT: u32 = WM_APP + 12;
+const WM_HUD_VOICE_TOGGLE: u32 = WM_APP + 13;
 
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
@@ -145,7 +148,9 @@ static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DRAWER_PINNED: AtomicBool = AtomicBool::new(false);
 static HUD_UPDATE_QUEUED: AtomicBool = AtomicBool::new(false);
 static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
-static PTT_MODE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 0 = disabled (text-only), 1 = session/continuous tap toggle (Alt+V), 2 = hold-to-talk PTT (Alt+V).
+static VOICE_HOTKEY_MODE: AtomicU8 = AtomicU8::new(0);
+static VOICE_TOGGLE_DOWN: AtomicBool = AtomicBool::new(false);
 static PTT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 unsafe impl Send for HudRuntimeWindows {}
@@ -711,8 +716,35 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                 .map(|g| *g)
                 .unwrap_or(0);
             if hud_h != 0 {
-                // Push-to-Talk (hold Alt+V) when PTT mode is enabled.
-                if PTT_MODE_ENABLED.load(Ordering::Relaxed) {
+                // Global Alt+V voice hotkey:
+                // - mode 1 (session/continuous): single tap toggles voice session (Standby <-> Active).
+                // - mode 2 (ptt): hold Alt+V to talk, release to finish.
+                let hk_mode = VOICE_HOTKEY_MODE.load(Ordering::Relaxed);
+                if hk_mode == 1 {
+                    let is_v = info.vkCode == b'V' as u32;
+                    let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
+                    let alt_down = (info.flags.0 & 0x20) != 0;
+                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_v && alt_down {
+                        if !VOICE_TOGGLE_DOWN.swap(true, Ordering::SeqCst) {
+                            let _ = PostMessageW(
+                                HWND(hud_h as *mut core::ffi::c_void),
+                                WM_HUD_VOICE_TOGGLE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        return LRESULT(1);
+                    }
+                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                        && VOICE_TOGGLE_DOWN.load(Ordering::Relaxed)
+                        && (is_v || is_alt)
+                    {
+                        VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
+                        if is_v {
+                            return LRESULT(1);
+                        }
+                    }
+                } else if hk_mode == 2 {
                     let is_v = info.vkCode == b'V' as u32;
                     let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
                     let alt_down = (info.flags.0 & 0x20) != 0;
@@ -3234,13 +3266,38 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
         }
     }
 
-    let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
-    let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
-    let dst_x = (anim.target.x - (cx as i32)).clamp(0, (sw - win_w).max(0));
-    let dst_y = (anim.target.y - (cy as i32)).clamp(0, (sh - win_h).max(0));
+    let vdesk = crate::capture_win::virtual_screen_rect();
+    let (dst_x, dst_y) = crate::display_geom::clamp_halo_origin(
+        anim.target.x,
+        anim.target.y,
+        cx as i32,
+        cy as i32,
+        win_w,
+        win_h,
+        vdesk,
+    );
     present_canvas(halo_hwnd, dst_x, dst_y, &canvas);
     let _ = ShowWindow(halo_hwnd, SW_SHOWNOACTIVATE);
     true
+}
+
+unsafe fn active_monitor_work_area() -> RECT {
+    let fg = GetForegroundWindow();
+    if !fg.0.is_null() {
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid()
+            && GetMonitorInfoW(hmon, &mut info).as_bool()
+            && info.rcWork.right > info.rcWork.left
+            && info.rcWork.bottom > info.rcWork.top
+        {
+            return info.rcWork;
+        }
+    }
+    primary_work_area()
 }
 
 unsafe fn render_edge_aura(wins: &mut HudRuntimeWindows, state: &str, alpha: f32, phase_sec: f32) {
@@ -3254,7 +3311,7 @@ unsafe fn render_edge_aura(wins: &mut HudRuntimeWindows, state: &str, alpha: f32
         return;
     }
     let scale = hud_dpi_scale(wins.hud);
-    let work = primary_work_area();
+    let work = active_monitor_work_area();
     let w = (work.right - work.left).max(64);
     let h = (work.bottom - work.top).max(64);
     let thick = sp(9.0, scale).max(6);
@@ -3440,6 +3497,10 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_HUD_PTT => {
             emit_hud_signal(HudSignal::PttState(wp.0 != 0));
+            LRESULT(0)
+        }
+        WM_HUD_VOICE_TOGGLE => {
+            emit_hud_signal(HudSignal::ToggleVoiceSession);
             LRESULT(0)
         }
         WM_HUD_BALLOON => {
@@ -3749,7 +3810,8 @@ impl HudHandle {
         DRAWER_PINNED.store(false, Ordering::SeqCst);
         HUD_UPDATE_QUEUED.store(false, Ordering::SeqCst);
         PENDING_WHEEL_DELTA.store(0, Ordering::SeqCst);
-        PTT_MODE_ENABLED.store(false, Ordering::SeqCst);
+        VOICE_HOTKEY_MODE.store(0, Ordering::SeqCst);
+        VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
         PTT_ACTIVE.store(false, Ordering::SeqCst);
         LAST_ESC_MS.store(0, Ordering::SeqCst);
         let _ = HOOK_BOOT_TIME.get_or_init(Instant::now);
@@ -4057,12 +4119,26 @@ impl HudHandle {
         }
     }
 
-    /// Enable or disable global `Alt+V` Push-to-Talk key capture in the Windows keyboard hook.
-    pub fn set_ptt_mode(&self, enabled: bool) {
-        PTT_MODE_ENABLED.store(enabled, Ordering::SeqCst);
-        if !enabled {
+    /// Configure global `Alt+V` behavior in the Windows keyboard hook:
+    /// `"off"` (disabled), `"session"` / `"continuous"` (tap toggle), or `"ptt"` (hold-to-talk).
+    pub fn set_voice_hotkey_mode(&self, mode: &str) {
+        let code = match mode.trim().to_ascii_lowercase().as_str() {
+            "ptt" => 2,
+            "session" | "continuous" | "toggle" => 1,
+            _ => 0,
+        };
+        VOICE_HOTKEY_MODE.store(code, Ordering::SeqCst);
+        if code != 1 {
+            VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
+        }
+        if code != 2 {
             PTT_ACTIVE.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Enable or disable global `Alt+V` Push-to-Talk key capture in the Windows keyboard hook.
+    pub fn set_ptt_mode(&self, enabled: bool) {
+        self.set_voice_hotkey_mode(if enabled { "ptt" } else { "off" });
     }
 
     /// Start tracking a new assistant turn in the expanded live activity card.

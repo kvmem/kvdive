@@ -125,6 +125,12 @@ unsafe fn set_noactivate_style(hwnd: HWND, noactivate: bool) {
     }
 }
 
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
+
+thread_local! {
+    static ACTIVE_WV_CTRL: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
+}
+
 unsafe extern "system" fn wv_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => {
@@ -141,6 +147,27 @@ unsafe extern "system" fn wv_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 set_noactivate_style(hwnd, true);
             }
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_DPICHANGED_MSG if lp.0 != 0 => {
+            // Re-scale HUD window cleanly when dragged between monitors with different DPI scaling
+            // (e.g., 150% laptop screen <-> 100% external monitor).
+            let suggested = &*(lp.0 as *const RECT);
+            let w = (suggested.right - suggested.left).max(120);
+            let h = (suggested.bottom - suggested.top).max(32);
+            let x = suggested.left;
+            let y = suggested.top;
+            {
+                let mut g = lock_geo();
+                g.x = x;
+                g.y = y;
+                g.w = w;
+                g.h = h;
+            }
+            ACTIVE_WV_CTRL.with(|cell| {
+                let b = cell.borrow();
+                apply_window_bounds(hwnd, b.as_ref(), x, y, w, h);
+            });
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
@@ -591,6 +618,9 @@ impl WebViewHudHost {
                                         let url_w = HSTRING::from(url_c.as_str());
                                         let _ = wv.Navigate(PCWSTR(url_w.as_ptr()));
                                     }
+                                    ACTIVE_WV_CTRL.with(|cell| {
+                                        *cell.borrow_mut() = Some(ctrl.clone());
+                                    });
                                     *ctrl_inner.borrow_mut() = Some(ctrl);
                                     WEBVIEW_ACTIVE.store(true, Ordering::SeqCst);
                                     if !hidden {
@@ -639,6 +669,9 @@ impl WebViewHudHost {
     pub unsafe fn destroy(&mut self) {
         WEBVIEW_ACTIVE.store(false, Ordering::SeqCst);
         WEBVIEW_FOCUSABLE.store(false, Ordering::SeqCst);
+        ACTIVE_WV_CTRL.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         if let Some(ctrl) = self.controller.borrow_mut().take() {
             let _ = ctrl.Close();
         }

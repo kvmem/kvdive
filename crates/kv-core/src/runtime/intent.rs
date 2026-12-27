@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 static CANCEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:(?:停|停下|停止|停一下|先停一下|别动|别动了|别做了|算了|算了吧|取消|不用了|不要了|stop|cancel|never\s*mind|abort)[，,\s、]*){1,3}[。，！!.\s]*$").unwrap()
 });
+static SLEEP_VOICE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:好的|好|行|好了|行了|嗯|停|停下|先停一下|算了)[，,\s、]+)?(?:(?:结束|退出|关闭|停止|关掉|停掉)(?:语音控制|语音模式|语音|监听|录音)|语音(?:退出|结束|休眠|待命|关闭|停止)|(?:先|暂时|好了|行了)(?:不用了|不需要了|退下|退下吧|休息|休息吧|待命|待命吧)|(?:不用听了|别听了|别监听了|闭麦|关麦|静音吧|进入待命|待命吧|待命|进入休眠|休眠吧|休眠|去休息吧|休息吧|退下吧)|(?:stop\s+listening|end\s+voice(?:\s+control)?|exit\s+voice(?:\s+control)?|voice\s+off|go\s+to\s+sleep|sleep\s+mode|standby|mute\s+mic))[，,\s]*(?:谢谢|吧|啦|了)?[。，！!.\s]*$").unwrap()
+});
 static BACKCHANNEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:嗯|嗯嗯|哦|哦哦|好|好的|好吧|行|行吧|可以|对|对的|明白|知道了|ok|okay|yes|yeah|uh\s*huh)[。，！!.\s]*$")
         .unwrap()
@@ -26,6 +29,10 @@ pub fn is_fast_cancel_text(raw: &str) -> bool {
     CANCEL_RE.is_match(raw.trim())
 }
 
+pub fn is_voice_sleep_text(raw: &str) -> bool {
+    SLEEP_VOICE_RE.is_match(raw.trim())
+}
+
 pub fn is_backchannel_text(raw: &str) -> bool {
     BACKCHANNEL_RE.is_match(raw.trim())
 }
@@ -38,6 +45,7 @@ pub fn is_steer_prefix_text(raw: &str) -> bool {
 pub enum TurnMode {
     New,
     Cancel,
+    SleepVoice,
     Steer,
     Followup,
     Backchannel,
@@ -48,6 +56,7 @@ impl TurnMode {
         match self {
             Self::New => "new",
             Self::Cancel => "cancel",
+            Self::SleepVoice => "sleep_voice",
             Self::Steer => "steer",
             Self::Followup => "followup",
             Self::Backchannel => "backchannel",
@@ -127,6 +136,15 @@ impl TurnTracker {
 
     pub fn classify(&self, raw: &str) -> ClassifiedTurn {
         let text = raw.trim().to_string();
+        if SLEEP_VOICE_RE.is_match(&text) {
+            return ClassifiedTurn {
+                mode: TurnMode::SleepVoice,
+                prompt: text.clone(),
+                text,
+                interrupted_prev: None,
+                interrupted_receipts: 0,
+            };
+        }
         if CANCEL_RE.is_match(&text) {
             return ClassifiedTurn {
                 mode: TurnMode::Cancel,
@@ -240,5 +258,32 @@ mod tests {
         let f = t.classify("顺便把它关掉");
         assert_eq!(f.mode, TurnMode::Followup);
         assert!(f.prompt.contains("切换到第二个标签页"));
+
+        // Voice session exit commands must classify cleanly without hijacking app-close phrases
+        for phrase in [
+            "结束语音",
+            "退出语音控制。",
+            "好了，先不用了。",
+            "休眠吧",
+            "进入待命",
+            "闭麦",
+            "别听了",
+            "stop listening",
+            "go to sleep",
+        ] {
+            assert!(
+                is_voice_sleep_text(phrase),
+                "expected SleepVoice for {:?}",
+                phrase
+            );
+            assert_eq!(t.classify(phrase).mode, TurnMode::SleepVoice);
+        }
+        for non_sleep in ["退出", "退出浏览器", "关闭记事本", "停下", "算了，不用了。"] {
+            assert!(
+                !is_voice_sleep_text(non_sleep),
+                "must NOT classify {:?} as SleepVoice",
+                non_sleep
+            );
+        }
     }
 }

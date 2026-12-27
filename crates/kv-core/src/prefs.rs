@@ -14,6 +14,8 @@ pub struct Preferences {
     pub confirm_destructive: Option<bool>,
     pub sound_enabled: Option<bool>,
     pub voice_mode: Option<String>,
+    pub echo_suppress: Option<String>,
+    pub voice_idle_sec: Option<u64>,
     pub kvmem_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
@@ -29,6 +31,8 @@ pub struct PreferencesPatch {
     pub confirm_destructive: Option<bool>,
     pub sound_enabled: Option<bool>,
     pub voice_mode: Option<String>,
+    pub echo_suppress: Option<String>,
+    pub voice_idle_sec: Option<u64>,
     pub kvmem_url: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<Option<String>>,
@@ -52,6 +56,10 @@ struct RawSettings {
     sound_enabled: Option<bool>,
     #[serde(default, rename = "voiceMode")]
     voice_mode: Option<String>,
+    #[serde(default, rename = "echoSuppress")]
+    echo_suppress: Option<String>,
+    #[serde(default, rename = "voiceIdleSec")]
+    voice_idle_sec: Option<u64>,
     #[serde(default, rename = "kvmemUrl")]
     kvmem_url: Option<String>,
     #[serde(default)]
@@ -182,12 +190,26 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
         obj.insert("soundEnabled".into(), serde_json::Value::Bool(sound));
     }
     if let Some(ref mode) = patch.voice_mode {
-        let norm = if mode.eq_ignore_ascii_case("ptt") {
-            "ptt"
-        } else {
-            "continuous"
+        let norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "ptt" => "ptt",
+            "continuous" => "continuous",
+            _ => "session",
         };
         obj.insert("voiceMode".into(), serde_json::Value::String(norm.into()));
+    }
+    if let Some(ref echo) = patch.echo_suppress {
+        let norm = match echo.trim().to_ascii_lowercase().as_str() {
+            "gate" => "gate",
+            "off" => "off",
+            _ => "aec",
+        };
+        obj.insert(
+            "echoSuppress".into(),
+            serde_json::Value::String(norm.into()),
+        );
+    }
+    if let Some(idle_sec) = patch.voice_idle_sec {
+        obj.insert("voiceIdleSec".into(), serde_json::Value::Number(idle_sec.into()));
     }
     if let Some(ref url) = patch.kvmem_url {
         let trimmed = url.trim().trim_end_matches('/');
@@ -269,7 +291,12 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                 let voice_mode = parsed
                     .voice_mode
                     .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s == "continuous" || s == "ptt");
+                    .filter(|s| s == "session" || s == "continuous" || s == "ptt");
+                let echo_suppress = parsed
+                    .echo_suppress
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s == "aec" || s == "gate" || s == "off");
+                let voice_idle_sec = parsed.voice_idle_sec;
                 let kvmem_url = parsed
                     .kvmem_url
                     .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -299,6 +326,8 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                     confirm_destructive: parsed.confirm_destructive,
                     sound_enabled: parsed.sound_enabled,
                     voice_mode,
+                    echo_suppress,
+                    voice_idle_sec,
                     kvmem_url,
                     model,
                     api_key,
@@ -369,7 +398,9 @@ mod tests {
                 input_device: Some(Some("USB Mic".into())),
                 confirm_destructive: Some(false),
                 sound_enabled: Some(true),
-                voice_mode: Some("ptt".into()),
+                voice_mode: Some("session".into()),
+                echo_suppress: Some("gate".into()),
+                voice_idle_sec: Some(240),
                 kvmem_url: Some("https://api.example.com/".into()),
                 model: Some("demo-vl".into()),
                 api_key: Some(Some("dpapi:abc".into())),
@@ -388,7 +419,9 @@ mod tests {
         assert_eq!(loaded.input_device.as_deref(), Some("USB Mic"));
         assert_eq!(loaded.confirm_destructive, Some(false));
         assert_eq!(loaded.sound_enabled, Some(true));
-        assert_eq!(loaded.voice_mode.as_deref(), Some("ptt"));
+        assert_eq!(loaded.voice_mode.as_deref(), Some("session"));
+        assert_eq!(loaded.echo_suppress.as_deref(), Some("gate"));
+        assert_eq!(loaded.voice_idle_sec, Some(240));
         assert_eq!(loaded.kvmem_url.as_deref(), Some("https://api.example.com"));
         assert_eq!(loaded.model.as_deref(), Some("demo-vl"));
         assert_eq!(loaded.api_key.as_deref(), Some("dpapi:abc"));
@@ -406,7 +439,7 @@ mod tests {
         let loaded2 = load_preferences(Some(&dir));
         assert!(loaded2.input_device.is_none());
         assert!(loaded2.api_key.is_none());
-        assert_eq!(loaded2.voice_mode.as_deref(), Some("ptt"));
+        assert_eq!(loaded2.voice_mode.as_deref(), Some("session"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

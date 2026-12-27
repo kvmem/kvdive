@@ -1,6 +1,11 @@
 #![cfg(windows)]
 
-use crate::capture_win::{sample_region_luma, screen_dimensions, topmost_overlays};
+use crate::capture_win::{
+    clamped_window_rect, sample_region_luma, topmost_overlays, virtual_screen_rect,
+};
+use crate::display_geom::{
+    crop_rect_in_bounds, map_window_thousandths, point_in_bounds, to_abs_virtual_coords,
+};
 use crate::windows_win::{id_to_hwnd, is_protected_overlay_title, window_rect_dpi, window_title};
 use anyhow::Result;
 use kv_core::types::{MouseButton, OverlayClickResult, WindowInfo};
@@ -26,8 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetSystemMetrics, WindowFromPoint, GA_ROOT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetAncestor, GetForegroundWindow, WindowFromPoint, GA_ROOT,
 };
 
 fn root_window_at(x: i32, y: i32) -> HWND {
@@ -60,19 +64,7 @@ fn is_protected_at(x: i32, y: i32) -> bool {
 }
 
 fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
-    unsafe {
-        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        if !prev.is_invalid() {
-            let _ = SetThreadDpiAwarenessContext(prev);
-        }
-        let ax = (((x - vx) as f64) * 65535.0 / ((vw - 1).max(1) as f64)).round() as i32;
-        let ay = (((y - vy) as f64) * 65535.0 / ((vh - 1).max(1) as f64)).round() as i32;
-        (ax, ay)
-    }
+    to_abs_virtual_coords(x, y, virtual_screen_rect())
 }
 
 pub fn click_point_raw(x: i32, y: i32) -> bool {
@@ -137,8 +129,8 @@ pub fn click_point_raw_button(x: i32, y: i32, button: MouseButton) -> bool {
 }
 
 pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
-    let (sw, sh) = screen_dimensions();
-    if x < 0 || y < 0 || x >= sw || y >= sh {
+    let vdesk = virtual_screen_rect();
+    if !point_in_bounds(x, y, vdesk) {
         return OverlayClickResult {
             dispatched: false,
             blocked: Some("out-of-bounds".into()),
@@ -162,22 +154,19 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
             window_gone: false,
         };
     }
-    let patch_size = 260;
-    let half = 130;
-    let pl = (x - half).min(sw - patch_size).max(0);
-    let pt = (y - half).min(sh - patch_size).max(0);
-    let pw = patch_size.min(sw - pl);
-    let ph = patch_size.min(sh - pt);
+    let [pl, pt, pr, pb] = crop_rect_in_bounds(x, y, 260, vdesk);
+    let pw = (pr - pl).max(1);
+    let ph = (pb - pt).max(1);
 
     let before_win = root_window_at(x, y);
-    let before_ovs = topmost_overlays(sw, sh).len();
+    let before_ovs = topmost_overlays(vdesk).len();
     let before = sample_region_luma(pl, pt, pw, ph, 32, 32);
 
     let ok = click_point_raw(x, y);
     std::thread::sleep(Duration::from_millis(380));
 
     let after_win = root_window_at(x, y);
-    let after_ovs = topmost_overlays(sw, sh).len();
+    let after_ovs = topmost_overlays(vdesk).len();
     let after = sample_region_luma(pl, pt, pw, ph, 32, 32);
 
     let mut changed_cells = 0usize;
@@ -225,13 +214,12 @@ pub fn click_window_relative_button_sync(
     if unsafe { GetForegroundWindow() != hwnd } {
         return false;
     }
-    let Some(r) = window_rect_dpi(hwnd) else {
+    let Some(rect) = clamped_window_rect(hwnd).or_else(|| {
+        window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom])
+    }) else {
         return false;
     };
-    let x = r.left
-        + (((r.right - r.left) as f64) * (x_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
-    let y = r.top
-        + (((r.bottom - r.top) as f64) * (y_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    let (x, y) = map_window_thousandths(rect, x_thou, y_thou);
     if is_protected_at(x, y) {
         return false;
     }
@@ -251,15 +239,13 @@ pub fn drag_window_relative_sync(
     if unsafe { GetForegroundWindow() != hwnd } {
         return false;
     }
-    let Some(r) = window_rect_dpi(hwnd) else {
+    let Some(rect) = clamped_window_rect(hwnd).or_else(|| {
+        window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom])
+    }) else {
         return false;
     };
-    let w = (r.right - r.left) as f64;
-    let h = (r.bottom - r.top) as f64;
-    let sx = r.left + (w * (from_x_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
-    let sy = r.top + (h * (from_y_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
-    let ex = r.left + (w * (to_x_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
-    let ey = r.top + (h * (to_y_thou.clamp(0, 1000) as f64) / 1000.0).round() as i32;
+    let (sx, sy) = map_window_thousandths(rect, from_x_thou, from_y_thou);
+    let (ex, ey) = map_window_thousandths(rect, to_x_thou, to_y_thou);
     if is_protected_at(sx, sy) || is_protected_at(ex, ey) {
         return false;
     }

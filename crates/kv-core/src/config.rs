@@ -31,6 +31,9 @@ pub struct RuntimeConfigSnapshot {
     pub vad_threshold: f32,
     pub vad_silence_ms: u32,
     pub vad_preroll_ms: u32,
+    pub voice_mode: String,
+    pub echo_suppress: String,
+    pub voice_idle_sec: u32,
     pub stream_asr: bool,
     pub asr_backend: String,
     pub worker_configured: bool,
@@ -138,6 +141,15 @@ impl RuntimeConfigSnapshot {
             vad_threshold,
             vad_silence_ms,
             vad_preroll_ms,
+            voice_mode: std::env::var("DIVE_VOICE_MODE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "session".into()),
+            echo_suppress: std::env::var("DIVE_ECHO_SUPPRESS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "aec".into()),
+            voice_idle_sec: env_u32_clamped("DIVE_VOICE_IDLE_SEC", 180, 0, 3600, &mut warnings),
             stream_asr: env_bool("DIVE_STREAM_ASR", true),
             asr_backend: std::env::var("DIVE_ASR_BACKEND").unwrap_or_else(|_| "auto".into()),
             worker_configured: cfg.worker.is_some(),

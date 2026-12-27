@@ -1,5 +1,9 @@
 #![cfg(windows)]
 
+use crate::display_geom::{
+    clamp_rect_to_bounds, crop_rect_in_bounds, is_bottom_taskbar_on_monitor,
+    multi_monitor_screen_max_edge,
+};
 use crate::windows_win::{
     enum_visible_hwnds, hwnd_to_id, id_to_hwnd, is_protected_overlay_title, window_rect_dpi,
     window_title,
@@ -12,18 +16,19 @@ use image::RgbImage;
 use kv_core::types::{CropCapture, OverlayWindow, Rect, ScreenCapture, WindowInfo};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetBrushOrgEx,
+    SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowLongW, IsIconic, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN,
-    WS_EX_TOPMOST,
+    GetSystemMetrics, GetWindowLongW, IsIconic, GWL_EXSTYLE, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_TOPMOST,
 };
 
 struct CachedRegion {
@@ -264,16 +269,96 @@ pub fn sample_region_luma(sx: i32, sy: i32, sw: i32, sh: i32, gw: i32, gh: i32) 
     }
 }
 
-pub fn screen_dimensions() -> (i32, i32) {
+/// Return the full multi-monitor virtual desktop rectangle `[left, top, right, bottom]`
+/// in physical Per-Monitor-V2 pixels (supports negative origins for left/top external displays).
+pub fn virtual_screen_rect() -> [i32; 4] {
     unsafe {
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let out = if vw > 0 && vh > 0 {
+            [vx, vy, vx + vw, vy + vh]
+        } else {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
+            [0, 0, sw, sh]
+        };
         if !prev.is_invalid() {
             let _ = SetThreadDpiAwarenessContext(prev);
         }
-        (sw, sh)
+        out
     }
+}
+
+/// Return the monitor physical rectangle containing `(x, y)` (or the nearest monitor), falling
+/// back to `virtual_screen_rect()`.
+pub fn monitor_rect_for_point(x: i32, y: i32) -> [i32; 4] {
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let out = if !hmon.is_invalid()
+            && GetMonitorInfoW(hmon, &mut info).as_bool()
+            && info.rcMonitor.right > info.rcMonitor.left
+            && info.rcMonitor.bottom > info.rcMonitor.top
+        {
+            [
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
+            ]
+        } else {
+            virtual_screen_rect()
+        };
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        out
+    }
+}
+
+/// Return the monitor physical rectangle containing `hwnd`, falling back to `virtual_screen_rect()`.
+pub fn monitor_rect_for_window(hwnd: HWND) -> [i32; 4] {
+    unsafe {
+        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let out = if !hmon.is_invalid()
+            && GetMonitorInfoW(hmon, &mut info).as_bool()
+            && info.rcMonitor.right > info.rcMonitor.left
+            && info.rcMonitor.bottom > info.rcMonitor.top
+        {
+            [
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
+            ]
+        } else {
+            virtual_screen_rect()
+        };
+        if !prev.is_invalid() {
+            let _ = SetThreadDpiAwarenessContext(prev);
+        }
+        out
+    }
+}
+
+/// Return `hwnd`'s physical rectangle clamped to the full virtual desktop so capture,
+/// `WindowInfo.bounds`, `zoom_region`, and relative click/drag share an exact 1:1 coordinate frame
+/// across all monitors (including negative-origin external monitors and maximized `-8px` borders).
+pub fn clamped_window_rect(hwnd: HWND) -> Option<[i32; 4]> {
+    let r = window_rect_dpi(hwnd)?;
+    clamp_rect_to_bounds([r.left, r.top, r.right, r.bottom], virtual_screen_rect())
 }
 
 pub fn protected_rects() -> Vec<[i32; 4]> {
@@ -297,7 +382,7 @@ pub fn protected_rects() -> Vec<[i32; 4]> {
     rects
 }
 
-pub fn topmost_overlays(sw: i32, sh: i32) -> Vec<OverlayWindow> {
+pub fn topmost_overlays(vdesk: [i32; 4]) -> Vec<OverlayWindow> {
     let mut out = Vec::new();
     for h in enum_visible_hwnds() {
         if unsafe { IsIconic(h).as_bool() } {
@@ -317,22 +402,24 @@ pub fn topmost_overlays(sw: i32, sh: i32) -> Vec<OverlayWindow> {
         let Some(r) = window_rect_dpi(h) else {
             continue;
         };
-        let w = r.right - r.left;
-        let ht = r.bottom - r.top;
+        let win = [r.left, r.top, r.right, r.bottom];
+        let w = win[2] - win[0];
+        let ht = win[3] - win[1];
         if w < 40 || ht < 30 {
             continue;
         }
-        if r.right <= 0 || r.bottom <= 0 || r.left >= sw || r.top >= sh {
+        if clamp_rect_to_bounds(win, vdesk).is_none() {
             continue;
         }
-        // Skip bottom taskbar bars
-        if w >= sw - 20 && ht <= 100 && r.bottom >= sh - 4 {
+        // Skip bottom taskbar bars on whichever monitor this window resides on
+        let mon = monitor_rect_for_window(h);
+        if is_bottom_taskbar_on_monitor(win, mon) {
             continue;
         }
         out.push(OverlayWindow {
             id: hwnd_to_id(h),
             title,
-            bounds: [r.left, r.top, r.right, r.bottom],
+            bounds: win,
         });
     }
     out
@@ -340,12 +427,8 @@ pub fn topmost_overlays(sw: i32, sh: i32) -> Vec<OverlayWindow> {
 
 pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String> {
     let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
-    let r = window_rect_dpi(hwnd).ok_or_else(|| anyhow!("GetWindowRect failed"))?;
-    let (sw, sh) = screen_dimensions();
-    let left = r.left.max(0);
-    let top = r.top.max(0);
-    let right = r.right.min(sw);
-    let bottom = r.bottom.min(sh);
+    let [left, top, right, bottom] = clamped_window_rect(hwnd)
+        .ok_or_else(|| anyhow!("Window outside virtual desktop bounds"))?;
     let w = right - left;
     let h = bottom - top;
     let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
@@ -361,12 +444,8 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
 /// `StretchBlt(HALFTONE)`, skipping RGB allocation, JPEG encoding, base64, and JPEG decoding.
 pub fn capture_window_gray_sync(target: &WindowInfo, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
     let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
-    let r = window_rect_dpi(hwnd).ok_or_else(|| anyhow!("GetWindowRect failed"))?;
-    let (sw, sh) = screen_dimensions();
-    let left = r.left.max(0);
-    let top = r.top.max(0);
-    let right = r.right.min(sw);
-    let bottom = r.bottom.min(sh);
+    let [left, top, right, bottom] = clamped_window_rect(hwnd)
+        .ok_or_else(|| anyhow!("Window outside virtual desktop bounds"))?;
     let w = right - left;
     let h = bottom - top;
     let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
@@ -390,24 +469,20 @@ pub fn capture_window_region_sync(
     max_edge: u32,
 ) -> Result<String> {
     let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
-    let r = window_rect_dpi(hwnd).ok_or_else(|| anyhow!("GetWindowRect failed"))?;
-    let (sw, sh) = screen_dimensions();
-    let left = r.left.max(0);
-    let top = r.top.max(0);
-    let right = r.right.min(sw);
-    let bottom = r.bottom.min(sh);
+    let [left, top, right, bottom] = clamped_window_rect(hwnd)
+        .ok_or_else(|| anyhow!("Window outside virtual desktop bounds"))?;
     let ww = (right - left).max(1) as f64;
     let wh = (bottom - top).max(1) as f64;
     let rx1 = region_norm[0].clamp(0, 980);
     let ry1 = region_norm[1].clamp(0, 980);
     let rx2 = region_norm[2].clamp(rx1 + 20, 1000);
     let ry2 = region_norm[3].clamp(ry1 + 20, 1000);
-    let cl = (left + (ww * rx1 as f64 / 1000.0).floor() as i32).clamp(0, sw - 1);
-    let ct = (top + (wh * ry1 as f64 / 1000.0).floor() as i32).clamp(0, sh - 1);
-    let cr = (left + (ww * rx2 as f64 / 1000.0).ceil() as i32).clamp(cl + 16, sw);
-    let cb = (top + (wh * ry2 as f64 / 1000.0).ceil() as i32).clamp(ct + 16, sh);
-    let cw = cr - cl;
-    let ch = cb - ct;
+    let cl = (left + (ww * rx1 as f64 / 1000.0).floor() as i32).clamp(left, right - 1);
+    let ct = (top + (wh * ry1 as f64 / 1000.0).floor() as i32).clamp(top, bottom - 1);
+    let cr = (left + (ww * rx2 as f64 / 1000.0).ceil() as i32).clamp((cl + 16).min(right), right);
+    let cb = (top + (wh * ry2 as f64 / 1000.0).ceil() as i32).clamp((ct + 16).min(bottom), bottom);
+    let cw = (cr - cl).max(1);
+    let ch = (cb - ct).max(1);
     let cached_sub = {
         let cache = LAST_CAPTURED_REGION.get_or_init(|| Mutex::new(None));
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -438,24 +513,29 @@ pub fn capture_window_region_sync(
 }
 
 pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
-    let (sw, sh) = screen_dimensions();
-    if sw < 64 || sh < 64 {
+    let vdesk = virtual_screen_rect();
+    let vx = vdesk[0];
+    let vy = vdesk[1];
+    let vw = vdesk[2] - vdesk[0];
+    let vh = vdesk[3] - vdesk[1];
+    if vw < 64 || vh < 64 {
         return Err(anyhow!("Screen metrics unavailable"));
     }
-    let (dst_w, dst_h) = scaled_dimensions(sw, sh, max_edge);
-    let img = capture_region_rgb_scaled(0, 0, sw, sh, dst_w, dst_h)?;
+    let eff_edge = multi_monitor_screen_max_edge(vw, vh, max_edge);
+    let (dst_w, dst_h) = scaled_dimensions(vw, vh, eff_edge);
+    let img = capture_region_rgb_scaled(vx, vy, vw, vh, dst_w, dst_h)?;
     let image_data_url = encode_jpeg_data_url(&img, 0, 85)?;
-    if dst_w == sw && dst_h == sh {
-        store_cached_region(0, 0, sw, sh, img);
+    if dst_w == vw && dst_h == vh {
+        store_cached_region(vx, vy, vw, vh, img);
     }
     let protected = protected_rects();
-    let overlays = topmost_overlays(sw, sh);
+    let overlays = topmost_overlays(vdesk);
     Ok(ScreenCapture {
         screen: Rect {
-            left: 0,
-            top: 0,
-            right: sw,
-            bottom: sh,
+            left: vx,
+            top: vy,
+            right: vx + vw,
+            bottom: vy + vh,
         },
         protected,
         overlays,
@@ -464,13 +544,11 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
 }
 
 pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
-    let (sw, sh) = screen_dimensions();
+    let mon = monitor_rect_for_point(x, y);
     let sz = (size as i32).max(64);
-    let half = sz / 2;
-    let cl = (x - half).min(sw - sz).max(0);
-    let ct = (y - half).min(sh - sz).max(0);
-    let cw = sz.min(sw - cl);
-    let ch = sz.min(sh - ct);
+    let [cl, ct, cr, cb] = crop_rect_in_bounds(x, y, sz, mon);
+    let cw = (cr - cl).max(1);
+    let ch = (cb - ct).max(1);
     let cached_sub = {
         let cache = LAST_CAPTURED_REGION.get_or_init(|| Mutex::new(None));
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());

@@ -59,7 +59,7 @@ mod x11_hud {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU8};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::sync::oneshot;
@@ -599,6 +599,7 @@ Gtk.main()
         tx: Option<mpsc::Sender<HudCmd>>,
         hub: Option<HudHub>,
         acting: Arc<AtomicBool>,
+        voice_hotkey_mode: Arc<AtomicU8>,
         headless: bool,
         confirm_rects: Arc<Mutex<Option<ConfirmButtonRects>>>,
     }
@@ -611,7 +612,7 @@ Gtk.main()
             "transcribing" => 0xFBBF24, // amber
             "thinking" => 0xA78BFA,     // violet
             "acting" => 0x60A5FA,       // electric blue
-            "takeover" | "muted" => 0x64748B,
+            "takeover" | "muted" | "standby" => 0x64748B,
             "error" => 0xEF4444, // rose
             _ => 0x22C55E,
         }
@@ -765,6 +766,8 @@ Gtk.main()
             let (tx, rx) = mpsc::channel::<HudCmd>();
             let acting = Arc::new(AtomicBool::new(false));
             let acting_bg = acting.clone();
+            let voice_hotkey_mode = Arc::new(AtomicU8::new(0));
+            let voice_hotkey_mode_bg = voice_hotkey_mode.clone();
             let confirm_rects = Arc::new(Mutex::new(None));
             let confirm_rects_bg = confirm_rects.clone();
             let hud_screen_rect = Arc::new(Mutex::new([0i32; 4]));
@@ -818,9 +821,11 @@ Gtk.main()
                     let depth = screen.root_depth;
                     let sw = screen.width_in_pixels as i32;
 
-                    // Global Alt+Shift+S (Stop), Alt+Shift+M (Mute), and Spotlight (Alt+Space or Alt+Shift+Space) grabs
+                    // Global Alt+Shift+S (Stop), Alt+Shift+M (Mute), Alt+V (Voice Session / PTT),
+                    // and Spotlight (Alt+Space or Alt+Shift+Space) grabs
                     let kc_s = find_keycode(&conn, b's' as u32);
                     let kc_m = find_keycode(&conn, b'm' as u32);
+                    let kc_v = find_keycode(&conn, b'v' as u32);
                     let kc_space = if !headless && webkit_active {
                         find_keycode(&conn, 0x0020)
                     } else {
@@ -845,6 +850,31 @@ Gtk.main()
                             );
                         }
                     }
+                    let mut v_grabbed = false;
+                    if let Some(v_kc) = kc_v {
+                        let ok = conn
+                            .grab_key(false, root, ModMask::M1, v_kc, GrabMode::ASYNC, GrabMode::ASYNC)
+                            .ok()
+                            .and_then(|c| c.check().ok())
+                            .is_some();
+                        if ok {
+                            v_grabbed = true;
+                            for lv in lock_variants.iter().skip(1) {
+                                let _ = conn.grab_key(
+                                    false,
+                                    root,
+                                    ModMask::M1 | *lv,
+                                    v_kc,
+                                    GrabMode::ASYNC,
+                                    GrabMode::ASYNC,
+                                );
+                            }
+                        }
+                    }
+                    let mut linux_ptt_active = false;
+                    let mut last_v_toggle = Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now);
                     let mut spotlight_mod: Option<ModMask> = None;
                     if let Some(sp_kc) = kc_space {
                         let try_grab_space = |m: ModMask| -> bool {
@@ -1314,6 +1344,17 @@ Gtk.main()
                                         }
                                     } else if Some(kp.detail) == kc_m {
                                         let _ = sig_tx.send(HudSignal::Mute);
+                                    } else if v_grabbed && Some(kp.detail) == kc_v {
+                                        let hk = voice_hotkey_mode_bg.load(Ordering::Relaxed);
+                                        if hk == 1 {
+                                            if last_v_toggle.elapsed() >= Duration::from_millis(260) {
+                                                last_v_toggle = Instant::now();
+                                                let _ = sig_tx.send(HudSignal::ToggleVoiceSession);
+                                            }
+                                        } else if hk == 2 && !linux_ptt_active {
+                                            linux_ptt_active = true;
+                                            let _ = sig_tx.send(HudSignal::PttState(true));
+                                        }
                                     } else if spotlight_mod.is_some() && Some(kp.detail) == kc_space
                                     {
                                         if let Some(ref h) = hub_bg {
@@ -1402,21 +1443,39 @@ Gtk.main()
                             last_poll = Instant::now();
                             let ts_ms = now_ms();
                             // Non-intrusive double-Escape stop (Esc+Esc within 550ms)
-                            if let Some(esc_kc) = kc_esc {
+                            if kc_esc.is_some() || linux_ptt_active {
                                 if let Ok(km_c) = conn.query_keymap() {
                                     if let Ok(km) = km_c.reply() {
-                                        let idx = (esc_kc / 8) as usize;
-                                        let bit = esc_kc % 8;
-                                        let esc_down = idx < km.keys.len()
-                                            && (km.keys[idx] & (1u8 << bit)) != 0;
-                                        if esc_det.observe(ts_ms, esc_down)
-                                            && last_takeover.elapsed() >= Duration::from_millis(500)
-                                        {
-                                            last_takeover = Instant::now();
-                                            let _ = crate::safety_linux::cancel_and_release_inputs_now();
-                                            let _ = sig_tx.send(HudSignal::Stop);
-                                            if active_confirm.is_some() {
-                                                resolve_confirm_dec = Some(ConfirmDecision::Stopped);
+                                        if let Some(esc_kc) = kc_esc {
+                                            let idx = (esc_kc / 8) as usize;
+                                            let bit = esc_kc % 8;
+                                            let esc_down = idx < km.keys.len()
+                                                && (km.keys[idx] & (1u8 << bit)) != 0;
+                                            if esc_det.observe(ts_ms, esc_down)
+                                                && last_takeover.elapsed() >= Duration::from_millis(500)
+                                            {
+                                                last_takeover = Instant::now();
+                                                let _ = crate::safety_linux::cancel_and_release_inputs_now();
+                                                let _ = sig_tx.send(HudSignal::Stop);
+                                                if active_confirm.is_some() {
+                                                    resolve_confirm_dec = Some(ConfirmDecision::Stopped);
+                                                }
+                                            }
+                                        }
+                                        if linux_ptt_active {
+                                            let v_still_down = kc_v
+                                                .map(|vk| {
+                                                    let idx = (vk / 8) as usize;
+                                                    let bit = vk % 8;
+                                                    idx < km.keys.len()
+                                                        && (km.keys[idx] & (1u8 << bit)) != 0
+                                                })
+                                                .unwrap_or(false);
+                                            let hk_now =
+                                                voice_hotkey_mode_bg.load(Ordering::Relaxed);
+                                            if !v_still_down || hk_now != 2 {
+                                                linux_ptt_active = false;
+                                                let _ = sig_tx.send(HudSignal::PttState(false));
                                             }
                                         }
                                     }
@@ -1540,6 +1599,13 @@ Gtk.main()
                             let _ = conn.ungrab_key(kc, root, base_mod | lv);
                         }
                     }
+                    if v_grabbed {
+                        if let Some(v_kc) = kc_v {
+                            for lv in lock_variants {
+                                let _ = conn.ungrab_key(v_kc, root, ModMask::M1 | lv);
+                            }
+                        }
+                    }
                     if let (Some(sp_kc), Some(sp_mod)) = (kc_space, spotlight_mod) {
                         for lv in lock_variants {
                             let _ = conn.ungrab_key(sp_kc, root, sp_mod | lv);
@@ -1556,6 +1622,7 @@ Gtk.main()
                 tx: if spawned.is_ok() { Some(tx) } else { None },
                 hub,
                 acting,
+                voice_hotkey_mode,
                 headless,
                 confirm_rects,
             }
@@ -1592,7 +1659,18 @@ Gtk.main()
             }
         }
 
-        pub fn set_ptt_mode(&self, _enabled: bool) {}
+        pub fn set_voice_hotkey_mode(&self, mode: &str) {
+            let code = match mode.trim().to_ascii_lowercase().as_str() {
+                "ptt" => 2,
+                "session" | "continuous" | "toggle" => 1,
+                _ => 0,
+            };
+            self.voice_hotkey_mode.store(code, Ordering::SeqCst);
+        }
+
+        pub fn set_ptt_mode(&self, enabled: bool) {
+            self.set_voice_hotkey_mode(if enabled { "ptt" } else { "off" });
+        }
 
         pub fn begin_turn(&self, prompt: &str) {
             if let Some(ref hub) = self.hub {
@@ -1753,6 +1831,7 @@ mod stub_hud {
         pub fn set_audio_level(&self, _level: f32) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+        pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}

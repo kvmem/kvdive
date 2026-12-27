@@ -165,7 +165,8 @@
   .shell[data-state="acting"]       { --accent: var(--apple-blue);   --accent-soft: rgba(10,132,255,0.15);  --accent-border: rgba(10,132,255,0.34); }
   .shell[data-state="confirm"],
   .shell[data-state="takeover"]     { --accent: var(--apple-orange); --accent-soft: rgba(255,159,10,0.16);  --accent-border: rgba(255,159,10,0.40); }
-  .shell[data-state="muted"]        { --accent: #8e8e93;             --accent-soft: rgba(142,142,147,0.14); --accent-border: rgba(142,142,147,0.28); }
+  .shell[data-state="muted"],
+  .shell[data-state="standby"]      { --accent: #8e8e93;             --accent-soft: rgba(142,142,147,0.14); --accent-border: rgba(142,142,147,0.28); }
   .shell[data-state="error"]        { --accent: var(--apple-red);    --accent-soft: rgba(255,69,58,0.16);   --accent-border: rgba(255,69,58,0.38); }
 
   .shell {
@@ -936,6 +937,7 @@
     if (state === "transcribing" || state === "thinking") return "理解中";
     if (state === "acting") return "执行中";
     if (state === "muted") return "已静音";
+    if (state === "standby") return "语音待命";
     if (state === "takeover") return "已暂停";
     if (state === "error") return rawLabel || "遇到一点问题";
     if (rawLabel && !rawLabel.includes("KV-Dive")) return rawLabel;
@@ -1009,7 +1011,8 @@
     settings: {
       kvmem_url: "http://127.0.0.1:18200", model: "qwen4-35b-a3b", has_api_key: false,
       endpoint_ok: false, endpoint_detail: "检测中…", voice_available: false,
-      voice_backend: "文字模式", voice_mode: "continuous", ptt_shortcut: "Alt+V",
+      voice_backend: "文字模式", voice_mode: "session", voice_session_active: false, ptt_shortcut: "Alt+V",
+      echo_suppress: "aec", loopback_active: false, voice_idle_sec: 180,
       input_device: "", active_mic_name: "", available_mics: [],
       confirm_destructive: true, sound_enabled: true, autostart_supported: false, autostart_enabled: false,
     },
@@ -1195,7 +1198,18 @@
     const prevScroll = bodyElBefore ? bodyElBefore.scrollTop : 0;
     const themeIcon = currentTheme === "dark" ? ICONS.sun : ICONS.moon;
     const themeTitle = currentTheme === "dark" ? "切换浅色磨砂主题" : "切换深色玻璃主题";
-    const muted = snap.state === "muted";
+    const isStandby = snap.state === "standby"
+      || (snap.state === "ready" && snap.settings && snap.settings.voice_available
+          && snap.settings.voice_mode === "session" && !snap.settings.voice_session_active);
+    const muted = snap.state === "muted" || isStandby;
+    const wakeKey = (snap.settings && snap.settings.ptt_shortcut) || "Alt+V";
+    const micBtnTitle = isStandby
+      ? ("开启语音会话 (" + wakeKey + ")")
+      : (snap.state === "muted"
+          ? "恢复监听 (Alt+Shift+M)"
+          : ((snap.settings && snap.settings.voice_mode === "session")
+              ? ("结束语音回待命 (" + wakeKey + ")")
+              : "静音 (Alt+Shift+M)"));
 
     let html = "";
     if (mode === "confirm") {
@@ -1230,7 +1244,7 @@
           '<input id="spotlight-input" class="spotlight-input" type="text" autocomplete="off" placeholder="想让 KV-Dive 帮你做什么？" value="' + escHtml(draftText) + '" />' +
           '<div class="spotlight-actions">' +
             '<button type="button" class="icon-btn" data-act="theme" title="' + themeTitle + '">' + themeIcon + '</button>' +
-            '<button type="button" class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="静音切换">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
+            '<button type="button" class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="' + escHtml(micBtnTitle) + '">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
             '<button class="send-btn" type="submit" title="执行"' + (draftText.trim() ? '' : ' disabled') + '>' + ICONS.send + '</button>' +
           '</div>' +
         '</form>' +
@@ -1240,7 +1254,9 @@
         '</div>';
     } else if (mode === "pill") {
       const histCount = (snap.history || []).length;
-      const titleTxt = muted ? "已静音" : (snap.worker ? humanWorkerTitle(snap.worker) : "KV-Dive");
+      const titleTxt = isStandby
+        ? ("待命 · " + wakeKey)
+        : (snap.state === "muted" ? "已静音" : (snap.worker ? humanWorkerTitle(snap.worker) : "KV-Dive"));
       html =
         '<div class="pill-bar" data-drag="1">' +
           '<span class="orb' + (snap.worker ? ' pulse' : '') + '"></span>' +
@@ -1250,7 +1266,7 @@
               (histCount > 0 ? '<span class="pill-sub-dot">' + histCount + '</span>' : '')) +
           '</div>' +
           '<div class="pill-actions">' +
-            '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="' + (muted ? '恢复监听 (Alt+Shift+M)' : '静音 (Alt+Shift+M)') + '">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
+            '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="' + escHtml(micBtnTitle) + '">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
             '<button class="icon-btn" data-act="open-drawer" title="展开详情">' + ICONS.chevDown + '</button>' +
           '</div>' +
         '</div>';
@@ -1298,7 +1314,20 @@
       const st = snap.settings || {};
       const epOk = !!st.endpoint_ok;
       const voiceOk = !!st.voice_available;
-      const isPtt = st.voice_mode === "ptt";
+      const vmode = st.voice_mode || "session";
+      const isSession = vmode === "session";
+      const isPtt = vmode === "ptt";
+      const isCont = vmode === "continuous";
+      const echoMode = st.echo_suppress || "aec";
+      const idleSec = (typeof st.voice_idle_sec === "number") ? st.voice_idle_sec : 180;
+      const vmodeSub = isSession
+        ? ("轻按 " + (st.ptt_shortcut || "Alt+V") + " 开启连续对话，说「结束语音」自动待命")
+        : (isPtt ? ("按住 " + (st.ptt_shortcut || "Alt+V") + " 说话，松开执行") : "启动即持续监听，静音请按 Alt+Shift+M");
+      const echoSub = echoMode === "off"
+        ? "已关闭（戴耳机时可选）"
+        : (st.loopback_active
+            ? (echoMode === "gate" ? "强抑制已开启 · 已接管系统外放参考流" : "自适应回声消除已生效 · 边放视频也可语音打断")
+            : "等待系统外放参考流（无外放时自动直通）");
       const mics = Array.isArray(st.available_mics) ? st.available_mics : [];
       const curMic = st.input_device || "";
       const micOptions = ['<option value=""' + (curMic === "" ? ' selected' : '') + '>系统默认麦克风</option>']
@@ -1354,13 +1383,41 @@
               '<div class="set-row">' +
                 '<div class="set-label-wrap">' +
                   '<div class="set-label">触发方式</div>' +
-                  '<div class="set-sub">' + (isPtt ? ("按住 " + (st.ptt_shortcut || "Alt+V") + " 说话，松开执行") : "开口即听，静音请按 Alt+Shift+M") + '</div>' +
+                  '<div class="set-sub">' + escHtml(vmodeSub) + '</div>' +
                 '</div>' +
                 '<div class="seg">' +
-                  '<button data-set-vmode="continuous" class="' + (!isPtt ? 'active' : '') + '"' + (voiceOk ? '' : ' disabled') + '>持续监听</button>' +
+                  '<button data-set-vmode="session" class="' + (isSession ? 'active' : '') + '"' + (voiceOk ? '' : ' disabled') + '>语音会话</button>' +
                   '<button data-set-vmode="ptt" class="' + (isPtt ? 'active' : '') + '"' + (voiceOk ? '' : ' disabled') + '>按住说话</button>' +
+                  '<button data-set-vmode="continuous" class="' + (isCont ? 'active' : '') + '"' + (voiceOk ? '' : ' disabled') + '>始终监听</button>' +
                 '</div>' +
               '</div>' +
+              (voiceOk ? (
+                '<div class="set-row">' +
+                  '<div class="set-label-wrap">' +
+                    '<div class="set-label">外放防误触</div>' +
+                    '<div class="set-sub">' + escHtml(echoSub) + '</div>' +
+                  '</div>' +
+                  '<div class="seg">' +
+                    '<button data-set-echo="aec" class="' + (echoMode === 'aec' ? 'active' : '') + '">回声消除</button>' +
+                    '<button data-set-echo="gate" class="' + (echoMode === 'gate' ? 'active' : '') + '">强抑制</button>' +
+                    '<button data-set-echo="off" class="' + (echoMode === 'off' ? 'active' : '') + '">关闭</button>' +
+                  '</div>' +
+                '</div>'
+              ) : '') +
+              (voiceOk && isSession ? (
+                '<div class="set-row">' +
+                  '<div class="set-label-wrap">' +
+                    '<div class="set-label">空闲自动待命</div>' +
+                    '<div class="set-sub">长时间未说话且无任务时自动闭麦休眠</div>' +
+                  '</div>' +
+                  '<select id="set-idle-select" class="mac-select" style="width:auto;min-width:92px;">' +
+                    '<option value="60"' + (idleSec === 60 ? ' selected' : '') + '>1 分钟</option>' +
+                    '<option value="180"' + (idleSec === 180 ? ' selected' : '') + '>3 分钟</option>' +
+                    '<option value="300"' + (idleSec === 300 ? ' selected' : '') + '>5 分钟</option>' +
+                    '<option value="0"' + (idleSec === 0 ? ' selected' : '') + '>不自动</option>' +
+                  '</select>' +
+                '</div>'
+              ) : '') +
               (voiceOk ? (
                 '<div class="set-row-col">' +
                   '<div class="set-label">麦克风设备</div>' +
@@ -1635,6 +1692,24 @@
           postHost({ type: "set_focusable", value: false });
         });
       }
+      const idleSel = document.getElementById("set-idle-select");
+      if (idleSel) {
+        idleSel.addEventListener("pointerdown", () => {
+          postHost({ type: "set_focusable", value: true });
+        });
+        idleSel.addEventListener("blur", () => {
+          postHost({ type: "set_focusable", value: false });
+        });
+        idleSel.addEventListener("change", () => {
+          const val = parseInt(idleSel.value, 10);
+          if (!Number.isNaN(val)) {
+            if (snap.settings) snap.settings.voice_idle_sec = val;
+            sendAction({ type: "update_settings", voice_idle_sec: val });
+          }
+          idleSel.blur();
+          postHost({ type: "set_focusable", value: false });
+        });
+      }
       const epForm = document.getElementById("endpoint-form");
       if (epForm) {
         const uEl = document.getElementById("set-ep-url");
@@ -1787,6 +1862,14 @@
       const vm = vmodeBtn.dataset.setVmode;
       if (snap.settings) snap.settings.voice_mode = vm;
       sendAction({ type: "update_settings", voice_mode: vm });
+      render();
+      return;
+    }
+    const echoBtn = e.target.closest("[data-set-echo]");
+    if (echoBtn && !echoBtn.disabled) {
+      const em = echoBtn.dataset.setEcho;
+      if (snap.settings) snap.settings.echo_suppress = em;
+      sendAction({ type: "update_settings", echo_suppress: em });
       render();
       return;
     }

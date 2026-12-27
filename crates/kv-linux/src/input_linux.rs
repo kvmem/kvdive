@@ -718,15 +718,24 @@ pub fn click_window_relative_button_sync(
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
-    with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+    with_x11(|conn, _sn, root, sw, sh, atoms| {
         if button != MouseButton::Hover {
             let _ = focus_window_x11(conn, atoms, root, win);
         }
         let Some(r) = window_rect_root(conn, root, win) else {
             return Ok(false);
         };
-        let x = r.left + (r.width() * x_thousandths.clamp(0, 1000)) / 1000;
-        let y = r.top + (r.height() * y_thousandths.clamp(0, 1000)) / 1000;
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        let (bx, by, bw, bh) = if rr > l && bb > t {
+            (l, t, rr - l, bb - t)
+        } else {
+            (r.left, r.top, r.width(), r.height())
+        };
+        let x = bx + (bw * x_thousandths.clamp(0, 1000)) / 1000;
+        let y = by + (bh * y_thousandths.clamp(0, 1000)) / 1000;
         Ok(click_abs_x11_button(conn, root, x, y, button).is_ok())
     })
     .unwrap_or(false)
@@ -742,15 +751,24 @@ pub fn drag_window_relative_sync(
     let Some(win) = parse_window_id(&target.id) else {
         return false;
     };
-    with_x11(|conn, _sn, root, _sw, _sh, atoms| {
+    with_x11(|conn, _sn, root, sw, sh, atoms| {
         let _ = focus_window_x11(conn, atoms, root, win);
         let Some(r) = window_rect_root(conn, root, win) else {
             return Ok(false);
         };
-        let sx = r.left + (r.width() * from_x_thousandths.clamp(0, 1000)) / 1000;
-        let sy = r.top + (r.height() * from_y_thousandths.clamp(0, 1000)) / 1000;
-        let ex = r.left + (r.width() * to_x_thousandths.clamp(0, 1000)) / 1000;
-        let ey = r.top + (r.height() * to_y_thousandths.clamp(0, 1000)) / 1000;
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        let (bx, by, bw, bh) = if rr > l && bb > t {
+            (l, t, rr - l, bb - t)
+        } else {
+            (r.left, r.top, r.width(), r.height())
+        };
+        let sx = bx + (bw * from_x_thousandths.clamp(0, 1000)) / 1000;
+        let sy = by + (bh * from_y_thousandths.clamp(0, 1000)) / 1000;
+        let ex = bx + (bw * to_x_thousandths.clamp(0, 1000)) / 1000;
+        let ey = by + (bh * to_y_thousandths.clamp(0, 1000)) / 1000;
         if is_input_cancelled() {
             let _ = release_all_inputs_on_conn(conn, root, Instant::now());
             return Ok(false);

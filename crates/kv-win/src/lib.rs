@@ -1,3 +1,4 @@
+pub mod display_geom;
 pub mod folder;
 pub mod hud_render;
 #[allow(dead_code)]
@@ -51,6 +52,7 @@ mod stub {
         pub fn set_audio_level(&self, _level: f32) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+        pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
@@ -175,6 +177,22 @@ pub fn unprotect_secret_dpapi(stored: &str) -> Option<String> {
 pub fn is_current_process_elevated() -> bool {
     false
 }
+
+/// Enable process-wide Per-Monitor V2 DPI awareness on Windows so `SendInput`, `GetWindowRect`,
+/// `GetSystemMetrics`, `WH_MOUSE_LL`, UIA, and WebView2 all share a single physical virtual-screen
+/// coordinate space across mixed-DPI laptop + external monitor setups.
+#[cfg(windows)]
+pub fn init_process_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn init_process_dpi_awareness() {}
 
 #[cfg(windows)]
 mod win_impl {
