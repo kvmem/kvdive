@@ -4,6 +4,7 @@
 //! metadata without storing raw user text or replies (set `DIVE_TRACE_INCLUDE_TEXT=1` to include
 //! truncated previews for local debugging).
 
+use crate::runtime::monitor::SpeedMetrics;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -24,6 +25,7 @@ pub struct TurnTraceRecord {
     pub kv_hit_pct: f64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
+    pub speed: SpeedMetrics,
     pub prewarm_hit: bool,
     pub cancelled: bool,
     pub spoken_chars: usize,
@@ -121,6 +123,9 @@ mod tests {
             kv_hit_pct: 94.5,
             prompt_tokens: 1800,
             cached_tokens: 1701,
+            speed: SpeedMetrics::from_measurements(
+                820, 210, 1800, 1701, 64, 2, 1, 2, 210, 610, 400,
+            ),
             prewarm_hit: true,
             cancelled: false,
             spoken_chars: 12,
@@ -133,6 +138,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid json");
         assert_eq!(parsed["route"], "controls");
         assert_eq!(parsed["kv_hit_pct"], 94.5);
+        assert_eq!(parsed["speed"]["tokens_per_second"], 104.9);
+        assert_eq!(parsed["speed"]["actions_per_minute"], 146.3);
         assert!(parsed.get("spoken_preview").is_none());
         let _ = fs::remove_dir_all(&dir);
     }

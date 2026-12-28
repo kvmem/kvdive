@@ -318,6 +318,7 @@ impl McpServer {
                         "elapsed_ms": out.elapsed_ms,
                         "ttfa_ms": out.ttfa_ms,
                         "kv_hit_pct": kv_hit_pct,
+                        "speed": out.speed,
                         "steps": out.steps,
                         "verify": out.verify,
                         "cancelled": out.cancelled,

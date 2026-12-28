@@ -8,7 +8,7 @@ It compiles into a single self-contained native binary (`kv-dive.exe` on Windows
 
 ## Highlights (`v0.2.0`)
 
-- **Out-of-the-box CLI onboarding, HUD settings & diagnostics**: Structured `clap` CLI (`kv-dive init`, `kv-dive doctor [--json]`, `--dump-config`), built-in frosted-glass HUD Settings drawer (`⚙`) with Push-to-Talk (`Alt+V`), mic hot-swap, Windows auto-start, DPAPI-protected API key config, graceful `--mic` fallback to Spotlight text mode when voice assets are absent, `scripts/setup-win.ps1` asset helper, Linux `flock` single-instance protection, and privacy-safe per-turn JSONL tracing (`DIVE_TRACE`).
+- **Out-of-the-box CLI onboarding, HUD settings & diagnostics**: Structured `clap` CLI (`kv-dive init`, `kv-dive doctor [--json]`, `--dump-config`), built-in frosted-glass HUD Settings drawer (`⚙`) with Push-to-Talk (`Alt+V`), mic hot-swap, Windows auto-start, DPAPI-protected API key config, graceful `--mic` fallback to Spotlight text mode when voice assets are absent, `scripts/setup-win.ps1` asset helper, Linux `flock` single-instance protection, and privacy-safe per-turn JSONL tracing (`DIVE_TRACE`) with measured speed labels for token, action, LLM-call, and tool-call rates.
 - **Unified 4-Dimensional Computer Use Evaluation System**: `benchmarks/run_all.py` + `benchmarks/common/` covering 14 reproducible suites (including `realworld-os-v1`, real-audio `voice-duplex-v1`, `safety-redteam-v1`, and `win-complex-v1`) with `dev`/`heldout` splits, Wilson 95% CI, exact McNemar paired tests, KVMem `/metrics` attribution, and orphan auditing.
 - **KVMem Full-Duplex Co-Design v2 & 64K Sparse Context Paging**: Negotiates `max_context` / `kvmem_budget` / `kvmem_sparse_paging` via `/v1/kv/capabilities` so 50+ step multi-image visual sessions stay append-only past 32K without full-prefix recomputation; speculative `SpeechStart` zero-decode prefill, `vision_preencode` overlap, and `< 1 ms` server-side `/v1/kv/interrupt` cancellation.
 - **Stronger zero-UIA visual grounding & input resilience**: Pure-CPU on-demand Set-of-Mark (`#1..#24` candidate badges + `candidate_id`), adaptive `paste_text` visual-diff fallback to literal key chords for `<canvas>` / custom inputs, obstructing popup recovery, and defense-in-depth executable extension-tampering guardrails.
@@ -171,7 +171,7 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_X11_NO_SHM` | `0` | Disable Linux X11 MIT-SHM fast capture and fall back to standard `GetImage` (`1` disables SHM) |
 | `DIVE_NO_REAPER` | `0` | Disable Linux `InputReaperGuard` helper process (`1` disables; not recommended for daily use) |
 | `DIVE_NO_LOCK` | `0` | Disable Linux advisory `flock` single-instance guard in `--mic` mode (`1` disables) |
-| `DIVE_TRACE` | `1` | Record lightweight privacy-safe per-turn JSONL trace (`0` disables; raw text omitted unless `DIVE_TRACE_TEXT=1`) |
+| `DIVE_TRACE` | `1` | Record lightweight privacy-safe per-turn JSONL trace with `speed` labels (`0` disables; raw text omitted unless `DIVE_TRACE_TEXT=1`) |
 | `DIVE_TRACE_PATH` | `~/.local/share/kv-dive/traces/turns.jsonl` | Override path for per-turn JSONL trace file (auto-rotates at 10 MiB) |
 | `KVDIVE_WORKER_CMD` | _(unset)_ | Optional external slow-brain CLI agent for deep research / office / coding tasks (also `"worker"` in `settings.json`) |
 | `KVDIVE_WORKER_ARGS` | `[]` | JSON array of extra CLI arguments for `KVDIVE_WORKER_CMD` |
@@ -184,6 +184,23 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `RUST_LOG` | `warn` | Tracing filter (e.g., `kv_core=info` for step-by-step decision logs) |
 
 > **Tip — External slow-brain worker context budgets**: When pointing an external CLI worker (`KVDIVE_WORKER_CMD`) at the same local KVMem endpoint, align the worker's configured `contextWindow`, `maxTokens`, and auto-compaction `headroomTokens` with the server's actual context window so `contextWindow - maxTokens - headroomTokens > 0` (for example, `contextWindow: 65536`, `maxTokens: 8192`, `headroomTokens: 8192`).
+
+### Speed telemetry
+
+Every completed `--run`, eval-server, and MCP `desktop_do` turn includes a `speed` object. The same object is written to the JSONL trace. The labels use these measured boundaries.
+
+| Label | Formula | Timing boundary |
+|---|---|---|
+| `tokens_per_second` | completion tokens / decode seconds | LLM decode time after TTFT |
+| `tokens_per_minute` | `tokens_per_second × 60` | LLM decode time after TTFT |
+| `end_to_end_tokens_per_second` | completion tokens / wall seconds | Full engine turn |
+| `actions_per_second` | dispatched actions / wall seconds | Full engine turn |
+| `actions_per_minute` | `actions_per_second × 60` | Full engine turn |
+| `llm_calls_per_second` | LLM calls / wall seconds | Full engine turn |
+| `tool_calls_per_second` | tool calls / wall seconds | Full engine turn |
+| `kv_hit_pct` | cached prompt tokens / prompt tokens × 100 | KVMem usage reported for the turn |
+
+The payload also includes `wall_time_ms`, `ttfa_ms`, `prefill_ms`, `decode_ms`, `tool_ms`, and the token and call counts used by each formula. A zero denominator reports `0.0`.
 
 ---
 

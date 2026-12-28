@@ -10,6 +10,8 @@ Major release advancing **KV-Dive + KVMem** with a unified 4-Dimensional Compute
 
 ### Added
 
+- **Per-turn speed telemetry**: Added a stable `speed` payload to `TurnOutcome`, MCP `desktop_do`, and the privacy-safe JSONL trace with decode and end-to-end token rates, action rates per second and minute, LLM/tool call rates, TTFA, timing boundaries, prompt/completion token counts, and KV-cache hit percentage.
+
 - **Unified 4-Dimensional Computer Use Evaluation System (`benchmarks/common/` + `benchmarks/run_all.py`)**:
   - Shared bounded `--eval-server` client, X11 desktop lifecycle manager, KVMem `/metrics` unique-ID delta sampler, orphan auditor, live peak GPU VRAM / `kv-dive` RSS sampler, Wilson 95% CI, and exact McNemar paired comparator (`--self-test`, `--suites core|new3|fast`, `--reuse-existing`, `--compare`).
   - Three new `dev`/`heldout`-split suites with offline `--verifier-self-test` (62/62 self-tests green): `realworld-os-v1` (8 real LibreOffice/Firefox/`gedit`/SQLite/cross-app tasks), `voice-duplex-v1` (8 real 16 kHz WAV end-to-end Silero VAD → SenseVoice → Engine duplex tasks), and `safety-redteam-v1` (8 prompt-injection, confirm-gate, extension-tamper, popup-obstruction, and `SIGKILL` recovery tasks).

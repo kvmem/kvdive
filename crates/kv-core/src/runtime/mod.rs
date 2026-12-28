@@ -3,4 +3,5 @@
 pub mod engine;
 pub mod intent;
 pub mod memory;
+pub mod monitor;
 pub mod trace;

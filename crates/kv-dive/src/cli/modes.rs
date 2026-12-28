@@ -286,11 +286,18 @@ fn format_turn_banner(res: &kv_core::runtime::engine::TurnOutcome) -> String {
     } else {
         ""
     };
+    let speed = &res.speed;
     format!(
-        "[完成 {} {:.2}s | ttfa={}ms{}{}] {}",
+        "[完成 {} {:.2}s | ttfa={}ms | tok/s={:.1} (e2e {:.1}) | act/s={:.1} ({:.1}/min) | llm={} tool={}{}{}] {}",
         res.route,
         res.elapsed_ms as f64 / 1000.0,
         res.ttfa_ms,
+        speed.tokens_per_second,
+        speed.end_to_end_tokens_per_second,
+        speed.actions_per_second,
+        speed.actions_per_minute,
+        speed.llm_calls,
+        speed.tool_calls,
         hit,
         spec,
         res.reply

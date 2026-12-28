@@ -10,6 +10,7 @@ use crate::runtime::intent::{
     is_backchannel_text, is_fast_cancel_text, is_steer_prefix_text, TurnMode, TurnTracker,
 };
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
+use crate::runtime::monitor::SpeedMetrics;
 use crate::types::{
     ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, WindowAction,
     WindowInfo,
@@ -299,6 +300,9 @@ pub struct TurnOutcome {
     pub turn_mode: String,
     #[serde(default)]
     pub profile: TurnProfile,
+    /// Measured per-turn throughput and latency labels for dashboards and automation clients.
+    #[serde(default)]
+    pub speed: SpeedMetrics,
 }
 
 struct LiveConfigOverrides {
@@ -754,6 +758,7 @@ impl DesktopEngine {
                 cancelled: false,
                 turn_mode: "empty".into(),
                 profile: TurnProfile::default(),
+                speed: SpeedMetrics::default(),
             };
         }
 
@@ -797,6 +802,7 @@ impl DesktopEngine {
                 cancelled: false,
                 turn_mode: classified.mode.as_str().into(),
                 profile: TurnProfile::default(),
+                speed: SpeedMetrics::default(),
             };
         }
 
@@ -898,6 +904,7 @@ impl DesktopEngine {
                 cancelled: cancel.is_cancelled(),
                 turn_mode: classified.mode.as_str().into(),
                 profile: TurnProfile::default(),
+                speed: SpeedMetrics::default(),
             },
             FastOutcome::Controls { window } => {
                 let prewarmed = self.prewarmed_screen.lock().await.take().filter(|pw| {
@@ -958,6 +965,7 @@ impl DesktopEngine {
                         cancelled: cancel.is_cancelled(),
                         turn_mode: classified.mode.as_str().into(),
                         profile: TurnProfile::default(),
+                        speed: SpeedMetrics::default(),
                     },
                     CompactOutcome::Delegate {
                         compact_calls,
@@ -1021,6 +1029,7 @@ impl DesktopEngine {
                             cancelled: cancel.is_cancelled(),
                             turn_mode: classified.mode.as_str().into(),
                             profile: TurnProfile::default(),
+                            speed: SpeedMetrics::default(),
                         }
                     }
                 }
@@ -1086,6 +1095,7 @@ impl DesktopEngine {
                     cancelled: cancel.is_cancelled(),
                     turn_mode: classified.mode.as_str().into(),
                     profile: TurnProfile::default(),
+                    speed: SpeedMetrics::default(),
                 }
             }
         };
@@ -1107,6 +1117,19 @@ impl DesktopEngine {
         outcome.codesign_active = stats.codesign_active;
         outcome.cancelled = cancel.is_cancelled();
         outcome.profile = telemetry.snapshot_profile();
+        outcome.speed = SpeedMetrics::from_measurements(
+            outcome.elapsed_ms,
+            outcome.ttfa_ms,
+            outcome.prompt_tokens,
+            outcome.cached_tokens,
+            outcome.profile.completion_tokens,
+            outcome.actions_dispatched,
+            outcome.profile.llm_calls.len(),
+            outcome.profile.tool_calls.len(),
+            outcome.profile.prefill_total_ms,
+            outcome.profile.decode_total_ms,
+            outcome.profile.tool_total_ms,
+        );
 
         {
             let mut slot = self.active_cancel.lock().await;
@@ -1170,6 +1193,7 @@ impl DesktopEngine {
             cancelled: outcome.cancelled,
             spoken_chars: raw.chars().count(),
             reply_chars: outcome.reply.chars().count(),
+            speed: outcome.speed.clone(),
             spoken_preview: include_txt.then(|| raw.chars().take(120).collect()),
             reply_preview: include_txt.then(|| outcome.reply.chars().take(160).collect()),
         });
