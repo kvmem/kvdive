@@ -1,3 +1,4 @@
+mod draw;
 mod exec;
 mod guardrails;
 mod reanchor;
@@ -750,9 +751,9 @@ impl AgentSession {
                 && (cooldown_ok || bypass_cooldown);
             let max_toks = if !cfg.shell_actions {
                 if use_short_think {
-                    512 + think_budget_now
+                    1536 + think_budget_now
                 } else {
-                    512
+                    1536
                 }
             } else if est_chars > shrink_max_tok_chars {
                 2048
@@ -1088,6 +1089,7 @@ impl AgentSession {
                         tc.name.as_str(),
                         "click_point"
                             | "drag_point"
+                            | "draw_path"
                             | "act_control"
                             | "send_keys"
                             | "paste_text"
@@ -1237,6 +1239,7 @@ impl AgentSession {
                             | "scroll"
                             | "click_point"
                             | "drag_point"
+                            | "draw_path"
                             | "desktop_overlay"
                             | "edit_file"
                             | "write_file"
@@ -1268,7 +1271,21 @@ impl AgentSession {
                         match serde_json::from_str::<Value>(&tc.arguments) {
                             Ok(mut args) => {
                                 if let Some(reg) = last_region {
-                                    if matches!(tc.name.as_str(), "click_point" | "drag_point") {
+                                    let hits_known_uia = tc.name == "click_point"
+                                        && args
+                                            .get("x")
+                                            .and_then(|v| v.as_i64())
+                                            .zip(args.get("y").and_then(|v| v.as_i64()))
+                                            .is_some_and(|(px, py)| {
+                                                point_matches_known_control(
+                                                    &last_ctrl_map,
+                                                    px as i32,
+                                                    py as i32,
+                                                )
+                                            });
+                                    if matches!(tc.name.as_str(), "click_point" | "drag_point")
+                                        && !hits_known_uia
+                                    {
                                         remap_out_of_region_local_coords(&mut args, reg);
                                     }
                                 }
@@ -1459,10 +1476,16 @@ impl AgentSession {
                                     tc.arguments.len(),
                                     e
                                 );
+                                retry_temperature = Some(0.2);
+                                let hint = if tc.name == "draw_path" || !cfg.shell_actions {
+                                    "Leave assistant text completely EMPTY before the tool call, keep JSON compact, and split multi-object drawings into smaller separate draw_path calls (e.g. one object per call)."
+                                } else {
+                                    "If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker."
+                                };
                                 (
                                     format!(
-                                        "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
-                                        tc.name, e
+                                        "error: tool '{}' arguments JSON was truncated or malformed ({}). {}",
+                                        tc.name, e, hint
                                     ),
                                     None,
                                     true,
@@ -1735,7 +1758,7 @@ impl AgentSession {
                                         || (visual_only_window
                                             && (visual_noop_streak >= 2
                                                 || nearby_noop_streak >= 2));
-                                    let (decorated, gray_opt, ptr_marked, som_cands) =
+                                    let (decorated, gray_opt, ptr_marked, som_cands, canvas_box) =
                                         process_window_screenshot_with_som(
                                             &raw_img,
                                             ptr_xy,
@@ -1751,12 +1774,22 @@ impl AgentSession {
                                             captured_at: Instant::now(),
                                         });
                                     }
+                                    let mut parsed_dirty = false;
                                     if ptr_marked {
                                         if let Some((lx, ly)) = ptr_xy {
                                             parsed["last_pointer_marked"] =
                                                 json!({"x": lx, "y": ly});
-                                            out_text = parsed.to_string();
+                                            parsed_dirty = true;
                                         }
+                                    }
+                                    if let Some(cb) = canvas_box {
+                                        parsed["canvas_box"] = json!(cb);
+                                        parsed["canvas_center"] =
+                                            json!([(cb[0] + cb[2]) / 2, (cb[1] + cb[3]) / 2]);
+                                        parsed_dirty = true;
+                                    }
+                                    if parsed_dirty {
+                                        out_text = parsed.to_string();
                                     }
                                     last_som_candidates = som_cands;
                                     last_region = None;
@@ -1803,7 +1836,7 @@ impl AgentSession {
                         }
                     } else if matches!(
                         tc.name.as_str(),
-                        "click_point" | "drag_point" | "scroll" | "send_keys"
+                        "click_point" | "drag_point" | "draw_path" | "scroll" | "send_keys"
                     ) && !is_err
                     {
                         if let Ok(mut v) = serde_json::from_str::<Value>(&out_text) {
@@ -1878,16 +1911,20 @@ impl AgentSession {
                             } else {
                                 true
                             };
+                            let force_canvas_auto_shot =
+                                matches!(tc.name.as_str(), "draw_path" | "drag_point");
                             if is_last_in_batch
                                 && include_vision
                                 && img_opt.is_none()
                                 && pending_images.is_empty()
-                                && took_screenshot_this_turn
+                                && (took_screenshot_this_turn || force_canvas_auto_shot)
                                 && !cancelled_gate
                                 && !is_hover
                                 && !switched_away
                                 && send_keys_allows_auto
-                                && (visual_only_window || last_visual.is_some())
+                                && (visual_only_window
+                                    || last_visual.is_some()
+                                    || force_canvas_auto_shot)
                             {
                                 let target_wid = if !active_wid.is_empty() {
                                     Some(active_wid)
@@ -1908,8 +1945,10 @@ impl AgentSession {
                                         backend.capture_window(&aw, followup_edge).await
                                     {
                                         if !raw_img.is_empty() {
+                                            took_screenshot_this_turn = true;
                                             screenshot_seq += 1;
                                             just_zoomed_win = None;
+                                            last_region = None;
                                             let ptr_xy = if tc.name == "click_point" {
                                                 last_pointer
                                                     .as_ref()
@@ -1924,13 +1963,18 @@ impl AgentSession {
                                             };
                                             let auto_som = visual_noop_streak >= 2
                                                 || nearby_noop_streak >= 2;
-                                            let (decorated, gray_opt, ptr_marked, som_cands) =
-                                                process_window_screenshot_with_som(
-                                                    &raw_img,
-                                                    ptr_xy,
-                                                    REANCHOR_WORK_WIDTH,
-                                                    auto_som,
-                                                );
+                                            let (
+                                                decorated,
+                                                gray_opt,
+                                                ptr_marked,
+                                                som_cands,
+                                                canvas_box,
+                                            ) = process_window_screenshot_with_som(
+                                                &raw_img,
+                                                ptr_xy,
+                                                REANCHOR_WORK_WIDTH,
+                                                auto_som,
+                                            );
                                             if auto_som {
                                                 last_som_candidates = som_cands;
                                             } else {
@@ -2054,6 +2098,13 @@ impl AgentSession {
                                                 });
                                             }
                                             v["auto_screenshot"] = json!(true);
+                                            if let Some(cb) = canvas_box {
+                                                v["canvas_box"] = json!(cb);
+                                                v["canvas_center"] = json!([
+                                                    (cb[0] + cb[2]) / 2,
+                                                    (cb[1] + cb[3]) / 2
+                                                ]);
+                                            }
                                             if ptr_marked {
                                                 if let Some((lx, ly)) = ptr_xy {
                                                     v["last_pointer_marked"] =
@@ -2106,6 +2157,7 @@ impl AgentSession {
                         tc.name.as_str(),
                         "click_point"
                             | "drag_point"
+                            | "draw_path"
                             | "act_control"
                             | "send_keys"
                             | "paste_text"
@@ -2113,7 +2165,7 @@ impl AgentSession {
                     );
                     let explicit_visual_unchanged = matches!(
                         tc.name.as_str(),
-                        "click_point" | "drag_point"
+                        "click_point" | "drag_point" | "draw_path"
                     ) && parsed_receipt.as_ref().is_some_and(|v| {
                         v.get("visual_changed").and_then(|x| x.as_bool()) == Some(false)
                             && v.get("screen_changed").and_then(|x| x.as_bool()) == Some(false)
@@ -2179,7 +2231,7 @@ impl AgentSession {
                         }
                     }
                     let parsed_visual_noop =
-                        matches!(tc.name.as_str(), "click_point" | "drag_point")
+                        matches!(tc.name.as_str(), "click_point" | "drag_point" | "draw_path")
                             && !is_err
                             && !had_change;
                     if parsed_visual_noop {
@@ -2949,8 +3001,34 @@ fn friendly_stream_tool_label(name: &str) -> &'static str {
         "read_file" => "读取参数",
         "search_files" => "检索条件",
         "preview_doc" => "文档预览",
+        "draw_path" => "绘制路径",
         _ => "工具参数",
     }
+}
+
+/// Returns true when `(x, y)` matches an already-known UIA control's global `@(cx,cy)`
+/// coordinate so `remap_out_of_region_local_coords` never warps an intentional click on a
+/// toolbar/ribbon button outside the active zoomed canvas region.
+fn point_matches_known_control(
+    ctrl_map: &std::collections::BTreeMap<String, String>,
+    x: i32,
+    y: i32,
+) -> bool {
+    for row in ctrl_map.values() {
+        if let Some(at_pos) = row.rfind("@(") {
+            let tail = &row[at_pos + 2..];
+            if let Some(end) = tail.find(')') {
+                if let Some((xs, ys)) = tail[..end].split_once(',') {
+                    if let (Ok(cx), Ok(cy)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+                        if (x - cx).abs() <= 28 && (y - cy).abs() <= 28 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Safety guard for `screenshot(region=[rx1, ry1, rx2, ry2])`: VLMs pretrained on image-relative
@@ -3251,6 +3329,24 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
                 ActivityKind::Action,
                 format!("拖拽 · ({},{}) → ({},{})", fx, fy, tx, ty),
             )
+        }
+        "draw_path" => {
+            let n = args
+                .get("strokes")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let label = if desc.is_empty() {
+                format!("绘制路径 · {} 笔", n)
+            } else {
+                format!("绘制 · {} ({} 笔)", clip(desc, 16), n)
+            };
+            (ActivityKind::Action, label)
         }
         "desktop_overlay" => {
             let req = args.get("request").and_then(|v| v.as_str()).unwrap_or("");
@@ -3782,6 +3878,14 @@ mod tests {
         assert_eq!(drag["to_x"], 665);
         assert_eq!(drag["from_y"], 570);
         assert_eq!(drag["to_y"], 610);
+
+        let mut ctrls = std::collections::BTreeMap::new();
+        ctrls.insert(
+            "42/1/68".into(),
+            "RadioButton [selected] \"画笔\" @(312,139)".into(),
+        );
+        assert!(point_matches_known_control(&ctrls, 312, 139));
+        assert!(!point_matches_known_control(&ctrls, 500, 500));
     }
 
     #[test]
