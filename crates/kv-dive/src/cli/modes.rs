@@ -439,6 +439,7 @@ struct RuntimeSettingsCtx {
     voice_available: bool,
     voice_backend: String,
     voice_mode: String,
+    ptt_key_label: Option<String>,
     echo_suppress: String,
     echo_bypass_headphones: bool,
     media_paused: bool,
@@ -448,6 +449,16 @@ struct RuntimeSettingsCtx {
     available_mics: Vec<String>,
     endpoint_ok: bool,
     endpoint_detail: String,
+}
+
+fn should_ptt_drive_listening_hud(
+    mode: VoiceMode,
+    session_active: bool,
+    media_paused: bool,
+) -> bool {
+    mode == VoiceMode::Ptt
+        || (mode == VoiceMode::Session && !session_active)
+        || media_paused
 }
 
 impl RuntimeSettingsCtx {
@@ -489,6 +500,7 @@ impl RuntimeSettingsCtx {
             voice_available: false,
             voice_backend: "文字模式".into(),
             voice_mode,
+            ptt_key_label: None,
             echo_suppress,
             echo_bypass_headphones: false,
             media_paused: false,
@@ -498,6 +510,27 @@ impl RuntimeSettingsCtx {
             available_mics: mics,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
+        }
+    }
+
+    fn hud_ptt_shortcut(&self) -> String {
+        self.ptt_key_label
+            .clone()
+            .unwrap_or_else(|| "Alt+V".into())
+    }
+
+    fn ptt_release_hint(&self) -> String {
+        match self.ptt_key_label.as_deref() {
+            Some(k) if self.voice_mode == "ptt" => format!("{}（或 Alt+V）", k),
+            Some(k) => k.to_string(),
+            None => "Alt+V".into(),
+        }
+    }
+
+    fn standby_detail(&self) -> String {
+        match self.ptt_key_label.as_deref() {
+            Some(k) => format!("按住 {} 说话 · 轻按 Alt+V 连续对话", k),
+            None => "按 Alt+V 或点麦克风开启语音".into(),
         }
     }
 
@@ -562,7 +595,7 @@ impl RuntimeSettingsCtx {
             voice_backend: self.voice_backend.clone(),
             voice_mode: self.voice_mode.clone(),
             voice_session_active: voice.is_some_and(|v| v.is_session_active()),
-            ptt_shortcut: "Alt+V".into(),
+            ptt_shortcut: self.hud_ptt_shortcut(),
             echo_suppress: self.echo_suppress.clone(),
             loopback_active: voice.is_some_and(|v| v.is_loopback_active()),
             echo_bypass_headphones: self.echo_bypass_headphones,
@@ -588,7 +621,10 @@ impl RuntimeSettingsCtx {
         } else if self.voice_mode == "session" {
             "直接说话即可 · 说「结束语音」或按 Alt+V 待命".into()
         } else if self.voice_mode == "ptt" {
-            "按住 Alt+V 说话 · Alt+Space 文字输入".into()
+            format!(
+                "按住 {} 说话 · Alt+Space 文字输入",
+                self.ptt_release_hint()
+            )
         } else {
             "等待语音指令…".into()
         }
@@ -605,7 +641,7 @@ impl RuntimeSettingsCtx {
                 return;
             }
             if self.voice_mode == "session" && !v.is_session_active() {
-                hud_state(hud, "standby", "语音待命", "按 Alt+V 或点麦克风开启语音");
+                hud_state(hud, "standby", "语音待命", &self.standby_detail());
                 return;
             }
         }
@@ -1123,6 +1159,7 @@ pub async fn run_mic_mode(
 ) -> Result<()> {
     let audio_dir = find_audio_dir();
     let mut settings_ctx = RuntimeSettingsCtx::new(&prefs);
+    settings_ctx.ptt_key_label = hud.ptt_shortcut_label();
     let (env_echo_mode, env_echo_explicit) = EchoSuppressMode::from_env_with_explicit();
     let echo_env_forced =
         env_echo_explicit && matches!(env_echo_mode, EchoSuppressMode::Aec | EchoSuppressMode::Gate);
@@ -1255,9 +1292,15 @@ pub async fn run_mic_mode(
         .unwrap_or_default();
     if let Some(ref v) = voice {
         let mode_hint = match settings_ctx.voice_mode.as_str() {
-            "session" => "当前已待命，轻按 Alt+V（或点胶囊麦克风）开启连续语音，说完可语音说「结束语音/休眠」退出",
-            "ptt" => "按住 Alt+V 说话，松开执行",
-            _ => "直接说话即可控制电脑",
+            "session" => match settings_ctx.ptt_key_label.as_deref() {
+                Some(k) => format!(
+                    "当前待命：按住 {} 即说即发，或轻按 Alt+V（/点胶囊麦克风）开启连续语音，说完说「结束语音/休眠」退出",
+                    k
+                ),
+                None => "当前已待命，轻按 Alt+V（或点胶囊麦克风）开启连续语音，说完可语音说「结束语音/休眠」退出".into(),
+            },
+            "ptt" => format!("按住 {} 说话，松开执行", settings_ctx.ptt_release_hint()),
+            _ => "直接说话即可控制电脑".into(),
         };
         let echo_label = if settings_ctx.echo_bypass_headphones {
             format!("{}(耳机自动旁路)", settings_ctx.echo_suppress)
@@ -1356,10 +1399,11 @@ pub async fn run_mic_mode(
                         v.set_session_active(false);
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                         println!(
-                            "[自动待命] 连续 {}s 无语音交互，已自动进入待命（按 Alt+V 重新唤醒）",
-                            settings_ctx.voice_idle_sec
+                            "[自动待命] 连续 {}s 无语音交互，已自动进入待命（{}）",
+                            settings_ctx.voice_idle_sec,
+                            settings_ctx.standby_detail()
                         );
-                        hud_state(&hud, "standby", "空闲已待命", "按 Alt+V 或点麦克风重新唤醒");
+                        hud_state(&hud, "standby", "空闲已待命", &settings_ctx.standby_detail());
                     }
                 }
             }
@@ -1415,8 +1459,9 @@ pub async fn run_mic_mode(
                             format!("（{}）", media_ev.device_name)
                         };
                         println!(
-                            "[防误触] 检测到外放音频{}，已暂停免手监听（按住 Alt+V 可随时说话；停播或戴耳机后自动恢复）",
-                            dev_tag
+                            "[防误触] 检测到外放音频{}，已暂停免手监听（按住 {} 可随时说话；停播或戴耳机后自动恢复）",
+                            dev_tag,
+                            settings_ctx.hud_ptt_shortcut()
                         );
                     } else if !policy.media_paused && was_paused {
                         println!("[防误触] 外放音频已停止，已恢复免手监听");
@@ -1509,8 +1554,8 @@ pub async fn run_mic_mode(
                                     hud_state(&hud, "ready", "语音会话中", "直接说话即可 · 说「结束语音」待命");
                                 } else {
                                     kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
-                                    println!("[语音会话] 已进入待命（按 Alt+V 或点麦克风重新唤醒）");
-                                    hud_state(&hud, "standby", "语音待命", "按 Alt+V 或点麦克风开启语音");
+                                    println!("[语音会话] 已进入待命（{}）", settings_ctx.standby_detail());
+                                    hud_state(&hud, "standby", "语音待命", &settings_ctx.standby_detail());
                                 }
                                 settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                             } else {
@@ -1548,10 +1593,18 @@ pub async fn run_mic_mode(
                                 .as_ref()
                                 .map(|h| !h.is_finished())
                                 .unwrap_or(false);
-                            if active && !v.is_muted() && !is_busy {
+                            let ptt_owns_ui = should_ptt_drive_listening_hud(
+                                v.voice_mode(),
+                                v.is_session_active(),
+                                v.is_media_paused(),
+                            );
+                            if active && !v.is_muted() && !is_busy && ptt_owns_ui {
+                                in_speech_ui = true;
+                                last_voice_activity = std::time::Instant::now();
                                 let _ = engine.on_speech_start().await;
                                 kv_audio::play_chime_async(kv_audio::ChimeKind::ListenStart);
-                                hud_state(&hud, "listening", "按住说话中…", "松开 Alt+V 开始执行");
+                                let hint = format!("松开 {} 开始执行", settings_ctx.ptt_release_hint());
+                                hud_state(&hud, "listening", "按住说话中…", &hint);
                             }
                         }
                     }
@@ -1783,16 +1836,19 @@ pub async fn run_mic_mode(
                         }
                     }
                     VoiceEvent::SpeechEmpty => {
-                        in_speech_ui = false;
+                        let ptt_held = voice.as_ref().is_some_and(|v| v.is_ptt_active());
+                        if !ptt_held {
+                            in_speech_ui = false;
+                            engine.clear_speech_active();
+                        }
                         last_voice_activity = std::time::Instant::now();
-                        engine.clear_speech_active();
                         let is_busy = active_task
                             .as_ref()
                             .map(|h| !h.is_finished())
                             .unwrap_or(false);
                         if is_busy {
                             engine.set_soft_hold(false);
-                        } else {
+                        } else if !ptt_held {
                             settings_ctx.sync_idle_hud(&hud, voice.as_ref());
                         }
                     }
@@ -1838,8 +1894,8 @@ pub async fn run_mic_mode(
                             }
                             kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                             settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
-                            println!("[语音退出] 已进入待命（需要时按 Alt+V 或点麦克风重新唤醒）");
-                            hud_state(&hud, "standby", "已进入待命", "需要时按 Alt+V 或点麦克风唤醒");
+                            println!("[语音退出] 已进入待命（{}）", settings_ctx.standby_detail());
+                            hud_state(&hud, "standby", "已进入待命", &settings_ctx.standby_detail());
                             continue;
                         }
                         if is_busy {
@@ -2125,5 +2181,20 @@ mod tests {
         for prompt in ["退出浏览器", "quit Chrome", "你好", "停", "/help"] {
             assert!(!is_chat_exit_command(prompt), "should not exit on {:?}", prompt);
         }
+    }
+
+    #[test]
+    fn ptt_listening_hud_drives_session_standby_ptt_and_media_paused_only() {
+        // Default Session standby -> Right Ctrl hold drives listening HUD
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Session, false, false));
+        // Ptt mode -> always drives listening HUD
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Ptt, false, false));
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Ptt, false, true));
+        // Active Session / Continuous with speaker playback paused -> PTT override drives HUD
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Session, true, true));
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Continuous, true, true));
+        // Active hands-free Session / Continuous without media pause -> do not clobber HUD
+        assert!(!should_ptt_drive_listening_hud(VoiceMode::Session, true, false));
+        assert!(!should_ptt_drive_listening_hud(VoiceMode::Continuous, true, false));
     }
 }

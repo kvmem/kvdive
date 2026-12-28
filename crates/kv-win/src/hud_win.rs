@@ -38,7 +38,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
+    MOD_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -96,7 +97,9 @@ const MENU_AUTOSTART: u32 = 1009;
 const MENU_CAPTURE_VISIBLE: u32 = 1010;
 
 const TIMER_ANIM: usize = 101;
+const TIMER_PTT_WATCHDOG: usize = 102;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
+const PTT_WATCHDOG_INTERVAL_MS: u32 = 180;
 const HALO_DURATION_MS: f32 = 940.0;
 const PREVIEW_DURATION_MS: f32 = 760.0;
 const DOUBLE_ESC_WINDOW_MS: u64 = 450;
@@ -105,8 +108,45 @@ const MAX_STEP_ROWS: usize = 32;
 const MAX_HISTORY_ENTRIES: usize = 6;
 const MAX_DRAWER_BODY_CONTENT_DP: f32 = 2400.0;
 
+const VK_MENU_CODE: u32 = 0x12;
 const VK_ESCAPE_CODE: u32 = 0x1B;
 const VK_SPACE_CODE: u32 = 0x20;
+const VK_RCONTROL_CODE: u32 = 0xA3;
+const VK_LMENU_CODE: u32 = 0xA4;
+const VK_RMENU_CODE: u32 = 0xA5;
+
+/// Parse `DIVE_PTT_KEY` into `(Option<vk_code>, display_label)`.
+/// Defaults to Right Ctrl (`0xA3`), which has zero menu-bar focus side effects on Windows.
+pub(crate) fn resolve_ptt_key_from_str(raw: &str) -> (Option<u32>, String) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" | "disabled" => (None, "未启用".into()),
+        "ralt" | "rightalt" | "right_alt" | "right-alt" => (Some(VK_RMENU_CODE), "右Alt".into()),
+        "f2" => (Some(0x71), "F2".into()),
+        "f8" => (Some(0x77), "F8".into()),
+        "f9" => (Some(0x78), "F9".into()),
+        "pause" => (Some(0x13), "Pause".into()),
+        "scrolllock" | "scroll" => (Some(0x91), "ScrollLock".into()),
+        "capslock" | "caps" => (Some(0x14), "CapsLock".into()),
+        _ => (Some(VK_RCONTROL_CODE), "右Ctrl".into()),
+    }
+}
+
+pub(crate) fn resolve_ptt_key_env() -> (Option<u32>, String) {
+    let raw = std::env::var("DIVE_PTT_KEY").unwrap_or_default();
+    resolve_ptt_key_from_str(&raw)
+}
+
+/// Install `WH_KEYBOARD_LL` whenever voice/HUD/takeover is active unless explicitly disabled
+/// via `DIVE_LL_HOOKS=0`.
+#[inline]
+fn should_install_keyboard_hook(
+    ll_hooks_enabled: bool,
+    takeover_enabled: bool,
+    headless: bool,
+    ptt_key_enabled: bool,
+) -> bool {
+    ll_hooks_enabled && (takeover_enabled || !headless || ptt_key_enabled)
+}
 
 /// Parse `DIVE_LL_HOOKS` escape hatch (`0`/`false`/`off`/`no`/`disabled` disables low-level hooks).
 fn parse_ll_hooks_enabled_from_str(raw: &str) -> bool {
@@ -225,7 +265,12 @@ static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 /// 0 = disabled (text-only), 1 = session/continuous tap toggle (Alt+V), 2 = hold-to-talk PTT (Alt+V).
 static VOICE_HOTKEY_MODE: AtomicU8 = AtomicU8::new(0);
 static VOICE_TOGGLE_DOWN: AtomicBool = AtomicBool::new(false);
-static PTT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Single-key global hold-to-talk VK code (`DIVE_PTT_KEY`, default `VK_RCONTROL = 0xA3`; `0` = off).
+static PTT_VK_CODE: AtomicU32 = AtomicU32::new(VK_RCONTROL_CODE);
+/// True while the configured `DIVE_PTT_KEY` single-key PTT is physically held down.
+static PTT_HELD: AtomicBool = AtomicBool::new(false);
+/// True while the `Alt+V` PTT chord (in `VoiceMode::Ptt`) is held down.
+static ALT_V_PTT_HELD: AtomicBool = AtomicBool::new(false);
 static HUD_CAPTURE_VISIBLE: AtomicBool = AtomicBool::new(true);
 static TEMP_CAPTURE_HIDE_DEPTH: AtomicU32 = AtomicU32::new(0);
 
@@ -1106,20 +1151,51 @@ unsafe fn set_hud_interactive(hwnd: HWND, interactive: bool) {
 
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let msg = wp.0 as u32;
-    if code == 0 && lp.0 != 0 {
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if code == 0 && lp.0 != 0 && (is_down || is_up) {
         let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         if !is_self_injected_input(info.dwExtraInfo) {
             let hud_h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
             if hud_h != 0 {
+                let hk_mode = VOICE_HOTKEY_MODE.load(Ordering::Relaxed);
+                // Global single-key hold-to-talk (`DIVE_PTT_KEY`, default Right Ctrl = 0xA3).
+                // Active in all voice modes (including default Session standby and Ptt),
+                // alongside `Alt+V`, without menu-bar focus side effects or takeover interference.
+                let ptt_vk = PTT_VK_CODE.load(Ordering::Relaxed);
+                if hk_mode != 0 && ptt_vk != 0 && info.vkCode == ptt_vk {
+                    if is_down {
+                        if !PTT_HELD.swap(true, Ordering::SeqCst)
+                            && !ALT_V_PTT_HELD.load(Ordering::Acquire)
+                        {
+                            let _ = PostMessageW(
+                                HWND(hud_h as *mut core::ffi::c_void),
+                                WM_HUD_PTT,
+                                WPARAM(1),
+                                LPARAM(0),
+                            );
+                        }
+                    } else if PTT_HELD.swap(false, Ordering::SeqCst)
+                        && !ALT_V_PTT_HELD.load(Ordering::Acquire)
+                    {
+                        let _ = PostMessageW(
+                            HWND(hud_h as *mut core::ffi::c_void),
+                            WM_HUD_PTT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                }
+
                 // Global Alt+V voice hotkey:
                 // - mode 1 (session/continuous): single tap toggles voice session (Standby <-> Active).
-                // - mode 2 (ptt): hold Alt+V to talk, release to finish.
-                let hk_mode = VOICE_HOTKEY_MODE.load(Ordering::Relaxed);
+                // - mode 2 (ptt): hold Alt+V to talk, release to finish (coexists with DIVE_PTT_KEY).
                 if hk_mode == 1 {
                     let is_v = info.vkCode == b'V' as u32;
-                    let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
+                    let is_alt = matches!(info.vkCode, VK_MENU_CODE | VK_LMENU_CODE | VK_RMENU_CODE);
                     let alt_down = (info.flags.0 & 0x20) != 0;
-                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_v && alt_down {
+                    if is_down && is_v && alt_down {
                         if !VOICE_TOGGLE_DOWN.swap(true, Ordering::SeqCst) {
                             let _ = PostMessageW(
                                 HWND(hud_h as *mut core::ffi::c_void),
@@ -1130,10 +1206,7 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         }
                         return LRESULT(1);
                     }
-                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                        && VOICE_TOGGLE_DOWN.load(Ordering::Relaxed)
-                        && (is_v || is_alt)
-                    {
+                    if is_up && VOICE_TOGGLE_DOWN.load(Ordering::Relaxed) && (is_v || is_alt) {
                         VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
                         if is_v {
                             return LRESULT(1);
@@ -1141,10 +1214,12 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     }
                 } else if hk_mode == 2 {
                     let is_v = info.vkCode == b'V' as u32;
-                    let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
+                    let is_alt = matches!(info.vkCode, VK_MENU_CODE | VK_LMENU_CODE | VK_RMENU_CODE);
                     let alt_down = (info.flags.0 & 0x20) != 0;
-                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_v && alt_down {
-                        if !PTT_ACTIVE.swap(true, Ordering::SeqCst) {
+                    if is_down && is_v && alt_down {
+                        if !ALT_V_PTT_HELD.swap(true, Ordering::SeqCst)
+                            && !PTT_HELD.load(Ordering::Acquire)
+                        {
                             let _ = PostMessageW(
                                 HWND(hud_h as *mut core::ffi::c_void),
                                 WM_HUD_PTT,
@@ -1154,11 +1229,10 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         }
                         return LRESULT(1);
                     }
-                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                        && PTT_ACTIVE.load(Ordering::Relaxed)
-                        && (is_v || is_alt)
-                    {
-                        if PTT_ACTIVE.swap(false, Ordering::SeqCst) {
+                    if is_up && ALT_V_PTT_HELD.load(Ordering::Relaxed) && (is_v || is_alt) {
+                        if ALT_V_PTT_HELD.swap(false, Ordering::SeqCst)
+                            && !PTT_HELD.load(Ordering::Acquire)
+                        {
                             let _ = PostMessageW(
                                 HWND(hud_h as *mut core::ffi::c_void),
                                 WM_HUD_PTT,
@@ -1170,13 +1244,11 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                             return LRESULT(1);
                         }
                     }
-                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-                        && (is_alt || PTT_ACTIVE.load(Ordering::Relaxed))
-                    {
+                    if is_down && (is_alt || ALT_V_PTT_HELD.load(Ordering::Relaxed)) {
                         return CallNextHookEx(HHOOK::default(), code, wp, lp);
                     }
                 }
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if is_down {
                     // Double-Escape instant stop (Esc x2 within 450 ms)
                     if info.vkCode == VK_ESCAPE_CODE {
                         if let Some(boot) = HOOK_BOOT_TIME.get() {
@@ -3932,11 +4004,44 @@ unsafe extern "system" fn passive_wnd_proc(
 
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_CONFIRM_START | WM_TIMER => {
+        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_CONFIRM_START => {
             if msg == WM_HUD_UPDATE {
                 HUD_UPDATE_QUEUED.store(false, Ordering::Release);
             }
             tick_visuals(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wp.0 == TIMER_PTT_WATCHDOG {
+                let mut released_any = false;
+                if PTT_HELD.load(Ordering::Relaxed) {
+                    let vk = PTT_VK_CODE.load(Ordering::Relaxed) as i32;
+                    if (vk == 0 || (GetAsyncKeyState(vk) as u16 & 0x8000) == 0)
+                        && PTT_HELD.swap(false, Ordering::SeqCst)
+                    {
+                        released_any = true;
+                    }
+                }
+                if ALT_V_PTT_HELD.load(Ordering::Relaxed) {
+                    let v_down = (GetAsyncKeyState(b'V' as i32) as u16 & 0x8000) != 0;
+                    let alt_down = (GetAsyncKeyState(VK_MENU_CODE as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LMENU_CODE as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RMENU_CODE as i32) as u16 & 0x8000) != 0;
+                    if !(v_down && alt_down) && ALT_V_PTT_HELD.swap(false, Ordering::SeqCst) {
+                        released_any = true;
+                    }
+                }
+                let still_held =
+                    PTT_HELD.load(Ordering::Acquire) || ALT_V_PTT_HELD.load(Ordering::Acquire);
+                if !still_held {
+                    let _ = KillTimer(hwnd, TIMER_PTT_WATCHDOG);
+                    if released_any {
+                        emit_hud_signal(HudSignal::PttState(false));
+                    }
+                }
+            } else {
+                tick_visuals(hwnd);
+            }
             LRESULT(0)
         }
         WM_HALO_CLEAR => {
@@ -3949,7 +4054,13 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_HUD_PTT => {
-            emit_hud_signal(HudSignal::PttState(wp.0 != 0));
+            let active = wp.0 != 0;
+            if active {
+                let _ = SetTimer(hwnd, TIMER_PTT_WATCHDOG, PTT_WATCHDOG_INTERVAL_MS, None);
+            } else if !PTT_HELD.load(Ordering::Acquire) && !ALT_V_PTT_HELD.load(Ordering::Acquire) {
+                let _ = KillTimer(hwnd, TIMER_PTT_WATCHDOG);
+            }
+            emit_hud_signal(HudSignal::PttState(active));
             LRESULT(0)
         }
         WM_HUD_VOICE_TOGGLE => {
@@ -4168,6 +4279,9 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             stop_input_hook_thread();
             let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
             let _ = KillTimer(hwnd, TIMER_ANIM);
+            let _ = KillTimer(hwnd, TIMER_PTT_WATCHDOG);
+            PTT_HELD.store(false, Ordering::SeqCst);
+            ALT_V_PTT_HELD.store(false, Ordering::SeqCst);
             let wv_opt = WV_HOST.with(|cell| cell.borrow_mut().take());
             if let Some(mut wv) = wv_opt {
                 wv.destroy();
@@ -4252,6 +4366,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 pub struct HudHandle {
     hwnd: Arc<AtomicIsize>,
     hub: Option<HudHub>,
+    ptt_shortcut: Option<String>,
 }
 
 impl HudHandle {
@@ -4259,7 +4374,21 @@ impl HudHandle {
         let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let slot_bg = hwnd_slot.clone();
 
-        let ll_hooks_allowed = resolve_ll_hooks_enabled_env() && (takeover || !headless);
+        let (ptt_vk_raw, ptt_label_raw) = resolve_ptt_key_env();
+        let ll_hooks_allowed = should_install_keyboard_hook(
+            resolve_ll_hooks_enabled_env(),
+            takeover,
+            headless,
+            ptt_vk_raw.is_some(),
+        );
+        let (ptt_vk, ptt_shortcut) = if ll_hooks_allowed {
+            (ptt_vk_raw, ptt_vk_raw.map(|_| ptt_label_raw))
+        } else {
+            (None, None)
+        };
+        PTT_VK_CODE.store(ptt_vk.unwrap_or(0), Ordering::SeqCst);
+        PTT_HELD.store(false, Ordering::SeqCst);
+        ALT_V_PTT_HELD.store(false, Ordering::SeqCst);
         HUD_CAPTURE_VISIBLE.store(resolve_capture_visible_env(), Ordering::SeqCst);
         TEMP_CAPTURE_HIDE_DEPTH.store(0, Ordering::SeqCst);
 
@@ -4279,7 +4408,6 @@ impl HudHandle {
         PENDING_WHEEL_DELTA.store(0, Ordering::SeqCst);
         VOICE_HOTKEY_MODE.store(0, Ordering::SeqCst);
         VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
-        PTT_ACTIVE.store(false, Ordering::SeqCst);
         LAST_ESC_MS.store(0, Ordering::SeqCst);
         let _ = HOOK_BOOT_TIME.get_or_init(Instant::now);
         *lock_halo() = None;
@@ -4507,7 +4635,15 @@ impl HudHandle {
         Self {
             hwnd: hwnd_slot,
             hub,
+            ptt_shortcut,
         }
+    }
+
+    /// Return the configured single-key global push-to-talk display label on Windows
+    /// (e.g. `Some("右Ctrl")` for default `DIVE_PTT_KEY=rctrl`), or `None` when disabled
+    /// via `DIVE_PTT_KEY=off` or `DIVE_LL_HOOKS=0`.
+    pub fn ptt_shortcut_label(&self) -> Option<String> {
+        self.ptt_shortcut.clone()
     }
 
     pub fn hud_url(&self) -> Option<String> {
@@ -4594,8 +4730,9 @@ impl HudHandle {
         }
     }
 
-    /// Configure global `Alt+V` behavior in the Windows keyboard hook:
-    /// `"off"` (disabled), `"session"` / `"continuous"` (tap toggle), or `"ptt"` (hold-to-talk).
+    /// Configure global voice hotkeys in the Windows keyboard hook:
+    /// `"off"` (disabled), `"session"` / `"continuous"` (`Alt+V` tap toggle + `DIVE_PTT_KEY` hold-to-talk),
+    /// or `"ptt"` (both `DIVE_PTT_KEY` and `Alt+V` hold-to-talk).
     pub fn set_voice_hotkey_mode(&self, mode: &str) {
         let code = match mode.trim().to_ascii_lowercase().as_str() {
             "ptt" => 2,
@@ -4606,8 +4743,25 @@ impl HudHandle {
         if code != 1 {
             VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
         }
-        if code != 2 {
-            PTT_ACTIVE.store(false, Ordering::SeqCst);
+        let mut need_release = false;
+        if code != 2 && ALT_V_PTT_HELD.swap(false, Ordering::SeqCst) {
+            need_release = !PTT_HELD.load(Ordering::Acquire);
+        }
+        if code == 0 && PTT_HELD.swap(false, Ordering::SeqCst) {
+            need_release = true;
+        }
+        if need_release {
+            let h = self.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(h as *mut core::ffi::c_void),
+                        WM_HUD_PTT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         }
     }
 
@@ -4960,6 +5114,78 @@ mod tests {
         assert!(txt.contains("[0.5s] 扫描文件 — 12 个文件"));
         assert!(txt.contains("慢脑 bg-7 (18s)：汇总结论"));
         assert!(txt.contains("写入 markdown"));
+    }
+
+    #[test]
+    fn resolves_default_and_custom_ptt_keys() {
+        // Default & explicit Right Ctrl (0xA3)
+        assert_eq!(
+            resolve_ptt_key_from_str(""),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("rctrl"),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("  RCTRL "),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("unknown_fallback"),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+
+        // Supported custom single-key PTT bindings
+        for ralt in ["ralt", "RightAlt", "right_alt", "right-alt"] {
+            assert_eq!(
+                resolve_ptt_key_from_str(ralt),
+                (Some(VK_RMENU_CODE), "右Alt".into())
+            );
+        }
+        assert_eq!(resolve_ptt_key_from_str("f2"), (Some(0x71), "F2".into()));
+        assert_eq!(resolve_ptt_key_from_str("F8"), (Some(0x77), "F8".into()));
+        assert_eq!(resolve_ptt_key_from_str("f9"), (Some(0x78), "F9".into()));
+        assert_eq!(
+            resolve_ptt_key_from_str("pause"),
+            (Some(0x13), "Pause".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("scrolllock"),
+            (Some(0x91), "ScrollLock".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("scroll"),
+            (Some(0x91), "ScrollLock".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("capslock"),
+            (Some(0x14), "CapsLock".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("caps"),
+            (Some(0x14), "CapsLock".into())
+        );
+
+        // Explicit disable values
+        for off in ["off", "OFF", "none", "0", "disabled"] {
+            assert_eq!(resolve_ptt_key_from_str(off), (None, "未启用".into()));
+        }
+    }
+
+    #[test]
+    fn keyboard_hook_installs_for_voice_or_hud_unless_ll_hooks_disabled() {
+        // Default non-headless HUD (even in idle/standby with takeover off and PTT off) -> installed
+        assert!(should_install_keyboard_hook(true, false, false, false));
+        assert!(should_install_keyboard_hook(true, true, false, true));
+        // Headless with default Right Ctrl PTT enabled -> still installed
+        assert!(should_install_keyboard_hook(true, false, true, true));
+        // Headless with takeover on -> installed
+        assert!(should_install_keyboard_hook(true, true, true, false));
+        // Headless with both takeover and single-key PTT off -> not needed
+        assert!(!should_install_keyboard_hook(true, false, true, false));
+        // DIVE_LL_HOOKS=0 disables unconditionally
+        assert!(!should_install_keyboard_hook(false, true, false, true));
     }
 
     #[test]
