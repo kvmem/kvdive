@@ -17,6 +17,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject,
@@ -48,17 +49,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindow,
     KillTimer, PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
-    UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO,
-    KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx, TranslateMessage,
+    UnhookWindowsHookEx, UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON, HTCLIENT, HTTRANSPARENT,
+    ICONINFO, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_HUD_UPDATE: u32 = WM_APP + 1;
@@ -74,6 +76,7 @@ const WM_HUD_WHEEL: u32 = WM_APP + 10;
 pub(crate) const WM_HUD_SHOW_MENU: u32 = WM_APP + 11;
 const WM_HUD_PTT: u32 = WM_APP + 12;
 const WM_HUD_VOICE_TOGGLE: u32 = WM_APP + 13;
+const WM_HUD_CAPTURE_HIDE: u32 = WM_APP + 14;
 const WM_HOOK_SYNC_MOUSE: u32 = WM_APP + 101;
 
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
@@ -90,6 +93,7 @@ const MENU_QUIT: u32 = 1006;
 const MENU_TOGGLE_DRAWER: u32 = 1007;
 const MENU_SPOTLIGHT: u32 = 1008;
 const MENU_AUTOSTART: u32 = 1009;
+const MENU_CAPTURE_VISIBLE: u32 = 1010;
 
 const TIMER_ANIM: usize = 101;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
@@ -222,6 +226,8 @@ static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static VOICE_HOTKEY_MODE: AtomicU8 = AtomicU8::new(0);
 static VOICE_TOGGLE_DOWN: AtomicBool = AtomicBool::new(false);
 static PTT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HUD_CAPTURE_VISIBLE: AtomicBool = AtomicBool::new(true);
+static TEMP_CAPTURE_HIDE_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 fn lock_windows() -> std::sync::MutexGuard<'static, Option<HudRuntimeWindows>> {
     GLOBAL_WINDOWS
@@ -337,6 +343,155 @@ fn spawn_input_hook_thread() -> Option<std::thread::JoinHandle<()>> {
         .ok()?;
     let _ = ready_rx.recv_timeout(Duration::from_millis(500));
     Some(handle)
+}
+
+/// Parse `DIVE_HUD_CAPTURE_VISIBLE` / `DIVE_CAPTURE_VISIBLE` (`0`/`false`/`off`/`no`/`disabled`
+/// keeps the HUD permanently hidden from screen capture via `WDA_EXCLUDEFROMCAPTURE`).
+fn parse_capture_visible_from_str(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    !matches!(low.as_str(), "0" | "false" | "off" | "no" | "disabled")
+}
+
+/// Resolve initial HUD capture visibility from `DIVE_HUD_CAPTURE_VISIBLE` (preferred) or
+/// `DIVE_CAPTURE_VISIBLE`, defaulting to `true` so OBS / screen recording / remote-desktop tools
+/// can see the floating HUD while KV-Dive's own GDI screenshots hide it transiently via RAII.
+fn resolve_capture_visible_from_opts(
+    hud_capture_visible: Option<&str>,
+    capture_visible: Option<&str>,
+) -> bool {
+    if let Some(v) = hud_capture_visible.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_capture_visible_from_str(v);
+    }
+    if let Some(v) = capture_visible.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_capture_visible_from_str(v);
+    }
+    true
+}
+
+fn resolve_capture_visible_env() -> bool {
+    let hud_val = std::env::var("DIVE_HUD_CAPTURE_VISIBLE").ok();
+    let short_val = std::env::var("DIVE_CAPTURE_VISIBLE").ok();
+    resolve_capture_visible_from_opts(hud_val.as_deref(), short_val.as_deref())
+}
+
+#[inline]
+fn should_exclude_hud_from_capture(capture_visible: bool, temp_hide_depth: u32) -> bool {
+    !capture_visible || temp_hide_depth > 0
+}
+
+pub(crate) fn initial_capture_excluded() -> bool {
+    !HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed)
+}
+
+unsafe fn apply_hud_display_affinity(excluded: bool) {
+    let aff = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    let hud_raw = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    if hud_raw != 0 {
+        let _ = SetWindowDisplayAffinity(HWND(hud_raw as *mut core::ffi::c_void), aff);
+    }
+    let halo_raw = HALO_HWND_ATOMIC.load(Ordering::Acquire);
+    if halo_raw != 0 {
+        let _ = SetWindowDisplayAffinity(HWND(halo_raw as *mut core::ffi::c_void), aff);
+    }
+    for slot in &EDGE_HWNDS_ATOMIC {
+        let eh_raw = slot.load(Ordering::Acquire);
+        if eh_raw != 0 {
+            let _ = SetWindowDisplayAffinity(HWND(eh_raw as *mut core::ffi::c_void), aff);
+        }
+    }
+    WV_HOST.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(wv) = b.as_ref() {
+                wv.set_capture_excluded(excluded);
+            }
+        }
+    });
+}
+
+fn post_restore_capture_visibility() {
+    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(h as *mut core::ffi::c_void),
+                WM_HUD_CAPTURE_HIDE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// RAII guard that briefly applies `WDA_EXCLUDEFROMCAPTURE` to all KV-Dive HUD/overlay windows
+/// while our own GDI screen capture reads the desktop, then immediately restores remote-desktop
+/// and screen-recording visibility (`WDA_NONE`) when dropped.
+pub(crate) struct CaptureExcludeGuard {
+    engaged: bool,
+    depth: &'static AtomicU32,
+    on_restore: fn(),
+}
+
+fn begin_capture_exclusion_with(
+    capture_visible: bool,
+    has_hwnd: bool,
+    depth: &'static AtomicU32,
+    on_hide: impl FnOnce(),
+    on_restore: fn(),
+) -> CaptureExcludeGuard {
+    if !capture_visible || !has_hwnd {
+        return CaptureExcludeGuard {
+            engaged: false,
+            depth,
+            on_restore,
+        };
+    }
+    if depth.fetch_add(1, Ordering::SeqCst) == 0 {
+        on_hide();
+    }
+    CaptureExcludeGuard {
+        engaged: true,
+        depth,
+        on_restore,
+    }
+}
+
+pub(crate) fn begin_capture_exclusion() -> CaptureExcludeGuard {
+    let capture_visible = HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed);
+    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    begin_capture_exclusion_with(
+        capture_visible,
+        h != 0,
+        &TEMP_CAPTURE_HIDE_DEPTH,
+        || unsafe {
+            let mut res: usize = 0;
+            let _ = SendMessageTimeoutW(
+                HWND(h as *mut core::ffi::c_void),
+                WM_HUD_CAPTURE_HIDE,
+                WPARAM(1),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                120,
+                Some(&mut res),
+            );
+            let _ = DwmFlush();
+        },
+        post_restore_capture_visibility,
+    )
+}
+
+impl Drop for CaptureExcludeGuard {
+    fn drop(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if self.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
+            (self.on_restore)();
+        }
+    }
 }
 
 unsafe impl Send for HudRuntimeWindows {}
@@ -718,6 +873,20 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         PCWSTR(h_hud.as_ptr()),
     );
 
+    let cap_vis = HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed);
+    let h_cap_vis = HSTRING::from("允许远程桌面 / 录屏显示浮窗");
+    let cap_vis_flags = if cap_vis {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(
+        hmenu,
+        cap_vis_flags,
+        MENU_CAPTURE_VISIBLE as usize,
+        PCWSTR(h_cap_vis.as_ptr()),
+    );
+
     let h_ws = HSTRING::from("打开慢脑工作区");
     let _ = AppendMenuW(
         hmenu,
@@ -813,6 +982,15 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 g.user_hidden = !g.user_hidden;
             }
             tick_visuals(hwnd);
+        }
+        MENU_CAPTURE_VISIBLE => {
+            let next = !HUD_CAPTURE_VISIBLE.load(Ordering::SeqCst);
+            HUD_CAPTURE_VISIBLE.store(next, Ordering::SeqCst);
+            let excluded = should_exclude_hud_from_capture(
+                next,
+                TEMP_CAPTURE_HIDE_DEPTH.load(Ordering::Acquire),
+            );
+            apply_hud_display_affinity(excluded);
         }
         MENU_OPEN_WORKSPACE => emit_hud_signal(HudSignal::OpenWorkspace),
         MENU_AUTOSTART => emit_hud_signal(HudSignal::ToggleAutostart),
@@ -3778,6 +3956,15 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             emit_hud_signal(HudSignal::ToggleVoiceSession);
             LRESULT(0)
         }
+        WM_HUD_CAPTURE_HIDE => {
+            let temp_hide = wp.0 != 0 || TEMP_CAPTURE_HIDE_DEPTH.load(Ordering::Acquire) > 0;
+            let excluded = should_exclude_hud_from_capture(
+                HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed),
+                u32::from(temp_hide),
+            );
+            apply_hud_display_affinity(excluded);
+            LRESULT(0)
+        }
         WM_HUD_BALLOON => {
             if let Some((title, body)) = lock_balloon().take() {
                 show_tray_balloon(hwnd, &title, &body);
@@ -4073,6 +4260,8 @@ impl HudHandle {
         let slot_bg = hwnd_slot.clone();
 
         let ll_hooks_allowed = resolve_ll_hooks_enabled_env() && (takeover || !headless);
+        HUD_CAPTURE_VISIBLE.store(resolve_capture_visible_env(), Ordering::SeqCst);
+        TEMP_CAPTURE_HIDE_DEPTH.store(0, Ordering::SeqCst);
 
         {
             let mut st = lock_state();
@@ -4181,7 +4370,12 @@ impl HudHandle {
                     }
                     return;
                 };
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let init_affinity = if initial_capture_excluded() {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
+                let _ = SetWindowDisplayAffinity(hwnd, init_affinity);
 
                 let halo_title = HSTRING::from("KV-Dive Halo");
                 let halo_hwnd = CreateWindowExW(
@@ -4200,7 +4394,7 @@ impl HudHandle {
                 )
                 .unwrap_or_default();
                 if halo_hwnd.0 as isize != 0 {
-                    let _ = SetWindowDisplayAffinity(halo_hwnd, WDA_EXCLUDEFROMCAPTURE);
+                    let _ = SetWindowDisplayAffinity(halo_hwnd, init_affinity);
                 }
 
                 let edge_title = HSTRING::from("KV-Dive Aura");
@@ -4220,7 +4414,7 @@ impl HudHandle {
                         hinst,
                         None,
                     ) {
-                        let _ = SetWindowDisplayAffinity(eh, WDA_EXCLUDEFROMCAPTURE);
+                        let _ = SetWindowDisplayAffinity(eh, init_affinity);
                         *slot = eh;
                     }
                 }
@@ -4810,5 +5004,101 @@ mod tests {
 
         // DIVE_LL_HOOKS=0 disables WH_MOUSE_LL unconditionally
         assert!(!should_install_mouse_hook(false, true, true, false, true));
+    }
+
+    #[test]
+    fn parses_capture_visible_env_with_default_true_and_both_var_names() {
+        // Default: visible to OBS / remote desktop, transiently excluded during own GDI capture
+        assert!(resolve_capture_visible_from_opts(None, None));
+        assert!(resolve_capture_visible_from_opts(Some(""), Some("")));
+        assert!(resolve_capture_visible_from_opts(Some("1"), None));
+        assert!(resolve_capture_visible_from_opts(None, Some("true")));
+
+        // Either DIVE_HUD_CAPTURE_VISIBLE=0 or DIVE_CAPTURE_VISIBLE=0 disables capture visibility
+        for off in ["0", "false", "OFF", "no", "disabled"] {
+            assert!(!resolve_capture_visible_from_opts(Some(off), None));
+            assert!(!resolve_capture_visible_from_opts(None, Some(off)));
+        }
+
+        // DIVE_HUD_CAPTURE_VISIBLE takes precedence when both are set
+        assert!(!resolve_capture_visible_from_opts(Some("0"), Some("1")));
+        assert!(resolve_capture_visible_from_opts(Some("1"), Some("0")));
+
+        // Effective affinity predicate
+        assert!(should_exclude_hud_from_capture(false, 0));
+        assert!(should_exclude_hud_from_capture(false, 1));
+        assert!(!should_exclude_hud_from_capture(true, 0));
+        assert!(should_exclude_hud_from_capture(true, 1));
+    }
+
+    #[test]
+    fn capture_exclude_guard_raii_handles_nesting_and_disabled_modes() {
+        static TEST_DEPTH: AtomicU32 = AtomicU32::new(0);
+        static RESTORE_COUNT: AtomicU32 = AtomicU32::new(0);
+        fn count_restore() {
+            RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        TEST_DEPTH.store(0, Ordering::SeqCst);
+        RESTORE_COUNT.store(0, Ordering::SeqCst);
+        let mut hide_count = 0u32;
+
+        // Permanently excluded (capture_visible=false) or headless (has_hwnd=false): no-op guard
+        {
+            let _g1 = begin_capture_exclusion_with(
+                false,
+                true,
+                &TEST_DEPTH,
+                || hide_count += 1,
+                count_restore,
+            );
+            let _g2 = begin_capture_exclusion_with(
+                true,
+                false,
+                &TEST_DEPTH,
+                || hide_count += 1,
+                count_restore,
+            );
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(hide_count, 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+
+        // Nested active capture guards hide once on 0->1 and restore once on 1->0
+        {
+            let outer = begin_capture_exclusion_with(
+                true,
+                true,
+                &TEST_DEPTH,
+                || hide_count += 1,
+                count_restore,
+            );
+            assert_eq!(hide_count, 1);
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+
+            {
+                let inner = begin_capture_exclusion_with(
+                    true,
+                    true,
+                    &TEST_DEPTH,
+                    || hide_count += 1,
+                    count_restore,
+                );
+                assert_eq!(hide_count, 1, "nested guard must not re-hide");
+                assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 2);
+                drop(inner);
+            }
+
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                RESTORE_COUNT.load(Ordering::SeqCst),
+                0,
+                "dropping inner guard must not restore while outer capture is active"
+            );
+            drop(outer);
+        }
+        assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 1);
     }
 }

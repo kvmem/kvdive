@@ -1,7 +1,8 @@
 //! Thin native Win32 + WebView2 Acrylic host for the cross-platform macOS-style HUD frontend.
 //! Runs in software-composited mode (`+0 MiB` VRAM, ~87 MB private RAM), keeps `WS_EX_NOACTIVATE`
-//! by default (only allowing focus on-demand when typing in the composer), and stays 100% invisible
-//! to GDI screen captures via `WDA_EXCLUDEFROMCAPTURE`.
+//! by default (only allowing focus on-demand when typing in the composer/settings), and stays
+//! visible to screen recording / remote desktop while transiently applying `WDA_EXCLUDEFROMCAPTURE`
+//! during KV-Dive's own GDI screenshots (configurable via `DIVE_HUD_CAPTURE_VISIBLE` / `DIVE_CAPTURE_VISIBLE`).
 
 #![cfg(windows)]
 
@@ -41,13 +42,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE,
-    WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_ACTIVATE, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::hud_win::{
-    copy_text_to_clipboard, hud_dpi_scale, primary_work_area, set_webview_confirm_rects,
-    update_hud_screen_rect, WM_HUD_SHOW_MENU,
+    copy_text_to_clipboard, hud_dpi_scale, initial_capture_excluded, primary_work_area,
+    set_webview_confirm_rects, update_hud_screen_rect, WM_HUD_SHOW_MENU,
 };
 
 static WEBVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -510,7 +512,12 @@ impl WebViewHudHost {
             &acrylic as *const _ as *const _,
             std::mem::size_of_val(&acrylic) as u32,
         );
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let affinity = if initial_capture_excluded() {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        let _ = SetWindowDisplayAffinity(hwnd, affinity);
 
         {
             let mut g = lock_geo();
@@ -663,6 +670,17 @@ impl WebViewHudHost {
         } else {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             update_hud_screen_rect([0, 0, 0, 0]);
+        }
+    }
+
+    pub unsafe fn set_capture_excluded(&self, excluded: bool) {
+        if self.hwnd.0 as isize != 0 {
+            let aff = if excluded {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            let _ = SetWindowDisplayAffinity(self.hwnd, aff);
         }
     }
 

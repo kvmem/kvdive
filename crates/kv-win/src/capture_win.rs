@@ -72,6 +72,7 @@ fn capture_region_bgra_scaled(
         ));
     }
     unsafe {
+        let _hud_exclude = crate::hud_win::begin_capture_exclusion();
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Result<Vec<u8>> {
             let scr = GetDC(HWND::default());
@@ -210,6 +211,7 @@ pub fn invalidate_capture_cache() {
 
 pub fn sample_region_luma(sx: i32, sy: i32, sw: i32, sh: i32, gw: i32, gh: i32) -> Option<Vec<u8>> {
     unsafe {
+        let _hud_exclude = crate::hud_win::begin_capture_exclusion();
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Option<Vec<u8>> {
             let scr = GetDC(HWND::default());
