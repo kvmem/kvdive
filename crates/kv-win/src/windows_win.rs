@@ -41,11 +41,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowExW,
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, ASFW_ANY,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -58,6 +58,80 @@ const SID_STOPLEVELBROWSER: GUID = GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00A
 pub fn is_overlay_title(title: &str) -> bool {
     let t = title.trim();
     t == "KV-Dive HUD" || t == "KV-Dive Halo" || t == "KV-Dive Aura"
+}
+
+fn normalized_proc_stem(proc_name: &str) -> String {
+    let trimmed = proc_name.trim().trim_matches('"');
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let low = base.to_ascii_lowercase();
+    low.strip_suffix(".exe").unwrap_or(&low).to_string()
+}
+
+/// Windows touch-keyboard, handwriting canvas, and text-input host ghost windows
+/// (`TabTip`, `TextInputHost`, `Shell Handwriting Canvas`, etc.) that must never enter
+/// switchable, closeable, or foreground window candidate lists.
+pub fn is_system_input_ghost_window(proc_name: &str, title: &str, class_name: &str) -> bool {
+    let proc_stem = normalized_proc_stem(proc_name);
+    if matches!(
+        proc_stem.as_str(),
+        "tabtip" | "tabtip32" | "textinputhost" | "inputapp"
+    ) {
+        return true;
+    }
+
+    let trimmed_title = title.trim();
+    let title_low = trimmed_title.to_ascii_lowercase();
+    if matches!(
+        title_low.as_str(),
+        "shell handwriting canvas"
+            | "windows input experience"
+            | "windows 输入体验"
+            | "microsoft text input application"
+            | "tablet pc input panel"
+            | "touch keyboard"
+            | "tabtip"
+    ) || matches!(trimmed_title, "触摸键盘" | "手写面板")
+    {
+        return true;
+    }
+
+    let class_low = class_name.trim().to_ascii_lowercase();
+    class_low.starts_with("iptip_main_window")
+        || matches!(
+            class_low.as_str(),
+            "tabtip"
+                | "tabletinputpanel"
+                | "shellhandwritingcanvas"
+                | "shell_handwriting_canvas"
+                | "shell_inputswitchtoplevelwindow"
+                | "shell_inputswitchdismissoverlay"
+        )
+}
+
+/// Unified window exclusion predicate applied unconditionally across both
+/// `foreground_only=true` and `foreground_only=false` window enumeration paths.
+pub(crate) fn should_exclude_window(proc_name: &str, title: &str, class_name: &str) -> bool {
+    is_overlay_title(title) || is_system_input_ghost_window(proc_name, title, class_name)
+}
+
+/// Returns true if a window (including any UWP hosted process) should be kept in
+/// `list_windows_sync` results, regardless of `foreground_only`.
+pub(crate) fn should_include_listed_window(
+    proc_name: &str,
+    uwp_name: Option<&str>,
+    title: &str,
+    class_name: &str,
+    _foreground_only: bool,
+) -> bool {
+    if should_exclude_window(proc_name, title, class_name) {
+        return false;
+    }
+    if let Some(uwp) = uwp_name {
+        if is_system_input_ghost_window(uwp, title, class_name) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Windows that must never be clicked by desktop overlay grounding (assistant UI only).
@@ -93,6 +167,17 @@ pub fn window_title(hwnd: HWND) -> String {
         }
         let mut buf = vec![0u16; (len as usize).min(256) + 1];
         let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+pub fn window_class_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut buf);
         if n <= 0 {
             return String::new();
         }
@@ -531,9 +616,16 @@ pub fn enum_visible_hwnds() -> Vec<HWND> {
         if IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) {
             let state = &mut *(lp.0 as *mut EnumState);
             let title_empty = GetWindowTextLengthW(hwnd) <= 0;
-            let keep = if !title_empty {
-                let title = window_title(hwnd);
-                !is_overlay_title(&title)
+            let title = if title_empty {
+                String::new()
+            } else {
+                window_title(hwnd)
+            };
+            let class_name = window_class_name(hwnd);
+            let keep = if should_exclude_window("", &title, &class_name) {
+                false
+            } else if !title_empty {
+                true
             } else {
                 let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
                 let is_tool_or_noactivate = (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
@@ -553,7 +645,17 @@ pub fn enum_visible_hwnds() -> Vec<HWND> {
                 )
             };
             if keep {
-                state.out.push(hwnd);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let is_ghost_proc = pid != 0
+                    && process_info(pid)
+                        .map(|(_, pname, _)| {
+                            is_system_input_ghost_window(&pname, &title, &class_name)
+                        })
+                        .unwrap_or(false);
+                if !is_ghost_proc {
+                    state.out.push(hwnd);
+                }
             }
         }
         BOOL(1)
@@ -588,7 +690,8 @@ pub fn list_windows_sync(
     let mut rows = Vec::with_capacity(handles.len());
     for h in handles {
         let title = window_title(h);
-        if foreground_only && is_overlay_title(&title) {
+        let class_name = window_class_name(h);
+        if should_exclude_window("", &title, &class_name) {
             continue;
         }
         let mut pid = 0u32;
@@ -601,7 +704,7 @@ pub fn list_windows_sync(
         let Some((exe, name, start)) = process_info(pid) else {
             continue;
         };
-        if name.eq_ignore_ascii_case("TextInputHost") {
+        if should_exclude_window(&name, &title, &class_name) {
             continue;
         }
         let uwp = if name.eq_ignore_ascii_case("ApplicationFrameHost") {
@@ -614,6 +717,15 @@ pub fn list_windows_sync(
         } else {
             None
         };
+        if !should_include_listed_window(
+            &name,
+            uwp.as_deref(),
+            &title,
+            &class_name,
+            foreground_only,
+        ) {
+            continue;
+        }
         let active = h == fg;
         let min = unsafe { IsIconic(h).as_bool() };
         let bounds = crate::capture_win::clamped_window_rect(h)
@@ -827,7 +939,8 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
         return Ok(false);
     };
     let title = window_title(hwnd);
-    if is_overlay_title(&title) {
+    let class_name = window_class_name(hwnd);
+    if should_exclude_window("", &title, &class_name) {
         return Ok(false);
     }
     let mut actual_pid = 0u32;
@@ -837,9 +950,12 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
     if actual_pid == 0 || actual_pid != target.pid {
         return Ok(false);
     }
-    let Some((exe, _, start)) = process_info(actual_pid) else {
+    let Some((exe, proc_name, start)) = process_info(actual_pid) else {
         return Ok(false);
     };
+    if should_exclude_window(&proc_name, &title, &class_name) {
+        return Ok(false);
+    }
     if !target.start.is_empty() && start != target.start {
         return Ok(false);
     }
@@ -915,7 +1031,10 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
 
 #[cfg(test)]
 mod tests {
-    use super::should_keep_top_level_window;
+    use super::{
+        is_system_input_ghost_window, should_exclude_window, should_include_listed_window,
+        should_keep_top_level_window,
+    };
 
     #[test]
     fn untitled_modal_dialog_filter_keeps_active_or_owned_modals_and_drops_tool_overlays() {
@@ -941,5 +1060,151 @@ mod tests {
         assert!(!should_keep_top_level_window(
             true, false, false, false, 400, 200
         ));
+    }
+
+    #[test]
+    fn excludes_tabtip_textinputhost_and_shell_handwriting_regardless_of_foreground_only() {
+        let ghosts = [
+            // TabTip variants (process stem, .exe, full path, IPTip_Main_Window class)
+            ("TabTip", None, "", ""),
+            ("TabTip.exe", None, "TabTip", "IPTip_Main_Window"),
+            (
+                r"C:\Program Files\Common Files\microsoft shared\ink\TabTip.exe",
+                None,
+                "",
+                "",
+            ),
+            ("explorer", None, "", "IPTip_Main_Window"),
+            ("explorer", None, "", "IPTip_Main_Window_Minimal"),
+            // TextInputHost / Windows Input Experience (direct & UWP hosted)
+            (
+                "TextInputHost",
+                None,
+                "Windows Input Experience",
+                "Windows.UI.Core.CoreWindow",
+            ),
+            ("TextInputHost.exe", None, "", ""),
+            (
+                "ApplicationFrameHost",
+                Some("TextInputHost"),
+                "Windows Input Experience",
+                "ApplicationFrameWindow",
+            ),
+            ("explorer", None, "Windows Input Experience", ""),
+            // Shell Handwriting Canvas (even when hosted by explorer or another shell host)
+            (
+                "explorer",
+                None,
+                "Shell Handwriting Canvas",
+                "Windows.UI.Core.CoreWindow",
+            ),
+            ("", None, "  shell handwriting canvas  ", ""),
+            ("explorer", None, "", "ShellHandwritingCanvas"),
+            // Touch keyboard / InputApp equivalents
+            ("InputApp", None, "Microsoft Text Input Application", ""),
+            ("explorer", None, "触摸键盘", ""),
+        ];
+
+        for (proc_name, uwp, title, class_name) in ghosts {
+            for foreground_only in [false, true] {
+                assert!(
+                    !should_include_listed_window(
+                        proc_name,
+                        uwp,
+                        title,
+                        class_name,
+                        foreground_only
+                    ),
+                    "ghost window must be excluded (foreground_only={foreground_only}): proc={proc_name:?} uwp={uwp:?} title={title:?} class={class_name:?}"
+                );
+            }
+        }
+
+        // KV-Dive overlays are also excluded unconditionally for both modes
+        for overlay in ["KV-Dive HUD", "KV-Dive Halo", "KV-Dive Aura"] {
+            assert!(should_exclude_window(
+                "kv-dive",
+                overlay,
+                "Chrome_WidgetWin_1"
+            ));
+            assert!(!should_include_listed_window(
+                "kv-dive",
+                None,
+                overlay,
+                "Chrome_WidgetWin_1",
+                false
+            ));
+            assert!(!should_include_listed_window(
+                "kv-dive",
+                None,
+                overlay,
+                "Chrome_WidgetWin_1",
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn normal_user_windows_are_not_falsely_excluded() {
+        let normal_windows = [
+            (
+                "chrome",
+                None,
+                "TabTip documentation - Google Chrome",
+                "Chrome_WidgetWin_1",
+            ),
+            (
+                "msedge",
+                None,
+                "Windows Input Experience issue - Microsoft Edge",
+                "Chrome_WidgetWin_1",
+            ),
+            ("mspaint", None, "无标题 - 画图", "MSPaintApp"),
+            (
+                "ApplicationFrameHost",
+                Some("mspaint"),
+                "画图",
+                "ApplicationFrameWindow",
+            ),
+            ("Notepad", None, "notes.txt - 记事本", "Notepad"),
+            ("vlc", None, "demo.mp4 - VLC media player", "Qt5QWindowIcon"),
+            (
+                "PotPlayerMini64",
+                None,
+                "video.mkv - PotPlayer",
+                "PotPlayer64",
+            ),
+            (
+                "explorer",
+                None,
+                "KVMem-Lab - 文件资源管理器",
+                "CabinetWClass",
+            ),
+            (
+                "ApplicationFrameHost",
+                Some("CalculatorApp"),
+                "计算器",
+                "ApplicationFrameWindow",
+            ),
+        ];
+
+        for (proc_name, uwp, title, class_name) in normal_windows {
+            assert!(
+                !is_system_input_ghost_window(proc_name, title, class_name),
+                "normal window falsely flagged as ghost: proc={proc_name:?} title={title:?} class={class_name:?}"
+            );
+            for foreground_only in [false, true] {
+                assert!(
+                    should_include_listed_window(
+                        proc_name,
+                        uwp,
+                        title,
+                        class_name,
+                        foreground_only
+                    ),
+                    "normal window falsely excluded (foreground_only={foreground_only}): proc={proc_name:?} title={title:?}"
+                );
+            }
+        }
     }
 }
