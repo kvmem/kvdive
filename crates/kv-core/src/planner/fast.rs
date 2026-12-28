@@ -427,7 +427,7 @@ pub async fn route_fast(
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> FastOutcome {
-    route_fast_with_rows(backend, kv, cfg, spoken, None, None, telemetry, cancel).await
+    route_fast_with_rows(backend, kv, cfg, spoken, None, None, None, telemetry, cancel).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,6 +438,7 @@ pub async fn route_fast_with_rows(
     spoken: &str,
     initial_rows: Option<Vec<WindowInfo>>,
     memory: Option<&Value>,
+    audio_data_url: Option<&str>,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> FastOutcome {
@@ -525,11 +526,19 @@ pub async fn route_fast_with_rows(
         user_payload["memory"] = mem.clone();
     }
     let user_json = user_payload.to_string();
+    let user_content = if let Some(audio_url) = audio_data_url.filter(|u| !u.is_empty()) {
+        json!([
+            {"type": "text", "text": user_json},
+            {"type": "input_audio", "input_audio": {"data": audio_url, "format": "wav"}}
+        ])
+    } else {
+        Value::String(user_json)
+    };
     let messages = kv
         .anchored_messages(
             "fast",
             &policy,
-            vec![json!({"role": "user", "content": user_json})],
+            vec![json!({"role": "user", "content": user_content})],
         )
         .await;
     let mut payload = json!({

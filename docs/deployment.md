@@ -15,8 +15,11 @@ KV-Dive itself (native desktop driver + floating HUD + CPU `SenseVoice-Small` AS
 | **Option A: Cloud Vision API (Fastest)** | Laptops without a dedicated GPU | OpenAI-compatible (`/v1/chat/completions`), OpenAI Responses (`apiMode: "openai_responses"`), or Anthropic Messages (`apiMode: "anthropic_messages"`) + `apiKey` |
 | **Option B: Local OpenAI-Compatible Server** | Offline local GPU (8–24 GiB VRAM) | `llama-server` (with `--mmproj`) or `vLLM` serving a vision-capable model |
 | **Option C: Co-Designed KVMem (Recommended)** | Lowest latency & 64K sparse paging on NVIDIA GPU | [kvmem/kvmem](https://github.com/kvmem/kvmem) running with vision enabled on `:18200` |
+| **Option D: Qwen-Omni on a GPU host** | Desktop machines without enough model memory | OpenAI-compatible Qwen-Omni endpoint, with optional streamed audio output |
 
 > **Requirement**: The backend must support **image inputs (vision)** and streaming responses over one of the three supported protocols (`openai_compatible`, `openai_responses`, `anthropic_messages`). Remote HTTPS endpoints automatically honor system `HTTPS_PROXY` / `HTTP_PROXY` variables, while loopback endpoints (`127.0.0.1` / `localhost`) always connect directly.
+
+Qwen-Omni is an optional OpenAI-compatible path. KV-Dive keeps text-only responses unless `DIVE_OMNI_OUTPUT=text+audio` is set. The Omni model can run on a separate GPU host, so the desktop only needs the existing microphone and VAD assets.
 
 ---
 
@@ -65,6 +68,28 @@ Follow [kvmem/kvmem](https://github.com/kvmem/kvmem) to start the `polystrata` m
 ```bash
 curl -sf http://127.0.0.1:18200/v1/kv/capabilities
 ```
+
+### Option D: Qwen-Omni on a separate GPU host
+
+On the GPU host, start an Omni-capable OpenAI-compatible server. The vLLM Omni serving path is:
+
+```bash
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --omni --host 0.0.0.0 --port 8091
+```
+
+On the KV-Dive desktop machine, configure the remote endpoint and choose the optional output modality:
+
+```bash
+export KVMEM_URL="http://GPU_HOST:8091"
+export KVMEM_MODEL="Qwen/Qwen3-Omni-30B-A3B-Instruct"
+export DIVE_API_MODE="openai_compatible"
+export DIVE_OMNI="1"
+export DIVE_OMNI_OUTPUT="text+audio"  # use text for text-only modality requests
+./kv-dive --mic
+```
+
+In Omni mode the final microphone segment is sent as a base64 WAV `input_audio` content part. Local ASR can be absent, while Silero VAD and the Sherpa capture library still provide utterance boundaries. Streamed audio fragments are played as they arrive when audio output is enabled. Existing local KVMem, screenshot vision, and provider adapters stay available through their existing settings.
 
 ---
 

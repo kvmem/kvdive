@@ -947,9 +947,30 @@ pub async fn run_mic_mode(
     settings_ctx.sync_to_hud(&engine, &hud, None);
     println!("KV-Dive Rust 原生语音助手启动中…");
 
+    let omni_direct_audio = engine.current_api_mode() == LlmApiMode::OpenAiCompatible
+        && kv_client::omni::is_omni_model(&engine.current_model());
+    let _omni_playback = if omni_direct_audio && kv_client::omni::omni_audio_output_enabled() {
+        let playback = kv_audio::start_audio_playback();
+        let playback_sink = playback.clone();
+        engine.kv().set_audio_sink(Some(Arc::new(
+            move |chunk: kv_client::AudioChunk| {
+                playback_sink.push(chunk.data, chunk.first, chunk.last);
+            },
+        )));
+        Some(playback)
+    } else {
+        engine.kv().set_audio_sink(None);
+        None
+    };
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceEvent>();
     let warm_fut = engine.warm();
-    let voice_fut = VoicePipeline::start(audio_dir, prefs.input_device.clone(), ev_tx);
+    let voice_fut = VoicePipeline::start_with_options(
+        audio_dir,
+        prefs.input_device.clone(),
+        ev_tx,
+        omni_direct_audio,
+    );
     let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
     let voice: Option<VoicePipeline> = match voice_res {
         Ok(v) => {
@@ -993,13 +1014,14 @@ pub async fn run_mic_mode(
             _ => "直接说话即可控制电脑",
         };
         println!(
-            "就绪（预热 {}ms，ASR={}，模式={}，回声抑制={}，KVMem 协同={}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+S 紧急停止；直接按回车退出。",
+            "就绪（预热 {}ms，ASR={}，模式={}，回声抑制={}，KVMem 协同={}{}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+S 紧急停止；直接按回车退出。",
             warm_ms,
             v.backend_name(),
             settings_ctx.voice_mode,
             settings_ctx.echo_suppress,
             if caps.has_codesign() { "ON" } else { "STOCK" },
             proxy_info,
+            if omni_direct_audio { "，Qwen-Omni 直接音频" } else { "" },
             mode_hint
         );
     } else {
@@ -1402,6 +1424,108 @@ pub async fn run_mic_mode(
                         println!("[语音错误] {}", e);
                         hud_state(&hud, "error", "语音识别异常", &e);
                     }
+                    VoiceEvent::TranscriptAudio {
+                        text,
+                        audio_wav,
+                        asr_ms,
+                        reused,
+                    } => {
+                        in_speech_ui = false;
+                        last_voice_activity = std::time::Instant::now();
+                        let mode = if text.trim().is_empty() {
+                            TurnMode::New
+                        } else {
+                            TurnTracker::new(0).classify(&text).mode
+                        };
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if is_busy && mode == TurnMode::Backchannel {
+                            engine.set_soft_hold(false);
+                            continue;
+                        }
+                        println!(
+                            "[听见 omni_audio={}B asr={}ms{}] {}",
+                            audio_wav.len(),
+                            asr_ms,
+                            if reused { " preview-hit" } else { "" },
+                            if text.trim().is_empty() {
+                                "(audio)"
+                            } else {
+                                text.as_str()
+                            }
+                        );
+                        if mode == TurnMode::SleepVoice {
+                            if is_busy {
+                                emergency_release_os_inputs();
+                                let _ = engine.stop_and_reset("voice_sleep").await;
+                                if let Some(h) = active_task.take() {
+                                    drain_or_abort(h, 150).await;
+                                }
+                            } else {
+                                engine.clear_speech_active();
+                            }
+                            if let Some(ref v) = voice {
+                                if settings_ctx.voice_mode == "session" {
+                                    v.set_session_active(false);
+                                } else {
+                                    v.set_muted(true);
+                                }
+                            }
+                            kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                            settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                            println!("[语音退出] 已进入待命（需要时按 Alt+V 或点麦克风重新唤醒）");
+                            hud_state(&hud, "standby", "已进入待命", "需要时按 Alt+V 或点麦克风唤醒");
+                            continue;
+                        }
+                        if is_busy {
+                            if mode == TurnMode::Cancel {
+                                let stop_ms = engine.stop_and_reset("voice_cancel").await;
+                                if let Some(h) = active_task.take() {
+                                    drain_or_abort(h, 150).await;
+                                }
+                                println!("[已停止 {}ms]", stop_ms);
+                                hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                                continue;
+                            }
+                            let _stop_ms = engine.interrupt("voice_steer").await;
+                            if let Some(h) = active_task.take() {
+                                drain_or_abort(h, 200).await;
+                            }
+                        } else {
+                            let _ = active_task.take();
+                            if mode == TurnMode::Cancel && engine.running_workers_count().await > 0 {
+                                let ids = engine.cancel_workers(None).await;
+                                println!("[已取消后台任务] {:?}", ids);
+                                hud_state(&hud, "ready", "后台已取消", "慢脑任务已停止");
+                                continue;
+                            }
+                        }
+                        let eng = engine.clone();
+                        let hud_c = hud.clone();
+                        let display = if text.trim().is_empty() {
+                            "[Omni 音频]".to_string()
+                        } else {
+                            text.clone()
+                        };
+                        clear_os_input_cancel();
+                        active_task = Some(tokio::spawn(async move {
+                            hud_c.begin_turn(&display);
+                            let res = eng.run_with_audio(&text, &audio_wav).await;
+                            if !res.reply.is_empty() {
+                                println!("{}", format_turn_banner(&res));
+                                if res.cancelled {
+                                    hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+                                } else {
+                                    hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                                    kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                                }
+                            } else {
+                                hud_c.finish_turn("ready", "KV-Dive 就绪", "", res.elapsed_ms);
+                            }
+                        }));
+                    }
                     VoiceEvent::Transcript { text, asr_ms, reused } => {
                         in_speech_ui = false;
                         last_voice_activity = std::time::Instant::now();
@@ -1492,6 +1616,7 @@ pub async fn run_mic_mode(
 
     worker_poller.abort();
     let _ = engine.stop_and_reset_all("mic_exit").await;
+    engine.kv().set_audio_sink(None);
     if let Some(ref v) = voice {
         v.close().await;
     }

@@ -402,6 +402,7 @@ pub async fn run_compact_loop(
     spoken: &str,
     prewarmed: Option<PrewarmedScreen>,
     session_memory: Option<&str>,
+    audio_data_url: Option<&str>,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> CompactOutcome {
@@ -528,9 +529,18 @@ pub async fn run_compact_loop(
     if let Some(mem) = session_memory.filter(|s| !s.trim().is_empty()) {
         first_turn_obj["memory"] = Value::String(mem.to_string());
     }
+    let first_turn_text = first_turn_obj.to_string();
+    let first_turn_content = if let Some(audio_url) = audio_data_url.filter(|u| !u.is_empty()) {
+        json!([
+            {"type": "text", "text": first_turn_text},
+            {"type": "input_audio", "input_audio": {"data": audio_url, "format": "wav"}}
+        ])
+    } else {
+        Value::String(first_turn_text)
+    };
     let mut turn_msgs: Vec<Value> = vec![json!({
         "role": "user",
-        "content": first_turn_obj.to_string()
+        "content": first_turn_content
     })];
     let mut history: Vec<CompactHistoryEntry> = Vec::new();
     let mut executed_ledger: Vec<String> = Vec::new();

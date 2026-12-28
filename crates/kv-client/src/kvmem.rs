@@ -1,9 +1,11 @@
 use crate::anthropic;
+use crate::omni::{self, AudioChunk};
 use crate::openai_responses;
 use crate::protocol::{
     extract_error_message, is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode,
 };
 use anyhow::{anyhow, Context, Result};
+use base64::Engine;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -152,11 +154,15 @@ pub struct AgentAnchorInfo {
 pub struct ChatResult {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
+    /// Complete decoded audio returned by an Omni response, when present.
+    pub audio: Option<Vec<u8>>,
     pub usage: Usage,
     pub finish_reason: Option<String>,
     pub elapsed_ms: u64,
     pub ttft_ms: u64,
 }
+
+type AudioSink = Arc<dyn Fn(AudioChunk) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -207,6 +213,7 @@ pub struct KvMemClient {
     enabled: bool,
     keepalive_enabled: bool,
     state: Arc<Mutex<CacheState>>,
+    audio_sink: Arc<std::sync::RwLock<Option<AudioSink>>>,
 }
 
 impl KvMemClient {
@@ -245,6 +252,7 @@ impl KvMemClient {
             enabled,
             keepalive_enabled,
             state: Arc::new(Mutex::new(CacheState::default())),
+            audio_sink: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -267,6 +275,21 @@ impl KvMemClient {
             .read()
             .map(|g| *g)
             .unwrap_or_default()
+    }
+
+    /// Install an optional sink for decoded Omni audio fragments. The callback
+    /// is invoked from the SSE reader as soon as each fragment arrives.
+    pub fn set_audio_sink(&self, sink: Option<AudioSink>) {
+        if let Ok(mut guard) = self.audio_sink.write() {
+            *guard = sink;
+        }
+    }
+
+    fn emit_audio_chunk(&self, data: Vec<u8>, first: bool, last: bool) {
+        let sink = self.audio_sink.read().ok().and_then(|guard| guard.clone());
+        if let Some(sink) = sink {
+            sink(AudioChunk { data, first, last });
+        }
     }
 
     pub fn base_url(&self) -> String {
@@ -1312,6 +1335,30 @@ impl KvMemClient {
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<ChatResult> {
+        // Qwen-Omni Chat Completions are stream-only. Route ordinary generating
+        // calls through the existing SSE parser while leaving zero-token KVMem
+        // prefills and all non-Omni models on their original JSON path.
+        if payload
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(omni::is_omni_model)
+            && payload
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            && payload.get("stream").and_then(Value::as_bool) != Some(true)
+        {
+            let mut stream_payload = payload.clone();
+            stream_payload["stream"] = Value::Bool(true);
+            return self
+                .complete_stream_with_progress(&stream_payload, timeout, cancel, |_| {})
+                .await;
+        }
+        let mut request_payload = payload.clone();
+        omni::apply_omni_request_fields(&mut request_payload, false);
+        let codesign = self.state.lock().await.caps.has_codesign();
+        omni::strip_stock_extensions(&mut request_payload, codesign);
         let t0 = Instant::now();
         let req = self
             .http_client()
@@ -1319,7 +1366,7 @@ impl KvMemClient {
             .header("authorization", self.auth_header())
             .header("content-type", "application/json")
             .timeout(timeout)
-            .json(payload)
+            .json(&request_payload)
             .send();
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
@@ -1345,6 +1392,9 @@ impl KvMemClient {
         let msg = &body["choices"][0]["message"];
         let content = msg["content"].as_str().unwrap_or("").to_string();
         let tool_calls = parse_tool_calls(&msg["tool_calls"]);
+        let audio = msg["audio"]["data"]
+            .as_str()
+            .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok());
         let finish_reason = body["choices"][0]["finish_reason"]
             .as_str()
             .map(|s| s.to_string());
@@ -1355,6 +1405,7 @@ impl KvMemClient {
         Ok(ChatResult {
             content,
             tool_calls,
+            audio,
             usage,
             finish_reason,
             elapsed_ms,
@@ -1482,6 +1533,9 @@ impl KvMemClient {
         p["stream"] = Value::Bool(true);
         p["stream_options"] = json!({"include_usage": true});
         self.enrich_codesign_fields(&mut p).await;
+        omni::apply_omni_request_fields(&mut p, true);
+        let codesign = self.state.lock().await.caps.has_codesign();
+        omni::strip_stock_extensions(&mut p, codesign);
         let t0 = Instant::now();
         let send_fut = self
             .http_client()
@@ -1502,6 +1556,8 @@ impl KvMemClient {
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
         let mut content = String::new();
+        let mut audio_bytes = Vec::new();
+        let mut audio_started = false;
         let mut usage = Usage::default();
         let mut finish_reason: Option<String> = None;
         let mut stream_error: Option<String> = None;
@@ -1532,6 +1588,9 @@ impl KvMemClient {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
+                    if audio_started {
+                        self.emit_audio_chunk(Vec::new(), false, true);
+                    }
                     saw_done = true;
                     break;
                 }
@@ -1563,6 +1622,25 @@ impl KvMemClient {
                             ttft_ms = t0.elapsed().as_millis() as u64;
                         }
                         content.push_str(c);
+                    }
+                }
+                if let Some(audio) = delta.get("audio") {
+                    if let Some(encoded) = audio["data"].as_str().filter(|s| !s.is_empty()) {
+                        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded)
+                        {
+                            let first_audio = !audio_started;
+                            audio_started = true;
+                            audio_bytes.extend_from_slice(&decoded);
+                            self.emit_audio_chunk(decoded, first_audio, false);
+                        }
+                    }
+                    if let Some(transcript) = audio["transcript"].as_str() {
+                        if !transcript.is_empty() {
+                            if ttft_ms == 0 {
+                                ttft_ms = t0.elapsed().as_millis() as u64;
+                            }
+                            content.push_str(transcript);
+                        }
                     }
                 }
                 if let Some(arr) = delta["tool_calls"].as_array() {
@@ -1605,20 +1683,28 @@ impl KvMemClient {
                 break;
             }
         }
+        if audio_started && !saw_done {
+            self.emit_audio_chunk(Vec::new(), false, true);
+        }
         if let Some(err_msg) = stream_error {
-            if content.is_empty() && tc_map.is_empty() {
+            if content.is_empty() && tc_map.is_empty() && audio_bytes.is_empty() {
                 return Err(anyhow!("KVMem engine error: {}", err_msg));
             }
         }
-        if finish_reason.as_deref() == Some("error") && content.is_empty() && tc_map.is_empty() {
+        if finish_reason.as_deref() == Some("error")
+            && content.is_empty()
+            && tc_map.is_empty()
+            && audio_bytes.is_empty()
+        {
             return Err(anyhow!("KVMem engine error (finish_reason=error)"));
         }
-        if !saw_done && content.is_empty() && tc_map.is_empty() {
+        if !saw_done && content.is_empty() && tc_map.is_empty() && audio_bytes.is_empty() {
             return Err(anyhow!("Truncated SSE stream"));
         }
         if saw_done
             && content.is_empty()
             && tc_map.is_empty()
+            && audio_bytes.is_empty()
             && usage.completion_tokens == 0
         {
             return Err(anyhow!("KVMem empty completion (0 output tokens)"));
@@ -1650,6 +1736,7 @@ impl KvMemClient {
         Ok(ChatResult {
             content,
             tool_calls,
+            audio: if audio_bytes.is_empty() { None } else { Some(audio_bytes) },
             usage,
             finish_reason,
             elapsed_ms,

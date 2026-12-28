@@ -49,6 +49,7 @@ impl LoopbackReference {
         self.active.load(Ordering::Relaxed)
     }
 
+    #[allow(dead_code)]
     fn set_active(&self, active: bool) {
         self.active.store(active, Ordering::Relaxed);
     }

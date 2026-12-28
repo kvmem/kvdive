@@ -3,6 +3,7 @@ pub mod asr;
 pub mod capture;
 pub mod chime;
 pub mod loopback;
+pub mod playback;
 pub mod vad;
 
 pub use aec::EchoSuppressMode;
@@ -10,6 +11,7 @@ pub use chime::{
     init_sound_from_env, is_chime_echo_guard_active, is_sound_enabled, mark_chime_echo_guard,
     play_chime_async, set_sound_enabled, ChimeKind,
 };
+pub use playback::{start_audio_playback, AudioPlayback};
 
 use crate::aec::EchoCanceller;
 use crate::asr::AsrServer;
@@ -80,6 +82,15 @@ pub enum VoiceEvent {
         asr_ms: u64,
         reused: bool,
     },
+    /// Final VAD segment with its WAV payload preserved for a unified Omni
+    /// model. `text` is populated when an optional local ASR backend is also
+    /// available, but the audio remains the authoritative input.
+    TranscriptAudio {
+        text: String,
+        audio_wav: Vec<u8>,
+        asr_ms: u64,
+        reused: bool,
+    },
     SpeechEmpty,
     Error(String),
 }
@@ -97,7 +108,7 @@ pub struct VoicePipeline {
     device_key: std::sync::Mutex<Option<String>>,
     pcm_tx: mpsc::Sender<Vec<u8>>,
     ev_tx: mpsc::UnboundedSender<VoiceEvent>,
-    asr: Arc<AsrServer>,
+    asr: Option<Arc<AsrServer>>,
 }
 
 fn should_gate_vad_to_silence(
@@ -151,6 +162,18 @@ impl VoicePipeline {
         device_key: Option<String>,
         ev_tx: mpsc::UnboundedSender<VoiceEvent>,
     ) -> Result<Self> {
+        Self::start_with_options(audio_dir, device_key, ev_tx, false).await
+    }
+
+    /// Start the microphone/VAD pipeline with optional direct audio delivery.
+    /// When `direct_audio` is true, local ASR assets are optional and final WAV
+    /// segments are emitted for the remote Omni model.
+    pub async fn start_with_options(
+        audio_dir: PathBuf,
+        device_key: Option<String>,
+        ev_tx: mpsc::UnboundedSender<VoiceEvent>,
+        direct_audio: bool,
+    ) -> Result<Self> {
         let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
             anyhow!(
                 "sherpa-onnx C-API shared library not found under {}",
@@ -159,8 +182,15 @@ impl VoicePipeline {
         })?;
         let sherpa_lib = SherpaLib::load(&lib_path)?;
         let mut detector = UtteranceDetector::from_sherpa_lib(sherpa_lib.clone(), &audio_dir)?;
-        let asr = Arc::new(AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib)));
-        let _ = asr.ensure_started(false).await?;
+        let asr_candidate = Arc::new(AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib)));
+        let asr = match asr_candidate.ensure_started(false).await {
+            Ok(_) => Some(asr_candidate),
+            Err(e) if direct_audio => {
+                tracing::info!("direct Omni audio enabled without local ASR: {}", e);
+                None
+            }
+            Err(e) => return Err(e),
+        };
 
         let muted = Arc::new(AtomicBool::new(false));
         let voice_mode = Arc::new(AtomicU8::new(VoiceMode::Session.to_u8()));
@@ -269,78 +299,102 @@ impl VoicePipeline {
                             if cached_preview.is_none() && active_preview_cancel.is_none() {
                                 let tok = CancellationToken::new();
                                 active_preview_cancel = Some(tok.clone());
-                                let asr_c = asr_bg.clone();
-                                let tx_c = ev_tx.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(r) = asr_c.transcribe(&pcm, true, tok).await {
-                                        if !r.text.is_empty() {
-                                            let _ = tx_c.send(VoiceEvent::PreviewText(r.text));
+                                if let Some(asr_c) = asr_bg.clone() {
+                                    let tx_c = ev_tx.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(r) = asr_c.transcribe(&pcm, true, tok).await {
+                                            if !r.text.is_empty() {
+                                                let _ = tx_c.send(VoiceEvent::PreviewText(r.text));
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                         VadOutput::Candidate(pcm) => {
                             if let Some(tok) = active_preview_cancel.take() {
                                 tok.cancel();
                             }
-                            let tok = CancellationToken::new();
-                            active_preview_cancel = Some(tok.clone());
-                            let asr_c = asr_bg.clone();
-                            let pcm_clone = pcm.clone();
-                            let tx_c = ev_tx.clone();
-                            let handle = tokio::spawn(async move {
-                                let r = asr_c.transcribe(&pcm_clone, true, tok).await;
-                                if let Ok(ref ok) = r {
-                                    if !ok.text.is_empty() {
-                                        let _ = tx_c.send(VoiceEvent::PreviewText(ok.text.clone()));
+                            if let Some(asr_c) = asr_bg.clone() {
+                                let tok = CancellationToken::new();
+                                active_preview_cancel = Some(tok.clone());
+                                let pcm_clone = pcm.clone();
+                                let tx_c = ev_tx.clone();
+                                let handle = tokio::spawn(async move {
+                                    let r = asr_c.transcribe(&pcm_clone, true, tok).await;
+                                    if let Ok(ref ok) = r {
+                                        if !ok.text.is_empty() {
+                                            let _ = tx_c.send(VoiceEvent::PreviewText(ok.text.clone()));
+                                        }
                                     }
-                                }
-                                r
-                            });
-                            cached_preview = Some((pcm, handle));
+                                    r
+                                });
+                                cached_preview = Some((pcm, handle));
+                            }
                         }
                         VadOutput::Final(pcm) => {
                             in_speech = false;
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
                             let mut reused = false;
-                            let res = if let Some((cand_pcm, handle)) = cached_preview.take() {
-                                if is_silent_tail_extension(&cand_pcm, &pcm) {
-                                    reused = true;
-                                    match handle.await {
-                                        Ok(Ok(r)) => Ok(r),
-                                        _ => {
-                                            reused = false;
-                                            asr_bg.transcribe(&pcm, false, cancel_bg.clone()).await
+                            let res = if let Some(asr_c) = asr_bg.clone() {
+                                if let Some((cand_pcm, handle)) = cached_preview.take() {
+                                    if is_silent_tail_extension(&cand_pcm, &pcm) {
+                                        reused = true;
+                                        match handle.await {
+                                            Ok(Ok(r)) => Ok(r),
+                                            _ => {
+                                                reused = false;
+                                                asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
+                                            }
                                         }
+                                    } else {
+                                        if let Some(tok) = active_preview_cancel.take() {
+                                            tok.cancel();
+                                        }
+                                        asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
                                     }
                                 } else {
                                     if let Some(tok) = active_preview_cancel.take() {
                                         tok.cancel();
                                     }
-                                    asr_bg.transcribe(&pcm, false, cancel_bg.clone()).await
+                                    asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
                                 }
                             } else {
-                                if let Some(tok) = active_preview_cancel.take() {
-                                    tok.cancel();
-                                }
-                                asr_bg.transcribe(&pcm, false, cancel_bg.clone()).await
+                                Err(anyhow!("local ASR unavailable"))
                             };
                             active_preview_cancel = None;
 
-                            match res {
-                                Ok(r) if !r.text.is_empty() => {
+                            match (direct_audio, res) {
+                                (true, Ok(r)) => {
+                                    let wav = asr::encode_wav_pcm16_16k(&pcm);
+                                    let _ = ev_tx.send(VoiceEvent::TranscriptAudio {
+                                        text: r.text,
+                                        audio_wav: wav,
+                                        asr_ms: r.ms,
+                                        reused,
+                                    });
+                                }
+                                (true, Err(_)) => {
+                                    let wav = asr::encode_wav_pcm16_16k(&pcm);
+                                    let _ = ev_tx.send(VoiceEvent::TranscriptAudio {
+                                        text: String::new(),
+                                        audio_wav: wav,
+                                        asr_ms: 0,
+                                        reused: false,
+                                    });
+                                }
+                                (false, Ok(r)) if !r.text.is_empty() => {
                                     let _ = ev_tx.send(VoiceEvent::Transcript {
                                         text: r.text,
                                         asr_ms: r.ms,
                                         reused,
                                     });
                                 }
-                                Ok(_) => {
+                                (false, Ok(_)) => {
                                     let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
                                 }
-                                Err(e) => {
+                                (false, Err(e)) => {
                                     let _ = ev_tx.send(VoiceEvent::Error(e.to_string()));
                                 }
                             }
@@ -476,7 +530,10 @@ impl VoicePipeline {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        self.asr.backend_name()
+        self.asr
+            .as_ref()
+            .map(|asr| asr.backend_name())
+            .unwrap_or("Qwen-Omni direct audio")
     }
 
     pub async fn close(&self) {
@@ -487,7 +544,9 @@ impl VoicePipeline {
             guard.cancel();
         }
         self.cancel.cancel();
-        self.asr.shutdown().await;
+        if let Some(asr) = &self.asr {
+            asr.shutdown().await;
+        }
     }
 }
 

@@ -8,6 +8,7 @@ description = "OpenAI-compatible multimodal HTTP/SSE client and KVMem full-duple
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -227,6 +227,7 @@ pub(crate) fn parse_response(body: &Value) -> Result<ChatResult> {
     Ok(ChatResult {
         content,
         tool_calls,
+        audio: None,
         usage,
         finish_reason: normalize_finish_reason(body["stop_reason"].as_str()),
         elapsed_ms: 0,
@@ -383,6 +384,7 @@ impl SseAccumulator {
         Ok(ChatResult {
             content: self.content,
             tool_calls,
+            audio: None,
             usage: self.usage,
             finish_reason: self.finish_reason,
             elapsed_ms,
