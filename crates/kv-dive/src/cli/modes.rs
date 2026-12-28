@@ -22,6 +22,19 @@ use kv_core::types::{DesktopBackend, EngineConfig, HudEvent, WorkerHudStatus};
 use kv_linux::{HudHandle, HudSignal};
 #[cfg(not(target_os = "linux"))]
 use kv_win::{HudHandle, HudSignal};
+
+#[cfg(target_os = "windows")]
+mod platform_audio {
+    pub use kv_win::{
+        probe_default_render_endpoint, MediaGuardMode, PlaybackGateEvent, SpeakerPlaybackMonitor,
+    };
+}
+#[cfg(target_os = "linux")]
+mod platform_audio {
+    pub use kv_linux::{
+        probe_default_render_endpoint, MediaGuardMode, PlaybackGateEvent, SpeakerPlaybackMonitor,
+    };
+}
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -236,10 +249,10 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         if qwen_ok { "OK" } else { "MISSING" }
     );
     println!("  Audio input devices: {}", inputs.len());
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        let mg_mode = kv_win::MediaGuardMode::from_env();
-        match kv_win::probe_default_render_endpoint() {
+        let mg_mode = platform_audio::MediaGuardMode::from_env();
+        match platform_audio::probe_default_render_endpoint() {
             Some(ep) => println!(
                 "  Audio output endpoint: {} (form_factor={}, headphones={}, media_guard={}, peak={:.4})",
                 ep.name,
@@ -1096,12 +1109,12 @@ pub async fn run_chat_mode(
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn win_media_guard_mode(mode: AudioGuardMode) -> kv_win::MediaGuardMode {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn platform_media_guard_mode(mode: AudioGuardMode) -> platform_audio::MediaGuardMode {
     match mode {
-        AudioGuardMode::Auto => kv_win::MediaGuardMode::Auto,
-        AudioGuardMode::AlwaysOn => kv_win::MediaGuardMode::AlwaysOn,
-        AudioGuardMode::Off => kv_win::MediaGuardMode::Off,
+        AudioGuardMode::Auto => platform_audio::MediaGuardMode::Auto,
+        AudioGuardMode::AlwaysOn => platform_audio::MediaGuardMode::AlwaysOn,
+        AudioGuardMode::Off => platform_audio::MediaGuardMode::Off,
     }
 }
 
@@ -1136,17 +1149,17 @@ fn apply_audio_guard(
     policy
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn recv_media_event(
-    rx: &mut Option<mpsc::UnboundedReceiver<kv_win::PlaybackGateEvent>>,
-) -> Option<kv_win::PlaybackGateEvent> {
+    rx: &mut Option<mpsc::UnboundedReceiver<platform_audio::PlaybackGateEvent>>,
+) -> Option<platform_audio::PlaybackGateEvent> {
     match rx.as_mut() {
         Some(r) => r.recv().await,
         None => std::future::pending().await,
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 async fn recv_media_event(_rx: &mut Option<u8>) -> Option<u8> {
     std::future::pending().await
 }
@@ -1165,15 +1178,15 @@ pub async fn run_mic_mode(
         env_echo_explicit && matches!(env_echo_mode, EchoSuppressMode::Aec | EchoSuppressMode::Gate);
     let (media_guard_mode, media_guard_explicit) = AudioGuardMode::from_env_with_explicit();
 
-    #[cfg(target_os = "windows")]
-    let initial_endpoint = kv_win::probe_default_render_endpoint();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let initial_endpoint = platform_audio::probe_default_render_endpoint();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let mut is_headphones = initial_endpoint.as_ref().is_some_and(|ep| ep.is_headphones);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let is_headphones = false;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let mut speaker_playing = false;
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let speaker_playing = false;
 
     let init_requested_echo = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
@@ -1196,7 +1209,7 @@ pub async fn run_mic_mode(
     settings_ctx.sync_to_hud(&engine, &hud, None);
     println!("KV-Dive Rust 原生语音助手启动中…");
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if let Some(ref ep) = initial_endpoint {
         if init_policy.headphone_aec_bypass {
             println!(
@@ -1241,9 +1254,14 @@ pub async fn run_mic_mode(
             settings_ctx.voice_available = false;
             settings_ctx.voice_backend = "仅文字模式".into();
             hud.set_voice_hotkey_mode("off");
+            let setup_hint = if cfg!(target_os = "windows") {
+                "scripts\\setup-win.ps1"
+            } else {
+                "scripts/setup-linux.sh"
+            };
             eprintln!(
-                "[提示] 本地语音未启用（{}），已自动切换为文字快捷模式：按 Alt+Space 呼出指令栏，或运行 scripts\\setup-win.ps1 安装语音模型。",
-                e
+                "[提示] 本地语音未启用（{}），已自动切换为文字快捷模式：按 Alt+Space 呼出指令栏，或运行 {} 安装语音模型。",
+                e, setup_hint
             );
             None
         }
@@ -1259,14 +1277,14 @@ pub async fn run_mic_mode(
         voice.as_ref(),
     );
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let mut last_policy = Some(active_policy);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let (media_monitor, mut media_rx) = if voice.is_some() {
         let speaker_playing_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (mtx, mrx) = mpsc::unbounded_channel::<kv_win::PlaybackGateEvent>();
-        let mon = kv_win::SpeakerPlaybackMonitor::start(
-            win_media_guard_mode(media_guard_mode),
+        let (mtx, mrx) = mpsc::unbounded_channel::<platform_audio::PlaybackGateEvent>();
+        let mon = platform_audio::SpeakerPlaybackMonitor::start(
+            platform_media_guard_mode(media_guard_mode),
             active_policy.monitor_speaker_peaks,
             speaker_playing_flag,
             Arc::new(kv_audio::is_chime_echo_guard_active),
@@ -1276,7 +1294,7 @@ pub async fn run_mic_mode(
     } else {
         (None, None)
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let mut media_rx: Option<u8> = {
         let _ = active_policy;
         None
@@ -1372,14 +1390,14 @@ pub async fn run_mic_mode(
                             &mut settings_ctx,
                             voice.as_ref(),
                         );
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
                         {
                             last_policy = Some(policy);
                             if let Some(ref mon) = media_monitor {
                                 mon.set_enabled(policy.monitor_speaker_peaks);
                             }
                         }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                         let _ = policy;
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
@@ -1408,7 +1426,7 @@ pub async fn run_mic_mode(
                 }
             }
             Some(media_ev) = recv_media_event(&mut media_rx) => {
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     let prev_policy = last_policy;
                     is_headphones = media_ev.is_headphones;
@@ -1471,7 +1489,7 @@ pub async fn run_mic_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                 }
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 let _ = media_ev;
             }
             Some(line) = stdin_rx.recv() => {
@@ -1635,14 +1653,14 @@ pub async fn run_mic_mode(
                                 &mut settings_ctx,
                                 voice.as_ref(),
                             );
-                            #[cfg(target_os = "windows")]
+                            #[cfg(any(target_os = "windows", target_os = "linux"))]
                             {
                                 last_policy = Some(policy);
                                 if let Some(ref mon) = media_monitor {
                                     mon.set_enabled(policy.monitor_speaker_peaks);
                                 }
                             }
-                            #[cfg(not(target_os = "windows"))]
+                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                             let _ = policy;
                             last_loopback_active =
                                 voice.as_ref().is_some_and(|v| v.is_loopback_active());
@@ -1736,9 +1754,9 @@ pub async fn run_mic_mode(
                         println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与模型端点…");
                         hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与推理连接…");
                         tokio::time::sleep(Duration::from_millis(1200)).await;
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
                         {
-                            if let Some(ep) = kv_win::probe_default_render_endpoint() {
+                            if let Some(ep) = platform_audio::probe_default_render_endpoint() {
                                 is_headphones = ep.is_headphones;
                             }
                             let policy = apply_audio_guard(
@@ -1946,7 +1964,7 @@ pub async fn run_mic_mode(
     }
 
     worker_poller.abort();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if let Some(ref mon) = media_monitor {
         mon.stop();
     }
