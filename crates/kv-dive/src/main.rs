@@ -11,6 +11,7 @@ use cli::modes::{
     run_check, run_mcp_mode, run_mic_mode, run_test_audio, wire_worker_completion_sink,
     worker_terminal_env_override,
 };
+use cli::replay::{run_replay, ReplayOptions};
 use cli::setup::{run_doctor, run_init};
 use cli::{CliArgs, CliCommand};
 use kv_audio::capture::list_inputs;
@@ -93,6 +94,21 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 settings_path,
             } => run_init(yes, force, settings_path, &audio_dir, &cfg).await,
             CliCommand::Doctor { json } => run_doctor(&cfg, &audio_dir, json).await,
+            CliCommand::Replay {
+                last,
+                file,
+                slowest,
+                anomalies,
+                json,
+                export_fixture,
+            } => run_replay(ReplayOptions {
+                last,
+                file,
+                slowest,
+                anomalies_only: anomalies,
+                json,
+                export_fixture,
+            }),
         };
     }
 

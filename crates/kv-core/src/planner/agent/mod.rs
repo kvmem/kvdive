@@ -1891,12 +1891,18 @@ impl AgentSession {
                         };
                     if should_run_ui_diff {
                         if let Some(ref wid_hint) = overlap_target_wid {
-                            let followup_edge = std::env::var("DIVE_VISUAL_FOLLOWUP_EDGE")
-                                .ok()
-                                .and_then(|v| v.parse::<u32>().ok())
-                                .unwrap_or_else(|| cfg.visual_max_edge.min(1024));
                             let auto_som_overlap =
                                 visual_noop_streak >= 2 || nearby_noop_streak >= 2;
+                            let noop_streak_now = visual_noop_streak.max(nearby_noop_streak);
+                            let followup_edge = resolve_adaptive_followup_edge(
+                                env_followup_edge_override(),
+                                cfg.visual_max_edge,
+                                visual_only_window,
+                                auto_som_overlap,
+                                noop_streak_now,
+                                caps.tight_vram_moe,
+                                est_chars,
+                            );
                             let want_preencode = caps.vision_preencode && !cancel.is_cancelled();
                             let diff_fut = attach_ui_diff(
                                 backend,
@@ -2211,13 +2217,21 @@ impl AgentSession {
                                 } else if let Some(aw) =
                                     resolve_window_arg(backend, target_wid).await
                                 {
-                                    // Tiered visual resolution: keep explicit screenshots at full
-                                    // `visual_max_edge` (1280) for tiny-icon/text detail, while rapid
-                                    // post-action follow-up frames default to 1024 (~576 tokens, 55ms ViT).
-                                    let followup_edge = std::env::var("DIVE_VISUAL_FOLLOWUP_EDGE")
-                                        .ok()
-                                        .and_then(|v| v.parse::<u32>().ok())
-                                        .unwrap_or_else(|| cfg.visual_max_edge.min(1024));
+                                    // Adaptive visual resolution: explicit `screenshot()` stays at
+                                    // full `visual_max_edge` (1280px), while rapid follow-up frames
+                                    // scale down to 768px on hybrid UIA+visual windows or tight-VRAM
+                                    // MoE endpoints (cutting ViT + prefill tokens by ~44%) and 896px
+                                    // on pure-visual surfaces, boosting back to 1024px on any miss.
+                                    let noop_streak_now = visual_noop_streak.max(nearby_noop_streak);
+                                    let followup_edge = resolve_adaptive_followup_edge(
+                                        env_followup_edge_override(),
+                                        cfg.visual_max_edge,
+                                        visual_only_window,
+                                        auto_som,
+                                        noop_streak_now,
+                                        caps.tight_vram_moe,
+                                        est_chars,
+                                    );
                                     let drag_failed_visual = tc.name == "drag_point"
                                         && v.get("visual_changed").and_then(|x| x.as_bool())
                                             == Some(false);
@@ -3923,6 +3937,38 @@ fn is_browser_reload_send_keys(args: &Value) -> bool {
     })
 }
 
+fn env_followup_edge_override() -> Option<u32> {
+    std::env::var("DIVE_VISUAL_FOLLOWUP_EDGE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// Choose adaptive post-action follow-up screenshot max edge in pixels.
+pub(crate) fn resolve_adaptive_followup_edge(
+    env_override: Option<u32>,
+    visual_max_edge: u32,
+    visual_only_window: bool,
+    auto_som: bool,
+    noop_streak: usize,
+    tight_vram_moe: bool,
+    est_chars: usize,
+) -> u32 {
+    if let Some(ov) = env_override {
+        return ov.clamp(384, 1920);
+    }
+    let ceiling = visual_max_edge.max(384);
+    if auto_som || noop_streak >= 1 {
+        return ceiling.min(1024);
+    }
+    if !visual_only_window {
+        return ceiling.min(768);
+    }
+    if tight_vram_moe || est_chars >= 60_000 {
+        return ceiling.min(768);
+    }
+    ceiling.min(896)
+}
+
 #[cfg(test)]
 mod tests {
     use super::guardrails::is_transient_nav_title;
@@ -4624,5 +4670,46 @@ mod tests {
             Some("Edit \"Zoom\" value=\"100%\""),
             Some("Edit \"Zoom\" value=\"150%\"")
         ));
+    }
+
+    #[test]
+    fn adaptive_followup_edge_scales_for_hybrid_tight_vram_and_miss_recovery() {
+        // Explicit env override always wins (clamped to [384, 1920])
+        assert_eq!(
+            resolve_adaptive_followup_edge(Some(960), 1280, false, false, 0, true, 90_000),
+            960
+        );
+        assert_eq!(
+            resolve_adaptive_followup_edge(Some(200), 1280, true, false, 0, false, 0),
+            384
+        );
+        // Recovery boost on any miss or auto-SoM restores crisp 1024px
+        assert_eq!(
+            resolve_adaptive_followup_edge(None, 1280, false, false, 1, true, 80_000),
+            1024
+        );
+        assert_eq!(
+            resolve_adaptive_followup_edge(None, 1280, true, true, 0, true, 0),
+            1024
+        );
+        // Hybrid UIA+visual window uses compact 768px even on generous 16GB GPU
+        assert_eq!(
+            resolve_adaptive_followup_edge(None, 1280, false, false, 0, false, 4_000),
+            768
+        );
+        // Pure-visual window on 16GB GPU uses 896px, stepping down to 768px in deep contexts
+        assert_eq!(
+            resolve_adaptive_followup_edge(None, 1280, true, false, 0, false, 12_000),
+            896
+        );
+        assert_eq!(
+            resolve_adaptive_followup_edge(None, 1280, true, false, 0, false, 65_000),
+            768
+        );
+        // Tight-VRAM MoE GPU (<33% experts resident) steps pure-visual follow-ups down to 768px
+        assert_eq!(
+            resolve_adaptive_followup_edge(None, 1280, true, false, 0, true, 8_000),
+            768
+        );
     }
 }

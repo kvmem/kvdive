@@ -85,7 +85,8 @@ DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --mic
 
 | 使用场景 | 命令 | 说明 |
 |---|---|---|
-| **首次配置与体检** | `kv-dive init` / `kv-dive doctor [--json]` | 生成配置文件、工作区目录，并逐项检查依赖与连通性 |
+| **首次配置与体检** | `kv-dive init` / `kv-dive doctor [--json]` | 生成配置文件、工作区目录，并逐项检查 8 项依赖与本机 GPU/KVMem 状态 |
+| **离线轨迹回放与脱敏导出** | `kv-dive replay [--anomalies] [--export-fixture out.json]` | 离线分析 `turns.jsonl` 延迟/KV 命中/工具耗时，并导出已脱敏回归样例 |
 | **桌面语音 + 悬浮窗** | `kv-dive --mic` | 日常主力模式：悬浮胶囊、语音会话、外放 AEC、`Alt+Space` 快捷栏（Linux 自带 `flock` 防重复启动） |
 | **终端交互对话** | `kv-dive --chat` | 非阻塞命令行与悬浮窗联动，运行中输 `停`/`stop` 可急停，输入新指令可中途改口 |
 | **挂载为 MCP Server** | `kv-dive --mcp` | 标准 stdio JSON-RPC 2.0，向外暴露 16 个桌面操作与视觉定位工具 |

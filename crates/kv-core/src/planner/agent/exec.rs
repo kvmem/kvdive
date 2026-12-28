@@ -1930,12 +1930,12 @@ pub(super) async fn execute_agent_tool(
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     visual_changed = true;
                 } else {
-                    // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 45ms
-                    // instead of sleeping 500ms on small icon/toggle/canvas updates.
+                    // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 35ms
+                    // (~2 frames at 60 Hz) instead of sleeping 500ms on small icon/toggle updates.
                     let waits: &[u64] = if button == MouseButton::Hover {
                         &[120u64, 120]
                     } else {
-                        &[45u64, 75, 110]
+                        &[35u64, 65, 95]
                     };
                     for (iter_idx, &delay_ms) in waits.iter().enumerate() {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;

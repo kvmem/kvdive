@@ -1,18 +1,26 @@
-//! Lightweight structured per-turn JSONL trace recorder for diagnostics and performance analysis.
+//! Lightweight structured per-turn JSONL trace recorder, loader, and PII scrubber
+//! for offline diagnostics (`kv-dive replay`) and regression fixture export.
 //!
-//! Disabled when `DIVE_TRACE=0`. By default records timing, routing, KV-cache reuse, and error
-//! metadata without storing raw user text or replies (set `DIVE_TRACE_INCLUDE_TEXT=1` to include
-//! truncated previews for local debugging).
+//! Disabled when `DIVE_TRACE=0`. By default records timing, routing, KV-cache reuse,
+//! LLM/tool latency breakdown, and anomaly flags without storing raw user text or replies
+//! (set `DIVE_TRACE_INCLUDE_TEXT=1` to include truncated previews for local debugging).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolStepTrace {
+    pub name: String,
+    pub duration_ms: u64,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTraceRecord {
     pub ts_epoch_ms: u64,
     pub version: String,
@@ -28,10 +36,88 @@ pub struct TurnTraceRecord {
     pub cancelled: bool,
     pub spoken_chars: usize,
     pub reply_chars: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub llm_calls: usize,
+    #[serde(default)]
+    pub llm_ms: u64,
+    #[serde(default)]
+    pub prefill_ms: u64,
+    #[serde(default)]
+    pub decode_ms: u64,
+    #[serde(default)]
+    pub tool_ms: u64,
+    #[serde(default)]
+    pub decode_tok_s: f64,
+    #[serde(default)]
+    pub kv_evictions: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_steps: Vec<ToolStepTrace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomaly_flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken_preview: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_preview: Option<String>,
+}
+
+/// Compute standardized diagnostic anomaly flags for a completed turn.
+///
+/// Works identically for newly recorded turns and legacy v0.2.0 traces loaded offline.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_anomaly_flags(
+    elapsed_ms: u64,
+    ttfa_ms: u64,
+    actions: usize,
+    prompt_tokens: u64,
+    kv_hit_pct: f64,
+    prewarm_hit: bool,
+    cancelled: bool,
+    kv_evictions: usize,
+    tool_steps: &[ToolStepTrace],
+) -> Vec<String> {
+    let mut flags = Vec::new();
+    if cancelled {
+        flags.push("CANCELLED".to_string());
+    }
+    if prompt_tokens >= 1000 && kv_hit_pct < 70.0 {
+        flags.push("LOW_KV_HIT".to_string());
+    }
+    if ttfa_ms >= 3_000 {
+        flags.push("SLOW_TTFA".to_string());
+    }
+    if elapsed_ms >= 30_000 {
+        flags.push("SLOW_TURN".to_string());
+    }
+    if kv_evictions > 0 {
+        flags.push("KV_EVICTION".to_string());
+    }
+    if tool_steps.iter().any(|s| !s.ok) {
+        flags.push("TOOL_ERROR".to_string());
+    }
+    if !prewarm_hit && actions > 0 && ttfa_ms >= 1_500 {
+        flags.push("NO_PREWARM".to_string());
+    }
+    flags
+}
+
+impl TurnTraceRecord {
+    /// Return persisted anomaly flags, or recompute them for legacy pre-v0.2.1 records.
+    pub fn effective_anomalies(&self) -> Vec<String> {
+        if !self.anomaly_flags.is_empty() {
+            return self.anomaly_flags.clone();
+        }
+        compute_anomaly_flags(
+            self.elapsed_ms,
+            self.ttfa_ms,
+            self.actions,
+            self.prompt_tokens,
+            self.kv_hit_pct,
+            self.prewarm_hit,
+            self.cancelled,
+            self.kv_evictions,
+            &self.tool_steps,
+        )
+    }
 }
 
 /// Resolve the default JSONL trace path (or `None` when `DIVE_TRACE=0`).
@@ -39,6 +125,18 @@ pub fn resolve_trace_path() -> Option<PathBuf> {
     if std::env::var("DIVE_TRACE").as_deref() == Ok("0") {
         return None;
     }
+    if let Ok(explicit) = std::env::var("DIVE_TRACE_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    default_trace_path_ignoring_disable()
+}
+
+/// Resolve the default platform JSONL trace path even if `DIVE_TRACE=0` is set
+/// (used by offline `kv-dive replay`).
+pub fn default_trace_path_ignoring_disable() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("DIVE_TRACE_PATH") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -92,6 +190,27 @@ pub fn append_trace_record(path: &Path, rec: &TurnTraceRecord) -> std::io::Resul
     Ok(())
 }
 
+/// Load JSONL trace records from `path`, gracefully skipping blank or corrupted lines.
+/// Returns `(records, skipped_malformed_lines)`.
+pub fn load_trace_records(path: &Path) -> std::io::Result<(Vec<TurnTraceRecord>, usize)> {
+    let f = fs::File::open(path)?;
+    let reader = BufReader::new(f);
+    let mut records = Vec::new();
+    let mut skipped = 0usize;
+    for line_res in reader.lines() {
+        let line = line_res?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<TurnTraceRecord>(trimmed) {
+            Ok(rec) => records.push(rec),
+            Err(_) => skipped += 1,
+        }
+    }
+    Ok((records, skipped))
+}
+
 /// Best-effort recorder invoked at the end of a `DesktopEngine::run` turn.
 pub fn record_turn_trace(rec: &TurnTraceRecord) {
     let Some(path) = resolve_trace_path() else {
@@ -102,12 +221,120 @@ pub fn record_turn_trace(rec: &TurnTraceRecord) {
     }
 }
 
+/// Strip URLs, emails, filesystem user paths, API tokens, and long digit identifiers
+/// so exported diagnostic/regression fixtures never leak PII.
+pub fn scrub_pii_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0usize;
+    let bytes = input.as_bytes();
+    while idx < input.len() {
+        let rest = &input[idx..];
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            let len = scan_token_end(rest);
+            out.push_str("<URL>");
+            idx += len;
+            continue;
+        }
+        if rest.starts_with(concat!("/", "Users", "/")) || rest.starts_with("/home/") {
+            let len = scan_token_end(rest);
+            out.push_str("<UNIX_PATH>");
+            idx += len;
+            continue;
+        }
+        if bytes.len() >= idx + 9
+            && bytes[idx].is_ascii_alphabetic()
+            && bytes[idx + 1] == b':'
+            && (rest[2..].starts_with(concat!("\\", "Users", "\\"))
+                || rest[2..].starts_with(concat!("/", "Users", "/")))
+        {
+            let len = scan_token_end(rest);
+            out.push_str("<WIN_PATH>");
+            idx += len;
+            continue;
+        }
+        if is_secret_prefix(rest) {
+            let len = scan_secret_len(rest);
+            if len >= 12 {
+                out.push_str("<SECRET>");
+                idx += len;
+                continue;
+            }
+        }
+        if let Some(email_len) = match_email_at_start(rest) {
+            out.push_str("<EMAIL>");
+            idx += email_len;
+            continue;
+        }
+        if bytes[idx].is_ascii_digit() {
+            let dlen = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if dlen >= 11 {
+                out.push_str("<NUMBER>");
+                idx += dlen;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn scan_token_end(s: &str) -> usize {
+    s.find(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',')
+    })
+    .unwrap_or(s.len())
+}
+
+fn is_secret_prefix(s: &str) -> bool {
+    s.starts_with("sk-")
+        || s.starts_with("ghp_")
+        || s.starts_with("gho_")
+        || s.starts_with("AIza")
+        || s.starts_with("xoxb-")
+}
+
+fn scan_secret_len(s: &str) -> usize {
+    s.bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .count()
+}
+
+fn match_email_at_start(s: &str) -> Option<usize> {
+    let tok_len = scan_token_end(s);
+    if tok_len < 5 {
+        return None;
+    }
+    let tok = &s[..tok_len];
+    let at = tok.find('@')?;
+    if at == 0 || at + 3 >= tok.len() {
+        return None;
+    }
+    let local = &tok[..at];
+    let domain = &tok[at + 1..];
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+    let dot = domain.rfind('.')?;
+    let domain_ok = dot > 0
+        && dot + 2 < domain.len()
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+    if local_ok && domain_ok {
+        Some(tok_len)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn append_trace_record_writes_valid_jsonl_and_omits_text_by_default() {
+    fn append_and_reload_rich_and_legacy_jsonl_records() {
         let dir = std::env::temp_dir().join(format!("kvdive-trace-{}", uuid::Uuid::new_v4()));
         let path = dir.join("turns.jsonl");
         let rec = TurnTraceRecord {
@@ -125,15 +352,72 @@ mod tests {
             cancelled: false,
             spoken_chars: 12,
             reply_chars: 18,
+            llm_calls: 2,
+            llm_ms: 610,
+            prefill_ms: 180,
+            decode_ms: 430,
+            tool_ms: 145,
+            decode_tok_s: 42.3,
+            kv_evictions: 0,
+            tool_steps: vec![
+                ToolStepTrace {
+                    name: "click_point".into(),
+                    duration_ms: 95,
+                    ok: true,
+                },
+                ToolStepTrace {
+                    name: "paste_text".into(),
+                    duration_ms: 50,
+                    ok: true,
+                },
+            ],
+            anomaly_flags: vec![],
             spoken_preview: None,
             reply_preview: None,
         };
         append_trace_record(&path, &rec).expect("append should succeed");
-        let raw = fs::read_to_string(&path).expect("read back");
-        let parsed: serde_json::Value = serde_json::from_str(raw.trim()).expect("valid json");
-        assert_eq!(parsed["route"], "controls");
-        assert_eq!(parsed["kv_hit_pct"], 94.5);
-        assert!(parsed.get("spoken_preview").is_none());
+        // Append a legacy v0.2.0 record lacking the new breakdown fields plus a malformed line.
+        let legacy = r#"{"ts_epoch_ms":1700000005000,"version":"0.2.0","route":"agent","turn_mode":"normal","elapsed_ms":4200,"ttfa_ms":3400,"actions":3,"kv_hit_pct":52.0,"prompt_tokens":3200,"cached_tokens":1664,"prewarm_hit":false,"cancelled":false,"spoken_chars":9,"reply_chars":14}"#;
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f, "{}", legacy).unwrap();
+        writeln!(f, "{{corrupted json line").unwrap();
+        drop(f);
+
+        let (loaded, skipped) = load_trace_records(&path).expect("load should succeed");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(skipped, 1);
+        assert_eq!(loaded[0].llm_calls, 2);
+        assert_eq!(loaded[0].tool_steps.len(), 2);
+        assert!(loaded[0].spoken_preview.is_none());
+        assert_eq!(loaded[1].route, "agent");
+        assert_eq!(loaded[1].llm_calls, 0);
+        let flags = loaded[1].effective_anomalies();
+        assert!(flags.contains(&"LOW_KV_HIT".to_string()));
+        assert!(flags.contains(&"SLOW_TTFA".to_string()));
+        assert!(flags.contains(&"NO_PREWARM".to_string()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_pii_text_redacts_paths_urls_emails_secrets_and_long_numbers() {
+        let win_path = format!("{}{}alice\\docs\\plan.txt", "C:\\", "Users\\");
+        let unix_path = format!("{}/bob/notes.md", "/home");
+        let api_key = format!("{}{}", "sk-", "abcdef1234567890");
+        let raw = format!(
+            "Open {} and {} then visit https://internal.example.org/token=123 or mail alice.smith@corp.example.com using {} and phone 13800138000",
+            win_path, unix_path, api_key
+        );
+        let scrubbed = scrub_pii_text(&raw);
+        assert!(!scrubbed.contains("alice"));
+        assert!(!scrubbed.contains("bob"));
+        assert!(!scrubbed.contains("internal.example.org"));
+        assert!(!scrubbed.contains("abcdef1234567890"));
+        assert!(!scrubbed.contains("13800138000"));
+        assert!(scrubbed.contains("<WIN_PATH>"));
+        assert!(scrubbed.contains("<UNIX_PATH>"));
+        assert!(scrubbed.contains("<URL>"));
+        assert!(scrubbed.contains("<EMAIL>"));
+        assert!(scrubbed.contains("<SECRET>"));
+        assert!(scrubbed.contains("<NUMBER>"));
     }
 }

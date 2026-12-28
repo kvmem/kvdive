@@ -1217,6 +1217,27 @@ impl DesktopEngine {
             0.0
         };
         let include_txt = crate::runtime::trace::include_text_in_trace();
+        let tool_steps: Vec<crate::runtime::trace::ToolStepTrace> = outcome
+            .profile
+            .tool_calls
+            .iter()
+            .map(|tc| crate::runtime::trace::ToolStepTrace {
+                name: tc.name.clone(),
+                duration_ms: tc.elapsed_ms,
+                ok: tc.ok,
+            })
+            .collect();
+        let anomaly_flags = crate::runtime::trace::compute_anomaly_flags(
+            outcome.elapsed_ms,
+            outcome.ttfa_ms,
+            outcome.actions_dispatched,
+            outcome.prompt_tokens,
+            kv_hit_pct,
+            outcome.prewarm_hit,
+            outcome.cancelled,
+            outcome.kv_evictions,
+            &tool_steps,
+        );
         crate::runtime::trace::record_turn_trace(&crate::runtime::trace::TurnTraceRecord {
             ts_epoch_ms: crate::runtime::trace::now_epoch_ms(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1232,6 +1253,15 @@ impl DesktopEngine {
             cancelled: outcome.cancelled,
             spoken_chars: raw.chars().count(),
             reply_chars: outcome.reply.chars().count(),
+            llm_calls: outcome.profile.llm_calls.len(),
+            llm_ms: outcome.profile.llm_total_ms,
+            prefill_ms: outcome.profile.prefill_total_ms,
+            decode_ms: outcome.profile.decode_total_ms,
+            tool_ms: outcome.profile.tool_total_ms,
+            decode_tok_s: outcome.profile.decode_tok_s,
+            kv_evictions: outcome.kv_evictions,
+            tool_steps,
+            anomaly_flags,
             spoken_preview: include_txt.then(|| raw.chars().take(120).collect()),
             reply_preview: include_txt.then(|| outcome.reply.chars().take(160).collect()),
         });

@@ -96,7 +96,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1
 
 # Manual CLI initialization & 7-point diagnostic
 ./target/release/kv-dive init            # Interactive first-run setup (creates settings.json & workspace)
-./target/release/kv-dive doctor          # 7-point check: display, permissions, LLM/vision, VAD/ASR, trace, worker, config
+./target/release/kv-dive doctor          # 8-point check: display, permissions, LLM/vision, GPU/KVMem, VAD/ASR, trace, worker, config
+./target/release/kv-dive replay          # Offline turns.jsonl latency/KV diagnostics & PII-scrubbed fixture export
 ./target/release/kv-dive --dump-config   # Print validated effective RuntimeConfig as JSON
 ./target/release/kv-dive --list-inputs   # List available microphone input devices
 ```
@@ -107,7 +108,8 @@ Or copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) manually 
 
 | Mode | Command | Description |
 |---|---|---|
-| **Setup & health check** | `kv-dive init` / `kv-dive doctor [--json]` | First-run settings generator and full 7-point environment diagnostic |
+| **Setup & health check** | `kv-dive init` / `kv-dive doctor [--json]` | First-run settings generator and full 8-point environment diagnostic |
+| **Trace replay & export** | `kv-dive replay [--anomalies] [--export-fixture out.json]` | Offline `turns.jsonl` latency/KV-hit analyzer and PII-scrubbed regression fixture exporter |
 | **Voice assistant** | `kv-dive --mic` | Full-duplex local microphone mode with Silero VAD, local ASR, Linux `flock` single-instance lock, and floating HUD |
 | **Interactive chat** | `kv-dive --chat` | Non-blocking terminal & HUD chat (type `停`/`stop` to barge in, type a new command to steer, or `:prewarm` for speculative screen prefill) |
 | **MCP server** | `kv-dive --mcp` | Stdio JSON-RPC 2.0 server exposing 16 desktop automation tools to external agents |
