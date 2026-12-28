@@ -24,6 +24,9 @@ mod win_system;
 mod windows_win;
 
 #[cfg(windows)]
+pub(crate) const KVDIVE_INPUT_EXTRA_INFO: usize = 0x4B56_4456;
+
+#[cfg(windows)]
 pub use hud_win::{HudHandle, HudSignal};
 #[cfg(windows)]
 pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
@@ -54,6 +57,7 @@ mod stub {
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
+        pub fn set_takeover_active(&self, _active: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}

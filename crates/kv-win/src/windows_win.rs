@@ -750,6 +750,7 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
                 ki: KEYBDINPUT {
                     wVk: VK_MENU,
                     dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
                     ..Default::default()
                 },
             },
