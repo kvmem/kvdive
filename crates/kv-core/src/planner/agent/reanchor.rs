@@ -23,7 +23,7 @@ pub(super) struct ReanchorMatch {
     pub disp_px: f32,
 }
 
-pub(super) const REANCHOR_WORK_WIDTH: u32 = 480;
+pub(crate) const REANCHOR_WORK_WIDTH: u32 = 480;
 
 /// Convert an already-decoded `RgbImage` into a compact grayscale working buffer
 /// without paying a second base64/JPEG decode roundtrip.

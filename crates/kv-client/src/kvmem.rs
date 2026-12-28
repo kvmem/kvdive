@@ -731,6 +731,22 @@ impl KvMemClient {
         Ok(resp.status().is_success())
     }
 
+    /// Fetch raw `/metrics` JSON body from a local KVMem server for `doctor` diagnostics.
+    pub async fn fetch_metrics_raw(&self, timeout: Duration) -> Option<String> {
+        let http = self.http_client();
+        let resp = http
+            .get(self.endpoint_url("/metrics"))
+            .header("authorization", self.auth_header())
+            .timeout(timeout)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.text().await.ok()
+    }
+
     /// Probe `/v1/kv/capabilities` once to auto-detect KVMem full-duplex co-design
     /// support (`kv_priority`, `prefill_only`, `/v1/kv/interrupt`, pin registry).
     /// Stock KVMem and standard OpenAI endpoints return 404 and degrade cleanly.

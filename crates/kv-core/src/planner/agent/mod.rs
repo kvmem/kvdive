@@ -13,19 +13,21 @@ pub use visual_som::{format_som_table, propose_som_candidates, SomCandidate};
 
 pub use guardrails::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
 pub(crate) use guardrails::assemble_send_keys_chords;
+pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
+pub(crate) use visual_annotate::process_window_screenshot_once;
 
 use crate::grounding::overlay::annotate_region_ruler_0_to_1000;
-use crate::planner::loop_engine::PrewarmedScreen;
+use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
 use exec::execute_agent_tool;
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, AGENT_SEED_USER};
-use reanchor::{LastVisualFrame, REANCHOR_WORK_WIDTH};
+use reanchor::LastVisualFrame;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -33,7 +35,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{has_substantive_controls_in_snap, snapshot_control_map};
-use visual_annotate::{process_window_screenshot_once, process_window_screenshot_with_som};
+use visual_annotate::process_window_screenshot_with_som;
 
 static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:已为你|已为您|已经帮你|已帮你|已打开|已选择|已点击|已关闭|已输入|已保存|已切换|已搜索|已滚动|already\s+(?:opened|clicked|selected|closed)|i\s+have\s+(?:opened|clicked|selected|closed))").unwrap()
@@ -332,7 +334,7 @@ impl AgentSession {
         cfg: &EngineConfig,
         prompt: &str,
         handoff: Option<&str>,
-        handoff_image: Option<String>,
+        handoff_image: Option<PrewarmedVisual>,
         focused: Option<&WindowInfo>,
         others: &[WindowInfo],
         prewarm: Option<PrewarmedScreen>,
@@ -361,13 +363,15 @@ impl AgentSession {
             _ => None,
         };
         let mut initial_snap: Option<UiaTreeSnapshot> = prewarm.as_ref().map(|p| p.snap.clone());
-        let mut turn1_image: Option<String> = if include_vision {
-            handoff_image.filter(|u| !u.is_empty()).or_else(|| {
-                prewarm
-                    .as_ref()
-                    .and_then(|p| p.image_data_url.clone())
-                    .filter(|u| !u.is_empty())
-            })
+        let mut turn1_visual: Option<PrewarmedVisual> = if include_vision {
+            handoff_image
+                .filter(|v| !v.data_url.is_empty())
+                .or_else(|| {
+                    prewarm
+                        .as_ref()
+                        .and_then(|p| p.visual.clone())
+                        .filter(|v| !v.data_url.is_empty())
+                })
         } else {
             None
         };
@@ -378,7 +382,7 @@ impl AgentSession {
         } else if let Some(cached_ctx) = prewarm.as_ref().and_then(|p| p.agent_context.clone()) {
             cached_ctx
         } else {
-            if handoff.is_none() && turn1_image.is_none() && initial_snap.is_none() {
+            if handoff.is_none() && turn1_visual.is_none() && initial_snap.is_none() {
                 if let Some(f) = focused.filter(|w| w.folder.is_none() && !w.id.is_empty()) {
                     telemetry.observe("读取前台窗口控件…");
                     if let Ok(snap) = backend.read_uia(f, 360, 28, false).await {
@@ -490,14 +494,22 @@ impl AgentSession {
                             is_doc_canvas_viewport || is_lazy_chrome_only_viewport;
                         visual_only_window = is_visual_canvas_viewport;
                         if (is_visual_canvas_viewport || (!cfg.compact_enabled && !has_ctrls))
-                            && turn1_image.is_none()
+                            && turn1_visual.is_none()
                             && self.history.is_empty()
                             && include_vision
                         {
                             telemetry.observe("截取窗口画面用于视觉识别…");
                             if let Ok(img) = backend.capture_window(f, cfg.visual_max_edge).await {
                                 if !img.is_empty() {
-                                    turn1_image = Some(img);
+                                    let (ruled_url, gray_opt, _) = process_window_screenshot_once(
+                                        &img,
+                                        None,
+                                        REANCHOR_WORK_WIDTH,
+                                    );
+                                    turn1_visual = Some(PrewarmedVisual {
+                                        data_url: ruled_url,
+                                        gray: gray_opt,
+                                    });
                                 }
                             }
                         }
@@ -512,7 +524,7 @@ impl AgentSession {
             });
             let mut base_ctx = format_agent_prewarm_context(focused, others, include_snap);
             if include_vision
-                && turn1_image.is_none()
+                && turn1_visual.is_none()
                 && initial_snap
                     .as_ref()
                     .is_some_and(|s| !has_substantive_controls_in_snap(s))
@@ -551,21 +563,19 @@ impl AgentSession {
             task_parts.push(h.to_string());
         }
         task_parts.push(prompt.to_string());
-        if turn1_image.is_some() {
+        if turn1_visual.is_some() {
             task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
         }
         let task_msg = task_parts.join("\n");
 
         let had_prior_turn_history = !self.history.is_empty();
-        let mut took_screenshot_this_turn = turn1_image.is_some();
+        let mut took_screenshot_this_turn = turn1_visual.is_some();
         let had_prior_tool_obs =
-            self.history.iter().any(|m| m["role"] == "tool") || turn1_image.is_some();
-        let task_content: Value = if let Some(img_url) = turn1_image {
-            let (ruled_url, gray_opt, _) =
-                process_window_screenshot_once(&img_url, None, REANCHOR_WORK_WIDTH);
+            self.history.iter().any(|m| m["role"] == "tool") || turn1_visual.is_some();
+        let task_content: Value = if let Some(pv) = turn1_visual {
             if let (Some(wid), Some((w, h, gray))) = (
                 focused.map(|w| w.id.clone()).filter(|s| !s.is_empty()),
-                gray_opt,
+                pv.gray,
             ) {
                 last_visual = Some(LastVisualFrame {
                     window_id: wid,
@@ -577,7 +587,7 @@ impl AgentSession {
             }
             json!([
                 {"type": "text", "text": task_msg},
-                {"type": "image_url", "image_url": {"url": ruled_url}}
+                {"type": "image_url", "image_url": {"url": pv.data_url}}
             ])
         } else {
             Value::String(task_msg.clone())
@@ -695,6 +705,7 @@ impl AgentSession {
         let mut saw_explicit_save_after_edit = false;
         let mut visual_mutations = 0usize;
         let mut commit_action_performed = false;
+        let mut last_visual_unlabeled_click = false;
         let mut final_verify_nudged = false;
         const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
@@ -987,7 +998,8 @@ impl AgentSession {
                             saw_explicit_save_after_edit,
                             visual_only_window,
                             visual_mutations,
-                            commit_action_performed,
+                            commit_action_performed: commit_action_performed
+                                || (visual_only_window && last_visual_unlabeled_click),
                             active_window_title: active_title_opt.as_deref(),
                             ctrl_map: &last_ctrl_map,
                             default_cwd: default_cwd.as_deref(),
@@ -1084,6 +1096,7 @@ impl AgentSession {
                                     false,
                                     false,
                                     visual_only_window,
+                                    false,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -1516,6 +1529,7 @@ impl AgentSession {
                                         just_zoomed_now,
                                         escalate_refine_now,
                                         visual_only_window || last_visual.is_some(),
+                                        tc_idx + 1 < batch_len,
                                         workers,
                                         async_worker_enabled,
                                         telemetry,
@@ -1670,6 +1684,15 @@ impl AgentSession {
                             "click_point" | "drag_point" | "draw_path"
                         ) {
                             visual_mutations += 1;
+                            last_visual_unlabeled_click = tc.name == "click_point"
+                                && serde_json::from_str::<Value>(&tc.arguments)
+                                    .ok()
+                                    .and_then(|a| {
+                                        a.get("target")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.trim().is_empty())
+                                    })
+                                    .unwrap_or(true);
                         }
                         if matches!(tc.name.as_str(), "drag_point" | "send_keys")
                             && !out_text.contains("\"no_op\":true")
@@ -1762,7 +1785,7 @@ impl AgentSession {
                         && matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
                         && !out_text.contains("\"active_window_changed\":true"))
                         || is_pure_visual_send_keys;
-                    if !is_err
+                    let should_run_ui_diff = !is_err
                         && is_last_in_batch
                         && !skip_ui_diff
                         && !pure_visual_action_same_win
@@ -1775,15 +1798,131 @@ impl AgentSession {
                                     | "paste_text"
                                     | "scroll"
                                     | "window_action"
-                            ))
-                    {
-                        attach_ui_diff(
-                            backend,
-                            &mut last_ctrl_map,
-                            &mut last_active_win_id,
-                            &mut out_text,
+                            ));
+                    // Overlap post-action window capture + ruler annotation + async `vision_preencode`
+                    // concurrently with `attach_ui_diff` (which runs a 100-250ms UIA/AT-SPI2 crawl on
+                    // hybrid windows) so visual encoding begins before UIA diff returns.
+                    type PreCapturedVisual = (
+                        WindowInfo,
+                        String,
+                        Option<(u32, u32, Vec<u8>)>,
+                        bool,
+                        Vec<SomCandidate>,
+                        Option<[i32; 4]>,
+                    );
+                    let mut pre_captured_auto: Option<PreCapturedVisual> = None;
+                    let can_overlap_visual = should_run_ui_diff
+                        && include_vision
+                        && img_opt.is_none()
+                        && pending_images.is_empty()
+                        && matches!(
+                            tc.name.as_str(),
+                            "click_point" | "drag_point" | "draw_path" | "scroll" | "send_keys"
                         )
-                        .await;
+                        && (took_screenshot_this_turn
+                            || matches!(tc.name.as_str(), "draw_path" | "drag_point"))
+                        && (visual_only_window
+                            || last_visual.is_some()
+                            || matches!(tc.name.as_str(), "draw_path" | "drag_point"));
+                    let (overlap_target_wid, overlap_ptr_xy): (Option<String>, Option<(i32, i32)>) =
+                        if can_overlap_visual {
+                            serde_json::from_str::<Value>(&out_text)
+                                .ok()
+                                .and_then(|v| {
+                                    let cancelled_gate = v
+                                        .get("cancelled_by_user")
+                                        .and_then(|x| x.as_bool())
+                                        .unwrap_or(false);
+                                    let is_hover = v
+                                        .get("button")
+                                        .and_then(|x| x.as_str())
+                                        .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
+                                    let switched = v.get("title_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                        || v.get("active_window_changed")
+                                            .and_then(|x| x.as_bool())
+                                            == Some(true);
+                                    if cancelled_gate || is_hover || switched {
+                                        return None;
+                                    }
+                                    let wid = v
+                                        .get("active_window_id")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            v.get("window_id")
+                                                .and_then(|x| x.as_str())
+                                                .filter(|s| !s.is_empty())
+                                        })?
+                                        .to_string();
+                                    let ptr = if tc.name == "click_point" {
+                                        v.get("clicked")
+                                            .and_then(|x| x.as_array())
+                                            .and_then(|a| {
+                                                Some((
+                                                    a.first()?.as_i64()? as i32,
+                                                    a.get(1)?.as_i64()? as i32,
+                                                ))
+                                            })
+                                    } else {
+                                        None
+                                    };
+                                    Some((Some(wid), ptr))
+                                })
+                                .unwrap_or((None, None))
+                        } else {
+                            (None, None)
+                        };
+                    if should_run_ui_diff {
+                        if let Some(ref wid_hint) = overlap_target_wid {
+                            let followup_edge = std::env::var("DIVE_VISUAL_FOLLOWUP_EDGE")
+                                .ok()
+                                .and_then(|v| v.parse::<u32>().ok())
+                                .unwrap_or_else(|| cfg.visual_max_edge.min(1024));
+                            let auto_som_overlap =
+                                visual_noop_streak >= 2 || nearby_noop_streak >= 2;
+                            let want_preencode = caps.vision_preencode && !cancel.is_cancelled();
+                            let diff_fut = attach_ui_diff(
+                                backend,
+                                &mut last_ctrl_map,
+                                &mut last_active_win_id,
+                                &mut out_text,
+                            );
+                            let cap_fut = async {
+                                let aw =
+                                    resolve_window_arg(backend, Some(wid_hint.as_str())).await?;
+                                let raw = backend.capture_window(&aw, followup_edge).await.ok()?;
+                                if raw.is_empty() {
+                                    return None;
+                                }
+                                let (decorated, gray_opt, ptr_marked, som_cands, canvas_box) =
+                                    process_window_screenshot_with_som(
+                                        &raw,
+                                        overlap_ptr_xy,
+                                        REANCHOR_WORK_WIDTH,
+                                        auto_som_overlap,
+                                    );
+                                if want_preencode && !decorated.is_empty() {
+                                    let kv_bg = kv.clone();
+                                    let img_bg = decorated.clone();
+                                    let cancel_bg = cancel.clone();
+                                    tokio::spawn(async move {
+                                        let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
+                                    });
+                                }
+                                Some((aw, decorated, gray_opt, ptr_marked, som_cands, canvas_box))
+                            };
+                            let (_, cap_res) = tokio::join!(diff_fut, cap_fut);
+                            pre_captured_auto = cap_res;
+                        } else {
+                            attach_ui_diff(
+                                backend,
+                                &mut last_ctrl_map,
+                                &mut last_active_win_id,
+                                &mut out_text,
+                            )
+                            .await;
+                        }
                     }
                     let mut img_opt = img_opt;
                     let mut img_caption =
@@ -2019,7 +2158,16 @@ impl AgentSession {
                                 } else {
                                     None
                                 };
-                                if let Some(aw) = resolve_window_arg(backend, target_wid).await {
+                                let auto_som = visual_noop_streak >= 2 || nearby_noop_streak >= 2;
+                                let prepared_auto = if let Some(pre) =
+                                    pre_captured_auto.take().filter(|(aw, _, _, _, _, _)| {
+                                        target_wid.is_none_or(|tw| aw.id == tw)
+                                    })
+                                {
+                                    Some(pre)
+                                } else if let Some(aw) =
+                                    resolve_window_arg(backend, target_wid).await
+                                {
                                     // Tiered visual resolution: keep explicit screenshots at full
                                     // `visual_max_edge` (1280) for tiny-icon/text detail, while rapid
                                     // post-action follow-up frames default to 1024 (~576 tokens, 55ms ViT).
@@ -2027,10 +2175,54 @@ impl AgentSession {
                                         .ok()
                                         .and_then(|v| v.parse::<u32>().ok())
                                         .unwrap_or_else(|| cfg.visual_max_edge.min(1024));
-                                    if let Ok(raw_img) =
-                                        backend.capture_window(&aw, followup_edge).await
+                                    let ptr_xy_now = if tc.name == "click_point" {
+                                        last_pointer
+                                            .as_ref()
+                                            .filter(|(pw, _, _, ts)| {
+                                                *pw == aw.id
+                                                    && ts.elapsed() <= Duration::from_secs(15)
+                                            })
+                                            .map(|(_, lx, ly, _)| (*lx, *ly))
+                                    } else {
+                                        None
+                                    };
+                                    backend
+                                        .capture_window(&aw, followup_edge)
+                                        .await
+                                        .ok()
+                                        .filter(|raw| !raw.is_empty())
+                                        .map(|raw| {
+                                            let (
+                                                decorated,
+                                                gray_opt,
+                                                ptr_marked,
+                                                som_cands,
+                                                canvas_box,
+                                            ) = process_window_screenshot_with_som(
+                                                &raw,
+                                                ptr_xy_now,
+                                                REANCHOR_WORK_WIDTH,
+                                                auto_som,
+                                            );
+                                            (
+                                                aw, decorated, gray_opt, ptr_marked, som_cands,
+                                                canvas_box,
+                                            )
+                                        })
+                                } else {
+                                    None
+                                };
+                                if let Some((
+                                    aw,
+                                    decorated,
+                                    gray_opt,
+                                    ptr_marked,
+                                    som_cands,
+                                    canvas_box,
+                                )) = prepared_auto
+                                {
                                     {
-                                        if !raw_img.is_empty() {
+                                        if !decorated.is_empty() {
                                             took_screenshot_this_turn = true;
                                             screenshot_seq += 1;
                                             just_zoomed_win = None;
@@ -2047,20 +2239,6 @@ impl AgentSession {
                                             } else {
                                                 None
                                             };
-                                            let auto_som = visual_noop_streak >= 2
-                                                || nearby_noop_streak >= 2;
-                                            let (
-                                                decorated,
-                                                gray_opt,
-                                                ptr_marked,
-                                                som_cands,
-                                                canvas_box,
-                                            ) = process_window_screenshot_with_som(
-                                                &raw_img,
-                                                ptr_xy,
-                                                REANCHOR_WORK_WIDTH,
-                                                auto_som,
-                                            );
                                             if auto_som {
                                                 last_som_candidates = som_cands;
                                             } else {

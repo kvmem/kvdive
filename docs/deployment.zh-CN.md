@@ -191,7 +191,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
 ```
 
 验收通过标准：
-- `kv-dive doctor --json` 返回 `"ok": true`（若跳过语音模式，允许 `audio_pipeline` 为提示，其余 6 项必须为 `"ok"`）；
+- `kv-dive doctor --json` 返回 `"ok": true`（若跳过语音模式，允许 `audio_pipeline` 为提示，其余核心项为 `"ok"`）；
 - `kv-dive --run "列出当前打开的窗口" --warm` 在无 401/连接拒绝报错的情况下返回桌面窗口列表；
 - （若启用本地语音）用任意 16 kHz 单声道 WAV 运行 `DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --test-audio sample.wav` 输出 `VAD OK` 与 `ASR OK`。
 
@@ -209,3 +209,4 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
 | 启动 `--mic` 提示已有实例在运行 | Linux `flock` 防重复抢麦锁生效 | 关闭已有 `kv-dive --mic` 进程，或调试时临时设 `DIVE_NO_LOCK=1` |
 | 电脑外放视频/音乐触发语音误执行 | 外放防误触未开启或处于始终监听模式 | 在悬浮窗 `⚙` 确认触发方式为「语音会话」、外放防误触为「回声消除」（嘈杂外放切「强抑制」）；Linux 确认已装 `pulseaudio-utils` |
 | `sherpa-onnx` 加载失败或段错误 | 手动下载了不匹配的 `v1.x` 动态库 | 删除旧 `.so`/`.dll` 后重新运行 `setup-linux.sh` / `setup-win.ps1` 自动获取精确匹配的 `v2.0.4` |
+| `doctor` 提示 `local_gpu_kvmem` 告警（Windows 8 GB 显存或优先级偏低） | 本地推理服务落在 Windows 计划任务默认 `Priority=7`（`BelowNormal`）引发分页掉速，或 8 GB 显卡 WDDM 空闲显存低于 `900 MiB` | 将计划任务改为 `New-ScheduledTaskSettingsSet -Priority 4`（`Normal`），加 `--vision-elastic --elastic-physical-reserve-mib 1024` 留足显存余量，或切换云端 API |
