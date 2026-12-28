@@ -1,6 +1,6 @@
 # KV-Dive 端到端部署手册（人类 & Agent 通用）
 
-简体中文 | [English](deployment.md) | [返回中文 README](../README.zh-CN.md)
+简体中文 | [English](deployment.md) | [文档首页](README.zh-CN.md) | [返回中文 README](../README.zh-CN.md)
 
 这份手册提供从零到验收通过的完整部署步骤。无论你是手动在 Windows / Linux 上安装，还是让外部 AI Agent（如 Codex、Claude Code、Cursor）自动把仓库部署起来，都可以按本文命令无交互跑通，并用统一的自检命令确认部署成功。
 

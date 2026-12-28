@@ -1,6 +1,6 @@
 # KV-Dive × KVMem 全双工协同协议（v2）
 
-[English specification](kvmem-duplex.md) | 简体中文 | [文档首页](../README.md)
+[English specification](kvmem-duplex.md) | 简体中文 | [文档首页](../README.zh-CN.md)
 
 本页是英文协议规范的中文摘要，帮助使用者快速判断端点是否支持 KV-Dive 的 KVMem 协同能力。字段和路径以英文规范为准。
 

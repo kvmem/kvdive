@@ -49,6 +49,7 @@ impl LoopbackReference {
         self.active.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn set_active(&self, active: bool) {
         self.active.store(active, Ordering::Relaxed);
     }

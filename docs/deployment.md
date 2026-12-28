@@ -1,6 +1,6 @@
 # KV-Dive End-to-End Deployment Guide (Humans & Agents)
 
-[简体中文](deployment.zh-CN.md) | English | [Back to README](../README.md)
+[简体中文](deployment.zh-CN.md) | English | [Documentation home](README.md) | [Back to README](../README.md)
 
 This guide provides a deterministic, non-interactive deployment flow from a fresh Windows or Linux machine to a verified running KV-Dive desktop agent. Both human operators and automated coding agents (Codex, Claude Code, Cursor) can execute these steps verbatim and verify health using machine-readable JSON exit codes.
 
