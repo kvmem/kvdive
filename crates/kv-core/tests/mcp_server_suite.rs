@@ -19,6 +19,8 @@ struct MockMcpState {
     halos: Vec<HaloTarget>,
     halo_cleared: usize,
     confirm_decision: Option<ConfirmDecision>,
+    control_at_point_seq: VecDeque<Option<String>>,
+    control_at_point_queries: Vec<(i32, i32)>,
 }
 
 struct MockMcpBackend {
@@ -164,6 +166,16 @@ impl DesktopBackend for MockMcpBackend {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("click_uia:{}:{}", target.id, key));
         Ok(true)
+    }
+
+    async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+        let mut st = self.st.lock().unwrap();
+        st.control_at_point_queries.push((x, y));
+        if st.control_at_point_seq.len() > 1 {
+            st.control_at_point_seq.pop_front().flatten()
+        } else {
+            st.control_at_point_seq.front().cloned().flatten()
+        }
     }
 
     async fn capture_window(&self, _: &WindowInfo, _: u32) -> Result<String> {
@@ -750,4 +762,56 @@ async fn mcp_window_close_surfaces_unsaved_modal_and_desktop_do_runs_fast_lane()
     assert!(wc_json["dialog_controls"]
         .to_string()
         .contains("Close without Saving"));
+}
+
+#[tokio::test]
+async fn mcp_click_point_reports_clicked_control_for_window_and_screen_modes() {
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Painter", true)],
+        control_at_point_seq: VecDeque::from(vec![
+            Some("Button \"Brush\" [selected]".into()),
+            Some("CheckBox \"Grid\" [on]".into()),
+            None,
+        ]),
+        ..Default::default()
+    });
+    let srv = make_server(backend.clone(), "http://127.0.0.1:1".into(), false);
+
+    // 1. Window mode maps normalized 0..1000 via window bounds (0,0,1920,1080) -> (960, 270)
+    let w_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"click_point","arguments":{"window_id":"100","x":500,"y":250}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (w_json, err) = parse_tool_payload(&w_resp);
+    assert!(!err && w_json["ok"] == true);
+    assert_eq!(w_json["clicked_control"], "Button \"Brush\" [selected]");
+
+    // 2. Screen mode queries hit-tested control directly at screen (x, y)
+    let s_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"click_point","arguments":{"coord_mode":"screen","x":420,"y":180}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (s_json, err) = parse_tool_payload(&s_resp);
+    assert!(!err && s_json["ok"] == true);
+    assert_eq!(s_json["clicked_control"], "CheckBox \"Grid\" [on]");
+
+    // 3. When control_at_point returns None (non-Windows / canvas), omit clicked_control cleanly
+    let none_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"click_point","arguments":{"window_id":"100","x":500,"y":500}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (none_json, err) = parse_tool_payload(&none_resp);
+    assert!(!err && none_json["ok"] == true);
+    assert!(none_json.get("clicked_control").is_none());
+
+    assert_eq!(
+        backend.st.lock().unwrap().control_at_point_queries,
+        vec![(960, 270), (420, 180), (960, 540)]
+    );
 }

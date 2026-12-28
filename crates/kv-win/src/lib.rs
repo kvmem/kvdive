@@ -372,6 +372,10 @@ mod win_impl {
             Ok(ok)
         }
 
+        async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+            self.uia.element_at_point(x, y).await
+        }
+
         async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String> {
             let t = target.clone();
             tokio::task::spawn_blocking(move || capture_win::capture_window_sync(&t, max_edge))
