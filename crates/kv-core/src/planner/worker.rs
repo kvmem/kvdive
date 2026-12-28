@@ -66,8 +66,8 @@ impl Default for WorkerStallPolicy {
             silence_sec: 120,
             max_consecutive_tool_errors: 5,
             loop_repeat_threshold: 4,
-            no_progress_sec: 150,
-            no_progress_min_steps: 10,
+            no_progress_sec: 240,
+            no_progress_min_steps: 12,
         }
     }
 }
@@ -106,6 +106,7 @@ pub struct WorkerWatchdogSnapshot {
     pub tool_error_streak: u32,
     pub loop_tool: Option<String>,
     pub desktop_actions: u64,
+    pub productive_actions: u64,
 }
 
 #[derive(Debug)]
@@ -118,6 +119,7 @@ struct WorkerWatchdogState {
     /// collide as false-positive loops while truly identical retries are still caught.
     recent_tool_sigs: VecDeque<(String, String)>,
     desktop_actions: u64,
+    productive_actions: u64,
 }
 
 impl Default for WorkerWatchdogState {
@@ -128,6 +130,7 @@ impl Default for WorkerWatchdogState {
             tool_error_streak: 0,
             recent_tool_sigs: VecDeque::new(),
             desktop_actions: 0,
+            productive_actions: 0,
         }
     }
 }
@@ -166,6 +169,7 @@ pub fn evaluate_worker_stall(
         && elapsed_sec >= policy.no_progress_sec
         && snap.step_count >= policy.no_progress_min_steps
         && snap.desktop_actions == 0
+        && snap.productive_actions == 0
         && !workspace_changed
     {
         return Some(format!(
@@ -234,6 +238,13 @@ impl WorkerLiveProgress {
         }
     }
 
+    pub fn note_productive_action(&self) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            w.productive_actions = w.productive_actions.saturating_add(1);
+        }
+    }
+
     pub fn note_tool_result(&self, ok: bool) {
         if let Ok(mut w) = self.watchdog.lock() {
             w.last_activity_at = Instant::now();
@@ -286,6 +297,7 @@ impl WorkerLiveProgress {
             tool_error_streak: w.tool_error_streak,
             loop_tool,
             desktop_actions: w.desktop_actions,
+            productive_actions: w.productive_actions,
         }
     }
 
@@ -1220,6 +1232,13 @@ pub fn parse_worker_stream_line(
                         }
                         let short_label = clip_str(&label, 84);
                         p.note_tool_call(fp, short_label.clone());
+                        if matches!(
+                            tool,
+                            "write" | "edit" | "read_image" | "write_file" | "edit_file"
+                        ) || tool.starts_with("mcp__")
+                        {
+                            p.note_productive_action();
+                        }
                         p.set_stage(format!("执行 {}", clip_str(&label, 72)));
                         p.push_step(short_label);
                     }
@@ -2641,6 +2660,7 @@ mod tests {
             tool_error_streak: 1,
             loop_tool: None,
             desktop_actions: 0,
+            productive_actions: 0,
         };
         assert!(evaluate_worker_stall(policy, 60, &healthy, false).is_none());
 
@@ -2694,24 +2714,30 @@ mod tests {
             .unwrap()
             .contains("死循环"));
 
-        // 4. Blind no-progress spinner vs active desktop or file progress
+        // 4. Blind no-progress spinner vs active desktop, visual/write, or file progress
         let blind = WorkerWatchdogSnapshot {
             silence_sec: 5,
-            step_count: 11,
+            step_count: 13,
             tool_error_streak: 0,
             loop_tool: None,
             desktop_actions: 0,
+            productive_actions: 0,
         };
-        assert!(evaluate_worker_stall(policy, 160, &blind, false)
+        assert!(evaluate_worker_stall(policy, 250, &blind, false)
             .unwrap()
-            .contains("11 步"));
-        // Real file or desktop progress keeps the job alive!
-        assert!(evaluate_worker_stall(policy, 160, &blind, true).is_none());
+            .contains("13 步"));
+        // Real file, desktop MCP, or productive visual/write progress keeps the job alive!
+        assert!(evaluate_worker_stall(policy, 250, &blind, true).is_none());
         let with_desktop = WorkerWatchdogSnapshot {
             desktop_actions: 2,
+            ..blind.clone()
+        };
+        assert!(evaluate_worker_stall(policy, 250, &with_desktop, false).is_none());
+        let with_productive = WorkerWatchdogSnapshot {
+            productive_actions: 3,
             ..blind
         };
-        assert!(evaluate_worker_stall(policy, 160, &with_desktop, false).is_none());
+        assert!(evaluate_worker_stall(policy, 250, &with_productive, false).is_none());
     }
 
     #[tokio::test]

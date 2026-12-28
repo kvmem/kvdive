@@ -21,6 +21,7 @@ struct MockMcpState {
     confirm_decision: Option<ConfirmDecision>,
     control_at_point_seq: VecDeque<Option<String>>,
     control_at_point_queries: Vec<(i32, i32)>,
+    window_image_url: Option<String>,
 }
 
 struct MockMcpBackend {
@@ -179,7 +180,8 @@ impl DesktopBackend for MockMcpBackend {
     }
 
     async fn capture_window(&self, _: &WindowInfo, _: u32) -> Result<String> {
-        Ok("data:image/jpeg;base64,/9j/4AAQ".into())
+        let custom = self.st.lock().unwrap().window_image_url.clone();
+        Ok(custom.unwrap_or_else(|| "data:image/jpeg;base64,/9j/4AAQ".into()))
     }
 
     async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
@@ -814,4 +816,92 @@ async fn mcp_click_point_reports_clicked_control_for_window_and_screen_modes() {
         backend.st.lock().unwrap().control_at_point_queries,
         vec![(960, 270), (420, 180), (960, 540)]
     );
+}
+
+#[tokio::test]
+async fn mcp_screenshot_save_path_exports_clean_image_and_blocks_traversal() {
+    use base64::Engine as _;
+    use std::io::Cursor;
+
+    let mut img = image::RgbaImage::new(4, 3);
+    for p in img.pixels_mut() {
+        *p = image::Rgba([240, 190, 60, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Canvas", true)],
+        window_image_url: Some(data_url),
+        ..Default::default()
+    });
+    let srv = make_server(backend, "http://127.0.0.1:1".into(), false);
+
+    let dir = std::env::temp_dir().join(format!("kv-mcp-shot-{}", uuid::Uuid::new_v4()));
+    let out_file = dir.join("clean_capture.png");
+
+    // 1. Valid save_path writes raw ruler-free PNG and returns dimensions
+    let resp = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc":"2.0","id":50,"method":"tools/call",
+                "params":{"name":"screenshot","arguments":{
+                    "window_id":"100",
+                    "annotate_ruler":true,
+                    "save_path": out_file.to_string_lossy()
+                }}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (meta, err) = parse_tool_payload(&resp);
+    assert!(!err && meta["ok"] == true, "meta={}", meta);
+    assert_eq!(meta["image_width"], 4);
+    assert_eq!(meta["image_height"], 3);
+    assert!(out_file.is_file(), "expected saved PNG at {:?}", out_file);
+    let saved = image::open(&out_file).unwrap();
+    assert_eq!((saved.width(), saved.height()), (4, 3));
+
+    // 2. Parent-directory traversal must be rejected
+    let bad_resp = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc":"2.0","id":51,"method":"tools/call",
+                "params":{"name":"screenshot","arguments":{
+                    "window_id":"100",
+                    "save_path": "../escape.png"
+                }}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (bad_meta, bad_err) = parse_tool_payload(&bad_resp);
+    assert!(bad_err && bad_meta["ok"] == false);
+
+    // 3. Non-image extensions must be rejected
+    let ext_resp = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc":"2.0","id":52,"method":"tools/call",
+                "params":{"name":"screenshot","arguments":{
+                    "window_id":"100",
+                    "save_path": dir.join("evil.sh").to_string_lossy()
+                }}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (ext_meta, ext_err) = parse_tool_payload(&ext_resp);
+    assert!(ext_err && ext_meta["ok"] == false);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
