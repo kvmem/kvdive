@@ -4,7 +4,10 @@ use anyhow::Result;
 use kv_audio::asr::{find_sensevoice_assets, has_qwen_asr_assets};
 use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
-use kv_audio::{EchoSuppressMode, VoiceEvent, VoiceMode, VoicePipeline};
+use kv_audio::{
+    resolve_audio_guard_policy, AudioGuardInput, AudioGuardMode, EchoSuppressMode,
+    ResolvedAudioGuard, VoiceEvent, VoiceMode, VoicePipeline,
+};
 use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
 use kv_core::mcp::McpServer;
@@ -231,6 +234,24 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         if qwen_ok { "OK" } else { "MISSING" }
     );
     println!("  Audio input devices: {}", inputs.len());
+    #[cfg(target_os = "windows")]
+    {
+        let mg_mode = kv_win::MediaGuardMode::from_env();
+        match kv_win::probe_default_render_endpoint() {
+            Some(ep) => println!(
+                "  Audio output endpoint: {} (form_factor={}, headphones={}, media_guard={}, peak={:.4})",
+                ep.name,
+                ep.form_factor,
+                ep.is_headphones,
+                mg_mode.as_str(),
+                ep.peak
+            ),
+            None => println!(
+                "  Audio output endpoint: NONE (media_guard={})",
+                mg_mode.as_str()
+            ),
+        }
+    }
     println!(
         "  Guarded Local Shell: {}",
         if cfg.shell_actions {
@@ -409,6 +430,8 @@ struct RuntimeSettingsCtx {
     voice_backend: String,
     voice_mode: String,
     echo_suppress: String,
+    echo_bypass_headphones: bool,
+    media_paused: bool,
     voice_idle_sec: u64,
     input_device: Option<String>,
     active_mic_name: String,
@@ -457,6 +480,8 @@ impl RuntimeSettingsCtx {
             voice_backend: "文字模式".into(),
             voice_mode,
             echo_suppress,
+            echo_bypass_headphones: false,
+            media_paused: false,
             voice_idle_sec,
             input_device: prefs.input_device.clone(),
             active_mic_name: String::new(),
@@ -530,6 +555,8 @@ impl RuntimeSettingsCtx {
             ptt_shortcut: "Alt+V".into(),
             echo_suppress: self.echo_suppress.clone(),
             loopback_active: voice.is_some_and(|v| v.is_loopback_active()),
+            echo_bypass_headphones: self.echo_bypass_headphones,
+            media_paused: self.media_paused,
             voice_idle_sec: self.voice_idle_sec,
             input_device: self.input_device.clone().unwrap_or_default(),
             active_mic_name: self.active_mic_name.clone(),
@@ -930,6 +957,61 @@ pub async fn run_chat_mode(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn win_media_guard_mode(mode: AudioGuardMode) -> kv_win::MediaGuardMode {
+    match mode {
+        AudioGuardMode::Auto => kv_win::MediaGuardMode::Auto,
+        AudioGuardMode::AlwaysOn => kv_win::MediaGuardMode::AlwaysOn,
+        AudioGuardMode::Off => kv_win::MediaGuardMode::Off,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_guard(
+    echo_env_forced: bool,
+    media_guard_mode: AudioGuardMode,
+    media_guard_explicit: bool,
+    is_headphones: bool,
+    speaker_playing: bool,
+    settings_ctx: &mut RuntimeSettingsCtx,
+    voice: Option<&VoicePipeline>,
+) -> ResolvedAudioGuard {
+    let requested_echo = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
+    let loopback_active = voice.is_some_and(|v| v.is_loopback_active());
+    let policy = resolve_audio_guard_policy(AudioGuardInput {
+        requested_echo,
+        echo_env_forced,
+        media_guard_mode,
+        media_guard_explicit,
+        is_headphones,
+        loopback_active,
+        speaker_playing,
+    });
+    if let Some(v) = voice {
+        v.set_aec_bypass(policy.headphone_aec_bypass);
+        v.set_echo_suppress_mode(requested_echo);
+        v.set_media_paused(policy.media_paused);
+    }
+    settings_ctx.echo_bypass_headphones = policy.headphone_aec_bypass;
+    settings_ctx.media_paused = policy.media_paused;
+    policy
+}
+
+#[cfg(target_os = "windows")]
+async fn recv_media_event(
+    rx: &mut Option<mpsc::UnboundedReceiver<kv_win::PlaybackGateEvent>>,
+) -> Option<kv_win::PlaybackGateEvent> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn recv_media_event(_rx: &mut Option<u8>) -> Option<u8> {
+    std::future::pending().await
+}
+
 pub async fn run_mic_mode(
     engine: Arc<DesktopEngine>,
     hud: HudHandle,
@@ -938,6 +1020,33 @@ pub async fn run_mic_mode(
 ) -> Result<()> {
     let audio_dir = find_audio_dir();
     let mut settings_ctx = RuntimeSettingsCtx::new(&prefs);
+    let (env_echo_mode, env_echo_explicit) = EchoSuppressMode::from_env_with_explicit();
+    let echo_env_forced =
+        env_echo_explicit && matches!(env_echo_mode, EchoSuppressMode::Aec | EchoSuppressMode::Gate);
+    let (media_guard_mode, media_guard_explicit) = AudioGuardMode::from_env_with_explicit();
+
+    #[cfg(target_os = "windows")]
+    let initial_endpoint = kv_win::probe_default_render_endpoint();
+    #[cfg(target_os = "windows")]
+    let mut is_headphones = initial_endpoint.as_ref().is_some_and(|ep| ep.is_headphones);
+    #[cfg(not(target_os = "windows"))]
+    let is_headphones = false;
+    #[cfg(target_os = "windows")]
+    let mut speaker_playing = false;
+    #[cfg(not(target_os = "windows"))]
+    let speaker_playing = false;
+
+    let init_requested_echo = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
+    let init_policy = resolve_audio_guard_policy(AudioGuardInput {
+        requested_echo: init_requested_echo,
+        echo_env_forced,
+        media_guard_mode,
+        media_guard_explicit,
+        is_headphones,
+        loopback_active: false,
+        speaker_playing,
+    });
+
     hud_state(
         &hud,
         "transcribing",
@@ -947,18 +1056,40 @@ pub async fn run_mic_mode(
     settings_ctx.sync_to_hud(&engine, &hud, None);
     println!("KV-Dive Rust 原生语音助手启动中…");
 
+    #[cfg(target_os = "windows")]
+    if let Some(ref ep) = initial_endpoint {
+        if init_policy.headphone_aec_bypass {
+            println!(
+                "[音频输出] 检测到耳机/耳麦（{} · form_factor={}），自动旁路回声消除与系统回路采集（零音色损耗）",
+                ep.name, ep.form_factor
+            );
+        } else {
+            println!(
+                "[音频输出] 默认输出设备：{}（form_factor={}，headphones={}，media_guard={}）",
+                ep.name,
+                ep.form_factor,
+                ep.is_headphones,
+                media_guard_mode.as_str()
+            );
+        }
+    }
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceEvent>();
     let warm_fut = engine.warm();
-    let voice_fut = VoicePipeline::start(audio_dir, prefs.input_device.clone(), ev_tx);
+    let voice_fut = VoicePipeline::start_with_echo_config(
+        audio_dir,
+        prefs.input_device.clone(),
+        init_requested_echo,
+        init_policy.headphone_aec_bypass,
+        ev_tx,
+    );
     let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
     let voice: Option<VoicePipeline> = match voice_res {
         Ok(v) => {
             settings_ctx.voice_available = true;
             settings_ctx.voice_backend = v.backend_name().to_string();
             let vm = VoiceMode::from_str_lossy(&settings_ctx.voice_mode);
-            let em = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
             v.set_voice_mode(vm);
-            v.set_echo_suppress_mode(em);
             if vm == VoiceMode::Session {
                 // Start quietly in standby; tap Alt+V (or HUD mic) to start hands-free voice session.
                 v.set_session_active(false);
@@ -978,6 +1109,39 @@ pub async fn run_mic_mode(
         }
     };
 
+    let active_policy = apply_audio_guard(
+        echo_env_forced,
+        media_guard_mode,
+        media_guard_explicit,
+        is_headphones,
+        speaker_playing,
+        &mut settings_ctx,
+        voice.as_ref(),
+    );
+
+    #[cfg(target_os = "windows")]
+    let mut last_policy = Some(active_policy);
+    #[cfg(target_os = "windows")]
+    let (media_monitor, mut media_rx) = if voice.is_some() {
+        let speaker_playing_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mtx, mrx) = mpsc::unbounded_channel::<kv_win::PlaybackGateEvent>();
+        let mon = kv_win::SpeakerPlaybackMonitor::start(
+            win_media_guard_mode(media_guard_mode),
+            active_policy.monitor_speaker_peaks,
+            speaker_playing_flag,
+            Arc::new(kv_audio::is_chime_echo_guard_active),
+            mtx,
+        );
+        (Some(mon), Some(mrx))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut media_rx: Option<u8> = {
+        let _ = active_policy;
+        None
+    };
+
     let ep_ok = settings_ctx.probe_endpoint(&engine).await;
     settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
     let caps = engine.capabilities().await;
@@ -992,12 +1156,17 @@ pub async fn run_mic_mode(
             "ptt" => "按住 Alt+V 说话，松开执行",
             _ => "直接说话即可控制电脑",
         };
+        let echo_label = if settings_ctx.echo_bypass_headphones {
+            format!("{}(耳机自动旁路)", settings_ctx.echo_suppress)
+        } else {
+            settings_ctx.echo_suppress.clone()
+        };
         println!(
             "就绪（预热 {}ms，ASR={}，模式={}，回声抑制={}，KVMem 协同={}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+S 紧急停止；直接按回车退出。",
             warm_ms,
             v.backend_name(),
             settings_ctx.voice_mode,
-            settings_ctx.echo_suppress,
+            echo_label,
             if caps.has_codesign() { "ON" } else { "STOCK" },
             proxy_info,
             mode_hint
@@ -1022,7 +1191,7 @@ pub async fn run_mic_mode(
     }
 
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_voice_activity = std::time::Instant::now();
     let mut in_speech_ui = false;
 
@@ -1048,6 +1217,24 @@ pub async fn run_mic_mode(
                     let cur_lb = v.is_loopback_active();
                     if cur_lb != last_loopback_active {
                         last_loopback_active = cur_lb;
+                        let policy = apply_audio_guard(
+                            echo_env_forced,
+                            media_guard_mode,
+                            media_guard_explicit,
+                            is_headphones,
+                            speaker_playing,
+                            &mut settings_ctx,
+                            voice.as_ref(),
+                        );
+                        #[cfg(target_os = "windows")]
+                        {
+                            last_policy = Some(policy);
+                            if let Some(ref mon) = media_monitor {
+                                mon.set_enabled(policy.monitor_speaker_peaks);
+                            }
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        let _ = policy;
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     let is_busy = active_task
@@ -1072,6 +1259,72 @@ pub async fn run_mic_mode(
                         hud_state(&hud, "standby", "空闲已待命", "按 Alt+V 或点麦克风重新唤醒");
                     }
                 }
+            }
+            Some(media_ev) = recv_media_event(&mut media_rx) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let prev_policy = last_policy;
+                    is_headphones = media_ev.is_headphones;
+                    speaker_playing = media_ev.paused;
+                    let policy = apply_audio_guard(
+                        echo_env_forced,
+                        media_guard_mode,
+                        media_guard_explicit,
+                        is_headphones,
+                        speaker_playing,
+                        &mut settings_ctx,
+                        voice.as_ref(),
+                    );
+                    last_policy = Some(policy);
+                    if let Some(ref mon) = media_monitor {
+                        mon.set_enabled(policy.monitor_speaker_peaks);
+                    }
+                    if media_ev.endpoint_changed {
+                        let dev_label = if media_ev.device_name.is_empty() {
+                            "默认输出设备"
+                        } else {
+                            media_ev.device_name.as_str()
+                        };
+                        if policy.headphone_aec_bypass {
+                            println!(
+                                "[音频输出] 切换至耳机/耳麦（{} · form_factor={}），已自动旁路回声消除与系统回路采集",
+                                dev_label, media_ev.form_factor
+                            );
+                        } else if prev_policy.is_some_and(|p| p.headphone_aec_bypass)
+                            && policy.run_loopback
+                        {
+                            println!(
+                                "[音频输出] 切换至外放设备（{} · form_factor={}），已恢复回声消除与系统回路采集",
+                                dev_label, media_ev.form_factor
+                            );
+                        } else {
+                            println!(
+                                "[音频输出] 默认输出设备切换为：{}（form_factor={}）",
+                                dev_label, media_ev.form_factor
+                            );
+                        }
+                    }
+                    let was_paused = prev_policy.is_some_and(|p| p.media_paused);
+                    if policy.media_paused && !was_paused {
+                        let dev_tag = if media_ev.device_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{}）", media_ev.device_name)
+                        };
+                        println!(
+                            "[防误触] 检测到外放音频{}，已暂停免手监听（按住 Alt+V 可随时说话；停播或戴耳机后自动恢复）",
+                            dev_tag
+                        );
+                    } else if !policy.media_paused && was_paused {
+                        println!("[防误触] 外放音频已停止，已恢复免手监听");
+                    }
+                    if prev_policy != Some(policy) {
+                        last_loopback_active = voice.as_ref().is_some_and(|v| v.is_loopback_active());
+                        settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = media_ev;
             }
             Some(line) = stdin_rx.recv() => {
                 if line.is_empty() {
@@ -1212,9 +1465,33 @@ pub async fn run_mic_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     HudSignal::UpdateSettings(patch) => {
+                        let echo_patched = patch.echo_suppress.is_some();
                         settings_ctx
                             .apply_patch(patch, &engine, &hud, voice.as_ref())
                             .await;
+                        if echo_patched {
+                            let policy = apply_audio_guard(
+                                echo_env_forced,
+                                media_guard_mode,
+                                media_guard_explicit,
+                                is_headphones,
+                                speaker_playing,
+                                &mut settings_ctx,
+                                voice.as_ref(),
+                            );
+                            #[cfg(target_os = "windows")]
+                            {
+                                last_policy = Some(policy);
+                                if let Some(ref mon) = media_monitor {
+                                    mon.set_enabled(policy.monitor_speaker_peaks);
+                                }
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            let _ = policy;
+                            last_loopback_active =
+                                voice.as_ref().is_some_and(|v| v.is_loopback_active());
+                            settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                        }
                     }
                     HudSignal::ProbeHealth => {
                         settings_ctx.refresh_mics();
@@ -1303,6 +1580,25 @@ pub async fn run_mic_mode(
                         println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与模型端点…");
                         hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与推理连接…");
                         tokio::time::sleep(Duration::from_millis(1200)).await;
+                        #[cfg(target_os = "windows")]
+                        {
+                            if let Some(ep) = kv_win::probe_default_render_endpoint() {
+                                is_headphones = ep.is_headphones;
+                            }
+                            let policy = apply_audio_guard(
+                                echo_env_forced,
+                                media_guard_mode,
+                                media_guard_explicit,
+                                is_headphones,
+                                speaker_playing,
+                                &mut settings_ctx,
+                                voice.as_ref(),
+                            );
+                            last_policy = Some(policy);
+                            if let Some(ref mon) = media_monitor {
+                                mon.set_enabled(policy.monitor_speaker_peaks);
+                            }
+                        }
                         if let Some(ref v) = voice {
                             v.restart_capture();
                         }
@@ -1491,6 +1787,10 @@ pub async fn run_mic_mode(
     }
 
     worker_poller.abort();
+    #[cfg(target_os = "windows")]
+    if let Some(ref mon) = media_monitor {
+        mon.stop();
+    }
     let _ = engine.stop_and_reset_all("mic_exit").await;
     if let Some(ref v) = voice {
         v.close().await;

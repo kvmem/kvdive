@@ -34,6 +34,7 @@ pub struct RuntimeConfigSnapshot {
     pub vad_preroll_ms: u32,
     pub voice_mode: String,
     pub echo_suppress: String,
+    pub media_guard: String,
     pub voice_idle_sec: u32,
     pub stream_asr: bool,
     pub asr_backend: String,
@@ -151,6 +152,10 @@ impl RuntimeConfigSnapshot {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "aec".into()),
+            media_guard: std::env::var("DIVE_MEDIA_GUARD")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "auto".into()),
             voice_idle_sec: env_u32_clamped("DIVE_VOICE_IDLE_SEC", 180, 0, 3600, &mut warnings),
             stream_asr: env_bool("DIVE_STREAM_ASR", true),
             asr_backend: std::env::var("DIVE_ASR_BACKEND").unwrap_or_else(|_| "auto".into()),
