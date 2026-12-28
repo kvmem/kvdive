@@ -20,7 +20,9 @@ use crate::grounding::overlay::{
     WINDOW_REFINE_POLICY,
 };
 use crate::planner::verify::{assess_change, Verdict};
-use crate::planner::worker::{run_worker_with_proxy, BackgroundWorkerManager};
+use crate::planner::worker::{
+    run_worker_with_proxy_and_mcp, validate_worker_launch, BackgroundWorkerManager,
+};
 use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{
@@ -2984,18 +2986,8 @@ pub(super) async fn execute_agent_tool(
                 .get("workdir")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty());
-            if let Some(dir_str) = workdir_override {
-                let expanded = crate::planner::worker::expand_path(dir_str);
-                if !expanded.is_dir() {
-                    return (
-                        format!(
-                            "error: requested workdir '{}' does not exist; verify the exact directory path before calling delegate_worker",
-                            expanded.display()
-                        ),
-                        None,
-                        true,
-                    );
-                }
+            if let Err(err) = validate_worker_launch(worker_cfg, workdir_override) {
+                return (err, None, true);
             }
             let replace_job_id = args
                 .get("replace_job_id")
@@ -3008,7 +3000,7 @@ pub(super) async fn execute_agent_tool(
                 Vec::new()
             };
             if async_worker_enabled {
-                let job = workers
+                let job = match workers
                     .spawn_job(
                         worker_cfg.clone(),
                         task.to_string(),
@@ -3016,7 +3008,11 @@ pub(super) async fn execute_agent_tool(
                         open_output,
                         kv.clone(),
                     )
-                    .await;
+                    .await
+                {
+                    Ok(j) => j,
+                    Err(err) => return (err, None, true),
+                };
                 let state_msg = if job.status == "queued" {
                     format!(
                         "Background slow-brain worker {} queued in {} (waiting for current active job to finish so single-GPU latency stays fast). Reply concisely now; you will notify the user automatically upon completion.",
@@ -3046,7 +3042,8 @@ pub(super) async fn execute_agent_tool(
                 telemetry.thinking(format!("后台慢脑执行中 ({}s)…", elapsed_ms / 1000));
             };
             let proxy_url = workers.proxy_base_url().await;
-            let outcome = run_worker_with_proxy(
+            let mcp_bridge = workers.mcp_bridge().await;
+            let outcome = run_worker_with_proxy_and_mcp(
                 worker_cfg,
                 task,
                 workdir_override,
@@ -3055,6 +3052,7 @@ pub(super) async fn execute_agent_tool(
                 cancel,
                 Some(&progress_cb),
                 proxy_url.as_deref(),
+                mcp_bridge.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
             )
             .await;
             let is_err = !outcome.ok;
