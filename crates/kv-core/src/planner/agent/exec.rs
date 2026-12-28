@@ -63,6 +63,97 @@ fn snapshot_file(path: &str) -> FileSnap {
     }
 }
 
+fn is_ctrl_mod(mods: &[String]) -> bool {
+    mods.iter()
+        .any(|m| matches!(m.to_ascii_lowercase().as_str(), "ctrl" | "control"))
+}
+
+pub(crate) type KeyChord = (String, Vec<String>);
+
+/// Split a leading `Ctrl+A` (+ optional `Delete`/`Backspace` keys) clear prefix from any
+/// remaining keystrokes so pure-visual/canvas inputs can verify whether `Ctrl+A`/`Delete`
+/// actually cleared pixels before appending new text.
+pub(crate) fn split_visual_select_all_clear_prefix(
+    chords: &[KeyChord],
+) -> Option<(Vec<KeyChord>, Vec<KeyChord>)> {
+    let first = chords.first()?;
+    if !(first.0.eq_ignore_ascii_case("a") && is_ctrl_mod(&first.1)) {
+        return None;
+    }
+    let mut split_idx = 1usize;
+    while split_idx < chords.len() {
+        let (k, m) = &chords[split_idx];
+        let k_low = k.to_ascii_lowercase();
+        if m.is_empty() && matches!(k_low.as_str(), "delete" | "del" | "backspace" | "bs") {
+            split_idx += 1;
+        } else {
+            break;
+        }
+    }
+    // Only split when Ctrl+A is paired with Delete/Backspace or followed by replacement text
+    // (a bare Ctrl+A followed by Ctrl+C is a copy, not a clear-and-replace).
+    let next_is_copy = chords
+        .get(split_idx)
+        .is_some_and(|(k, m)| k.eq_ignore_ascii_case("c") && is_ctrl_mod(m));
+    if next_is_copy {
+        return None;
+    }
+    if split_idx == 1 && chords.len() == 1 {
+        return None;
+    }
+    Some((chords[..split_idx].to_vec(), chords[split_idx..].to_vec()))
+}
+
+/// True when `send_keys` executes in-field text editing shortcuts on a pure-visual/canvas
+/// window (such as `Ctrl+A`, `Delete`, `Backspace`, `Ctrl+Z`, `Ctrl+V`) without closing tabs
+/// or switching windows, so a post-action auto-screenshot should still be attached.
+pub(crate) fn is_canvas_edit_shortcut(chords: &[(String, Vec<String>)]) -> bool {
+    if chords.is_empty() {
+        return false;
+    }
+    let has_nav_or_window_mod = chords.iter().any(|(k, m)| {
+        let kl = k.to_ascii_lowercase();
+        let has_alt = m.iter().any(|x| x.eq_ignore_ascii_case("alt"));
+        if has_alt && matches!(kl.as_str(), "f4" | "tab" | "left" | "right") {
+            return true;
+        }
+        is_ctrl_mod(m) && matches!(kl.as_str(), "w" | "t" | "l" | "s" | "f4" | "n" | "r")
+    });
+    if has_nav_or_window_mod {
+        return false;
+    }
+    chords.iter().any(|(k, m)| {
+        let kl = k.to_ascii_lowercase();
+        (is_ctrl_mod(m) && matches!(kl.as_str(), "a" | "z" | "v" | "x"))
+            || matches!(kl.as_str(), "delete" | "del" | "backspace" | "bs")
+    })
+}
+
+/// Build an actionable closed-loop hint when `drag_point` produced no visible pixel change.
+pub(crate) fn build_drag_feedback_hint(
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    visual_changed: bool,
+) -> Option<String> {
+    if visual_changed {
+        return None;
+    }
+    let is_axis_drag = (end_y - start_y).abs() <= 18 || (end_x - start_x).abs() <= 18;
+    if is_axis_drag {
+        Some(format!(
+            "visual_changed=false: drag ({},{})->({},{}) did not move the control (the start point is marked with a red crosshair on the screenshot). Check if the red crosshair missed the knob/track center vertically or horizontally on the 4-edge rulers; for horizontal/vertical sliders, you can also click directly on the track at the desired target position via click_point(refine=false) instead of dragging.",
+            start_x, start_y, end_x, end_y
+        ))
+    } else {
+        Some(format!(
+            "visual_changed=false: drag ({},{})->({},{}) produced no visible change (the start point is marked with a red crosshair on the screenshot). Check whether an obstructing popup is blocking input or re-read exact start coordinates from the 4-edge rulers before retrying.",
+            start_x, start_y, end_x, end_y
+        ))
+    }
+}
+
 fn snapshot_dir(dir: &str) -> std::collections::BTreeMap<String, (bool, u64, u128)> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -919,6 +1010,7 @@ pub(super) async fn execute_agent_tool(
                 return ("error: missing text or chords".into(), None, true);
             }
             let has_modifier = chords.iter().any(|(_, m)| !m.is_empty());
+            let canvas_edit_shortcut = visual_only_window && is_canvas_edit_shortcut(&chords);
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
@@ -926,6 +1018,11 @@ pub(super) async fn execute_agent_tool(
                 (k.eq_ignore_ascii_case("w") || k.eq_ignore_ascii_case("f4"))
                     && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
+            let is_folder_launch = w.folder.is_some()
+                && !has_modifier
+                && chords.iter().any(|(k, _)| {
+                    matches!(k.to_ascii_lowercase().as_str(), "enter" | "return")
+                });
             let may_change_window = has_modifier
                 || chords.iter().any(|(k, _)| {
                     matches!(
@@ -933,11 +1030,134 @@ pub(super) async fn execute_agent_tool(
                         "enter" | "return" | "escape" | "esc" | "f4" | "tab"
                     )
                 });
+            // On pure-visual/canvas windows, custom text boxes frequently ignore `Ctrl+A` / `Delete`
+            // while still appending literal characters. Split-probe the leading clear prefix first
+            // so we never pile up duplicated text (`ShipShip...`) when `Ctrl+A` had no effect.
+            if visual_only_window {
+                if let Some((clear_prefix, rest_chords)) =
+                    split_visual_select_all_clear_prefix(&chords)
+                {
+                    let before_clear_gray =
+                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await;
+                    let clear_sent = backend.send_keys(&w, &clear_prefix).await.unwrap_or(false);
+                    let clear_changed = if clear_sent {
+                        if let Some((bw, bh, ref bgray)) = before_clear_gray {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            if let Some((aw, ah, agray)) =
+                                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                            {
+                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                {
+                                    super::reanchor::detect_drag_visual_change(
+                                        bw, bh, bgray, &aligned,
+                                    )
+                                    .0
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if clear_sent && !clear_changed {
+                        let hint = if rest_chords.is_empty() {
+                            "Ctrl+A/Delete produced no visible change in this custom visual/canvas input. Custom canvas text editors often ignore Ctrl+A/Delete and only accept Backspace; erase existing text using repeated Backspace keys (e.g. chords=[{\"key\":\"backspace\",\"repeat\":12}]) and verify it is empty before typing."
+                        } else {
+                            "Ctrl+A/Delete produced no visible change in this custom visual/canvas input, so the trailing text was NOT typed (preventing duplicated text). Erase existing text using repeated Backspace keys (e.g. chords=[{\"key\":\"backspace\",\"repeat\":12}]) and verify the field is cleared before typing new text."
+                        };
+                        return (
+                            json!({
+                                "ok": rest_chords.is_empty(),
+                                "sent": clear_prefix.len(),
+                                "window_id": w.id,
+                                "has_modifier": has_modifier,
+                                "canvas_edit_shortcut": true,
+                                "clear_ignored_by_canvas": true,
+                                "visual_changed": false,
+                                "before_title": w.title,
+                                "active_title": w.title,
+                                "title_changed": false,
+                                "active_window_id": w.id,
+                                "active_window_changed": false,
+                                "hint": hint,
+                            })
+                            .to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                    // Clear succeeded visually; send remaining chords (if any) and fall through
+                    // to standard post-key settle.
+                    let rest_ok = if rest_chords.is_empty() {
+                        clear_sent
+                    } else {
+                        clear_sent && backend.send_keys(&w, &rest_chords).await.unwrap_or(false)
+                    };
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    let after_win = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active));
+                    let after_title = after_win
+                        .as_ref()
+                        .map(|x| x.title.clone())
+                        .unwrap_or_else(|| w.title.clone());
+                    let after_wid = after_win
+                        .as_ref()
+                        .map(|x| x.id.clone())
+                        .unwrap_or_else(|| w.id.clone());
+                    let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
+                    let title_changed = after_title != w.title;
+                    return (
+                        json!({
+                            "ok": rest_ok,
+                            "sent": chords.len(),
+                            "window_id": w.id,
+                            "has_modifier": has_modifier,
+                            "canvas_edit_shortcut": true,
+                            "visual_changed": clear_changed,
+                            "before_title": w.title,
+                            "active_title": after_title,
+                            "title_changed": title_changed,
+                            "active_window_id": after_wid,
+                            "active_window_changed": active_window_changed,
+                        })
+                        .to_string(),
+                        None,
+                        !rest_ok,
+                    );
+                }
+            }
             let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
             let mut after_title = w.title.clone();
             let mut after_wid = w.id.clone();
             if is_save {
                 for wait_ms in [150u64, 200, 250] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    if let Some(aw) = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active))
+                    {
+                        after_title = aw.title;
+                        after_wid = aw.id;
+                    }
+                    if after_wid != w.id || after_title != w.title {
+                        break;
+                    }
+                }
+            } else if is_folder_launch {
+                // Pressing Enter on a selected file in a file-manager window may launch an
+                // external editor or an OS file-association chooser (~450-650ms). Poll slightly
+                // longer and return as soon as the new window or chooser takes focus.
+                for wait_ms in [90u64, 140, 200, 260] {
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     if let Some(aw) = backend
                         .list_windows(true, false)
@@ -991,22 +1211,21 @@ pub(super) async fn execute_agent_tool(
             }
             let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
             let title_changed = after_title != w.title;
-            (
-                json!({
-                    "ok": ok,
-                    "sent": chords.len(),
-                    "window_id": w.id,
-                    "has_modifier": has_modifier,
-                    "before_title": w.title,
-                    "active_title": after_title,
-                    "title_changed": title_changed,
-                    "active_window_id": after_wid,
-                    "active_window_changed": active_window_changed,
-                })
-                .to_string(),
-                None,
-                !ok,
-            )
+            let mut receipt = json!({
+                "ok": ok,
+                "sent": chords.len(),
+                "window_id": w.id,
+                "has_modifier": has_modifier,
+                "before_title": w.title,
+                "active_title": after_title,
+                "title_changed": title_changed,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+            });
+            if canvas_edit_shortcut {
+                receipt["canvas_edit_shortcut"] = json!(true);
+            }
+            (receipt.to_string(), None, !ok)
         }
         "paste_text" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -2253,6 +2472,13 @@ pub(super) async fn execute_agent_tool(
             }
             if ok && (visual_changed || screen_changed) {
                 receipt["moved_to"] = json!([end_x, end_y]);
+                receipt["delta"] = json!([end_x - start_x, end_y - start_y]);
+            } else if ok {
+                if let Some(hint) =
+                    build_drag_feedback_hint(start_x, start_y, end_x, end_y, false)
+                {
+                    receipt["hint"] = json!(hint);
+                }
             }
             (receipt.to_string(), None, !ok)
         }
@@ -3179,5 +3405,42 @@ mod tests {
         assert!(!should_route_paste_via_literal_keys(true, ""));
         let long_text = "a".repeat(80);
         assert!(!should_route_paste_via_literal_keys(true, &long_text));
+    }
+
+    #[test]
+    fn visual_select_all_clear_splitter_and_drag_feedback_helpers_work() {
+        let clear_and_type = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("delete".into(), vec![]),
+            ("\0lit:Ship".into(), vec![]),
+        ];
+        let (prefix, rest) =
+            split_visual_select_all_clear_prefix(&clear_and_type).expect("must split");
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(rest, vec![("\0lit:Ship".into(), vec![])]);
+
+        let clear_only = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("backspace".into(), vec![]),
+        ];
+        let (p2, r2) = split_visual_select_all_clear_prefix(&clear_only).expect("must split");
+        assert_eq!(p2.len(), 2);
+        assert!(r2.is_empty());
+
+        let select_and_copy = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("c".into(), vec!["ctrl".into()]),
+        ];
+        assert!(split_visual_select_all_clear_prefix(&select_and_copy).is_none());
+
+        assert!(is_canvas_edit_shortcut(&clear_and_type));
+        assert!(!is_canvas_edit_shortcut(&[("w".into(), vec!["ctrl".into()])]));
+        assert!(!is_canvas_edit_shortcut(&[("s".into(), vec!["ctrl".into()])]));
+
+        assert!(build_drag_feedback_hint(600, 360, 520, 360, true).is_none());
+        let slider_hint = build_drag_feedback_hint(600, 360, 520, 360, false)
+            .expect("axis noop drag must guide slider adjustment");
+        assert!(slider_hint.contains("red crosshair"));
+        assert!(slider_hint.contains("click_point"));
     }
 }

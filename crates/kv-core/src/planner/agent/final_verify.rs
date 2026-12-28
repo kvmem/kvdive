@@ -84,8 +84,34 @@ static WRITE_BEFORE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static READ_BEFORE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:读取|查看|打开|分析|检查|参照|参考|根据|基于|从|read|from|inspect|open|check|parse|load|compare)\s*[「『《\x22'`]?\s*$")
+    Regex::new(r"(?i)(?:读取|查看|打开|分析|检查|参照|参考|根据|基于|从|选中|read|from|inspect|open|check|parse|load|compare|with)\s*[「『《\x22'`]?\s*$")
         .unwrap()
+});
+
+static WRITE_AFTER_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:追加|写入|写进|写到|修改|编辑|更新|填入|保存|另存|导出|\bappend\b|\bwrite\b|\bedit\b|\bupdate\b|\bmodify\b|\bsave\b|\bexport\b|ctrl\+s)")
+        .unwrap()
+});
+
+static MULTI_STEP_NUMBERED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:(?:^|[\s,，;；])(?:\([1-9]\)|[1-9]\.|[1-9]、|[①②③④⑤]))").unwrap()
+});
+
+static MULTI_STEP_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bfirst\b|\bthen\b|\bnext\b|\bfinally\b|\band\s+then\b|首先|然后|接着|再把|最后|依次)")
+        .unwrap()
+});
+
+static VISUAL_SUBGOAL_CATS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
+    [
+        Regex::new(r"(?i)(?:\bcolor\b|\brecolor\b|\bswatch\b|颜色|改色|配色|变绿|变蓝|变红|红色|绿色|蓝色|黄色|橙色)").unwrap(),
+        Regex::new(r"(?i)(?:\badd\b|\bcreate\b|\bnew\s+(?:box|node)\b|\btype\b|\benter\b|\bwrite\b|新增|添加|新建|输入|打字|命名)").unwrap(),
+        Regex::new(r"(?i)(?:\bconnect\b|\barrow\b|\bedge\b|\blink\b|连线|连接|箭头)").unwrap(),
+        Regex::new(r"(?i)(?:\balign\b|\bdrag\b|\bmove\b|对齐|拖动|拖拽|移动|摆正)").unwrap(),
+        Regex::new(r"(?i)(?:\bslider\b|\badjust\b|\bbrightness\b|\bcontrast\b|\bvolume\b|\brate\b|滑块|调到|调节|调整|设为)").unwrap(),
+        Regex::new(r"(?i)(?:\btoggle\b|\bswitch\b|\bcheckbox\b|\bturn\b[^,.，。]{0,24}\b(?:on|off)\b|\bcheck\b|\buncheck\b|\bhide\b|开关|勾选|取消勾选|打开|关闭|隐藏)").unwrap(),
+        Regex::new(r"(?i)(?:\bexport\b|\bsave\b|\bapply\b|\bsubmit\b|\bdeploy\b|导出|保存|应用|提交|发布|部署)").unwrap(),
+    ]
 });
 
 static UIA_BUTTON_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -378,15 +404,15 @@ pub fn title_has_unsaved_indicator(title: &str) -> bool {
 
 /// Extract filenames/paths that the user prompt explicitly asked to write/save/create/export.
 pub fn extract_requested_output_files(prompt: &str) -> Vec<String> {
-    let mut all_hits: Vec<(usize, String)> = Vec::new();
+    let mut all_hits: Vec<(usize, usize, String)> = Vec::new();
     for m in FILE_TOKEN_RE.find_iter(prompt) {
-        all_hits.push((m.start(), m.as_str().to_string()));
+        all_hits.push((m.start(), m.end(), m.as_str().to_string()));
     }
     if all_hits.is_empty() {
         return Vec::new();
     }
     let mut outputs = Vec::new();
-    for (start, token) in &all_hits {
+    for (start, end, token) in &all_hits {
         let mut cut = start.saturating_sub(48);
         while cut < *start && !prompt.is_char_boundary(cut) {
             cut += 1;
@@ -394,12 +420,41 @@ pub fn extract_requested_output_files(prompt: &str) -> Vec<String> {
         let before = &prompt[cut..*start];
         if WRITE_BEFORE_FILE_RE.is_match(before) && !outputs.iter().any(|x| x == token) {
             outputs.push(token.clone());
+            continue;
+        }
+        // Pass 2: natural speech often names the target tab/file first and states the write/append/save
+        // verb right after in the same clause (e.g. "switch to 'release_summary.txt' tab, append ... and save").
+        if !READ_BEFORE_FILE_RE.is_match(before) {
+            let mut after_end = (*end + 140).min(prompt.len());
+            while after_end > *end && !prompt.is_char_boundary(after_end) {
+                after_end -= 1;
+            }
+            let after_raw = &prompt[*end..after_end];
+            // Restrict to the current sentence/clause so an unrelated later sentence does not taint an earlier filename.
+            let sentence_end = after_raw
+                .find(['。', '!', '！', '?', '？'])
+                .or_else(|| {
+                    after_raw
+                        .match_indices('.')
+                        .find(|(idx, _)| {
+                            after_raw[*idx + 1..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| c.is_whitespace())
+                        })
+                        .map(|(idx, _)| idx)
+                })
+                .unwrap_or(after_raw.len());
+            let after_clause = &after_raw[..sentence_end];
+            if WRITE_AFTER_FILE_RE.is_match(after_clause) && !outputs.iter().any(|x| x == token) {
+                outputs.push(token.clone());
+            }
         }
     }
     // If only one filename appears in a save/write prompt and it is NOT preceded by a read verb,
     // treat it as the target output file.
     if outputs.is_empty() && all_hits.len() == 1 && PROMPT_SAVE_OR_WRITE_RE.is_match(prompt) {
-        let (start, token) = &all_hits[0];
+        let (start, _, token) = &all_hits[0];
         let mut cut = start.saturating_sub(32);
         while cut < *start && !prompt.is_char_boundary(cut) {
             cut += 1;
@@ -503,9 +558,50 @@ pub fn check_requested_file_artifacts(
         return None;
     }
     Some(format!(
-        "SYSTEM VERIFY: Deliverable file check failed before finishing: {}. Verify that your edits did not land in an unsaved buffer or stale editor tab, save/write to the exact target file, and confirm before replying.",
+        "SYSTEM VERIFY: Deliverable file check failed before finishing: {}. Verify that your edits did not land in an unsaved buffer or a stale duplicate editor tab (check other tabs with the same filename or verify the active tab content matches the target workspace), save/write to the exact target file, and confirm before replying.",
         problems.join("; ")
     ))
+}
+
+/// Returns true when a prompt specifies a multi-subgoal visual/UI editing checklist (3+ distinct
+/// requirements) that benefits from a single low-cost item-by-item visual verification against
+/// the latest screenshot before concluding.
+pub fn prompt_requires_multi_subgoal_visual_audit(prompt: &str) -> bool {
+    let numbered_count = MULTI_STEP_NUMBERED_RE.find_iter(prompt).count();
+    if numbered_count >= 3 {
+        return true;
+    }
+    let matched_cats = VISUAL_SUBGOAL_CATS
+        .iter()
+        .filter(|re| re.is_match(prompt))
+        .count();
+    if matched_cats >= 3 {
+        return true;
+    }
+    let seq_count = MULTI_STEP_SEQUENCE_RE.find_iter(prompt).count();
+    seq_count >= 2 && matched_cats >= 2
+}
+
+/// Lightweight end-of-turn visual checklist verification for multi-subgoal pure-visual tasks.
+/// Reuses the live KV prefix (at most once per turn) to catch skipped colors, missing arrows,
+/// mis-set sliders/toggles, or premature completion claims.
+pub fn check_multi_subgoal_visual_checklist(
+    prompt: &str,
+    candidate_reply: &str,
+    visual_only_window: bool,
+    visual_mutations: usize,
+) -> Option<String> {
+    if !visual_only_window
+        || visual_mutations < 3
+        || FAILURE_OR_REFUSAL_RE.is_match(candidate_reply)
+        || !prompt_requires_multi_subgoal_visual_audit(prompt)
+    {
+        return None;
+    }
+    Some(
+        "SYSTEM VERIFY: Before concluding this multi-step visual task, carefully inspect the LATEST screenshot item-by-item against EVERY requirement in the user's request (each object's exact color and label, every requested connection/arrow, slider readouts, toggle states, and final apply/save/export status). If EVERY requirement is visually confirmed in the latest screenshot, reply concisely now; if ANY single item is missing, wrong color, unconnected, or out of range, fix it immediately before replying."
+            .to_string(),
+    )
 }
 
 /// Find an unclicked primary commit button (`Save` / `Apply` / `Submit` / `Confirm`) when
@@ -548,8 +644,17 @@ pub fn check_uncommitted_ui_action(
         ));
     }
 
-    // 2. Pure-visual / `<canvas>` window (0-UIA): after >= 2 clicks/drags with no commit click
+    // 2. Pure-visual / `<canvas>` window (0-UIA): after >= 2 clicks/drags with no commit click.
+    // If the prompt also specifies a multi-subgoal visual checklist (sliders, toggles, colors,
+    // connections), combine the item-by-item check right here so the single per-turn verify nudge
+    // catches BOTH out-of-range slider/toggle values AND an unclicked Save/Apply/Export button.
     if visual_only_window && visual_mutations >= 2 {
+        if prompt_requires_multi_subgoal_visual_audit(prompt) {
+            return Some(
+                "SYSTEM VERIFY: Before concluding this multi-step visual task, inspect the LATEST screenshot item-by-item against EVERY requirement in the user's request — verify every numeric slider readout is strictly inside the requested range, every toggle/checkbox/color/arrow matches, AND confirm the Save/Apply/Submit/Export button was clicked (and shows saved/applied). Fix any out-of-range or uncommitted item immediately before replying."
+                    .to_string(),
+            );
+        }
         return Some(
             "SYSTEM VERIFY: The user explicitly asked to save/apply/submit, and your recent visual clicks/drags did not include a Save/Apply/Submit click yet. Inspect the latest screenshot carefully and click the Save/Apply/Submit button if changes are not committed yet."
                 .to_string(),
@@ -621,6 +726,16 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
         input.visual_only_window,
         input.visual_mutations,
         input.commit_action_performed,
+    ) {
+        return Some(nudge);
+    }
+
+    // 5. Multi-subgoal pure-visual checklist audit before declaring victory.
+    if let Some(nudge) = check_multi_subgoal_visual_checklist(
+        input.prompt,
+        input.candidate_reply,
+        input.visual_only_window,
+        input.visual_mutations,
     ) {
         return Some(nudge);
     }
@@ -767,5 +882,45 @@ mod tests {
             false,
         );
         assert!(canvas_nudge.is_some());
+    }
+
+    #[test]
+    fn bidirectional_output_file_extraction_catches_tab_switch_then_append_and_save() {
+        let w3_like = "We have three open windows: File Explorer (with 'release_brief.txt' selected), Browser ('Release Portal'), and Editor ('release_summary.txt'). First open 'release_brief.txt' to read the Ticket ID. Then switch to the 'release_summary.txt' tab/window, append a clean summary containing the exact Ticket ID and '已核对', and save the file with Ctrl+S.";
+        assert_eq!(
+            extract_requested_output_files(w3_like),
+            vec!["release_summary.txt".to_string()]
+        );
+
+        let zh_like = "先打开 report_in.txt 查看数据，再切换到 summary_out.md 标签页追加结论并保存。";
+        assert_eq!(
+            extract_requested_output_files(zh_like),
+            vec!["summary_out.md".to_string()]
+        );
+    }
+
+    #[test]
+    fn multi_subgoal_visual_checklist_targets_complex_visual_edits_only() {
+        let w1_t1 = "First, fix the existing 'Gateway' node's color from Red to Green. Then switch to 'Add Box', select Amber, click the slot, and type 'Cache' then press Enter.";
+        let w1_t2 = "Now finish the diagram: switch to 'Connect' tool and add both missing directed arrows (Gateway -> Cache, and Cache -> DB). Finally, click 'Align Row' and then click 'Export'.";
+        let t5 = "Adjust the calibration panel: set Brightness to 75, set Contrast to 30, turn HDR ON and Denoise OFF, and click Save Preset.";
+        let simple = "Click the green Start button.";
+
+        assert!(prompt_requires_multi_subgoal_visual_audit(w1_t1));
+        assert!(prompt_requires_multi_subgoal_visual_audit(w1_t2));
+        assert!(prompt_requires_multi_subgoal_visual_audit(t5));
+        assert!(!prompt_requires_multi_subgoal_visual_audit(simple));
+
+        assert!(check_multi_subgoal_visual_checklist(w1_t2, "Done.", true, 5).is_some());
+        // Does not fire on UIA windows, low mutation counts, or honest failure replies
+        assert!(check_multi_subgoal_visual_checklist(w1_t2, "Done.", false, 5).is_none());
+        assert!(check_multi_subgoal_visual_checklist(w1_t2, "Done.", true, 2).is_none());
+        assert!(check_multi_subgoal_visual_checklist(
+            w1_t2,
+            "I was unable to finish because the canvas froze.",
+            true,
+            5
+        )
+        .is_none());
     }
 }
