@@ -751,9 +751,9 @@ impl AgentSession {
                 && (cooldown_ok || bypass_cooldown);
             let max_toks = if !cfg.shell_actions {
                 if use_short_think {
-                    512 + think_budget_now
+                    1536 + think_budget_now
                 } else {
-                    512
+                    1536
                 }
             } else if est_chars > shrink_max_tok_chars {
                 2048
@@ -1476,10 +1476,16 @@ impl AgentSession {
                                     tc.arguments.len(),
                                     e
                                 );
+                                retry_temperature = Some(0.2);
+                                let hint = if tc.name == "draw_path" || !cfg.shell_actions {
+                                    "Leave assistant text completely EMPTY before the tool call, keep JSON compact, and split multi-object drawings into smaller separate draw_path calls (e.g. one object per call)."
+                                } else {
+                                    "If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker."
+                                };
                                 (
                                     format!(
-                                        "error: tool '{}' arguments JSON was truncated or malformed ({}). If writing a long script/report, split it cleanly into smaller chunks using write_file(path=..., append=true) or delegate to delegate_worker.",
-                                        tc.name, e
+                                        "error: tool '{}' arguments JSON was truncated or malformed ({}). {}",
+                                        tc.name, e, hint
                                     ),
                                     None,
                                     true,
