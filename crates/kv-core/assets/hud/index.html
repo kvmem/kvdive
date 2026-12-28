@@ -1037,7 +1037,7 @@
       kvmem_url: "http://127.0.0.1:18200", api_mode: "openai_compatible", model: "qwen4-35b-a3b", has_api_key: false,
       endpoint_ok: false, endpoint_detail: "检测中…", voice_available: false,
       voice_backend: "文字模式", voice_mode: "session", voice_session_active: false, ptt_shortcut: "Alt+V",
-      echo_suppress: "aec", loopback_active: false, voice_idle_sec: 180,
+      echo_suppress: "aec", loopback_active: false, echo_bypass_headphones: false, media_paused: false, voice_idle_sec: 180,
       input_device: "", active_mic_name: "", available_mics: [],
       confirm_destructive: true, sound_enabled: true, autostart_supported: false, autostart_enabled: false,
     },
@@ -1349,10 +1349,14 @@
         ? ("轻按 " + (st.ptt_shortcut || "Alt+V") + " 开启连续对话，说「结束语音」自动待命")
         : (isPtt ? ("按住 " + (st.ptt_shortcut || "Alt+V") + " 说话，松开执行") : "启动即持续监听，静音请按 Alt+Shift+M");
       const echoSub = echoMode === "off"
-        ? "已关闭（戴耳机时可选）"
-        : (st.loopback_active
-            ? (echoMode === "gate" ? "强抑制已开启 · 已接管系统外放参考流" : "自适应回声消除已生效 · 边放视频也可语音打断")
-            : "等待系统外放参考流（无外放时自动直通）");
+        ? (st.media_paused ? "回声消除已关闭 · 外放峰值防误触暂停监听中" : "已关闭（戴耳机时可选）")
+        : (st.echo_bypass_headphones
+            ? "检测到耳机/耳麦 · 已自动旁路回声消除（零音色损耗）"
+            : (st.media_paused
+                ? "检测到外放播放 · 峰值防误触已暂停免手监听"
+                : (st.loopback_active
+                    ? (echoMode === "gate" ? "强抑制已开启 · 已接管系统外放参考流" : "自适应回声消除已生效 · 边放视频也可语音打断")
+                    : "等待系统外放参考流（无外放时自动直通）")));
       const mics = Array.isArray(st.available_mics) ? st.available_mics : [];
       const curMic = st.input_device || "";
       const micOptions = ['<option value=""' + (curMic === "" ? ' selected' : '') + '>系统默认麦克风</option>']

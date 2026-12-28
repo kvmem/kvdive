@@ -37,6 +37,10 @@ pub struct HudSettingsState {
     pub ptt_shortcut: String,
     pub echo_suppress: String,
     pub loopback_active: bool,
+    #[serde(default)]
+    pub echo_bypass_headphones: bool,
+    #[serde(default)]
+    pub media_paused: bool,
     pub voice_idle_sec: u64,
     pub input_device: String,
     pub active_mic_name: String,
@@ -63,6 +67,8 @@ impl Default for HudSettingsState {
             ptt_shortcut: "Alt+V".into(),
             echo_suppress: "aec".into(),
             loopback_active: false,
+            echo_bypass_headphones: false,
+            media_paused: false,
             voice_idle_sec: 180,
             input_device: String::new(),
             active_mic_name: String::new(),

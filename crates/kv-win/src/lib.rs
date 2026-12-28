@@ -1,8 +1,15 @@
+pub mod audio_monitor;
 pub mod display_geom;
 pub mod folder;
 pub mod hud_render;
 #[allow(dead_code)]
 pub(crate) mod hud_state;
+
+pub use audio_monitor::{
+    is_external_playback_sounding, probe_default_render_endpoint, AudioEndpointFormFactor,
+    MediaGateTracker, MediaGuardMode, PlaybackGateEvent, RenderEndpointInfo, SessionSoundActivity,
+    SpeakerPlaybackMonitor,
+};
 
 #[cfg(windows)]
 mod apps_win;

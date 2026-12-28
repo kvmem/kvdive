@@ -5,7 +5,10 @@ pub mod chime;
 pub mod loopback;
 pub mod vad;
 
-pub use aec::EchoSuppressMode;
+pub use aec::{
+    resolve_audio_guard_policy, AudioGuardInput, AudioGuardMode, EchoSuppressMode,
+    ResolvedAudioGuard,
+};
 pub use chime::{
     init_sound_from_env, is_chime_echo_guard_active, is_sound_enabled, mark_chime_echo_guard,
     play_chime_async, set_sound_enabled, ChimeKind,
@@ -90,10 +93,12 @@ pub struct VoicePipeline {
     session_active: Arc<AtomicBool>,
     ptt_active: Arc<AtomicBool>,
     echo_mode: Arc<AtomicU8>,
+    aec_bypassed: Arc<AtomicBool>,
+    media_paused: Arc<AtomicBool>,
     loopback_ref: LoopbackReference,
     cancel: CancellationToken,
     mic_cancel: std::sync::Mutex<CancellationToken>,
-    loopback_cancel: std::sync::Mutex<CancellationToken>,
+    loopback_cancel: std::sync::Mutex<Option<CancellationToken>>,
     device_key: std::sync::Mutex<Option<String>>,
     pcm_tx: mpsc::Sender<Vec<u8>>,
     ev_tx: mpsc::UnboundedSender<VoiceEvent>,
@@ -103,15 +108,16 @@ pub struct VoicePipeline {
 fn should_gate_vad_to_silence(
     in_speech: bool,
     echo_guard_active: bool,
+    media_paused: bool,
     mode: VoiceMode,
     session_active: bool,
     ptt_active: bool,
 ) -> bool {
     match mode {
         VoiceMode::Session => {
-            if !session_active {
-                // Standby mode: feed silence to prevent wakes while idle AND cleanly flush
-                // any open utterance when exiting a voice session.
+            if !session_active || media_paused {
+                // Standby or speaker media peak guard: feed silence to prevent wakes while idle
+                // AND cleanly flush any open utterance when pausing or exiting a voice session.
                 return true;
             }
             !in_speech && echo_guard_active
@@ -124,8 +130,21 @@ fn should_gate_vad_to_silence(
             }
             false
         }
-        VoiceMode::Continuous => !in_speech && echo_guard_active,
+        VoiceMode::Continuous => {
+            if media_paused {
+                return true;
+            }
+            !in_speech && echo_guard_active
+        }
     }
+}
+
+fn should_drop_media_gated_segment(
+    media_paused: bool,
+    mode: VoiceMode,
+    ptt_active: bool,
+) -> bool {
+    media_paused && mode != VoiceMode::Ptt && !ptt_active
 }
 
 fn is_silent_tail_extension(cand: &[u8], full: &[u8]) -> bool {
@@ -151,6 +170,26 @@ impl VoicePipeline {
         device_key: Option<String>,
         ev_tx: mpsc::UnboundedSender<VoiceEvent>,
     ) -> Result<Self> {
+        Self::start_with_echo_config(
+            audio_dir,
+            device_key,
+            EchoSuppressMode::from_env(),
+            false,
+            ev_tx,
+        )
+        .await
+    }
+
+    /// Start the voice pipeline with an explicit initial `EchoSuppressMode` and optional
+    /// headphone/headset AEC bypass. When `init_aec_bypass` is `true` or `init_echo` is
+    /// `EchoSuppressMode::Off`, OS loopback capture is not spawned at startup (zero overhead).
+    pub async fn start_with_echo_config(
+        audio_dir: PathBuf,
+        device_key: Option<String>,
+        init_echo: EchoSuppressMode,
+        init_aec_bypass: bool,
+        ev_tx: mpsc::UnboundedSender<VoiceEvent>,
+    ) -> Result<Self> {
         let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
             anyhow!(
                 "sherpa-onnx C-API shared library not found under {}",
@@ -166,8 +205,9 @@ impl VoicePipeline {
         let voice_mode = Arc::new(AtomicU8::new(VoiceMode::Session.to_u8()));
         let session_active = Arc::new(AtomicBool::new(false));
         let ptt_active = Arc::new(AtomicBool::new(false));
-        let init_echo = EchoSuppressMode::from_env();
         let echo_mode = Arc::new(AtomicU8::new(init_echo.to_u8()));
+        let aec_bypassed = Arc::new(AtomicBool::new(init_aec_bypass));
+        let media_paused = Arc::new(AtomicBool::new(false));
         let loopback_ref = LoopbackReference::new();
         let cancel = CancellationToken::new();
 
@@ -184,9 +224,13 @@ impl VoicePipeline {
             }),
         );
 
-        let loopback_cancel_tok = cancel.child_token();
-        let _loopback_thread =
-            spawn_loopback_capture(loopback_ref.clone(), loopback_cancel_tok.clone());
+        let init_loopback_tok = if !init_aec_bypass && init_echo != EchoSuppressMode::Off {
+            let tok = cancel.child_token();
+            let _ = spawn_loopback_capture(loopback_ref.clone(), tok.clone());
+            Some(tok)
+        } else {
+            None
+        };
 
         let asr_bg = asr.clone();
         let cancel_bg = cancel.clone();
@@ -195,6 +239,8 @@ impl VoicePipeline {
         let session_active_bg = session_active.clone();
         let ptt_active_bg = ptt_active.clone();
         let echo_mode_bg = echo_mode.clone();
+        let aec_bypassed_bg = aec_bypassed.clone();
+        let media_paused_bg = media_paused.clone();
         let loopback_ref_bg = loopback_ref.clone();
         tokio::spawn(async move {
             let ev_tx = ev_tx_bg;
@@ -204,7 +250,11 @@ impl VoicePipeline {
                 tokio::task::JoinHandle<Result<asr::AsrResult>>,
             )> = None;
             let mut in_speech = false;
-            let mut aec = EchoCanceller::new(init_echo);
+            let mut aec = EchoCanceller::new(if init_aec_bypass {
+                EchoSuppressMode::Off
+            } else {
+                init_echo
+            });
             let mut last_level_emit = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(200))
                 .unwrap_or_else(std::time::Instant::now);
@@ -220,9 +270,11 @@ impl VoicePipeline {
                 let mode = VoiceMode::from_u8(voice_mode_bg.load(Ordering::Relaxed));
                 let sess_on = session_active_bg.load(Ordering::Relaxed);
                 let ptt_on = ptt_active_bg.load(Ordering::Relaxed);
+                let is_media_paused = media_paused_bg.load(Ordering::Relaxed);
                 let gate_silence = should_gate_vad_to_silence(
                     in_speech,
                     chime::is_chime_echo_guard_active(),
+                    is_media_paused,
                     mode,
                     sess_on,
                     ptt_on,
@@ -236,7 +288,11 @@ impl VoicePipeline {
                     processed_buf = vec![0u8; chunk.len()];
                     &processed_buf
                 } else {
-                    let cur_echo = EchoSuppressMode::from_u8(echo_mode_bg.load(Ordering::Relaxed));
+                    let cur_echo = if aec_bypassed_bg.load(Ordering::Relaxed) {
+                        EchoSuppressMode::Off
+                    } else {
+                        EchoSuppressMode::from_u8(echo_mode_bg.load(Ordering::Relaxed))
+                    };
                     aec.set_mode(cur_echo);
                     if cur_echo != EchoSuppressMode::Off && loopback_ref_bg.is_active() {
                         let (cleaned, _stats) = aec.process_pcm_i16(&chunk, &ref_samples);
@@ -256,8 +312,17 @@ impl VoicePipeline {
                 }
 
                 for out in detector.feed(vad_slice) {
+                    let drop_gated = should_drop_media_gated_segment(
+                        media_paused_bg.load(Ordering::Relaxed),
+                        mode,
+                        ptt_on,
+                    );
                     match out {
                         VadOutput::SpeechStart => {
+                            if drop_gated {
+                                in_speech = false;
+                                continue;
+                            }
                             in_speech = true;
                             if let Some(tok) = active_preview_cancel.take() {
                                 tok.cancel();
@@ -266,6 +331,9 @@ impl VoicePipeline {
                             let _ = ev_tx.send(VoiceEvent::SpeechStart);
                         }
                         VadOutput::Rolling(pcm) => {
+                            if drop_gated {
+                                continue;
+                            }
                             if cached_preview.is_none() && active_preview_cancel.is_none() {
                                 let tok = CancellationToken::new();
                                 active_preview_cancel = Some(tok.clone());
@@ -281,6 +349,9 @@ impl VoicePipeline {
                             }
                         }
                         VadOutput::Candidate(pcm) => {
+                            if drop_gated {
+                                continue;
+                            }
                             if let Some(tok) = active_preview_cancel.take() {
                                 tok.cancel();
                             }
@@ -303,6 +374,14 @@ impl VoicePipeline {
                         VadOutput::Final(pcm) => {
                             in_speech = false;
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
+                            if drop_gated {
+                                if let Some(tok) = active_preview_cancel.take() {
+                                    tok.cancel();
+                                }
+                                cached_preview = None;
+                                let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                                continue;
+                            }
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
                             let mut reused = false;
                             let res = if let Some((cand_pcm, handle)) = cached_preview.take() {
@@ -356,15 +435,38 @@ impl VoicePipeline {
             session_active,
             ptt_active,
             echo_mode,
+            aec_bypassed,
+            media_paused,
             loopback_ref,
             cancel,
             mic_cancel: std::sync::Mutex::new(mic_cancel_tok),
-            loopback_cancel: std::sync::Mutex::new(loopback_cancel_tok),
+            loopback_cancel: std::sync::Mutex::new(init_loopback_tok),
             device_key: std::sync::Mutex::new(device_key),
             pcm_tx,
             ev_tx,
             asr,
         })
+    }
+
+    fn should_run_loopback(&self) -> bool {
+        !self.cancel.is_cancelled()
+            && !self.aec_bypassed.load(Ordering::Relaxed)
+            && self.echo_suppress_mode() != EchoSuppressMode::Off
+    }
+
+    fn sync_loopback_capture(&self) {
+        let want = self.should_run_loopback();
+        if let Ok(mut guard) = self.loopback_cancel.lock() {
+            if want {
+                if guard.is_none() {
+                    let tok = self.cancel.child_token();
+                    let _ = spawn_loopback_capture(self.loopback_ref.clone(), tok.clone());
+                    *guard = Some(tok);
+                }
+            } else if let Some(tok) = guard.take() {
+                tok.cancel();
+            }
+        }
     }
 
     /// Re-bind microphone and speaker-loopback streams cleanly (e.g., after OS sleep/hibernate
@@ -390,12 +492,17 @@ impl VoicePipeline {
             }),
         );
 
-        let next_lb_tok = self.cancel.child_token();
+        let want_lb = self.should_run_loopback();
         if let Ok(mut guard) = self.loopback_cancel.lock() {
-            guard.cancel();
-            *guard = next_lb_tok.clone();
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+            if want_lb {
+                let next_lb_tok = self.cancel.child_token();
+                let _ = spawn_loopback_capture(self.loopback_ref.clone(), next_lb_tok.clone());
+                *guard = Some(next_lb_tok);
+            }
         }
-        let _ = spawn_loopback_capture(self.loopback_ref.clone(), next_lb_tok);
     }
 
     /// Hot-swap the active microphone input device without reloading local VAD/ASR models.
@@ -457,14 +564,36 @@ impl VoicePipeline {
 
     pub fn set_echo_suppress_mode(&self, mode: EchoSuppressMode) {
         self.echo_mode.store(mode.to_u8(), Ordering::SeqCst);
+        self.sync_loopback_capture();
     }
 
     pub fn echo_suppress_mode(&self) -> EchoSuppressMode {
         EchoSuppressMode::from_u8(self.echo_mode.load(Ordering::Relaxed))
     }
 
+    /// Enable or disable automatic loopback + AEC bypass (e.g. when Windows WASAPI detects
+    /// a `Headphones` or `Headset` default render endpoint).
+    pub fn set_aec_bypass(&self, bypass: bool) {
+        self.aec_bypassed.store(bypass, Ordering::SeqCst);
+        self.sync_loopback_capture();
+    }
+
+    pub fn is_aec_bypassed(&self) -> bool {
+        self.aec_bypassed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_media_paused(&self, paused: bool) {
+        self.media_paused.store(paused, Ordering::SeqCst);
+    }
+
+    pub fn is_media_paused(&self) -> bool {
+        self.media_paused.load(Ordering::Relaxed)
+    }
+
     pub fn is_loopback_active(&self) -> bool {
-        self.loopback_ref.is_active()
+        !self.aec_bypassed.load(Ordering::Relaxed)
+            && self.echo_suppress_mode() != EchoSuppressMode::Off
+            && self.loopback_ref.is_active()
     }
 
     pub fn set_muted(&self, m: bool) {
@@ -483,8 +612,10 @@ impl VoicePipeline {
         if let Ok(guard) = self.mic_cancel.lock() {
             guard.cancel();
         }
-        if let Ok(guard) = self.loopback_cancel.lock() {
-            guard.cancel();
+        if let Ok(mut guard) = self.loopback_cancel.lock() {
+            if let Some(tok) = guard.take() {
+                tok.cancel();
+            }
         }
         self.cancel.cancel();
         self.asr.shutdown().await;
@@ -513,12 +644,14 @@ mod tests {
         assert!(should_gate_vad_to_silence(
             false,
             false,
+            false,
             VoiceMode::Session,
             false,
             false
         ));
         assert!(should_gate_vad_to_silence(
             true,
+            false,
             false,
             VoiceMode::Session,
             false,
@@ -527,6 +660,7 @@ mod tests {
         assert!(!should_gate_vad_to_silence(
             false,
             false,
+            false,
             VoiceMode::Session,
             true,
             false
@@ -534,20 +668,40 @@ mod tests {
         assert!(should_gate_vad_to_silence(
             false,
             true,
+            false,
             VoiceMode::Session,
             true,
             false
         ));
         assert!(!should_gate_vad_to_silence(
             true,
+            true,
+            false,
+            VoiceMode::Session,
+            true,
+            false
+        ));
+        // Session mode with active speaker media peak gate -> gated both idle and mid-speech
+        assert!(should_gate_vad_to_silence(
+            false,
+            false,
+            true,
+            VoiceMode::Session,
+            true,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            true,
+            false,
             true,
             VoiceMode::Session,
             true,
             false
         ));
 
-        // Continuous mode: only echo guard while idle gates audio
+        // Continuous mode: idle chime gates; active media peak gate always gates
         assert!(!should_gate_vad_to_silence(
+            false,
             false,
             false,
             VoiceMode::Continuous,
@@ -557,20 +711,39 @@ mod tests {
         assert!(should_gate_vad_to_silence(
             false,
             true,
+            false,
             VoiceMode::Continuous,
             false,
             false
         ));
         assert!(!should_gate_vad_to_silence(
             true,
+            true,
+            false,
+            VoiceMode::Continuous,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            false,
+            false,
+            true,
+            VoiceMode::Continuous,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            true,
+            false,
             true,
             VoiceMode::Continuous,
             false,
             false
         ));
 
-        // PTT mode: released always gates, held passes
+        // PTT mode: released always gates, held always passes (even while media_paused is active)
         assert!(should_gate_vad_to_silence(
+            false,
             false,
             false,
             VoiceMode::Ptt,
@@ -580,11 +753,13 @@ mod tests {
         assert!(should_gate_vad_to_silence(
             true,
             false,
+            false,
             VoiceMode::Ptt,
             false,
             false
         ));
         assert!(!should_gate_vad_to_silence(
+            false,
             false,
             false,
             VoiceMode::Ptt,
@@ -594,9 +769,29 @@ mod tests {
         assert!(!should_gate_vad_to_silence(
             true,
             true,
+            true,
             VoiceMode::Ptt,
             false,
             true
+        ));
+
+        // Media-gated segment drops apply to hands-free modes, never PTT
+        assert!(should_drop_media_gated_segment(
+            true,
+            VoiceMode::Session,
+            false
+        ));
+        assert!(should_drop_media_gated_segment(
+            true,
+            VoiceMode::Continuous,
+            false
+        ));
+        assert!(!should_drop_media_gated_segment(true, VoiceMode::Ptt, false));
+        assert!(!should_drop_media_gated_segment(true, VoiceMode::Ptt, true));
+        assert!(!should_drop_media_gated_segment(
+            false,
+            VoiceMode::Session,
+            false
         ));
     }
 }
