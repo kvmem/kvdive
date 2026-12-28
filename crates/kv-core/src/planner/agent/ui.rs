@@ -379,6 +379,109 @@ pub(super) fn extract_focused_control(snap: &UiaTreeSnapshot) -> Option<String> 
     }
 }
 
+static OVERLAY_DISMISS_BTN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:not\s+now|never(?:\s+translate)?|no\s+thanks?|dismiss|later|remind\s+me\s+later|got\s+it|close(?:\s+(?:banner|popup|dialog|notification|bar|panel|translation))?|skip|暂不|以后再说|永不|不再提示|不了|忽略|关闭(?:提示|弹窗|横幅|翻译)?|知道了|我知道了)$",
+    )
+    .unwrap()
+});
+
+static MODAL_CHOOSER_CONFIRM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:just\s+once|once|always|open|ok|continue|select|use\s+this\s+app|仅一次|始终|打开|确定|继续|选择)$",
+    )
+    .unwrap()
+});
+
+static TAB_TITLE_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\]\s+TabItem\b[^"]*"([^"]+)""#).unwrap()
+});
+
+static BTN_LABEL_QUOTED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\]\s+Button\b[^"]*"([^"]+)""#).unwrap()
+});
+
+/// Detect a newly appeared dismissible floating popup/banner (e.g. translation bubble, cookie bar,
+/// notification toast) in `ui_added`, returning the exact dismiss button row if found.
+pub(crate) fn detect_obstructing_overlay_dismiss(ui_added: &[String]) -> Option<String> {
+    if ui_added.len() < 2 {
+        return None;
+    }
+    for row in ui_added {
+        if let Some(caps) = BTN_LABEL_QUOTED_RE.captures(row) {
+            let label = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if !label.is_empty() && OVERLAY_DISMISS_BTN_RE.is_match(label) {
+                return Some(row.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Detect an OS modal chooser dialog (e.g. file-association / app-picker modal) that took focus
+/// with selectable items and a confirm button (`Just once` / `Always` / `Open` / `OK`).
+pub(crate) fn detect_modal_chooser_hint(dialog_controls: &[String]) -> Option<String> {
+    if dialog_controls.len() < 2 {
+        return None;
+    }
+    let has_selector = dialog_controls.iter().any(|r| {
+        r.contains("] ListItem ")
+            || r.contains("] RadioButton ")
+            || r.contains("] DataItem ")
+            || r.contains("] TreeItem ")
+    });
+    if !has_selector {
+        return None;
+    }
+    let mut confirm_btns = Vec::new();
+    for row in dialog_controls {
+        if let Some(caps) = BTN_LABEL_QUOTED_RE.captures(row) {
+            let label = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            if !label.is_empty() && MODAL_CHOOSER_CONFIRM_RE.is_match(label) {
+                confirm_btns.push(row.clone());
+                if confirm_btns.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    if confirm_btns.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "A modal chooser dialog took focus. Select the target app/item in `dialog_controls` and click {} (or press Enter) on `active_window_id` instead of acting on the blocked parent window.",
+        confirm_btns.join(" or ")
+    ))
+}
+
+/// Return any non-blank tab titles that appear more than once in `live_tabs` (e.g. restored
+/// session tabs sharing the same filename as a newly opened document).
+pub(crate) fn detect_duplicate_tab_titles(live_tabs: &[String]) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<String, (usize, String)> =
+        std::collections::BTreeMap::new();
+    for row in live_tabs {
+        if let Some(caps) = TAB_TITLE_QUOTED_RE.captures(row) {
+            let title = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+            let low = title.to_ascii_lowercase();
+            if title.is_empty()
+                || matches!(
+                    low.as_str(),
+                    "new tab" | "untitled" | "blank" | "新标签页" | "无标题"
+                )
+            {
+                continue;
+            }
+            let entry = counts.entry(low).or_insert_with(|| (0, title.to_string()));
+            entry.0 += 1;
+        }
+    }
+    counts
+        .into_values()
+        .filter(|(c, _)| *c >= 2)
+        .map(|(_, orig)| orig)
+        .collect()
+}
+
 pub(crate) async fn attach_ui_diff(
     backend: &dyn DesktopBackend,
     last_ctrl_map: &mut std::collections::BTreeMap<String, String>,
@@ -391,10 +494,12 @@ pub(crate) async fn attach_ui_diff(
     let Some(obj) = parsed.as_object_mut() else {
         return;
     };
-    let Some(active_win) = backend.list_windows(true, false).await.ok().and_then(|v| {
-        v.into_iter()
-            .find(|w| w.active && !w.min && w.folder.is_none() && !w.id.is_empty())
-    }) else {
+    let Some(active_win) = backend
+        .list_windows(true, false)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|w| w.active && !w.min && !w.id.is_empty()))
+    else {
         return;
     };
     let window_switched = !last_active_win_id.is_empty() && active_win.id != *last_active_win_id;
@@ -404,8 +509,22 @@ pub(crate) async fn attach_ui_diff(
         obj.insert("active_window_id".into(), json!(active_win.id));
         obj.insert("active_window_title".into(), json!(active_win.title));
         obj.insert("active_window_changed".into(), json!(true));
+        if let Some(ref dp) = active_win.doc_path {
+            obj.insert("active_doc_path".into(), json!(dp));
+        }
     } else if !obj.contains_key("active_window_id") {
         obj.insert("active_window_id".into(), json!(active_win.id));
+    }
+
+    // Folder/file-manager windows can contain hundreds of shell list items; keep
+    // `last_active_win_id` synced above so switching OUT of a folder window into a newly opened
+    // app or modal chooser reliably triggers `window_switched`, while skipping heavy UIA crawls.
+    if active_win.folder.is_some() {
+        if window_switched {
+            last_ctrl_map.clear();
+            *out_text = parsed.to_string();
+        }
+        return;
     }
 
     let Ok(snap) = backend.read_uia(&active_win, 360, 28, false).await else {
@@ -423,7 +542,11 @@ pub(crate) async fn attach_ui_diff(
         // A new dialog, modal, or child window took focus — surface its interactive controls
         // immediately so the agent acts directly on the new window instead of the blocked parent.
         let mut dialog_ctrls = Vec::new();
+        let mut live_tabs = Vec::new();
         for (k, row) in cur_rows {
+            if row.contains("] TabItem ") && live_tabs.len() < 12 {
+                live_tabs.push(row.clone());
+            }
             if dialog_ctrls.len() < 32 {
                 dialog_ctrls.push(row.clone());
             }
@@ -431,7 +554,23 @@ pub(crate) async fn attach_ui_diff(
         }
         *last_ctrl_map = next_map;
         if !dialog_ctrls.is_empty() {
+            if let Some(hint) = detect_modal_chooser_hint(&dialog_ctrls) {
+                obj.insert("modal_focus_hint".into(), json!(hint));
+            }
             obj.insert("dialog_controls".into(), json!(dialog_ctrls));
+        }
+        if !live_tabs.is_empty() {
+            let dup_tabs = detect_duplicate_tab_titles(&live_tabs);
+            if !dup_tabs.is_empty() {
+                obj.insert(
+                    "duplicate_tabs_warning".into(),
+                    json!(format!(
+                        "Multiple tabs share the same title ({}). Older restored session tabs can point to stale files; verify the active tab's content or check the newest tab before editing and saving.",
+                        dup_tabs.join(", ")
+                    )),
+                );
+            }
+            obj.insert("open_tabs".into(), json!(live_tabs));
         }
         *out_text = parsed.to_string();
         return;
@@ -478,6 +617,16 @@ pub(crate) async fn attach_ui_diff(
     }
     *last_ctrl_map = next_map;
     if !added.is_empty() {
+        if let Some(dismiss_row) = detect_obstructing_overlay_dismiss(&added) {
+            obj.insert("overlay_popup_detected".into(), json!(true));
+            obj.insert(
+                "overlay_dismiss_hint".into(),
+                json!(format!(
+                    "An unexpected popup/banner appeared ({}). Dismiss it FIRST (click {} or press Escape) before continuing on the underlying page.",
+                    dismiss_row, dismiss_row
+                )),
+            );
+        }
         obj.insert("ui_added".into(), json!(added));
     }
     if !changed.is_empty() {
@@ -491,6 +640,16 @@ pub(crate) async fn attach_ui_diff(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if !live_tabs.is_empty() && (tab_mutated || title_changed) {
+        let dup_tabs = detect_duplicate_tab_titles(&live_tabs);
+        if !dup_tabs.is_empty() {
+            obj.insert(
+                "duplicate_tabs_warning".into(),
+                json!(format!(
+                    "Multiple tabs share the same title ({}). Verify you are editing the current workspace tab (not a stale restored session tab) before saving.",
+                    dup_tabs.join(", ")
+                )),
+            );
+        }
         obj.insert("open_tabs".into(), json!(live_tabs));
     }
     *out_text = parsed.to_string();
@@ -502,7 +661,17 @@ pub(crate) async fn resolve_window_arg(
 ) -> Option<WindowInfo> {
     let rows = backend.list_windows(false, false).await.ok()?;
     if let Some(id) = window_id.filter(|s| !s.is_empty()) {
-        rows.into_iter().find(|w| w.id == id)
+        if let Some(found) = rows.into_iter().find(|w| w.id == id) {
+            return Some(found);
+        }
+        // Fallback to foreground query so an untitled/modal `active_window_id` surfaced by
+        // `attach_ui_diff` (via `list_windows(true, false)`) is never rejected as "window not found".
+        if let Ok(fg_rows) = backend.list_windows(true, false).await {
+            if let Some(found) = fg_rows.into_iter().find(|w| w.id == id) {
+                return Some(found);
+            }
+        }
+        None
     } else {
         rows.into_iter().find(|w| w.active && !w.min)
     }
@@ -570,5 +739,42 @@ mod tests {
         assert_eq!(tab_rows.len(), 2);
         assert!(tab_rows[0].contains("Alpha"));
         assert!(tab_rows[1].contains("selected") && tab_rows[1].contains("Gamma"));
+    }
+
+    #[test]
+    fn overlay_modal_and_duplicate_tab_detectors_are_generic_and_precise() {
+        let popup_added = vec![
+            r#"[c1] ComboBox "Translate from English" @(720,120)"#.to_string(),
+            r#"[c2] Button "Translate" @(780,170)"#.to_string(),
+            r#"[c3] Button "Not now" @(840,170)"#.to_string(),
+        ];
+        let dismiss = detect_obstructing_overlay_dismiss(&popup_added)
+            .expect("must detect dismissible popup");
+        assert!(dismiss.contains("Not now"));
+        assert!(detect_obstructing_overlay_dismiss(&[r#"[c3] Button "Not now""#.into()]).is_none());
+
+        let chooser = vec![
+            r#"[l1] ListItem "Text Editor" @(420,380)"#.to_string(),
+            r#"[l2] ListItem "Code Editor" @(420,440)"#.to_string(),
+            r#"[b1] Button "Just once" @(560,620)"#.to_string(),
+            r#"[b2] Button "Always" @(430,620)"#.to_string(),
+        ];
+        let hint = detect_modal_chooser_hint(&chooser).expect("must detect OS app chooser");
+        assert!(hint.contains("Just once"));
+        assert!(detect_modal_chooser_hint(&[
+            r#"[b1] Button "OK""#.into(),
+            r#"[b2] Button "Cancel""#.into(),
+        ])
+        .is_none());
+
+        let tabs = vec![
+            r#"[t1] TabItem [tab 1/3] "release_summary.txt""#.to_string(),
+            r#"[t2] TabItem [tab 2/3] "release_brief.txt""#.to_string(),
+            r#"[t3] TabItem [tab 3/3 selected] "release_summary.txt""#.to_string(),
+            r#"[t4] TabItem [tab 4/4] "New Tab""#.to_string(),
+            r#"[t5] TabItem [tab 5/5] "New Tab""#.to_string(),
+        ];
+        let dups = detect_duplicate_tab_titles(&tabs);
+        assert_eq!(dups, vec!["release_summary.txt".to_string()]);
     }
 }

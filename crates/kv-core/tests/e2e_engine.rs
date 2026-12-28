@@ -6106,3 +6106,217 @@ async fn e2e_final_verify_catches_unclicked_save_button_before_completion() {
         nudge_msg
     );
 }
+
+#[tokio::test]
+async fn canvas_ctrl_a_delete_noop_blocks_duplication_and_nudges_backspace() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([30, 40, 60]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Fast lane delegates
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        // Step 1: agent attempts Ctrl+A + Delete + "Ship" on a pure-visual canvas that ignores Ctrl+A
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({
+                "chords": [{"key": "a", "mods": ["ctrl"]}, {"key": "delete"}],
+                "text": "Ship"
+            }),
+        )]),
+        // Step 2: after SYSTEM CHECK Backspace nudge, sends repeated Backspace + "Ship"
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "send_keys".into(),
+            json!({
+                "chords": [{"key": "backspace", "repeat": 4}],
+                "text": "Ship"
+            }),
+        )]),
+        // Step 3: completes cleanly
+        MockReply::Content("已用退格清空并输入 Ship。".into()),
+    ])
+    .await;
+
+    let blank_gray = (64u32, 48u32, vec![120u8; 64 * 48]);
+    let mut changed_gray = vec![120u8; 64 * 48];
+    for p in changed_gray.iter_mut().take(64 * 8) {
+        *p = 200;
+    }
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas Board".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Board")],
+        uia_snapshots: VecDeque::from(vec![empty_snap.clone(), empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png,
+        ]),
+        // Identical gray frames before & after Ctrl+A+Delete prove canvas ignored clear;
+        // subsequent frame changes after Backspace.
+        capture_gray_frames: VecDeque::from(vec![
+            blank_gray.clone(),
+            blank_gray,
+            (64u32, 48u32, changed_gray),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("清空画布文本框并输入 Ship").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys", "send_keys"]);
+
+    // Verify Step 1 ONLY dispatched `ctrl+a,delete` and did NOT blindly type `Ship` on top of
+    // un-cleared text, whereas Step 2 dispatched `backspace` + `Ship`.
+    let key_actions: Vec<String> = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("keys:100:"))
+        .cloned()
+        .collect();
+    assert_eq!(key_actions.len(), 2, "key_actions={:?}", key_actions);
+    assert!(
+        key_actions[0].contains("ctrl+a") && !key_actions[0].contains("Ship"),
+        "Step 1 must NOT append literal text when Ctrl+A+Delete did not clear pixels: {:?}",
+        key_actions[0]
+    );
+    assert!(
+        key_actions[1].contains("backspace") && key_actions[1].contains("Ship"),
+        "Step 2 should send Backspace + Ship: {:?}",
+        key_actions[1]
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert!(agent_reqs.len() >= 3);
+    let msgs_step2 = agent_reqs[1].body["messages"].as_array().unwrap();
+    let saw_clear_ignored = msgs_step2.iter().any(|m| {
+        m.get("role").and_then(|r| r.as_str()) == Some("tool")
+            && m.get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| s.contains("\"clear_ignored_by_canvas\":true"))
+    });
+    assert!(
+        saw_clear_ignored,
+        "expected clear_ignored_by_canvas=true in tool receipt"
+    );
+    let saw_backspace_nudge = msgs_step2.iter().any(|m| {
+        m.get("role").and_then(|r| r.as_str()) == Some("user")
+            && m.get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| s.contains("SYSTEM CHECK") && s.contains("Backspace"))
+    });
+    assert!(
+        saw_backspace_nudge,
+        "expected Backspace recovery nudge after ignored Ctrl+A+Delete"
+    );
+}
+
+#[tokio::test]
+async fn multi_subgoal_visual_checklist_nudges_once_and_allows_missing_fix() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([20, 30, 50]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Multi-step prompt (>72 chars) bypasses fast lane straight into agent.
+        // Step 1: 3 visual clicks on canvas (e.g. misses one arrow, clicks Export)
+        MockReply::ToolCalls(vec![
+            ("tc1".into(), "click_point".into(), json!({"x": 300, "y": 400, "target": "Gateway", "refine": false})),
+            ("tc2".into(), "click_point".into(), json!({"x": 500, "y": 400, "target": "Align Row", "refine": false})),
+            ("tc3".into(), "click_point".into(), json!({"x": 700, "y": 400, "target": "Export", "refine": false})),
+        ]),
+        // Step 2: prematurely claims all items complete
+        MockReply::Content("Done. All nodes, arrows, alignment, and export are complete.".into()),
+        // Step 3: after single SYSTEM VERIFY checklist nudge, adds the missing click
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "click_point".into(),
+            json!({"x": 620, "y": 420, "target": "Cache", "refine": false}),
+        )]),
+        // Step 4: confirms again -> allowed to finish without a second nudge
+        MockReply::Content("Verified all items and exported.".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Diagram Studio".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Diagram Studio")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png,
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine
+        .run("First recolor Gateway green, then connect both arrows, finally click Align Row and Export")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec!["click_point", "click_point", "click_point", "click_point"]
+    );
+    assert!(out.reply.contains("Verified"));
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    let nudge_msg = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("item-by-item"),
+        "expected multi-subgoal visual checklist nudge, got: {}",
+        nudge_msg
+    );
+}

@@ -613,21 +613,29 @@ pub fn sample_window_luma_grid(hwnd: HWND, gw: i32, gh: i32) -> Option<String> {
     }
 }
 
-/// Keep titled visible windows and untitled foreground/owned modal confirmation dialogs
-/// (e.g. Electron/Qt/Office unsaved-changes alerts), while filtering tiny helper popups
-/// and non-activating tool/overlay bars.
+/// Keep titled visible windows and untitled interactive modal dialogs (e.g. Electron/Qt/Office
+/// unsaved-changes alerts and Windows XAML foreground app-chooser/flyout modals that set
+/// `WS_EX_TOOLWINDOW` only to stay off the taskbar), while filtering non-activating floating
+/// tool/overlay bars (`WS_EX_NOACTIVATE`), background toolwindows, and tiny helper popups.
 pub(crate) fn should_keep_top_level_window(
     title_empty: bool,
     is_fg: bool,
     has_owner: bool,
-    is_tool_or_noactivate: bool,
+    is_toolwindow: bool,
+    is_noactivate: bool,
     width: i32,
     height: i32,
 ) -> bool {
     if !title_empty {
         return true;
     }
-    (is_fg || has_owner) && !is_tool_or_noactivate && width >= 120 && height >= 60
+    if is_noactivate {
+        return false;
+    }
+    if is_toolwindow {
+        return is_fg && width >= 180 && height >= 120;
+    }
+    (is_fg || has_owner) && width >= 120 && height >= 60
 }
 
 pub fn enum_visible_hwnds() -> Vec<HWND> {
@@ -651,7 +659,8 @@ pub fn enum_visible_hwnds() -> Vec<HWND> {
                 true
             } else {
                 let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                let is_tool_or_noactivate = (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
+                let is_toolwindow = (ex & WS_EX_TOOLWINDOW.0) != 0;
+                let is_noactivate = (ex & WS_EX_NOACTIVATE.0) != 0;
                 let has_owner = GetWindow(hwnd, GW_OWNER)
                     .map(|h| !h.0.is_null())
                     .unwrap_or(false);
@@ -662,7 +671,8 @@ pub fn enum_visible_hwnds() -> Vec<HWND> {
                     true,
                     hwnd == state.fg,
                     has_owner,
-                    is_tool_or_noactivate,
+                    is_toolwindow,
+                    is_noactivate,
                     w,
                     h,
                 )
@@ -1063,25 +1073,33 @@ mod tests {
     fn untitled_modal_dialog_filter_keeps_active_or_owned_modals_and_drops_tool_overlays() {
         // Normal titled window is always kept
         assert!(should_keep_top_level_window(
-            false, false, false, false, 800, 600
+            false, false, false, false, false, 800, 600
         ));
         // Untitled foreground or owned modal confirmation dialog (>= 120x60) is kept
         assert!(should_keep_top_level_window(
-            true, true, false, false, 420, 180
+            true, true, false, false, false, 420, 180
         ));
         assert!(should_keep_top_level_window(
-            true, false, true, false, 360, 140
+            true, false, true, false, false, 360, 140
         ));
-        // Floating toolwindow / non-activating overlay bar is dropped
+        // Active foreground interactive XAML chooser modal (`WS_EX_TOOLWINDOW`, NOT `WS_EX_NOACTIVATE`) is kept
+        assert!(should_keep_top_level_window(
+            true, true, false, true, false, 460, 520
+        ));
+        // Non-activating floating overlay bar (`WS_EX_NOACTIVATE`) is dropped even when foreground
         assert!(!should_keep_top_level_window(
-            true, true, true, true, 400, 160
+            true, true, true, true, true, 400, 160
+        ));
+        // Background toolwindow (`!is_fg && WS_EX_TOOLWINDOW`) is dropped
+        assert!(!should_keep_top_level_window(
+            true, false, true, true, false, 400, 160
         ));
         // Tiny untitled helper popup (< 120x60) or unowned background window is dropped
         assert!(!should_keep_top_level_window(
-            true, true, false, false, 80, 40
+            true, true, false, false, false, 80, 40
         ));
         assert!(!should_keep_top_level_window(
-            true, false, false, false, 400, 200
+            true, false, false, false, false, 400, 200
         ));
     }
 

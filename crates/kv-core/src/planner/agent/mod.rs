@@ -377,6 +377,7 @@ impl AgentSession {
         };
 
         let mut visual_only_window = false;
+        let mut skip_uia_diff_canvas = false;
         let ctx_line = if let Some(ref anchor) = agent_anchor {
             anchor.context_msg.clone()
         } else if let Some(cached_ctx) = prewarm.as_ref().and_then(|p| p.agent_context.clone()) {
@@ -492,7 +493,8 @@ impl AgentSession {
                             && viewport_interactive_cnt == 0;
                         let is_visual_canvas_viewport =
                             is_doc_canvas_viewport || is_lazy_chrome_only_viewport;
-                        visual_only_window = is_visual_canvas_viewport;
+                        skip_uia_diff_canvas = is_visual_canvas_viewport;
+                        visual_only_window = is_visual_canvas_viewport || !has_ctrls;
                         if (is_visual_canvas_viewport || (!cfg.compact_enabled && !has_ctrls))
                             && turn1_visual.is_none()
                             && self.history.is_empty()
@@ -698,6 +700,8 @@ impl AgentSession {
         let mut think_steps_used = 0usize;
         let mut last_think_call: Option<usize> = None;
         let mut no_change_streak = 0usize;
+        let mut clear_ignored_streak = 0usize;
+        let mut clear_ignored_nudged = false;
         let mut last_focused_ctrl = String::new();
         let mut final_reply = String::new();
         let turn_started_sys = std::time::SystemTime::now();
@@ -1777,11 +1781,11 @@ impl AgentSession {
                     let drag_switched_win = tc.name == "drag_point"
                         && out_text.contains("\"active_window_changed\":true");
                     let is_pure_visual_send_keys = tc.name == "send_keys"
-                        && visual_only_window
+                        && skip_uia_diff_canvas
                         && !out_text.contains("\"has_modifier\":true")
                         && !out_text.contains("\"title_changed\":true")
                         && !out_text.contains("\"active_window_changed\":true");
-                    let pure_visual_action_same_win = (visual_only_window
+                    let pure_visual_action_same_win = (skip_uia_diff_canvas
                         && matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
                         && !out_text.contains("\"active_window_changed\":true"))
                         || is_pure_visual_send_keys;
@@ -1857,6 +1861,18 @@ impl AgentSession {
                                         .to_string();
                                     let ptr = if tc.name == "click_point" {
                                         v.get("clicked")
+                                            .and_then(|x| x.as_array())
+                                            .and_then(|a| {
+                                                Some((
+                                                    a.first()?.as_i64()? as i32,
+                                                    a.get(1)?.as_i64()? as i32,
+                                                ))
+                                            })
+                                    } else if tc.name == "drag_point"
+                                        && v.get("visual_changed").and_then(|x| x.as_bool())
+                                            == Some(false)
+                                    {
+                                        v.get("from")
                                             .and_then(|x| x.as_array())
                                             .and_then(|a| {
                                                 Some((
@@ -2082,6 +2098,7 @@ impl AgentSession {
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
                                 visual_only_window = false;
+                                skip_uia_diff_canvas = false;
                             } else if let (Some(wid), Some(arr)) = (
                                 v.get("window_id").and_then(|x| x.as_str()),
                                 v.get("clicked").and_then(|x| x.as_array()),
@@ -2096,6 +2113,28 @@ impl AgentSession {
                                         cy as i32,
                                         Instant::now(),
                                     ));
+                                }
+                            } else if tc.name == "drag_point"
+                                && v.get("visual_changed").and_then(|x| x.as_bool()) == Some(false)
+                            {
+                                if let (Some(wid), Some(arr)) = (
+                                    v.get("active_window_id")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| v.get("window_id").and_then(|x| x.as_str())),
+                                    v.get("from").and_then(|x| x.as_array()),
+                                ) {
+                                    if let (Some(fx), Some(fy)) = (
+                                        arr.first().and_then(|n| n.as_i64()),
+                                        arr.get(1).and_then(|n| n.as_i64()),
+                                    ) {
+                                        last_pointer = Some((
+                                            wid.to_string(),
+                                            fx as i32,
+                                            fy as i32,
+                                            Instant::now(),
+                                        ));
+                                    }
                                 }
                             }
                             // Auto-attach a fresh post-action screenshot on visual actions once
@@ -2115,6 +2154,10 @@ impl AgentSession {
                                     .get("has_modifier")
                                     .and_then(|x| x.as_bool())
                                     .unwrap_or(false);
+                                let is_canvas_edit = v
+                                    .get("canvas_edit_shortcut")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false);
                                 // Ignore non-editable outer window-frame banners
                                 // (e.g. info-bar popups); only skip auto-screenshot when an
                                 // accessible control took focus or edited its value.
@@ -2130,7 +2173,7 @@ impl AgentSession {
                                                     .is_some_and(|s| s.contains("value="))
                                             })
                                         });
-                                !has_mod
+                                (!has_mod || is_canvas_edit)
                                     && (visual_only_window
                                         || (last_visual.is_some() && !has_editable_ui_diff))
                             } else {
@@ -2175,7 +2218,12 @@ impl AgentSession {
                                         .ok()
                                         .and_then(|v| v.parse::<u32>().ok())
                                         .unwrap_or_else(|| cfg.visual_max_edge.min(1024));
-                                    let ptr_xy_now = if tc.name == "click_point" {
+                                    let drag_failed_visual = tc.name == "drag_point"
+                                        && v.get("visual_changed").and_then(|x| x.as_bool())
+                                            == Some(false);
+                                    let ptr_xy_now = if tc.name == "click_point"
+                                        || drag_failed_visual
+                                    {
                                         last_pointer
                                             .as_ref()
                                             .filter(|(pw, _, _, ts)| {
@@ -2227,7 +2275,13 @@ impl AgentSession {
                                             screenshot_seq += 1;
                                             just_zoomed_win = None;
                                             last_region = None;
-                                            let ptr_xy = if tc.name == "click_point" {
+                                            let drag_failed_visual = tc.name == "drag_point"
+                                                && v.get("visual_changed")
+                                                    .and_then(|x| x.as_bool())
+                                                    == Some(false);
+                                            let ptr_xy = if tc.name == "click_point"
+                                                || drag_failed_visual
+                                            {
                                                 last_pointer
                                                     .as_ref()
                                                     .filter(|(pw, _, _, ts)| {
@@ -2245,7 +2299,11 @@ impl AgentSession {
                                                 last_som_candidates.clear();
                                             }
                                             if let Some((w, h, gray)) = gray_opt {
-                                                if tc.name == "send_keys" {
+                                                if tc.name == "send_keys"
+                                                    && v.get("clear_ignored_by_canvas")
+                                                        .and_then(|x| x.as_bool())
+                                                        != Some(true)
+                                                {
                                                     let vis_changed = last_visual
                                                         .as_ref()
                                                         .filter(|prev| prev.window_id == aw.id)
@@ -2506,18 +2564,31 @@ impl AgentSession {
                             visual_noop_streak = 1;
                             visual_noop_nudged = false;
                         }
-                        if tc.name == "click_point" {
+                        if matches!(tc.name.as_str(), "click_point" | "drag_point") {
                             let req_pt = serde_json::from_str::<Value>(&tc.arguments)
                                 .ok()
                                 .and_then(|a| {
-                                    Some((
-                                        a.get("x")?.as_i64()? as i32,
-                                        a.get("y")?.as_i64()? as i32,
-                                    ))
+                                    if tc.name == "drag_point" {
+                                        Some((
+                                            a.get("from_x")?.as_i64()? as i32,
+                                            a.get("from_y")?.as_i64()? as i32,
+                                        ))
+                                    } else {
+                                        Some((
+                                            a.get("x")?.as_i64()? as i32,
+                                            a.get("y")?.as_i64()? as i32,
+                                        ))
+                                    }
                                 });
                             let clicked_pt = parsed_receipt
                                 .as_ref()
-                                .and_then(|v| v.get("clicked"))
+                                .and_then(|v| {
+                                    if tc.name == "drag_point" {
+                                        v.get("from")
+                                    } else {
+                                        v.get("clicked")
+                                    }
+                                })
                                 .and_then(|c| c.as_array())
                                 .and_then(|a| {
                                     Some((a.first()?.as_i64()? as i32, a.get(1)?.as_i64()? as i32))
@@ -2670,6 +2741,22 @@ impl AgentSession {
                     } else {
                         search_files_streak = 0;
                     }
+                    let clear_ignored_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("clear_ignored_by_canvas"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    if clear_ignored_now {
+                        clear_ignored_streak += 1;
+                    } else if is_action_tool {
+                        clear_ignored_streak = 0;
+                        clear_ignored_nudged = false;
+                    }
+                    let overlay_popup_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("overlay_popup_detected"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
                     if repeat_count >= 2
                         || exact_sig_streak >= 4
                         || visual_noop_streak >= 4
@@ -2677,6 +2764,7 @@ impl AgentSession {
                         || total_no_change_streak >= 6
                         || focus_cycle_wraps >= 2
                         || search_files_streak >= 6
+                        || clear_ignored_streak >= 3
                     {
                         stopped_by_repeat = true;
                     }
@@ -2715,6 +2803,8 @@ impl AgentSession {
                         retry_temperature = Some(0.2);
                     } else if repeat_count == 1
                         || no_change_streak >= 2
+                        || clear_ignored_now
+                        || overlay_popup_now
                         || (is_mutating_gui && same_out_streak >= 2)
                     {
                         adaptive_think_reason = Some("stuck_recovery");
@@ -2775,7 +2865,13 @@ impl AgentSession {
                 self.history.push(json!({"role": "user", "content": parts}));
             }
 
-            if visual_noop_streak == 2
+            if clear_ignored_streak >= 1 && !clear_ignored_nudged && !stopped_by_repeat {
+                clear_ignored_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: `Ctrl+A` / `Delete` had NO effect in this custom visual/canvas text field. STOP sending `Ctrl+A` or `Delete` — use repeated `Backspace` keys (`send_keys(chords=[{\"key\":\"backspace\",\"repeat\":16}])`) to erase the existing text first, verify it is cleared in the screenshot, and only then type the new text."
+                }));
+            } else if visual_noop_streak == 2
                 && !visual_noop_nudged
                 && repeat_count == 0
                 && exact_sig_nudge_now.is_none()
