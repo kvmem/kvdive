@@ -13,7 +13,7 @@ use super::tools_io::{
     tool_edit_file, tool_fetch_url, tool_list_dir, tool_open_file, tool_preview_doc,
     tool_read_file, tool_search_files, tool_write_file,
 };
-use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
+use super::ui::{clean_control_name, resolve_window_arg, FRAME_CHROME_BTN_RE};
 use super::visual_annotate::annotate_zoom_crop;
 use crate::grounding::overlay::{
     annotate_crop_anchor_ticks, handle_desktop_overlay, map_point, query_vision_point,
@@ -456,12 +456,12 @@ pub(super) async fn execute_agent_tool(
                         if !is_interactive && !is_text {
                             continue;
                         }
-                        let n = el.name.trim();
-                        let v = el.value.as_deref().unwrap_or("").trim();
+                        let n = clean_control_name(&el.name, el.inside_doc);
+                        let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
                         if n.is_empty() && v.is_empty() && !el.value_writable {
                             continue;
                         }
-                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(n)
+                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n)
                         {
                             continue;
                         }
@@ -1761,6 +1761,25 @@ pub(super) async fn execute_agent_tool(
                 .map(|x| x.id.clone())
                 .unwrap_or_else(|| before_win.id.clone());
             let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            let hit_screen_pt = screen_pt.or_else(|| {
+                after_win
+                    .as_ref()
+                    .and_then(parse_window_bounds)
+                    .map(|wb| map_point([click_x, click_y], wb))
+            });
+            let clicked_control = if ok {
+                if let Some((sx, sy)) = hit_screen_pt {
+                    backend
+                        .control_at_point(sx, sy)
+                        .await
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut receipt = json!({
                 "ok": ok,
                 "window_id": before_win.id,
@@ -1775,6 +1794,9 @@ pub(super) async fn execute_agent_tool(
                 "screen_changed": screen_changed,
                 "verify": verify_str,
             });
+            if let Some(ctrl) = clicked_control {
+                receipt["clicked_control"] = json!(ctrl);
+            }
             if let Some(rf) = refined_json {
                 receipt["refined"] = rf;
             }

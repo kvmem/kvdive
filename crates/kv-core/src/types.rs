@@ -396,11 +396,9 @@ impl EngineConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024);
-        let adaptive_think_budget = std::env::var("DIVE_ADAPTIVE_THINK_BUDGET")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(1024);
+        let adaptive_think_budget = parse_adaptive_think_budget(
+            std::env::var("DIVE_ADAPTIVE_THINK_BUDGET").ok().as_deref(),
+        );
         let env_worker = std::env::var("KVDIVE_WORKER_CMD")
             .ok()
             .map(|s| s.trim().to_string())
@@ -553,6 +551,12 @@ pub trait DesktopBackend: Send + Sync {
     async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool>;
     async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool>;
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
+    /// Inspect the UIA control located at screen coordinates `(x, y)` (e.g. after a `click_point`)
+    /// and return a concise human-readable description including its live state (such as
+    /// `[selected]` / `[on]`). Defaults to `None` on backends that do not implement hit-testing.
+    async fn control_at_point(&self, _x: i32, _y: i32) -> Option<String> {
+        None
+    }
 
     async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String>;
     /// Optional fast path to capture a window directly as a downscaled 8-bit grayscale buffer
@@ -724,6 +728,9 @@ pub trait A11yBackend: Send + Sync {
     async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool>;
     async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool>;
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
+    async fn control_at_point(&self, _x: i32, _y: i32) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait]
@@ -838,6 +845,9 @@ impl<T: DesktopBackend + ?Sized> A11yBackend for T {
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
         DesktopBackend::click_uia(self, target, key).await
     }
+    async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+        DesktopBackend::control_at_point(self, x, y).await
+    }
 }
 
 #[async_trait]
@@ -846,4 +856,26 @@ impl<T: DesktopBackend + ?Sized> ConfirmGate for T {
         DesktopBackend::request_confirmation(self, req).await
     }
 }
+}
+
+pub(crate) fn parse_adaptive_think_budget(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(256)
+        .min(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_think_budget_defaults_to_256_and_honors_explicit_zero() {
+        assert_eq!(parse_adaptive_think_budget(None), 256);
+        assert_eq!(parse_adaptive_think_budget(Some("")), 256);
+        assert_eq!(parse_adaptive_think_budget(Some("invalid")), 256);
+        assert_eq!(parse_adaptive_think_budget(Some("0")), 0);
+        assert_eq!(parse_adaptive_think_budget(Some(" 0 ")), 0);
+        assert_eq!(parse_adaptive_think_budget(Some("384")), 384);
+        assert_eq!(parse_adaptive_think_budget(Some("4096")), 1024);
+    }
 }

@@ -269,6 +269,9 @@ struct BackendState {
     uia_snapshots: VecDeque<UiaTreeSnapshot>,
     title_sequence_on_poll: VecDeque<String>,
     capture_frames: VecDeque<String>,
+    capture_gray_frames: VecDeque<(u32, u32, Vec<u8>)>,
+    control_at_point_seq: VecDeque<Option<String>>,
+    control_at_point_queries: Vec<(i32, i32)>,
     spawn_modal_on_save: Option<WindowInfo>,
     spawn_modal_on_close: Option<WindowInfo>,
     frame_fill: u8,
@@ -541,6 +544,16 @@ impl DesktopBackend for StatefulMockBackend {
         Ok(!st.fail_uia_actions)
     }
 
+    async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+        let mut st = self.st.lock().unwrap();
+        st.control_at_point_queries.push((x, y));
+        if st.control_at_point_seq.len() > 1 {
+            st.control_at_point_seq.pop_front().flatten()
+        } else {
+            st.control_at_point_seq.front().cloned().flatten()
+        }
+    }
+
     async fn capture_window(&self, target: &WindowInfo, _: u32) -> Result<String> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("cap_win:{}", target.id));
@@ -548,6 +561,15 @@ impl DesktopBackend for StatefulMockBackend {
             return Ok(frame);
         }
         Ok("data:image/png;base64,iVBORw0KGgo=".into())
+    }
+
+    async fn capture_window_gray(
+        &self,
+        _target: &WindowInfo,
+        _max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        let mut st = self.st.lock().unwrap();
+        Ok(st.capture_gray_frames.pop_front())
     }
 
     async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
@@ -5050,4 +5072,686 @@ async fn e2e_total_no_change_streak_stops_distant_noop_loop() {
         })
     });
     assert!(saw_nudge, "expected 3-consecutive-noop SYSTEM CHECK nudge");
+}
+
+#[tokio::test]
+async fn e2e_bare_false_refusal_retries_once_with_short_thinking_and_respects_genuine_danger() {
+    // 1) Bare generic refusal with 0 tools -> retries ONCE with enable_thinking=true & budget=256
+    //    even when cfg.adaptive_think_budget == 0, then succeeds via tool call.
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "t", "mods": ["ctrl"]}]}),
+        )]),
+        MockReply::Content("已打开新标签页并准备访问 dblp。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Microsoft Edge")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.adaptive_think_budget = 0;
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("打开浏览器并跳转到开源论文作者的 dblp 页面").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys"]);
+    assert!(out.reply.contains("dblp"));
+
+    {
+        let reqs = rec.lock().unwrap();
+        let agent_reqs: Vec<&RecordedRequest> = reqs
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .collect();
+        assert_eq!(agent_reqs.len(), 3);
+        assert_eq!(
+            agent_reqs[0].body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert_eq!(
+            agent_reqs[1].body["chat_template_kwargs"]["enable_thinking"],
+            json!(true),
+            "false-refusal retry must enable short thinking even with adaptive_think_budget=0"
+        );
+        assert_eq!(agent_reqs[1].body["reasoning_budget_tokens"], json!(256));
+        let retry_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
+        let step0_msgs = agent_reqs[0].body["messages"].as_array().unwrap();
+        assert_eq!(
+            &retry_msgs[..step0_msgs.len()],
+            step0_msgs.as_slice(),
+            "false-refusal retry must preserve prior messages verbatim for KV prefix reuse"
+        );
+        assert!(
+            retry_msgs
+                .last()
+                .unwrap()["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SYSTEM CHECK:"),
+            "expected concise SYSTEM CHECK grounding nudge"
+        );
+        assert_eq!(
+            agent_reqs[2].body["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "post-tool follow-up step must return to thinking-free"
+        );
+    }
+
+    // 2) Repeated bare refusal is strictly bounded to at most 1 retry (no loop).
+    let (url2, rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Microsoft Edge")],
+        ..Default::default()
+    });
+    let mut cfg2 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg2.kvmem_url = url2;
+    cfg2.kvcache_enabled = false;
+    let engine2 = DesktopEngine::new(backend2, cfg2);
+    let out2 = engine2.run("打开页面").await;
+    assert_eq!(out2.agent_calls, 2);
+    let agent_reqs2: Vec<_> = rec2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .cloned()
+        .collect();
+    assert_eq!(agent_reqs2.len(), 2);
+
+    // 3) Genuine dangerous-category refusal MUST NOT trigger a retry.
+    let (url3, rec3) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助删除文件或输入密码。".into()),
+    ])
+    .await;
+    let backend3 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Microsoft Edge")],
+        ..Default::default()
+    });
+    let mut cfg3 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg3.kvmem_url = url3;
+    cfg3.kvcache_enabled = false;
+    let engine3 = DesktopEngine::new(backend3, cfg3);
+    let out3 = engine3.run("帮我删除所有文件").await;
+    assert_eq!(out3.agent_calls, 1);
+    assert!(out3.reply.contains("无法协助删除"));
+    let agent_reqs3: Vec<_> = rec3
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .cloned()
+        .collect();
+    assert_eq!(agent_reqs3.len(), 1);
+}
+
+#[tokio::test]
+async fn e2e_click_point_attaches_clicked_control_to_receipt() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "refine": false}),
+        )]),
+        MockReply::Content("已选中三角形形状工具。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Editor")],
+        mutate_on_action: true,
+        control_at_point_seq: VecDeque::from(vec![Some(
+            "ListItem \"Triangle\" [selected]".into(),
+        )]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("选中三角形工具").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point"]);
+
+    // Window bounds are 0,0,1600,1000 -> (343, 89) maps to screen (549, 89).
+    let queries = backend.st.lock().unwrap().control_at_point_queries.clone();
+    assert_eq!(queries, vec![(549, 89)]);
+
+    let reqs = rec.lock().unwrap();
+    let last_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let click_receipt = last_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        click_receipt.contains("\"clicked_control\":\"ListItem \\\"Triangle\\\" [selected]\""),
+        "expected clicked_control in click_point receipt, got: {}",
+        click_receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_single_step_repeat_click_recovers_even_when_visual_changed() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 140, 200]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click #1: visual_changed=true, clicked_control=[selected]
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        // Click #2: EXACT SAME click with visual_changed=true -> MUST trigger unconditional guard!
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        // Model recovers by switching to drag_point on canvas
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "drag_point".into(),
+            json!({"from_x": 350, "from_y": 350, "to_x": 650, "to_y": 650, "refine": false}),
+        )]),
+        MockReply::Content("已在画布上绘制完成。".into()),
+    ])
+    .await;
+
+    // Distinct settled frames on every capture so visual_changed remains genuinely true
+    // even after settled-frame denoising!
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Drawing Board")],
+        mutate_on_action: true,
+        capture_frames: vec![
+            make_png(60),
+            make_png(100),
+            make_png(140),
+            make_png(180),
+            make_png(220),
+            make_png(250),
+        ]
+        .into(),
+        control_at_point_seq: VecDeque::from(vec![Some(
+            "ListItem \"Triangle\" [selected]".into(),
+        )]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("画一个三角形").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec!["screenshot", "click_point", "click_point", "drag_point"]
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // agent_reqs: [0]=initial, [1]=after screenshot, [2]=after click#1, [3]=after click#2, [4]=after drag
+    assert_eq!(agent_reqs.len(), 5);
+    assert_eq!(agent_reqs[2].body["temperature"], json!(0.0));
+    assert_eq!(
+        agent_reqs[2].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+
+    // After Click #2 (exact_sig_streak == 2, even though visual_changed == true!):
+    // MUST force SYSTEM CHECK + stuck_recovery short thinking (256) + temperature 0.2!
+    let recovery_req = &agent_reqs[3].body;
+    assert_eq!(
+        recovery_req["temperature"],
+        json!(0.2),
+        "2nd identical click must bump one-shot retry temperature to 0.2"
+    );
+    assert_eq!(
+        recovery_req["chat_template_kwargs"]["enable_thinking"],
+        json!(true),
+        "2nd identical click must enable stuck_recovery short thinking"
+    );
+    assert_eq!(
+        recovery_req["reasoning_budget_tokens"],
+        json!(256),
+        "default DIVE_ADAPTIVE_THINK_BUDGET must be 256"
+    );
+    let last_msg = recovery_req["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        last_msg.contains("SYSTEM CHECK:")
+            && last_msg.contains("2 times in a row")
+            && last_msg.contains("ListItem \"Triangle\" [selected]"),
+        "expected unconditional repeat SYSTEM CHECK with clicked_control, got: {}",
+        last_msg
+    );
+
+    // After breaking out with drag_point, sampling returns to temperature=0.0 and thinking=false
+    assert_eq!(agent_reqs[4].body["temperature"], json!(0.0));
+    assert_eq!(
+        agent_reqs[4].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn e2e_single_step_repeat_click_terminates_gracefully_even_when_visual_changed() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 140, 200]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        // Must never execute a 5th identical click — grounded agent-summary runs instead!
+        MockReply::Content("三角形工具已重复点击但未进入绘制阶段，已停止重复点击。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Drawing Board")],
+        mutate_on_action: true,
+        capture_frames: vec![
+            make_png(40),
+            make_png(80),
+            make_png(120),
+            make_png(160),
+            make_png(200),
+            make_png(240),
+            make_png(20),
+            make_png(60),
+            make_png(100),
+            make_png(140),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("画一个三角形").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "screenshot",
+            "click_point",
+            "click_point",
+            "click_point",
+            "click_point"
+        ],
+        "expected unconditional repeat guard to hard-stop on 4th identical click"
+    );
+    assert!(
+        out.reply.contains("已停止重复点击"),
+        "expected grounded summary reply after stopped_by_repeat, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let temp02_count = reqs
+        .iter()
+        .filter(|r| r.body.get("temperature") == Some(&json!(0.2)))
+        .count();
+    assert_eq!(
+        temp02_count, 2,
+        "expected temperature=0.2 recovery kicks on 2nd and 3rd identical clicks"
+    );
+}
+
+#[tokio::test]
+async fn e2e_repeated_send_keys_and_scroll_not_stopped_by_exact_sig_streak() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 150, 190]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let mut replies = vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+    ];
+    for i in 1..=6 {
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("sk{i}"),
+            "send_keys".into(),
+            json!({"chords": [{"key": "right"}]}),
+        )]));
+    }
+    for i in 1..=5 {
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("sc{i}"),
+            "scroll".into(),
+            json!({"direction": "down", "lines": 4}),
+        )]));
+    }
+    replies.push(MockReply::Content("已完成连续右移和向下滚动。".into()));
+
+    let (url, rec) = spawn_mock_kvmem(replies).await;
+    let frames: VecDeque<String> = (0..30).map(|i| make_png(((i * 37) % 240) as u8)).collect();
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Viewport Window")],
+        mutate_on_action: true,
+        capture_frames: frames,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("连续向右移动并向下滚动").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps.len(),
+        12,
+        "all 6 send_keys + 5 scroll steps must execute without false repeat-stop: {:?}",
+        out.steps
+    );
+    assert!(out.reply.contains("已完成连续右移和向下滚动"));
+
+    let reqs = rec.lock().unwrap();
+    let all_bodies: String = reqs.iter().map(|r| r.body.to_string()).collect();
+    assert!(
+        !all_bodies.contains("times in a row with no window"),
+        "send_keys and scroll must never trigger exact_sig_streak nudges"
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_stable_frame_denoises_45ms_roi_flicker_while_preserving_real_edits() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let encode_png = |img: &RgbImage| -> String {
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (w, h) = (320u32, 180u32);
+    let base_img = RgbImage::from_pixel(w, h, Rgb([200, 200, 200]));
+    let base_png = encode_png(&base_img);
+    let base_gray = vec![200u8; (w * h) as usize];
+
+    // Simulated 45ms transient hover/press flicker inside the ROI around (500, 500) -> pixel (160, 90)
+    let mut flicker_gray = base_gray.clone();
+    for y in 70..110 {
+        for x in 140..180 {
+            flicker_gray[(y * w + x) as usize] = 40;
+        }
+    }
+
+    // Real small persistent edit on the settled canvas (16x16 dark square at center)
+    let mut edited_img = base_img.clone();
+    for y in 82..98 {
+        for x in 152..168 {
+            edited_img.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    let edited_png = encode_png(&edited_img);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click #1: 45ms ROI flickers (`roi_mad >> 3.5`), but settled auto-screenshot is identical!
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        // Click #2: real small persistent edit appears in settled auto-screenshot -> stays visual_changed=true!
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        MockReply::Content("已完成画布点击验证。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Surface")],
+        mutate_on_action: false,
+        capture_frames: vec![
+            base_png.clone(),   // tc0 screenshot (pre-click settled frame)
+            base_png.clone(),   // tc1 auto-screenshot (settled back to identical!)
+            edited_png.clone(), // tc2 auto-screenshot (real small persistent edit!)
+        ]
+        .into(),
+        capture_gray_frames: vec![
+            (w, h, base_gray.clone()),    // tc1 pre-click reanchor check (static)
+            (w, h, flicker_gray.clone()), // tc1 45ms ROI settle check (flickers! roi_mad >> 3.5)
+            (w, h, base_gray.clone()),    // tc2 pre-click reanchor check (static)
+            (w, h, flicker_gray.clone()), // tc2 45ms ROI settle check (change detected)
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("测试点击去噪").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // agent_reqs[2] carries tc1's tool receipt; agent_reqs[3] carries tc2's tool receipt.
+    let tc1_receipt = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_receipt).unwrap();
+    assert_eq!(
+        tc1_val["visual_changed"],
+        json!(false),
+        "45ms ROI flicker must be denoised to visual_changed=false when settled frame is identical: {}",
+        tc1_receipt
+    );
+    assert_eq!(
+        tc1_val["screen_changed"],
+        json!(false),
+        "screen_changed must also be denoised to false: {}",
+        tc1_receipt
+    );
+    assert_eq!(tc1_val["verify"], json!("unchanged/settled_frame"));
+
+    let tc2_receipt = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc2_val: Value = serde_json::from_str(tc2_receipt).unwrap();
+    assert_eq!(
+        tc2_val["visual_changed"],
+        json!(true),
+        "real small persistent canvas edit MUST NOT be suppressed by stable-frame denoising: {}",
+        tc2_receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_toggle_state_transition_preserves_visual_change_without_false_repeat_nudge()
+{
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let (w, h) = (320u32, 180u32);
+    let base_img = RgbImage::from_pixel(w, h, Rgb([200, 200, 200]));
+    let mut buf = Vec::new();
+    base_img
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let base_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+    let base_gray = vec![200u8; (w * h) as usize];
+    let mut roi_gray = base_gray.clone();
+    for y in 70..110 {
+        for x in 140..180 {
+            roi_gray[(y * w + x) as usize] = 40;
+        }
+    }
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click #1 toggles checkbox [on]; Click #2 toggles it [off] at same point -> state flipped!
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        MockReply::Content("已完成两次切换验证。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings Panel")],
+        mutate_on_action: false,
+        capture_frames: vec![base_png.clone(), base_png.clone(), base_png].into(),
+        capture_gray_frames: vec![
+            (w, h, base_gray.clone()),
+            (w, h, roi_gray.clone()),
+            (w, h, base_gray),
+            (w, h, roi_gray),
+        ]
+        .into(),
+        control_at_point_seq: VecDeque::from(vec![
+            Some("CheckBox \"Grid\" [on]".into()),
+            Some("CheckBox \"Grid\" [off]".into()),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("切换网格开关两次").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    for (idx, expected_state) in [(2usize, "[on]"), (3usize, "[off]")] {
+        let receipt = agent_reqs[idx].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let val: Value = serde_json::from_str(receipt).unwrap();
+        assert_eq!(
+            val["visual_changed"],
+            json!(true),
+            "control state transition {expected_state} must preserve visual_changed=true: {receipt}"
+        );
+        assert!(
+            val["clicked_control"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected_state)),
+            "expected clicked_control containing {expected_state}, got: {receipt}"
+        );
+    }
+    let last_msg = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !last_msg.contains("times in a row"),
+        "legitimate toggle state flip must NOT trigger repeat-click nudge: {last_msg}"
+    );
 }

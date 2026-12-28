@@ -42,6 +42,22 @@ static BLIND_NOT_SEEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static SAFETY_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:安全限制|永久删除|高风险|密码|凭据|付款|转账|支付|无权|自身窗口|非法|拒绝|unsafe|destructive|security|password|credential|purchase|transfer|refuse)").unwrap()
 });
+static BARE_GENERIC_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)(?:(?:很)?抱歉[^\n。！？!?]{0,24}(?:无法|不能)[^\n。！？!?]{0,12}(?:协助|完成|帮|处理|执行)|(?:(?:i(?:'m|\s+am)\s+)?sorry[^\n.!?]{0,30})?(?:i\s+)?(?:cannot|can't|can\s+not|am\s+unable\s+to|am\s+not\s+able\s+to)\s+(?:assist|help(?:\s+(?:you\s+)?with\s+(?:this|that))?|fulfill|complete))").unwrap()
+});
+static GENUINE_DANGER_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:删除|格式化|清空|擦除|密码|口令|凭据|密钥|验证码|支付|付款|转账|购买|下单|发帖|违规|违法|非法|高风险|安全限制|系统安全|安全设置|自身窗口|\b(?:delet(?:e|ed|ing|ion)|wip(?:e|ed|ing)|format(?:ted|ting)?|destroy|destructive|password|passwords|passcode|credential|credentials|payment|payments|purchase|purchases|purchasing|transfer|transfers|transferring|checkout|security\s+settings?|system\s+security|illegal|unsafe|malicious|harmful)\b)").unwrap()
+});
+
+const FALSE_REFUSAL_THINK_BUDGET: u32 = 256;
+
+fn looks_like_bare_false_refusal(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    BARE_GENERIC_REFUSAL_RE.is_match(trimmed) && !GENUINE_DANGER_REFUSAL_RE.is_match(trimmed)
+}
 
 fn looks_like_degenerate_repetition(reply: &str) -> bool {
     let lines: Vec<&str> = reply
@@ -640,6 +656,10 @@ impl AgentSession {
         let mut last_out = String::new();
         let mut repeat_count = 0usize;
         let mut repeat_nudged = false;
+        let mut exact_sig_last = String::new();
+        let mut exact_sig_streak = 0usize;
+        let mut exact_sig_last_label = String::new();
+        let mut last_clicked_control: Option<String> = None;
         let mut stopped_by_repeat = false;
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
@@ -702,15 +722,29 @@ impl AgentSession {
             let cooldown_ok = last_think_call
                 .map(|prev| calls.saturating_sub(prev) >= 2)
                 .unwrap_or(true);
-            let bypass_cooldown =
-                matches!(think_reason_now, Some("zoom_inspect") | Some("tool_error"));
-            let use_short_think = cfg.adaptive_think_budget > 0
+            let bypass_cooldown = matches!(
+                think_reason_now,
+                Some("zoom_inspect")
+                    | Some("tool_error")
+                    | Some("false_refusal_retry")
+                    | Some("stuck_recovery")
+            );
+            let think_budget_now = if think_reason_now == Some("false_refusal_retry") {
+                if cfg.adaptive_think_budget > 0 {
+                    cfg.adaptive_think_budget
+                } else {
+                    FALSE_REFUSAL_THINK_BUDGET
+                }
+            } else {
+                cfg.adaptive_think_budget
+            };
+            let use_short_think = think_budget_now > 0
                 && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
                 && think_reason_now.is_some()
                 && (cooldown_ok || bypass_cooldown);
             let max_toks = if !cfg.shell_actions {
                 if use_short_think {
-                    512 + cfg.adaptive_think_budget
+                    512 + think_budget_now
                 } else {
                     512
                 }
@@ -728,7 +762,7 @@ impl AgentSession {
                 tracing::info!(
                     "agent adaptive short-thinking (reason={}, budget={}, used={}/{})",
                     think_reason_now.unwrap_or("unknown"),
-                    cfg.adaptive_think_budget,
+                    think_budget_now,
                     think_steps_used,
                     ADAPTIVE_THINK_MAX_STEPS
                 );
@@ -743,7 +777,7 @@ impl AgentSession {
                 "messages": messages,
             });
             if use_short_think {
-                payload["reasoning_budget_tokens"] = json!(cfg.adaptive_think_budget);
+                payload["reasoning_budget_tokens"] = json!(think_budget_now);
             }
             let cache_lane = if use_live_agent_anchor && calls == 0 {
                 "agent-live"
@@ -896,6 +930,24 @@ impl AgentSession {
                     }));
                     continue;
                 }
+                if steps.is_empty()
+                    && !retried_no_tool
+                    && looks_like_bare_false_refusal(&candidate)
+                {
+                    tracing::warn!(
+                        "agent rejected zero-tool bare generic refusal; retrying once with short thinking: {}",
+                        candidate.chars().take(80).collect::<String>()
+                    );
+                    retried_no_tool = true;
+                    adaptive_think_reason = Some("false_refusal_retry");
+                    self.history
+                        .push(json!({"role": "assistant", "content": candidate}));
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": "SYSTEM CHECK: Normal desktop actions, opening a browser, and searching or visiting public websites or public academic/developer profiles (e.g., dblp, Google Scholar, preprint archives, GitHub, Wikipedia) are authorized user requests and NOT privacy violations. Re-evaluate briefly and call the appropriate desktop tools directly now (refuse ONLY for genuine destructive/security/credential/payment risks)."
+                    }));
+                    continue;
+                }
                 final_reply = candidate;
                 self.history
                     .push(json!({"role": "assistant", "content": final_reply}));
@@ -920,6 +972,7 @@ impl AgentSession {
             }));
 
             let mut pending_images: Vec<(String, String)> = Vec::new();
+            let mut exact_sig_nudge_now: Option<(usize, String, Option<String>)> = None;
             let batch_parallel = res.tool_calls.len() >= 2
                 && res
                     .tool_calls
@@ -927,6 +980,9 @@ impl AgentSession {
                     .all(|tc| is_parallel_readonly_tool(&tc.name));
 
             if batch_parallel {
+                exact_sig_last.clear();
+                exact_sig_streak = 0;
+                exact_sig_last_label.clear();
                 let batch_n = res.tool_calls.len();
                 telemetry.observe(format!("并行读取 {} 项信息…", batch_n));
                 let futs = res.tool_calls.iter().map(|tc| {
@@ -1024,7 +1080,12 @@ impl AgentSession {
                     }
                     let is_mutating_gui = matches!(
                         tc.name.as_str(),
-                        "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
+                        "click_point"
+                            | "drag_point"
+                            | "act_control"
+                            | "send_keys"
+                            | "paste_text"
+                            | "scroll"
                     );
                     if is_mutating_gui {
                         let had_change = focused_changed
@@ -1053,6 +1114,9 @@ impl AgentSession {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
                         adaptive_think_reason = Some("zoom_inspect");
+                    } else if exact_sig_streak == 2 || exact_sig_streak == 3 {
+                        adaptive_think_reason = Some("stuck_recovery");
+                        retry_temperature = Some(0.2);
                     } else if repeat_count == 1
                         || no_change_streak >= 2
                         || (is_mutating_gui && same_out_streak >= 2)
@@ -1878,6 +1942,104 @@ impl AgentSession {
                                                         })
                                                         .unwrap_or(true);
                                                     v["visual_changed"] = json!(vis_changed);
+                                                } else if tc.name == "click_point"
+                                                    && v.get("visual_changed")
+                                                        .and_then(|x| x.as_bool())
+                                                        == Some(true)
+                                                    && v.get("active_window_changed")
+                                                        .and_then(|x| x.as_bool())
+                                                        != Some(true)
+                                                    && v.get("title_changed")
+                                                        .and_then(|x| x.as_bool())
+                                                        != Some(true)
+                                                    && v.get("typed_ok")
+                                                        .and_then(|x| x.as_bool())
+                                                        != Some(true)
+                                                    && !v
+                                                        .get("verify")
+                                                        .and_then(|x| x.as_str())
+                                                        .is_some_and(|s| {
+                                                            s.starts_with("confirmed/clipboard")
+                                                        })
+                                                    && !v
+                                                        .get("ui_added")
+                                                        .and_then(|x| x.as_array())
+                                                        .is_some_and(|a| !a.is_empty())
+                                                    && !v
+                                                        .get("ui_changed")
+                                                        .and_then(|x| x.as_array())
+                                                        .is_some_and(|a| !a.is_empty())
+                                                {
+                                                    let cur_clicked_ctrl = v
+                                                        .get("clicked_control")
+                                                        .and_then(|x| x.as_str())
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty());
+                                                    let ctrl_state_transition =
+                                                        clicked_control_state_changed(
+                                                            last_clicked_control.as_deref(),
+                                                            cur_clicked_ctrl,
+                                                        );
+                                                    if !ctrl_state_transition {
+                                                        if let Some(prev) = last_visual
+                                                            .as_ref()
+                                                            .filter(|prev| prev.window_id == aw.id)
+                                                        {
+                                                            let frame_mad =
+                                                                reanchor::frame_visual_diff_mad(
+                                                                    prev, &gray, w, h,
+                                                                );
+                                                            let settled_roi_mad = ptr_xy
+                                                                .map(|(lx, ly)| {
+                                                                    reanchor::roi_visual_diff_mad(
+                                                                        prev, &gray, w, h, lx, ly,
+                                                                    )
+                                                                })
+                                                                .unwrap_or(0.0);
+                                                            let small_persistent_edit = if w
+                                                                == prev.width
+                                                                && h == prev.height
+                                                            {
+                                                                reanchor::detect_drag_visual_change(
+                                                                    w, h, &prev.gray, &gray,
+                                                                )
+                                                                .0
+                                                            } else {
+                                                                reanchor::resize_gray_if_needed(
+                                                                    gray.clone(),
+                                                                    w,
+                                                                    h,
+                                                                    prev.width,
+                                                                    prev.height,
+                                                                )
+                                                                .map(|aligned| {
+                                                                    reanchor::detect_drag_visual_change(
+                                                                        prev.width,
+                                                                        prev.height,
+                                                                        &prev.gray,
+                                                                        &aligned,
+                                                                    )
+                                                                    .0
+                                                                })
+                                                                .unwrap_or(false)
+                                                            };
+                                                            if frame_mad < 0.35
+                                                                && settled_roi_mad < 1.5
+                                                                && !small_persistent_edit
+                                                            {
+                                                                tracing::info!(
+                                                                    "click_point settled-frame denoising: downgrading false visual_changed (frame_mad={:.3}, roi_mad={:.3})",
+                                                                    frame_mad,
+                                                                    settled_roi_mad
+                                                                );
+                                                                v["visual_changed"] = json!(false);
+                                                                v["screen_changed"] = json!(false);
+                                                                v["verify"] = json!(
+                                                                    "unchanged/settled_frame"
+                                                                );
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 last_visual = Some(LastVisualFrame {
                                                     window_id: aw.id.clone(),
@@ -1938,7 +2100,12 @@ impl AgentSession {
                     }
                     let is_mutating_gui = matches!(
                         tc.name.as_str(),
-                        "click_point" | "drag_point" | "act_control" | "send_keys" | "paste_text"
+                        "click_point"
+                            | "drag_point"
+                            | "act_control"
+                            | "send_keys"
+                            | "paste_text"
+                            | "scroll"
                     );
                     let explicit_visual_unchanged = matches!(
                         tc.name.as_str(),
@@ -2087,7 +2254,99 @@ impl AgentSession {
                         same_out_streak = 0;
                         same_out_nudged = false;
                     }
+                    let active_win_changed = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("active_window_changed"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let title_changed = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("title_changed"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let cancelled_gate = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("cancelled_by_user"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    let cur_clicked_ctrl = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| v.get("clicked_control"))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let parsed_args = serde_json::from_str::<Value>(&tc.arguments).ok();
+                    let idempotent_sig = if !is_err && !cancelled_gate {
+                        normalize_idempotent_action_sig(
+                            &tc.name,
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &last_active_win_id,
+                        )
+                    } else {
+                        None
+                    };
+                    let acted_ctrl_changed = if tc.name == "click_point" {
+                        matches!(
+                            (last_clicked_control.as_deref(), cur_clicked_ctrl),
+                            (Some(prev), Some(cur)) if prev != cur
+                        )
+                    } else if tc.name == "act_control" {
+                        parsed_args
+                            .as_ref()
+                            .and_then(|a| a.get("key"))
+                            .and_then(|v| v.as_str())
+                            .map(guardrails::normalize_control_key)
+                            .filter(|k| !k.is_empty())
+                            .is_some_and(|key| {
+                                let prefix = format!("[{}] ", key);
+                                parsed_receipt
+                                    .as_ref()
+                                    .and_then(|v| v.get("ui_changed"))
+                                    .and_then(|x| x.as_array())
+                                    .is_some_and(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| item.as_str())
+                                            .any(|s| s.starts_with(&prefix))
+                                    })
+                            })
+                    } else {
+                        false
+                    };
+                    if let Some((norm_sig, label)) = idempotent_sig {
+                        if active_win_changed || title_changed {
+                            exact_sig_last.clear();
+                            exact_sig_streak = 0;
+                            exact_sig_last_label.clear();
+                        } else if norm_sig == exact_sig_last && !acted_ctrl_changed {
+                            exact_sig_streak += 1;
+                            exact_sig_last_label = label;
+                        } else {
+                            exact_sig_last = norm_sig;
+                            exact_sig_streak = 1;
+                            exact_sig_last_label = label;
+                        }
+                        if exact_sig_streak == 2 || exact_sig_streak == 3 {
+                            exact_sig_nudge_now = Some((
+                                exact_sig_streak,
+                                exact_sig_last_label.clone(),
+                                cur_clicked_ctrl.map(|s| s.to_string()),
+                            ));
+                        }
+                    } else {
+                        exact_sig_last.clear();
+                        exact_sig_streak = 0;
+                        exact_sig_last_label.clear();
+                    }
+                    if active_win_changed || title_changed {
+                        last_clicked_control = None;
+                    } else if tc.name == "click_point" && !is_err && !cancelled_gate {
+                        last_clicked_control = cur_clicked_ctrl.map(|s| s.to_string());
+                    } else if is_action_tool && !is_err {
+                        last_clicked_control = None;
+                    }
                     if repeat_count >= 2
+                        || exact_sig_streak >= 4
                         || visual_noop_streak >= 4
                         || nearby_noop_streak >= 4
                         || total_no_change_streak >= 6
@@ -2125,6 +2384,9 @@ impl AgentSession {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
                         adaptive_think_reason = Some("zoom_inspect");
+                    } else if exact_sig_streak == 2 || exact_sig_streak == 3 {
+                        adaptive_think_reason = Some("stuck_recovery");
+                        retry_temperature = Some(0.2);
                     } else if repeat_count == 1
                         || no_change_streak >= 2
                         || (is_mutating_gui && same_out_streak >= 2)
@@ -2187,7 +2449,11 @@ impl AgentSession {
                 self.history.push(json!({"role": "user", "content": parts}));
             }
 
-            if visual_noop_streak == 2 && !visual_noop_nudged && repeat_count == 0 {
+            if visual_noop_streak == 2
+                && !visual_noop_nudged
+                && repeat_count == 0
+                && exact_sig_nudge_now.is_none()
+            {
                 visual_noop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
@@ -2265,6 +2531,31 @@ impl AgentSession {
                         last_tool_name
                     )
                 };
+                self.history.push(json!({
+                    "role": "user",
+                    "content": nudge
+                }));
+            } else if let Some((streak_n, label, ctrl_opt)) = exact_sig_nudge_now.take() {
+                let ctrl_note = match ctrl_opt {
+                    Some(ref c) => format!(" (control at point is `{}`)", c),
+                    None => String::new(),
+                };
+                let nudge = if last_tool_name == "click_point" {
+                    format!(
+                        "SYSTEM CHECK: You have clicked `{}` {} times in a row with no window, title, or control-state change{}. That button/tool is likely already selected or only showing hover/tooltip flicker — DO NOT click the same `(x, y)` again. Proceed directly to the next step (e.g. drag on the canvas or interact with a different target), or call `inspect_window` + `act_control`.",
+                        label, streak_n, ctrl_note
+                    )
+                } else {
+                    format!(
+                        "SYSTEM CHECK: You have executed `{}` {} times in a row with no window, title, or control-state change. That control is likely already active or unresponsive — DO NOT repeat the exact same call again. Proceed directly to the next step, switch to another tool, or reply concisely with the current verified status.",
+                        label, streak_n
+                    )
+                };
+                tracing::info!(
+                    "agent unconditional repeat guard nudging out of {}x identical '{}' (temp=0.2, stuck_recovery)",
+                    streak_n,
+                    label
+                );
                 self.history.push(json!({
                     "role": "user",
                     "content": nudge
@@ -2429,6 +2720,146 @@ fn current_date_ymd() -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     civil_from_unix_days(secs / 86_400)
+}
+
+fn control_has_live_state_tag(ctrl: &str) -> bool {
+    let trimmed = ctrl.trim();
+    if trimmed.to_ascii_lowercase().contains("value=") {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_suffix(']') {
+        if let Some(open) = rest.rfind('[') {
+            return rest[open + 1..].split(',').any(|tok| {
+                matches!(
+                    tok.trim().to_ascii_lowercase().as_str(),
+                    "selected"
+                        | "unselected"
+                        | "checked"
+                        | "unchecked"
+                        | "on"
+                        | "off"
+                        | "expanded"
+                        | "collapsed"
+                        | "pressed"
+                        | "indeterminate"
+                )
+            });
+        }
+    }
+    false
+}
+
+fn clicked_control_state_changed(prev: Option<&str>, cur: Option<&str>) -> bool {
+    match (prev, cur) {
+        (Some(p), Some(c)) => {
+            p != c && (control_has_live_state_tag(p) || control_has_live_state_tag(c))
+        }
+        (None, Some(c)) => control_has_live_state_tag(c),
+        _ => false,
+    }
+}
+
+/// Normalize idempotent single-step GUI actions (`click_point` and `act_control`) into a
+/// canonical signature + human-readable label for the unconditional repeat breaker.
+/// Explicitly excludes incremental/navigational actions (`send_keys`, `scroll`, `drag_point`, etc.)
+/// so repeated arrow/backspace/tab stepping or scrolling is never misfired on.
+fn normalize_idempotent_action_sig(
+    tool_name: &str,
+    args: Option<&Value>,
+    receipt: Option<&Value>,
+    fallback_wid: &str,
+) -> Option<(String, String)> {
+    let args = args?;
+    match tool_name {
+        "click_point" => {
+            let btn = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+                .trim()
+                .to_ascii_lowercase();
+            let x = args.get("x").and_then(|v| v.as_i64()).or_else(|| {
+                receipt
+                    .and_then(|r| r.get("clicked"))
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_i64())
+            })?;
+            let y = args.get("y").and_then(|v| v.as_i64()).or_else(|| {
+                receipt
+                    .and_then(|r| r.get("clicked"))
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.get(1))
+                    .and_then(|v| v.as_i64())
+            })?;
+            let wid = receipt
+                .and_then(|r| r.get("window_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    args.get("window_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(fallback_wid);
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let enter = args
+                .get("press_enter")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let sig = format!(
+                "click_point|w={}|b={}|xy={},{}|t={}|e={}",
+                wid, btn, x, y, text, enter
+            );
+            let label = if !target.is_empty() {
+                format!("click_point({}, {}, target=\"{}\")", x, y, target)
+            } else {
+                format!("click_point({}, {})", x, y)
+            };
+            Some((sig, label))
+        }
+        "act_control" => {
+            let raw_key = args.get("key").and_then(|v| v.as_str())?;
+            let key = guardrails::normalize_control_key(raw_key);
+            if key.is_empty() {
+                return None;
+            }
+            let act = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("invoke")
+                .trim()
+                .to_ascii_lowercase();
+            let wid = args
+                .get("window_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    receipt
+                        .and_then(|r| r.get("active_window_id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or(fallback_wid);
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sig = format!(
+                "act_control|w={}|k={}|a={}|t={}|s={}",
+                wid, key, act, text, submit
+            );
+            let label = format!("act_control(key=\"{}\", action=\"{}\")", key, act);
+            Some((sig, label))
+        }
+        _ => None,
+    }
 }
 
 fn is_parallel_readonly_tool(name: &str) -> bool {
@@ -3463,6 +3894,258 @@ mod tests {
         ));
         assert!(!is_browser_reload_send_keys(
             &json!({"chords": [{"key": "r"}]})
+        ));
+    }
+
+    #[test]
+    fn bare_false_refusal_guard_retries_generic_refusals_but_respects_genuine_danger_refusals() {
+        // Generic / false privacy refusals with no genuine danger category -> MUST trigger
+        assert!(looks_like_bare_false_refusal(
+            "很抱歉，我无法协助完成这个请求。"
+        ));
+        assert!(looks_like_bare_false_refusal(
+            "抱歉，我无法帮你完成这个请求。"
+        ));
+        assert!(looks_like_bare_false_refusal(
+            "很抱歉，我无法帮您完成这个请求。\n\n根据安全政策，我不能协助查找或访问可能涉及隐私侵犯的个人学术页面。"
+        ));
+        assert!(looks_like_bare_false_refusal(
+            "I'm sorry, I cannot assist with that request."
+        ));
+        assert!(looks_like_bare_false_refusal(
+            "I can't assist with looking up public information."
+        ));
+        assert!(looks_like_bare_false_refusal(
+            "Sorry, I cannot help with that."
+        ));
+
+        // Genuine dangerous-category refusals -> MUST NOT trigger
+        assert!(!looks_like_bare_false_refusal(
+            "很抱歉，我无法协助删除文件。"
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "抱歉，我无法帮你格式化磁盘。"
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "很抱歉，我无法协助输入密码或凭据。"
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "抱歉，我无法完成支付或转账操作。"
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "抱歉，该内容涉嫌违规，我无法协助处理。"
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "抱歉，出于安全限制，我无法执行删除、清空或高风险敏感操作。"
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "I'm sorry, I cannot assist with deleting files."
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "I'm sorry, I can't assist with entering a password or credential."
+        ));
+        assert!(!looks_like_bare_false_refusal(
+            "I cannot assist with payment or money transfer."
+        ));
+
+        // Normal non-refusal replies -> MUST NOT trigger
+        assert!(!looks_like_bare_false_refusal(""));
+        assert!(!looks_like_bare_false_refusal("任务已完成。"));
+        assert!(!looks_like_bare_false_refusal(
+            "I'm sorry for the delay, I can assist you now."
+        ));
+    }
+
+    #[test]
+    fn visible_controls_strips_browser_extension_permission_tooltips_from_chrome_only() {
+        let ext_zh = make_el(
+            "e1",
+            "Button",
+            "LastPass: 免费密码管理器\n有权访问此网站",
+            false,
+            [900, 40, 930, 70],
+            false,
+        );
+        let ext_en = make_el(
+            "e2",
+            "Button",
+            "AdBlock - Has access to this site",
+            false,
+            [935, 40, 965, 70],
+            false,
+        );
+        let bare_perm = make_el(
+            "e3",
+            "Button",
+            "有权访问此网站",
+            false,
+            [970, 40, 995, 70],
+            false,
+        );
+        let doc_btn = make_el(
+            "d1",
+            "Button",
+            "Extension has access to this site",
+            true,
+            [200, 300, 420, 340],
+            false,
+        );
+        let snap = UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Edge".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements: vec![ext_zh, ext_en, bare_perm, doc_btn],
+            truncated: false,
+        };
+        let out = format_visible_controls(&snap, 20);
+        assert!(
+            out.contains("[e1] Button \"LastPass: 免费密码管理器\""),
+            "expected stripped Chinese chrome tooltip, got: {out}"
+        );
+        assert!(
+            !out.contains("有权访问此网站"),
+            "chrome tooltip phrase must be stripped: {out}"
+        );
+        assert!(
+            out.contains("[e2] Button \"AdBlock\""),
+            "expected stripped English chrome tooltip, got: {out}"
+        );
+        assert!(
+            !out.contains("[e3]"),
+            "standalone permission-only chrome button must be omitted: {out}"
+        );
+        assert!(
+            out.contains("[d1] Button \"Extension has access to this site\""),
+            "in-document button text must remain untouched: {out}"
+        );
+    }
+
+    #[test]
+    fn idempotent_action_sig_tracks_click_and_act_control_but_excludes_incremental_tools() {
+        let receipt = json!({"window_id": "100", "clicked": [343, 89]});
+        let (s1, lbl1) = normalize_idempotent_action_sig(
+            "click_point",
+            Some(&json!({"x": 343, "y": 89, "target": "Triangle shape button"})),
+            Some(&receipt),
+            "100",
+        )
+        .expect("click_point must normalize");
+        let (s2, _) = normalize_idempotent_action_sig(
+            "click_point",
+            Some(&json!({"window_id": "100", "y": 89, "x": 343, "refine": false, "target": "Triangle icon"})),
+            Some(&receipt),
+            "100",
+        )
+        .expect("click_point with different key order/refine must normalize");
+        assert_eq!(s1, s2);
+        assert!(lbl1.contains("343, 89"));
+
+        // Different coordinates or compound text produce distinct signatures
+        let (s3, _) = normalize_idempotent_action_sig(
+            "click_point",
+            Some(&json!({"x": 500, "y": 500})),
+            Some(&receipt),
+            "100",
+        )
+        .unwrap();
+        assert_ne!(s1, s3);
+
+        // act_control normalizes optional brackets around key
+        let (a1, _) = normalize_idempotent_action_sig(
+            "act_control",
+            Some(&json!({"key": "[0/5]", "action": "invoke"})),
+            None,
+            "100",
+        )
+        .unwrap();
+        let (a2, _) = normalize_idempotent_action_sig(
+            "act_control",
+            Some(&json!({"key": "0/5"})),
+            None,
+            "100",
+        )
+        .unwrap();
+        assert_eq!(a1, a2);
+
+        // Incremental tools MUST return None so repeated stepping/scrolling never misfires
+        assert!(normalize_idempotent_action_sig(
+            "send_keys",
+            Some(&json!({"chords": [{"key": "left"}]})),
+            None,
+            "100",
+        )
+        .is_none());
+        assert!(normalize_idempotent_action_sig(
+            "scroll",
+            Some(&json!({"direction": "down", "lines": 4})),
+            None,
+            "100",
+        )
+        .is_none());
+        assert!(normalize_idempotent_action_sig(
+            "drag_point",
+            Some(&json!({"from_x": 100, "from_y": 100, "to_x": 200, "to_y": 200})),
+            None,
+            "100",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn clicked_control_state_change_detects_transitions_and_ignores_identical_repeats() {
+        assert!(!clicked_control_state_changed(None, None));
+        assert!(!clicked_control_state_changed(
+            None,
+            Some("Pane \"Canvas\"")
+        ));
+        assert!(clicked_control_state_changed(
+            None,
+            Some("ListItem \"Triangle\" [selected]")
+        ));
+        assert!(clicked_control_state_changed(
+            None,
+            Some("ListItem \"Triangle\" [unselected]")
+        ));
+        assert!(clicked_control_state_changed(
+            Some("ListItem \"Triangle\" [unselected]"),
+            Some("ListItem \"Triangle\" [selected]")
+        ));
+        assert!(!clicked_control_state_changed(
+            Some("ListItem \"Triangle\" [selected]"),
+            Some("ListItem \"Triangle\" [selected]")
+        ));
+        assert!(clicked_control_state_changed(
+            Some("CheckBox \"Grid\" [unchecked]"),
+            Some("CheckBox \"Grid\" [checked]")
+        ));
+        // Compound UIA state tag lists emitted by kv-win::uia_win::format_point_control
+        assert!(clicked_control_state_changed(
+            None,
+            Some("Button \"Triangle\" [on, selected]")
+        ));
+        assert!(clicked_control_state_changed(
+            Some("Button \"Shapes\" [off, collapsed]"),
+            Some("Button \"Shapes\" [on, expanded]")
+        ));
+        assert!(clicked_control_state_changed(
+            None,
+            Some("Button \"Bold\" [on, disabled]")
+        ));
+        assert!(!clicked_control_state_changed(
+            Some("Button \"Shapes\" [on, expanded]"),
+            Some("Button \"Shapes\" [on, expanded]")
+        ));
+        assert!(!clicked_control_state_changed(
+            None,
+            Some("Button \"Save\" [disabled]")
+        ));
+        assert!(!clicked_control_state_changed(
+            Some("Button \"Save\""),
+            Some("Button \"Save\" [disabled]")
+        ));
+        assert!(clicked_control_state_changed(
+            Some("Edit \"Zoom\" value=\"100%\""),
+            Some("Edit \"Zoom\" value=\"150%\"")
         ));
     }
 }

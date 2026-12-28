@@ -626,9 +626,19 @@ impl McpServer {
                     .unwrap_or("window");
                 if coord_mode == "screen" {
                     return match self.backend.click_screen(x, y).await {
-                        Ok(res) => mcp_tool_json(
-                            json!({
-                                "ok": res.dispatched && res.blocked.is_none(),
+                        Ok(res) => {
+                            let ok = res.dispatched && res.blocked.is_none();
+                            let clicked_control = if ok {
+                                self.backend
+                                    .control_at_point(res.x, res.y)
+                                    .await
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            } else {
+                                None
+                            };
+                            let mut out = json!({
+                                "ok": ok,
                                 "coord_mode": "screen",
                                 "x": res.x,
                                 "y": res.y,
@@ -636,9 +646,12 @@ impl McpServer {
                                 "changed": res.changed,
                                 "window_gone": res.window_gone,
                                 "elapsed_ms": t0.elapsed().as_millis() as u64,
-                            }),
-                            !res.dispatched || res.blocked.is_some(),
-                        ),
+                            });
+                            if let Some(ctrl) = clicked_control {
+                                out["clicked_control"] = json!(ctrl);
+                            }
+                            mcp_tool_json(out, !ok)
+                        }
                         Err(e) => mcp_tool_json(json!({"ok": false, "error": e.to_string()}), true),
                     };
                 }
@@ -658,22 +671,47 @@ impl McpServer {
                     "hover" => MouseButton::Hover,
                     _ => MouseButton::Left,
                 };
+                let cx = x.clamp(0, 1000);
+                let cy = y.clamp(0, 1000);
                 let ok = self
                     .backend
-                    .click_window_relative_button(&w, x.clamp(0, 1000), y.clamp(0, 1000), btn)
+                    .click_window_relative_button(&w, cx, cy, btn)
                     .await
                     .unwrap_or(false);
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "coord_mode": "window",
-                        "window_id": w.id,
-                        "x": x,
-                        "y": y,
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                let clicked_control = if ok {
+                    if let Some(wb) = w.bounds.as_deref().and_then(|b| {
+                        let nums: Vec<i32> =
+                            b.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                        (nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1])
+                            .then_some([nums[0], nums[1], nums[2], nums[3]])
+                    }) {
+                        let sx = wb[0]
+                            + (((wb[2] - wb[0]) as f64) * (cx as f64 / 1000.0)).round() as i32;
+                        let sy = wb[1]
+                            + (((wb[3] - wb[1]) as f64) * (cy as f64 / 1000.0)).round() as i32;
+                        self.backend
+                            .control_at_point(sx, sy)
+                            .await
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let mut out = json!({
+                    "ok": ok,
+                    "coord_mode": "window",
+                    "window_id": w.id,
+                    "x": x,
+                    "y": y,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(ctrl) = clicked_control {
+                    out["clicked_control"] = json!(ctrl);
+                }
+                mcp_tool_json(out, !ok)
             }
             "drag_point" => {
                 let wid = args.get("window_id").and_then(|v| v.as_str());

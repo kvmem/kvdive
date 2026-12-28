@@ -2,6 +2,7 @@ use super::guardrails::is_file_write_locked;
 use crate::types::{DesktopBackend, UiaTreeSnapshot, WindowInfo};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub(super) static FRAME_CHROME_BTN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -10,6 +11,33 @@ pub(super) static FRAME_CHROME_BTN_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+
+static BROWSER_EXT_PERM_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)[\s,，\-–—·:：\(（]*(?:(?:有权|有權|需要|请求|請求|无法|無法|无需|無需)(?:访问此网站|存取這個網站|存取此網站)|可以读取和(?:更改|修改)网站数据|(?:has|wants)\s+access\s+to\s+this\s+site|can\s+read\s+and\s+change\s+site\s+data|no\s+access\s+needed)[\)）\s.。]*",
+    )
+    .unwrap()
+});
+
+/// Strip noisy browser-extension permission tooltip suffixes (e.g. `有权访问此网站` /
+/// `has access to this site`) from non-document window toolbar/frame controls so they do not add
+/// zero-value clutter or prime false privacy refusals, while leaving webpage document text intact.
+pub(super) fn clean_control_name(raw: &str, inside_doc: bool) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if inside_doc || trimmed.is_empty() || !BROWSER_EXT_PERM_NOISE_RE.is_match(trimmed) {
+        return Cow::Borrowed(trimmed);
+    }
+    let cleaned = BROWSER_EXT_PERM_NOISE_RE
+        .replace_all(trimmed, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = cleaned
+        .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | ',' | '，' | ':' | '：' | '·'))
+        .trim()
+        .to_string();
+    Cow::Owned(cleaned)
+}
 
 pub fn format_context_hint(focused: Option<&WindowInfo>, others: &[WindowInfo]) -> String {
     let mut parts = Vec::new();
@@ -104,8 +132,8 @@ pub(super) fn has_substantive_controls_in_snap(snap: &UiaTreeSnapshot) -> bool {
         if !el.enabled || el.password {
             continue;
         }
-        let n = el.name.trim();
-        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(n) {
+        let n = clean_control_name(&el.name, el.inside_doc);
+        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(&n) {
             continue;
         }
         let is_ctrl = el.invoke_pattern
@@ -204,12 +232,12 @@ pub(crate) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, Strin
         if !is_interactive {
             continue;
         }
-        let n = el.name.trim();
-        let v = el.value.as_deref().unwrap_or("").trim();
+        let n = clean_control_name(&el.name, el.inside_doc);
+        let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
         if n.is_empty() && v.is_empty() && !el.value_writable {
             continue;
         }
-        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(n) {
+        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(&n) {
             continue;
         }
         let mut tag = String::new();
@@ -334,10 +362,11 @@ pub(super) fn extract_focused_control(snap: &UiaTreeSnapshot) -> Option<String> 
         }
     }
     let el = best?;
-    let name: String = el.name.trim().chars().take(60).collect();
-    let val_raw = el.value.as_deref().unwrap_or("").trim();
-    let val_len = val_raw.chars().count();
-    let val: String = val_raw.chars().take(60).collect();
+    let clean_name = clean_control_name(&el.name, el.inside_doc);
+    let name: String = clean_name.chars().take(60).collect();
+    let val_clean = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
+    let val_len = val_clean.chars().count();
+    let val: String = val_clean.chars().take(60).collect();
     if !val.is_empty() && val != name {
         Some(format!(
             "[{}] {} \"{}\" value=\"{}\" (len={})",
