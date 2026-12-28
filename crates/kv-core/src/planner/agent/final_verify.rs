@@ -664,6 +664,29 @@ pub fn check_uncommitted_ui_action(
     None
 }
 
+/// Catch premature completion claims when a visual turn mutated the UI/canvas after its
+/// last screenshot and has not yet visually inspected the resulting state (e.g. clicking
+/// OK/Apply in a modal dialog without looking back at the updated main canvas).
+pub fn check_unseen_visual_mutation(
+    candidate_reply: &str,
+    took_screenshot_this_turn: bool,
+    action_since_last_shot: bool,
+    visual_mutations: usize,
+    edited_gui_content: bool,
+) -> Option<String> {
+    if !took_screenshot_this_turn
+        || !action_since_last_shot
+        || (visual_mutations == 0 && !edited_gui_content)
+        || FAILURE_OR_REFUSAL_RE.is_match(candidate_reply)
+    {
+        return None;
+    }
+    Some(
+        "SYSTEM VERIFY: You performed UI/visual edits after your last screenshot and have not inspected the updated screen yet. Call screenshot() once to visually verify whether the requested change actually took effect (and no unintended selections or artifacts remain) before declaring completion."
+            .to_string(),
+    )
+}
+
 pub(crate) struct FinalVerifyInput<'a> {
     pub prompt: &'a str,
     pub candidate_reply: &'a str,
@@ -673,6 +696,8 @@ pub(crate) struct FinalVerifyInput<'a> {
     pub visual_only_window: bool,
     pub visual_mutations: usize,
     pub commit_action_performed: bool,
+    pub took_screenshot_this_turn: bool,
+    pub action_since_last_shot: bool,
     pub active_window_title: Option<&'a str>,
     pub ctrl_map: &'a BTreeMap<String, String>,
     pub default_cwd: Option<&'a str>,
@@ -736,6 +761,17 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
         input.candidate_reply,
         input.visual_only_window,
         input.visual_mutations,
+    ) {
+        return Some(nudge);
+    }
+
+    // 6. Visual turn mutated UI/canvas after its last screenshot without inspecting the result.
+    if let Some(nudge) = check_unseen_visual_mutation(
+        input.candidate_reply,
+        input.took_screenshot_this_turn,
+        input.action_since_last_shot,
+        input.visual_mutations,
+        input.edited_gui_content,
     ) {
         return Some(nudge);
     }
@@ -922,5 +958,17 @@ mod tests {
             5
         )
         .is_none());
+    }
+
+    #[test]
+    fn unseen_visual_mutation_check_requires_post_edit_screenshot() {
+        // Visual edit followed by uninspected commit -> must nudge to call screenshot()
+        assert!(check_unseen_visual_mutation("已完成调整！", true, true, 3, true).is_some());
+        // Already inspected post-edit screenshot -> passes cleanly
+        assert!(check_unseen_visual_mutation("已完成调整！", true, false, 3, true).is_none());
+        // Non-visual UIA turn -> passes cleanly
+        assert!(check_unseen_visual_mutation("已完成调整！", false, true, 0, true).is_none());
+        // Honest failure/refusal reply -> passes cleanly
+        assert!(check_unseen_visual_mutation("未能完成修改，工具报错。", true, true, 3, true).is_none());
     }
 }

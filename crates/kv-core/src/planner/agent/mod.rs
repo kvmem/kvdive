@@ -1005,6 +1005,8 @@ impl AgentSession {
                             visual_mutations,
                             commit_action_performed: commit_action_performed
                                 || (visual_only_window && last_visual_unlabeled_click),
+                            took_screenshot_this_turn,
+                            action_since_last_shot,
                             active_window_title: active_title_opt.as_deref(),
                             ctrl_map: &last_ctrl_map,
                             default_cwd: default_cwd.as_deref(),
@@ -2466,6 +2468,111 @@ impl AgentSession {
                                                 )
                                             };
                                             img_opt = Some(decorated);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if tc.name == "act_control"
+                        && !is_err
+                        && is_last_in_batch
+                        && include_vision
+                        && img_opt.is_none()
+                        && pending_images.is_empty()
+                        && took_screenshot_this_turn
+                        && visual_mutations > 0
+                    {
+                        // When a visual-editing turn confirms/closes a modal/tool dialog via
+                        // `act_control` (e.g. clicking OK/Apply), automatically attach one fresh
+                        // screenshot of the returned main canvas so the model inspects the actual
+                        // rendered visual effect before declaring completion.
+                        if let Ok(mut v) = serde_json::from_str::<Value>(&out_text) {
+                            let cancelled_gate = v
+                                .get("cancelled_by_user")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            let dialog_transition = v
+                                .get("active_window_changed")
+                                .and_then(|x| x.as_bool())
+                                == Some(true)
+                                || v.get("title_changed").and_then(|x| x.as_bool()) == Some(true);
+                            let commit_click = serde_json::from_str::<Value>(&tc.arguments)
+                                .ok()
+                                .is_some_and(|a| {
+                                    final_verify::is_commit_tool_call(
+                                        "act_control",
+                                        &a,
+                                        &last_ctrl_map,
+                                    )
+                                });
+                            if !cancelled_gate && (dialog_transition || commit_click) {
+                                let target_wid = v
+                                    .get("active_window_id")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        v.get("window_id")
+                                            .and_then(|x| x.as_str())
+                                            .filter(|s| !s.is_empty())
+                                    });
+                                if let Some(aw) = resolve_window_arg(backend, target_wid).await {
+                                    let followup_edge = resolve_adaptive_followup_edge(
+                                        env_followup_edge_override(),
+                                        cfg.visual_max_edge,
+                                        visual_only_window,
+                                        false,
+                                        0,
+                                        caps.tight_vram_moe,
+                                        est_chars,
+                                    );
+                                    if let Ok(raw) =
+                                        backend.capture_window(&aw, followup_edge).await
+                                    {
+                                        if !raw.is_empty() {
+                                            let (decorated, gray_opt, _, _, canvas_box) =
+                                                process_window_screenshot_with_som(
+                                                    &raw,
+                                                    None,
+                                                    REANCHOR_WORK_WIDTH,
+                                                    false,
+                                                );
+                                            if !decorated.is_empty() {
+                                                screenshot_seq += 1;
+                                                last_region = None;
+                                                if caps.vision_preencode && !cancel.is_cancelled() {
+                                                    let kv_bg = kv.clone();
+                                                    let img_bg = decorated.clone();
+                                                    let cancel_bg = cancel.clone();
+                                                    tokio::spawn(async move {
+                                                        let _ = kv_bg
+                                                            .preencode_vision(&img_bg, cancel_bg)
+                                                            .await;
+                                                    });
+                                                }
+                                                if let Some((w, h, gray)) = gray_opt {
+                                                    last_visual = Some(LastVisualFrame {
+                                                        window_id: aw.id.clone(),
+                                                        width: w,
+                                                        height: h,
+                                                        gray,
+                                                        captured_at: Instant::now(),
+                                                    });
+                                                }
+                                                v["auto_screenshot"] = json!(true);
+                                                if let Some(cb) = canvas_box {
+                                                    v["canvas_box"] = json!(cb);
+                                                    v["canvas_center"] = json!([
+                                                        (cb[0] + cb[2]) / 2,
+                                                        (cb[1] + cb[3]) / 2
+                                                    ]);
+                                                }
+                                                out_text = v.to_string();
+                                                img_caption = format!(
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-dialog view; visually verify whether the edit actually took effect on the canvas before replying]",
+                                                    screenshot_seq
+                                                );
+                                                img_opt = Some(decorated);
+                                            }
                                         }
                                     }
                                 }
