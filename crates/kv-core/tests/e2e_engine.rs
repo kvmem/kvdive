@@ -5942,3 +5942,147 @@ async fn e2e_draw_path_requires_screenshot_compiles_curves_and_auto_screenshots_
         "draw_path must attach updated post-stroke screenshot even on UIA-rich hybrid window"
     );
 }
+
+#[tokio::test]
+async fn e2e_final_verify_catches_arithmetic_mismatch_and_self_corrects() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        // First draft reply mimics the C18 quantized subtraction slip (84 - 28 != 29).
+        MockReply::Content("差值是 29（B组第三季度 84 − A组第一季度 28）。".into()),
+        // After the one-shot SYSTEM VERIFY nudge, the model outputs the corrected exact difference.
+        MockReply::Content("差值是 56（B组第三季度 84 − A组第一季度 28）。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("季度数据图")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("计算 B组第三季度 与 A组第一季度 的差值").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(
+        out.reply.contains("56"),
+        "expected corrected arithmetic reply 56, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 2, "must nudge exactly once and accept correction");
+    let nudge_msg = agent_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("56"),
+        "expected arithmetic verification nudge mentioning 56, got: {}",
+        nudge_msg
+    );
+}
+
+#[tokio::test]
+async fn e2e_final_verify_catches_unclicked_save_button_before_completion() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        // Step 1: toggle a checkbox without clicking Save
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "0/0", "action": "invoke"}),
+        )]),
+        // Step 2: prematurely claims done without clicking the visible Save button
+        MockReply::Content("已开启自动同步并完成设置。".into()),
+        // Step 3: after SYSTEM VERIFY nudge, clicks the visible Save button
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "act_control".into(),
+            json!({"key": "0/1", "action": "invoke"}),
+        )]),
+        // Step 4: completes cleanly
+        MockReply::Content("已开启自动同步并点击保存。".into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "偏好设置".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/0".into(),
+                kind: "CheckBox".into(),
+                name: "自动同步".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: true,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([120, 200, 320, 232]),
+            },
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "Save".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([920, 700, 1040, 740]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("偏好设置")],
+        uia_snapshots: VecDeque::from(vec![snap.clone(), snap.clone(), snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("勾选自动同步并点击保存").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["act_control", "act_control"]);
+    assert!(
+        out.reply.contains("保存"),
+        "expected post-save completion reply, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    let nudge_msg = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("\"Save\""),
+        "expected unclicked Save verification nudge, got: {}",
+        nudge_msg
+    );
+}

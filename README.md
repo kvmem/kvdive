@@ -140,8 +140,8 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 ### Runtime Controls (Windows & Linux X11)
 
 - **`Alt+Space`** (`Alt+Shift+Space` fallback on Linux) — Toggle the centered Spotlight quick-command bar in the frosted-glass HUD.
-- **Hold `Right Ctrl`** (Windows default, configurable via `DIVE_PTT_KEY`) — Global Push-to-Talk active out of the box even in `session` standby and `ptt` modes (includes a 140 ms release tail to preserve final syllables and a duration/RMS silent-tap guard to ignore accidental taps).
-- **`Alt+V`** (Windows & Linux) — In default **Voice Session** mode (`session`), single-tap (or click the HUD mic button) to start a hands-free multi-turn voice session from standby, and tap again or say **"结束语音" / "先不用了" / "休眠" / "stop listening"** to return to standby. In **Push-to-Talk** mode (`ptt`), hold `Alt+V` (or `Right Ctrl` on Windows) to speak and release to execute.
+- **Hold `Right Ctrl`** (Windows & Linux X11 default, configurable via `DIVE_PTT_KEY`) — Global Push-to-Talk active out of the box even in `session` standby and `ptt` modes (includes a 140 ms release tail to preserve final syllables and a duration/RMS silent-tap guard to ignore accidental taps).
+- **`Alt+V`** (Windows & Linux) — In default **Voice Session** mode (`session`), single-tap (or click the HUD mic button) to start a hands-free multi-turn voice session from standby, and tap again or say **"结束语音" / "先不用了" / "休眠" / "stop listening"** to return to standby. In **Push-to-Talk** mode (`ptt`), hold `Right Ctrl` or `Alt+V` to speak and release to execute.
 - **`Alt+Shift+S`** — Emergency stop (cancels local actions + sends `POST /v1/kv/interrupt` in `< 1 ms`).
 - **`Alt+Shift+M`** (or type `m` + Enter) — Toggle voice session standby / microphone mute.
 - **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn (synthetic clicks are ignored).
@@ -166,8 +166,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_VAD_THRESHOLD` | `0.45` | Silero VAD speech probability threshold (`0.25`–`0.85`) |
 | `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD (`350`–`2000`) |
 | `DIVE_VAD_PREROLL_MS` | `650` | Pre-speech audio buffer (ms) kept before VAD trigger to preserve leading syllables |
-| `DIVE_VOICE_MODE` | `session` | Voice trigger mode: `session` (start standby; hold `Right Ctrl` on Windows for instant PTT, or tap `Alt+V` for hands-free multi-turn with voice-exit/idle sleep), `ptt` (hold `Right Ctrl` or `Alt+V`), or `continuous` |
-| `DIVE_PTT_KEY` | `rctrl` | Global single-key hold-to-talk key on Windows (`rctrl`, `ralt`, `f2`, `f8`, `f9`, `pause`, `scrolllock`, `capslock`, or `off`) |
+| `DIVE_VOICE_MODE` | `session` | Voice trigger mode: `session` (start standby; hold `Right Ctrl` for instant PTT, or tap `Alt+V` for hands-free multi-turn with voice-exit/idle sleep), `ptt` (hold `Right Ctrl` or `Alt+V`), or `continuous` |
+| `DIVE_PTT_KEY` | `rctrl` | Global single-key hold-to-talk key on Windows & Linux X11 (`rctrl`, `ralt`, `f2`, `f8`, `f9`, `pause`, `scrolllock`, `capslock`, or `off`) |
+| `DIVE_MEDIA_GUARD` | `auto` | Speaker playback peak guard & headphone AEC auto-bypass on Windows (WASAPI) and Linux (PulseAudio/PipeWire): `auto`, `on`, or `off` |
 | `DIVE_ECHO_SUPPRESS` | `aec` | Speaker-loopback echo suppression: `aec` (delay-aligned NLMS + residual gate), `gate` (strict playback ducking), or `off` |
 | `DIVE_VOICE_IDLE_SEC` | `180` | Idle auto-standby timeout (seconds) in `session` mode when silent and no tasks are active (`0` disables) |
 | `DIVE_STREAM_ASR` | `1` | Enable rolling preview ASR during speech for fast barge-in stop words (`0` disables) |

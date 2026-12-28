@@ -1,5 +1,6 @@
 mod draw;
 mod exec;
+mod final_verify;
 mod guardrails;
 mod reanchor;
 mod schema;
@@ -689,6 +690,12 @@ impl AgentSession {
         let mut no_change_streak = 0usize;
         let mut last_focused_ctrl = String::new();
         let mut final_reply = String::new();
+        let turn_started_sys = std::time::SystemTime::now();
+        let mut edited_gui_content = false;
+        let mut saw_explicit_save_after_edit = false;
+        let mut visual_mutations = 0usize;
+        let mut commit_action_performed = false;
+        let mut final_verify_nudged = false;
         const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
         let caps = kv.capabilities().await;
@@ -954,6 +961,54 @@ impl AgentSession {
                         "content": "SYSTEM CHECK: Normal desktop actions, opening a browser, and searching or visiting public websites or public academic/developer profiles (e.g., dblp, Google Scholar, preprint archives, GitHub, Wikipedia) are authorized user requests and NOT privacy violations. Re-evaluate briefly and call the appropriate desktop tools directly now (refuse ONLY for genuine destructive/security/credential/payment risks)."
                     }));
                     continue;
+                }
+                if !final_verify_nudged
+                    && !worker_async_started
+                    && !worker_timed_out
+                    && !stopped_by_repeat
+                    && !SAFETY_REFUSAL_RE.is_match(&candidate)
+                {
+                    let active_title_opt = if !steps.is_empty() && edited_gui_content {
+                        backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|ws| ws.into_iter().find(|w| w.active && !w.min))
+                            .map(|w| w.title)
+                    } else {
+                        None
+                    };
+                    if let Some(nudge) = final_verify::evaluate_final_verification(
+                        &final_verify::FinalVerifyInput {
+                            prompt,
+                            candidate_reply: &candidate,
+                            steps_count: steps.len(),
+                            edited_gui_content,
+                            saw_explicit_save_after_edit,
+                            visual_only_window,
+                            visual_mutations,
+                            commit_action_performed,
+                            active_window_title: active_title_opt.as_deref(),
+                            ctrl_map: &last_ctrl_map,
+                            default_cwd: default_cwd.as_deref(),
+                            open_doc_paths: &open_doc_paths,
+                            turn_started_sys,
+                        },
+                    ) {
+                        tracing::warn!(
+                            "agent final_verify nudged before completion: {}",
+                            nudge.chars().take(120).collect::<String>()
+                        );
+                        final_verify_nudged = true;
+                        adaptive_think_reason = Some("final_verify");
+                        self.history
+                            .push(json!({"role": "assistant", "content": candidate}));
+                        self.history.push(json!({
+                            "role": "user",
+                            "content": nudge
+                        }));
+                        continue;
+                    }
                 }
                 final_reply = candidate;
                 self.history
@@ -1585,6 +1640,37 @@ impl AgentSession {
                         telemetry.record_action();
                         action_since_last_shot = true;
                         last_missing_crop_pt = None;
+                        if let Ok(parsed_args) = serde_json::from_str::<Value>(&tc.arguments) {
+                            if final_verify::is_commit_tool_call(
+                                &tc.name,
+                                &parsed_args,
+                                &last_ctrl_map,
+                            ) {
+                                commit_action_performed = true;
+                            }
+                            if final_verify::is_explicit_save_tool_call(
+                                &tc.name,
+                                &parsed_args,
+                                &last_ctrl_map,
+                            ) {
+                                saw_explicit_save_after_edit = true;
+                            } else if matches!(
+                                tc.name.as_str(),
+                                "paste_text" | "draw_path" | "send_keys"
+                            ) || (tc.name == "act_control"
+                                && parsed_args.get("action").and_then(|v| v.as_str())
+                                    == Some("fill"))
+                            {
+                                edited_gui_content = true;
+                                saw_explicit_save_after_edit = false;
+                            }
+                        }
+                        if matches!(
+                            tc.name.as_str(),
+                            "click_point" | "drag_point" | "draw_path"
+                        ) {
+                            visual_mutations += 1;
+                        }
                         if matches!(tc.name.as_str(), "drag_point" | "send_keys")
                             && !out_text.contains("\"no_op\":true")
                         {

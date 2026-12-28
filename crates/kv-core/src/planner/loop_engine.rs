@@ -1227,9 +1227,13 @@ pub async fn run_compact_loop(
         }
 
         // Standard post-action settle and UIA re-read.
-        // Tab shortcuts & native apps settle in ~50ms without DOM paint delay; web nav waits past transient titles.
+        // Tab closes need ~150 ms so browser tab-strip animation finishes before re-reading
+        // `[tab i/N]` indices; other tab switches & native apps settle quickly.
+        let is_close_tab_key = matches!(&action, CompactAction::Key { name, .. } if name == "closeTab");
         if expects_navigation {
-            let (poll_iters, poll_ms, dom_settle_ms) = if fast_tab_key {
+            let (poll_iters, poll_ms, dom_settle_ms) = if is_close_tab_key {
+                (12, 45, 150)
+            } else if fast_tab_key {
                 (12, 45, 0)
             } else if is_web_doc {
                 (20, 100, 360)
@@ -1387,14 +1391,53 @@ pub async fn run_compact_loop(
             transition
         ));
 
+        let mut step_payload = json!({
+            "executed": executed_ledger,
+            "counts": action_counts,
+            "screen": next_patch
+        });
+        if fast_tab_key
+            || target_sig
+                .as_ref()
+                .is_some_and(|(k, _)| k == "TabItem")
+        {
+            let mut open_tabs = Vec::new();
+            let tab_total = next_snap
+                .elements
+                .iter()
+                .filter(|e| {
+                    !e.inside_doc
+                        && e.enabled
+                        && e.kind == "TabItem"
+                        && !e.name.trim().is_empty()
+                })
+                .count();
+            let mut idx = 0usize;
+            for el in &next_snap.elements {
+                if !el.inside_doc
+                    && el.enabled
+                    && el.kind == "TabItem"
+                    && !el.name.trim().is_empty()
+                {
+                    idx += 1;
+                    let sel = if el.selected { " [selected]" } else { "" };
+                    open_tabs.push(format!(
+                        "[{}/{}]{} {}",
+                        idx,
+                        tab_total.max(idx),
+                        sel,
+                        el.name.trim().chars().take(48).collect::<String>()
+                    ));
+                }
+            }
+            if !open_tabs.is_empty() {
+                step_payload["open_tabs"] = json!(open_tabs);
+            }
+        }
         turn_msgs.push(json!({"role": "assistant", "content": raw_content}));
         turn_msgs.push(json!({
             "role": "user",
-            "content": json!({
-                "executed": executed_ledger,
-                "counts": action_counts,
-                "screen": next_patch
-            }).to_string()
+            "content": step_payload.to_string()
         }));
         history.push(CompactHistoryEntry {
             action,

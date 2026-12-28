@@ -10,6 +10,111 @@ use tokio::sync::mpsc::UnboundedSender;
 
 static SUPPRESS_TAKEOVER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
+// X11 keysym constants for global single-key Push-to-Talk (`DIVE_PTT_KEY`).
+const XK_CONTROL_R: u32 = 0xffe4;
+const XK_ALT_R: u32 = 0xffea;
+const XK_F2: u32 = 0xffbf;
+const XK_F8: u32 = 0xffc5;
+const XK_F9: u32 = 0xffc6;
+const XK_PAUSE: u32 = 0xff13;
+const XK_SCROLL_LOCK: u32 = 0xff14;
+const XK_CAPS_LOCK: u32 = 0xffe5;
+
+/// Parse `DIVE_PTT_KEY` into `(Option<x11_keysym>, display_label)`.
+/// Defaults to Right Ctrl (`XK_Control_R = 0xffe4`), matching Windows `DIVE_PTT_KEY=rctrl`.
+pub fn resolve_ptt_key_from_str(raw: &str) -> (Option<u32>, String) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" | "disabled" => (None, "未启用".into()),
+        "ralt" | "rightalt" | "right_alt" | "right-alt" => (Some(XK_ALT_R), "右Alt".into()),
+        "f2" => (Some(XK_F2), "F2".into()),
+        "f8" => (Some(XK_F8), "F8".into()),
+        "f9" => (Some(XK_F9), "F9".into()),
+        "pause" => (Some(XK_PAUSE), "Pause".into()),
+        "scrolllock" | "scroll" => (Some(XK_SCROLL_LOCK), "ScrollLock".into()),
+        "capslock" | "caps" => (Some(XK_CAPS_LOCK), "CapsLock".into()),
+        _ => (Some(XK_CONTROL_R), "右Ctrl".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_ptt_key_env() -> (Option<u32>, String) {
+    let raw = std::env::var("DIVE_PTT_KEY").unwrap_or_default();
+    resolve_ptt_key_from_str(&raw)
+}
+
+/// Independent held-state tracker for Linux global single-key PTT (`DIVE_PTT_KEY`) and
+/// `Alt+V` PTT (`VoiceMode::Ptt`), ensuring overlapping presses never double-emit
+/// `HudSignal::PttState` and mode switches cleanly release active PTT state.
+#[derive(Debug, Default)]
+pub struct LinuxPttTracker {
+    single_held: bool,
+    alt_v_held: bool,
+}
+
+impl LinuxPttTracker {
+    pub fn is_any_held(&self) -> bool {
+        self.single_held || self.alt_v_held
+    }
+
+    pub fn is_alt_v_held(&self) -> bool {
+        self.alt_v_held
+    }
+
+    /// Observe live physical state of `DIVE_PTT_KEY` (`single_down`) under hotkey mode
+    /// (`0 = off`, `1 = session/continuous`, `2 = ptt`). Returns `Some(active)` only when
+    /// the combined PTT state transitions.
+    pub fn observe_single_key(&mut self, hk_mode: u8, single_down: bool) -> Option<bool> {
+        let want = hk_mode != 0 && single_down;
+        if want && !self.single_held {
+            self.single_held = true;
+            if !self.alt_v_held {
+                return Some(true);
+            }
+        } else if !want && self.single_held {
+            self.single_held = false;
+            if !self.alt_v_held {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Observe `Alt+V` key press/release while in `VoiceMode::Ptt` (`hk_mode == 2`).
+    pub fn observe_alt_v(&mut self, hk_mode: u8, alt_v_down: bool) -> Option<bool> {
+        let want = hk_mode == 2 && alt_v_down;
+        if want && !self.alt_v_held {
+            self.alt_v_held = true;
+            if !self.single_held {
+                return Some(true);
+            }
+        } else if !want && self.alt_v_held {
+            self.alt_v_held = false;
+            if !self.single_held {
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    /// Reconcile held state when voice hotkey mode changes (`0` releases both,
+    /// `1` releases `Alt+V` PTT while preserving single-key `Right Ctrl` PTT).
+    pub fn reconcile_mode(&mut self, hk_mode: u8) -> Option<bool> {
+        let was_any = self.is_any_held();
+        if hk_mode != 2 {
+            self.alt_v_held = false;
+        }
+        if hk_mode == 0 {
+            self.single_held = false;
+        }
+        let now_any = self.is_any_held();
+        if was_any && !now_any {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -634,6 +739,7 @@ Gtk.main()
         hub: Option<HudHub>,
         acting: Arc<AtomicBool>,
         voice_hotkey_mode: Arc<AtomicU8>,
+        ptt_shortcut: Arc<Mutex<Option<String>>>,
         headless: bool,
         confirm_rects: Arc<Mutex<Option<ConfirmButtonRects>>>,
     }
@@ -802,6 +908,9 @@ Gtk.main()
             let acting_bg = acting.clone();
             let voice_hotkey_mode = Arc::new(AtomicU8::new(0));
             let voice_hotkey_mode_bg = voice_hotkey_mode.clone();
+            let (ptt_keysym, ptt_label_raw) = resolve_ptt_key_env();
+            let ptt_shortcut = Arc::new(Mutex::new(ptt_keysym.map(|_| ptt_label_raw)));
+            let ptt_shortcut_bg = ptt_shortcut.clone();
             let confirm_rects = Arc::new(Mutex::new(None));
             let confirm_rects_bg = confirm_rects.clone();
             let hud_screen_rect = Arc::new(Mutex::new([0i32; 4]));
@@ -836,6 +945,9 @@ Gtk.main()
                     let webkit_active = _webkit_proc.is_some();
 
                     let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+                        if let Ok(mut g) = ptt_shortcut_bg.lock() {
+                            *g = None;
+                        }
                         while let Ok(cmd) = rx.recv() {
                             match cmd {
                                 HudCmd::Close => break,
@@ -860,6 +972,12 @@ Gtk.main()
                     let kc_s = find_keycode(&conn, b's' as u32);
                     let kc_m = find_keycode(&conn, b'm' as u32);
                     let kc_v = find_keycode(&conn, b'v' as u32);
+                    let kc_ptt = ptt_keysym.and_then(|ks| find_keycode(&conn, ks));
+                    if kc_ptt.is_none() {
+                        if let Ok(mut g) = ptt_shortcut_bg.lock() {
+                            *g = None;
+                        }
+                    }
                     let kc_space = if !headless && webkit_active {
                         find_keycode(&conn, 0x0020)
                     } else {
@@ -905,7 +1023,7 @@ Gtk.main()
                             }
                         }
                     }
-                    let mut linux_ptt_active = false;
+                    let mut ptt_tracker = LinuxPttTracker::default();
                     let mut last_v_toggle = Instant::now()
                         .checked_sub(Duration::from_secs(1))
                         .unwrap_or_else(Instant::now);
@@ -1385,9 +1503,12 @@ Gtk.main()
                                                 last_v_toggle = Instant::now();
                                                 let _ = sig_tx.send(HudSignal::ToggleVoiceSession);
                                             }
-                                        } else if hk == 2 && !linux_ptt_active {
-                                            linux_ptt_active = true;
-                                            let _ = sig_tx.send(HudSignal::PttState(true));
+                                        } else if hk == 2 {
+                                            if let Some(active) =
+                                                ptt_tracker.observe_alt_v(hk, true)
+                                            {
+                                                let _ = sig_tx.send(HudSignal::PttState(active));
+                                            }
                                         }
                                     } else if spotlight_mod.is_some() && Some(kp.detail) == kc_space
                                     {
@@ -1465,51 +1586,71 @@ Gtk.main()
                             }
                         }
 
-                        // Physical mouse micro-movement, click takeover, and double-Escape instant stop
+                        // Physical mouse micro-movement, click takeover, double-Escape instant stop,
+                        // and passive non-grabbing XQueryKeymap polling for global single-key PTT
+                        // (`DIVE_PTT_KEY`, default Right Ctrl) + `Alt+V` PTT release detection.
                         let is_acting_now = acting_bg.load(Ordering::SeqCst);
                         let confirm_open = active_confirm.is_some();
+                        let hk_mode_now = voice_hotkey_mode_bg.load(Ordering::Relaxed);
+                        if let Some(active) = ptt_tracker.reconcile_mode(hk_mode_now) {
+                            let _ = sig_tx.send(HudSignal::PttState(active));
+                        }
                         if (is_acting_now || confirm_open) && !was_acting {
                             takeover_det.reset();
                             esc_det.reset();
                         }
                         was_acting = is_acting_now || confirm_open;
-                        if (is_acting_now || confirm_open) && last_poll.elapsed() >= Duration::from_millis(20) {
+                        let need_keymap_poll = is_acting_now
+                            || confirm_open
+                            || ptt_tracker.is_any_held()
+                            || (hk_mode_now != 0 && kc_ptt.is_some());
+                        if need_keymap_poll && last_poll.elapsed() >= Duration::from_millis(20) {
                             last_poll = Instant::now();
                             let ts_ms = now_ms();
-                            // Non-intrusive double-Escape stop (Esc+Esc within 550ms)
-                            if kc_esc.is_some() || linux_ptt_active {
+                            let need_esc = (is_acting_now || confirm_open) && kc_esc.is_some();
+                            let need_ptt_km =
+                                ptt_tracker.is_any_held() || (hk_mode_now != 0 && kc_ptt.is_some());
+                            if need_esc || need_ptt_km {
                                 if let Ok(km_c) = conn.query_keymap() {
                                     if let Ok(km) = km_c.reply() {
-                                        if let Some(esc_kc) = kc_esc {
-                                            let idx = (esc_kc / 8) as usize;
-                                            let bit = esc_kc % 8;
-                                            let esc_down = idx < km.keys.len()
-                                                && (km.keys[idx] & (1u8 << bit)) != 0;
-                                            if esc_det.observe(ts_ms, esc_down)
-                                                && last_takeover.elapsed() >= Duration::from_millis(500)
-                                            {
-                                                last_takeover = Instant::now();
-                                                let _ = crate::safety_linux::cancel_and_release_inputs_now();
-                                                let _ = sig_tx.send(HudSignal::Stop);
-                                                if active_confirm.is_some() {
-                                                    resolve_confirm_dec = Some(ConfirmDecision::Stopped);
+                                        let key_is_down = |kc: u8| -> bool {
+                                            let idx = (kc / 8) as usize;
+                                            let bit = kc % 8;
+                                            idx < km.keys.len()
+                                                && (km.keys[idx] & (1u8 << bit)) != 0
+                                        };
+                                        if need_esc {
+                                            if let Some(esc_kc) = kc_esc {
+                                                let esc_down = key_is_down(esc_kc);
+                                                if esc_det.observe(ts_ms, esc_down)
+                                                    && last_takeover.elapsed()
+                                                        >= Duration::from_millis(500)
+                                                {
+                                                    last_takeover = Instant::now();
+                                                    let _ = crate::safety_linux::cancel_and_release_inputs_now();
+                                                    let _ = sig_tx.send(HudSignal::Stop);
+                                                    if active_confirm.is_some() {
+                                                        resolve_confirm_dec =
+                                                            Some(ConfirmDecision::Stopped);
+                                                    }
                                                 }
                                             }
                                         }
-                                        if linux_ptt_active {
-                                            let v_still_down = kc_v
-                                                .map(|vk| {
-                                                    let idx = (vk / 8) as usize;
-                                                    let bit = vk % 8;
-                                                    idx < km.keys.len()
-                                                        && (km.keys[idx] & (1u8 << bit)) != 0
-                                                })
-                                                .unwrap_or(false);
-                                            let hk_now =
-                                                voice_hotkey_mode_bg.load(Ordering::Relaxed);
-                                            if !v_still_down || hk_now != 2 {
-                                                linux_ptt_active = false;
-                                                let _ = sig_tx.send(HudSignal::PttState(false));
+                                        if let Some(ptt_kc) = kc_ptt {
+                                            let ptt_down = key_is_down(ptt_kc);
+                                            if let Some(active) = ptt_tracker
+                                                .observe_single_key(hk_mode_now, ptt_down)
+                                            {
+                                                let _ = sig_tx.send(HudSignal::PttState(active));
+                                            }
+                                        }
+                                        if ptt_tracker.is_alt_v_held() {
+                                            let v_still_down =
+                                                kc_v.map(key_is_down).unwrap_or(false);
+                                            if let Some(active) = ptt_tracker
+                                                .observe_alt_v(hk_mode_now, v_still_down)
+                                            {
+                                                let _ = sig_tx.send(HudSignal::PttState(active));
                                             }
                                         }
                                     }
@@ -1657,6 +1798,7 @@ Gtk.main()
                 hub,
                 acting,
                 voice_hotkey_mode,
+                ptt_shortcut,
                 headless,
                 confirm_rects,
             }
@@ -1707,7 +1849,7 @@ Gtk.main()
         }
 
         pub fn ptt_shortcut_label(&self) -> Option<String> {
-            None
+            self.ptt_shortcut.lock().ok().and_then(|g| g.clone())
         }
 
         pub fn begin_turn(&self, prompt: &str) {
@@ -1904,6 +2046,57 @@ mod stub_hud {
 pub use stub_hud::HudHandle;
 #[cfg(target_os = "linux")]
 pub use x11_hud::HudHandle;
+
+#[cfg(test)]
+mod ptt_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_linux_default_and_custom_ptt_keysyms() {
+        assert_eq!(resolve_ptt_key_from_str(""), (Some(XK_CONTROL_R), "右Ctrl".into()));
+        assert_eq!(resolve_ptt_key_from_str("rctrl"), (Some(XK_CONTROL_R), "右Ctrl".into()));
+        assert_eq!(resolve_ptt_key_from_str("  RCTRL "), (Some(XK_CONTROL_R), "右Ctrl".into()));
+        assert_eq!(resolve_ptt_key_from_str("ralt"), (Some(XK_ALT_R), "右Alt".into()));
+        assert_eq!(resolve_ptt_key_from_str("right-alt"), (Some(XK_ALT_R), "右Alt".into()));
+        assert_eq!(resolve_ptt_key_from_str("f2"), (Some(XK_F2), "F2".into()));
+        assert_eq!(resolve_ptt_key_from_str("f8"), (Some(XK_F8), "F8".into()));
+        assert_eq!(resolve_ptt_key_from_str("f9"), (Some(XK_F9), "F9".into()));
+        assert_eq!(resolve_ptt_key_from_str("pause"), (Some(XK_PAUSE), "Pause".into()));
+        assert_eq!(resolve_ptt_key_from_str("scroll"), (Some(XK_SCROLL_LOCK), "ScrollLock".into()));
+        assert_eq!(resolve_ptt_key_from_str("caps"), (Some(XK_CAPS_LOCK), "CapsLock".into()));
+        for off in ["off", "none", "0", "disabled"] {
+            assert_eq!(resolve_ptt_key_from_str(off), (None, "未启用".into()));
+        }
+    }
+
+    #[test]
+    fn linux_ptt_tracker_deduplicates_overlapping_keys_and_releases_on_mode_change() {
+        let mut tr = LinuxPttTracker::default();
+        // Disabled mode ignores Right Ctrl
+        assert_eq!(tr.observe_single_key(0, true), None);
+        assert!(!tr.is_any_held());
+
+        // Session mode (1): hold Right Ctrl -> emits true, hold steady -> None, release -> false
+        assert_eq!(tr.observe_single_key(1, true), Some(true));
+        assert_eq!(tr.observe_single_key(1, true), None);
+        assert_eq!(tr.observe_single_key(1, false), Some(false));
+
+        // Ptt mode (2): overlap Right Ctrl + Alt+V -> single true, single false when both released
+        assert_eq!(tr.observe_single_key(2, true), Some(true));
+        assert_eq!(tr.observe_alt_v(2, true), None);
+        assert_eq!(tr.observe_single_key(2, false), None);
+        assert!(tr.is_alt_v_held());
+        assert_eq!(tr.observe_alt_v(2, false), Some(false));
+        assert!(!tr.is_any_held());
+
+        // Switching mode 2 -> 1 releases Alt+V PTT but keeps Right Ctrl PTT if held
+        assert_eq!(tr.observe_alt_v(2, true), Some(true));
+        assert_eq!(tr.reconcile_mode(1), Some(false));
+        assert_eq!(tr.observe_single_key(1, true), Some(true));
+        assert_eq!(tr.reconcile_mode(1), None);
+        assert_eq!(tr.reconcile_mode(0), Some(false));
+    }
+}
 
 #[cfg(all(test, unix))]
 #[test]

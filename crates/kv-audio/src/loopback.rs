@@ -334,6 +334,7 @@ pub fn spawn_loopback_capture(
                 if let Some(mut stdout) = stdout {
                     let mut raw = vec![0u8; 1024];
                     let mut fbuf = Vec::with_capacity(512);
+                    let mut last_sink_check = Instant::now();
                     while !cancel.is_cancelled() {
                         match stdout.read_exact(&mut raw) {
                             Ok(()) => {
@@ -345,6 +346,16 @@ pub fn spawn_loopback_capture(
                                     );
                                 }
                                 reference.push_samples(&fbuf);
+                                if last_sink_check.elapsed() >= Duration::from_secs(3) {
+                                    last_sink_check = Instant::now();
+                                    if let Some(next_mon) = default_sink_monitor() {
+                                        if next_mon != monitor {
+                                            // User switched default PulseAudio/PipeWire output sink;
+                                            // rebind `parec` cleanly to the new monitor.
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                             Err(_) => break,
                         }
