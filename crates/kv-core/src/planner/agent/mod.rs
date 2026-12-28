@@ -12,7 +12,8 @@ mod visual_som;
 pub use visual_som::{format_som_table, propose_som_candidates, SomCandidate};
 
 pub use guardrails::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
-pub(crate) use guardrails::assemble_send_keys_chords;
+pub(crate) use draw::compile_draw_strokes;
+pub(crate) use guardrails::{assemble_send_keys_chords, parse_window_bounds};
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};

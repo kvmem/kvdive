@@ -315,7 +315,7 @@ pub struct DesktopEngine {
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     tracker: Mutex<TurnTracker>,
-    memory: Mutex<SessionMemory>,
+    memory: Arc<Mutex<SessionMemory>>,
     agent: Mutex<AgentSession>,
     workers: Arc<BackgroundWorkerManager>,
     foreground_gate: Arc<ForegroundGate>,
@@ -353,7 +353,7 @@ impl DesktopEngine {
             cfg,
             live_cfg,
             tracker: Mutex::new(TurnTracker::new(30_000)),
-            memory: Mutex::new(SessionMemory::new()),
+            memory: Arc::new(Mutex::new(SessionMemory::new())),
             agent: Mutex::new(AgentSession::new()),
             workers: Arc::new(BackgroundWorkerManager::new()),
             foreground_gate: Arc::new(ForegroundGate::new()),
@@ -501,18 +501,112 @@ impl DesktopEngine {
         self.workers.cancel_job(job_id, &self.kv).await
     }
 
+    /// Record a completed/stalled/failed background worker outcome into shared session memory
+    /// so subsequent voice/text follow-ups know what happened and which files were created.
+    pub async fn record_worker_outcome_in_memory(
+        &self,
+        ev: &crate::planner::worker::WorkerCompletionEvent,
+    ) {
+        let mut mem = self.memory.lock().await;
+        let turn_id = mem.next_turn_id();
+        for p in &ev.outcome.created_files {
+            mem.observe_path(
+                p,
+                EntityKind::WorkerOutput,
+                None,
+                EntityStatus::Produced,
+                turn_id,
+            );
+        }
+        if let Some(ref opened) = ev.outcome.opened_file {
+            mem.observe_path(
+                opened,
+                EntityKind::WorkerOutput,
+                None,
+                EntityStatus::Open,
+                turn_id,
+            );
+        }
+        let status = if ev.outcome.cancelled {
+            "cancelled"
+        } else if ev.outcome.stalled {
+            "stalled"
+        } else if ev.outcome.timed_out {
+            "timed_out"
+        } else if ev.outcome.ok {
+            "completed"
+        } else {
+            "failed"
+        };
+        let note = format!(
+            "worker {} {} ({:.1}s): {}",
+            ev.job_id,
+            status,
+            ev.outcome.elapsed_ms as f64 / 1000.0,
+            ev.outcome
+                .stall_reason
+                .as_deref()
+                .unwrap_or(ev.outcome.summary.trim())
+                .chars()
+                .take(180)
+                .collect::<String>()
+        );
+        mem.record_episode(
+            turn_id,
+            &ev.task_preview,
+            "worker",
+            None,
+            None,
+            vec![note],
+            &ev.outcome.summary,
+        );
+    }
+
     /// Start (idempotently) the loopback priority proxy for external slow-brain CLI workers
-    /// so foreground voice/GUI turns strictly preempt background worker LLM requests.
+    /// so foreground voice/GUI turns strictly preempt background worker LLM requests, AND
+    /// expose an authenticated Streamable HTTP MCP bridge (`POST /mcp`) sharing live desktop
+    /// eyes/hands with the slow brain under `ForegroundGate` protection.
     pub async fn ensure_worker_proxy(&self) -> Option<String> {
         let worker_cfg = self.cfg.worker.as_ref()?;
         let mut guard = self.worker_proxy.lock().await;
         if let Some(ref existing) = *guard {
             return Some(existing.base_url());
         }
-        match WorkerPriorityProxy::start(
+        let workers_weak = Arc::downgrade(&self.workers);
+        let mem_weak = Arc::downgrade(&self.memory);
+        let mcp_bridge: Arc<dyn crate::planner::worker_proxy::McpRpcDispatcher> =
+            Arc::new(crate::mcp::McpServer::new_worker_bridge(
+            Arc::clone(&self.backend),
+            self.effective_cfg(),
+            Arc::clone(&self.foreground_gate),
+            Some(Arc::new(move |ev: crate::mcp::WorkerMcpEvent| {
+                if let Some(w) = workers_weak.upgrade() {
+                    w.note_active_desktop_tool(&ev.detail, ev.ok, ev.mutating);
+                }
+                if let Some(path) = ev.opened_path {
+                    if let Some(m) = mem_weak.upgrade() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let mut g = m.lock().await;
+                                let tid = g.current_turn_id().max(1);
+                                g.observe_path(
+                                    &path,
+                                    EntityKind::WorkerOutput,
+                                    None,
+                                    EntityStatus::Open,
+                                    tid,
+                                );
+                            });
+                        }
+                    }
+                }
+            })),
+        ));
+        match WorkerPriorityProxy::start_with_mcp(
             self.cfg.kvmem_url.clone(),
             worker_cfg.proxy_port,
             Arc::clone(&self.foreground_gate),
+            Some(mcp_bridge),
         )
         .await
         {
@@ -521,6 +615,11 @@ impl DesktopEngine {
                 self.workers
                     .set_proxy_base_url(Some(base_url.clone()))
                     .await;
+                if let (Some(mcp_url), Some(mcp_tok)) = (proxy.mcp_url(), proxy.mcp_token()) {
+                    self.workers
+                        .set_mcp_bridge(Some((mcp_url, mcp_tok.to_string())))
+                        .await;
+                }
                 *guard = Some(proxy);
                 Some(base_url)
             }
@@ -529,6 +628,14 @@ impl DesktopEngine {
                 None
             }
         }
+    }
+
+    pub async fn worker_mcp_bridge_url(&self) -> Option<String> {
+        self.worker_proxy
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|p| p.mcp_url())
     }
 
     pub async fn worker_proxy_url(&self) -> Option<String> {

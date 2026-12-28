@@ -159,12 +159,67 @@ impl Default for ProxyMetrics {
     }
 }
 
+/// Type-erased JSON-RPC dispatcher hosted at `POST /mcp` by `WorkerPriorityProxy`.
+/// Decouples the HTTP proxy from `McpServer`'s concrete async futures, avoiding
+/// recursive opaque-type cycles with `DesktopEngine::ensure_worker_proxy`.
+#[async_trait::async_trait]
+pub trait McpRpcDispatcher: Send + Sync {
+    async fn handle_rpc_line(&self, raw_line: &str) -> Option<Value>;
+}
+
+#[derive(Clone)]
+struct WorkerMcpBridge {
+    server: Arc<dyn McpRpcDispatcher>,
+    token: String,
+    session_id: String,
+}
+
+fn generate_mcp_bearer_token() -> String {
+    use sha2::{Digest, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut hasher = Sha256::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    for _ in 0..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(nanos as u64);
+        hasher.update(h.finish().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Loopback HTTP proxy giving KV-Dive's fast brain strict scheduling priority over
-/// background slow-brain CLI workers sharing the same local KVMem endpoint.
+/// background slow-brain CLI workers sharing the same local KVMem endpoint, and
+/// optionally hosting an authenticated Streamable HTTP MCP bridge (`POST /mcp`)
+/// into the live in-process desktop backend.
 pub struct WorkerPriorityProxy {
     addr: SocketAddr,
     cancel: CancellationToken,
     metrics: Arc<ProxyMetrics>,
+    mcp_token: Option<String>,
 }
 
 impl WorkerPriorityProxy {
@@ -172,6 +227,15 @@ impl WorkerPriorityProxy {
         upstream_base_url: String,
         preferred_port: Option<u16>,
         gate: Arc<ForegroundGate>,
+    ) -> Result<Self> {
+        Self::start_with_mcp(upstream_base_url, preferred_port, gate, None).await
+    }
+
+    pub async fn start_with_mcp(
+        upstream_base_url: String,
+        preferred_port: Option<u16>,
+        gate: Arc<ForegroundGate>,
+        mcp_server: Option<Arc<dyn McpRpcDispatcher>>,
     ) -> Result<Self> {
         let upstream = upstream_base_url.trim_end_matches('/').to_string();
         let listener = match preferred_port {
@@ -200,9 +264,16 @@ impl WorkerPriorityProxy {
             .context("build worker priority proxy HTTP client")?;
         let cancel = CancellationToken::new();
         let metrics = Arc::new(ProxyMetrics::default());
+        let mcp_bridge = mcp_server.map(|server| WorkerMcpBridge {
+            server,
+            token: generate_mcp_bearer_token(),
+            session_id: generate_mcp_bearer_token(),
+        });
+        let mcp_token = mcp_bridge.as_ref().map(|b| b.token.clone());
 
         let cancel_bg = cancel.clone();
         let metrics_bg = Arc::clone(&metrics);
+        let bridge_bg = mcp_bridge.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -216,6 +287,7 @@ impl WorkerPriorityProxy {
                         let gate_c = Arc::clone(&gate);
                         let metrics_c = Arc::clone(&metrics_bg);
                         let cancel_c = cancel_bg.clone();
+                        let bridge_c = bridge_bg.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(
                                 stream,
@@ -224,6 +296,7 @@ impl WorkerPriorityProxy {
                                 &gate_c,
                                 &metrics_c,
                                 cancel_c,
+                                bridge_c,
                             ).await {
                                 tracing::debug!("worker proxy connection closed: {}", e);
                             }
@@ -234,15 +307,27 @@ impl WorkerPriorityProxy {
         });
 
         tracing::info!(
-            "worker priority proxy listening on http://{} -> {}",
+            "worker priority proxy listening on http://{} -> {} (mcp_bridge={})",
             addr,
-            upstream_base_url
+            upstream_base_url,
+            mcp_token.is_some()
         );
         Ok(Self {
             addr,
             cancel,
             metrics,
+            mcp_token,
         })
+    }
+
+    pub fn mcp_url(&self) -> Option<String> {
+        self.mcp_token
+            .as_ref()
+            .map(|_| format!("http://{}/mcp", self.addr))
+    }
+
+    pub fn mcp_token(&self) -> Option<&str> {
+        self.mcp_token.as_deref()
     }
 
     pub fn origin_url(&self) -> String {
@@ -446,6 +531,81 @@ impl Drop for YieldGuard {
     }
 }
 
+async fn handle_mcp_http_request(
+    stream: &mut TcpStream,
+    req: &ParsedHttpRequest,
+    bridge: &WorkerMcpBridge,
+) -> Result<()> {
+    let expected = format!("Bearer {}", bridge.token);
+    let auth_ok = req
+        .headers
+        .get("authorization")
+        .map(|h| constant_time_eq(h.trim().as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    if !auth_ok {
+        write_error_response(
+            stream,
+            401,
+            "Unauthorized",
+            "invalid or missing MCP bearer token",
+        )
+        .await;
+        return Ok(());
+    }
+
+    if req.method.eq_ignore_ascii_case("GET") {
+        let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, DELETE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+    if req.method.eq_ignore_ascii_case("DELETE") {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nMcp-Session-Id: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            bridge.session_id
+        );
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+    if !req.method.eq_ignore_ascii_case("POST") {
+        let resp = "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, DELETE\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await?;
+        return Ok(());
+    }
+
+    let body_str = match std::str::from_utf8(&req.body) {
+        Ok(s) => s,
+        Err(_) => {
+            write_error_response(stream, 400, "Bad Request", "invalid UTF-8 JSON-RPC body").await;
+            return Ok(());
+        }
+    };
+    match bridge.server.handle_rpc_line(body_str).await {
+        Some(rpc_resp) => {
+            let payload = rpc_resp.to_string();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bridge.session_id,
+                payload.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(payload.as_bytes()).await?;
+            stream.flush().await?;
+        }
+        None => {
+            let head = format!(
+                "HTTP/1.1 202 Accepted\r\nMcp-Session-Id: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                bridge.session_id
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.flush().await?;
+        }
+    }
+    Ok(())
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     upstream_base: &str,
@@ -453,8 +613,17 @@ async fn handle_connection(
     gate: &Arc<ForegroundGate>,
     metrics: &Arc<ProxyMetrics>,
     cancel: CancellationToken,
+    mcp_bridge: Option<WorkerMcpBridge>,
 ) -> Result<()> {
     let req = read_http_request(&mut stream).await?;
+    let is_mcp_path = req.path == "/mcp" || req.path.starts_with("/mcp?");
+    if is_mcp_path {
+        if let Some(ref bridge) = mcp_bridge {
+            return handle_mcp_http_request(&mut stream, &req, bridge).await;
+        }
+        write_error_response(&mut stream, 404, "Not Found", "MCP worker bridge disabled").await;
+        return Ok(());
+    }
     let is_chat = req.method.eq_ignore_ascii_case("POST") && req.path.contains("/chat/completions");
 
     let has_cache_hdr = req.headers.contains_key("x-kv-cache-key");
@@ -763,5 +932,208 @@ mod tests {
         let stats = proxy.stats();
         assert_eq!(stats.retries_on_busy, 1);
         assert_eq!(stats.forwarded_requests, 1);
+    }
+
+    #[tokio::test]
+    async fn proxy_hosts_authenticated_streamable_http_mcp_worker_bridge() {
+        use crate::mcp::McpServer;
+        use crate::types::{
+            AppEntry, CropCapture, DesktopBackend, EngineConfig, FolderOp, OverlayClickResult,
+            Rect, ScreenCapture, UiaTreeSnapshot, WindowAction, WindowInfo,
+        };
+        use async_trait::async_trait;
+
+        struct TinyBackend;
+        #[async_trait]
+        impl DesktopBackend for TinyBackend {
+            async fn list_windows(&self, _: bool, _: bool) -> Result<Vec<WindowInfo>> {
+                Ok(vec![WindowInfo {
+                    id: "w1".into(),
+                    pid: 42,
+                    name: "editor".into(),
+                    title: "Draft.png".into(),
+                    active: true,
+                    min: false,
+                    bounds: Some("0,0,1200,800".into()),
+                    ..Default::default()
+                }])
+            }
+            async fn list_apps(&self) -> Result<Vec<AppEntry>> {
+                Ok(vec![])
+            }
+            async fn launch_app(&self, _: &str, _: Option<&str>) -> Result<Option<WindowInfo>> {
+                Ok(None)
+            }
+            async fn window_action(&self, _: &WindowInfo, _: WindowAction) -> Result<bool> {
+                Ok(true)
+            }
+            async fn read_uia(
+                &self,
+                target: &WindowInfo,
+                _: usize,
+                _: usize,
+                _: bool,
+            ) -> Result<UiaTreeSnapshot> {
+                Ok(UiaTreeSnapshot {
+                    window_id: target.id.clone(),
+                    title: target.title.clone(),
+                    bounds: "0,0,1200,800".into(),
+                    truncated: false,
+                    elements: vec![],
+                })
+            }
+            async fn invoke_uia(&self, _: &WindowInfo, _: &str, _: bool) -> Result<bool> {
+                Ok(true)
+            }
+            async fn click_uia(&self, _: &WindowInfo, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+            async fn set_value_uia(&self, _: &WindowInfo, _: &str, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+            async fn paste_text(&self, _: &WindowInfo, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+            async fn send_keys(
+                &self,
+                _: &WindowInfo,
+                _: &[(String, Vec<String>)],
+            ) -> Result<bool> {
+                Ok(true)
+            }
+            async fn scroll_window(&self, _: &WindowInfo, _: i32) -> Result<bool> {
+                Ok(true)
+            }
+            async fn click_window_relative(&self, _: &WindowInfo, _: i32, _: i32) -> Result<bool> {
+                Ok(true)
+            }
+            async fn capture_window(&self, _: &WindowInfo, _: u32) -> Result<String> {
+                Ok("data:image/jpeg;base64,/9j/4AAQ".into())
+            }
+            async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
+                Ok(ScreenCapture {
+                    screen: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 1200,
+                        bottom: 800,
+                    },
+                    protected: vec![],
+                    overlays: vec![],
+                    image_data_url: "data:image/png;base64,AA==".into(),
+                })
+            }
+            async fn crop_screen(&self, _: i32, _: i32, _: u32) -> Result<CropCapture> {
+                Ok(CropCapture {
+                    crop_bounds: [0, 0, 400, 400],
+                    image_data_url: "data:image/png;base64,AA==".into(),
+                })
+            }
+            async fn click_screen(&self, x: i32, y: i32) -> Result<OverlayClickResult> {
+                Ok(OverlayClickResult {
+                    dispatched: true,
+                    blocked: None,
+                    x,
+                    y,
+                    changed: true,
+                    changed_cells: 10,
+                    max_delta: 40,
+                    window_gone: false,
+                })
+            }
+            async fn apply_folder(&self, _: &str, _: &FolderOp) -> Result<String> {
+                Ok("ok".into())
+            }
+        }
+
+        let gate = Arc::new(ForegroundGate::new());
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ev_c = Arc::clone(&events);
+        let mcp: Arc<dyn McpRpcDispatcher> = Arc::new(McpServer::new_worker_bridge(
+            Arc::new(TinyBackend),
+            EngineConfig::default(),
+            Arc::clone(&gate),
+            Some(Arc::new(move |ev| {
+                ev_c.lock().unwrap().push(ev.tool);
+            })),
+        ));
+        let proxy = WorkerPriorityProxy::start_with_mcp(
+            "http://127.0.0.1:1".into(),
+            None,
+            Arc::clone(&gate),
+            Some(mcp),
+        )
+        .await
+        .unwrap();
+        let mcp_url = proxy.mcp_url().expect("mcp_url should be present");
+        let token = proxy
+            .mcp_token()
+            .expect("mcp_token should be present")
+            .to_string();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // 1. Unauthenticated request must be rejected with 401
+        let unauth = client
+            .post(&mcp_url)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // 2. GET /mcp returns 405 Method Not Allowed per Streamable HTTP spec
+        let get_resp = client
+            .get(&mcp_url)
+            .header("authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status().as_u16(), 405);
+
+        // 3. Authenticated tools/list omits recursive desktop_do and includes draw_path/open_file
+        let list_resp = client
+            .post(&mcp_url)
+            .header("authorization", format!("Bearer {}", token))
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status().as_u16(), 200);
+        let list_json: Value = list_resp.json().await.unwrap();
+        let names: Vec<&str> = list_json["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"desktop_do"));
+        assert!(!names.contains(&"session_stop"));
+        assert!(names.contains(&"draw_path"));
+        assert!(names.contains(&"open_file"));
+        assert!(names.contains(&"screenshot"));
+
+        // 4. Calling list_windows works and invokes worker telemetry callback
+        let call_resp = client
+            .post(&mcp_url)
+            .header("authorization", format!("Bearer {}", token))
+            .json(&json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"list_windows","arguments":{}}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(call_resp.status().as_u16(), 200);
+        assert_eq!(events.lock().unwrap().as_slice(), &["list_windows"]);
+
+        // 5. Notification returns 202 Accepted
+        let notif = client
+            .post(&mcp_url)
+            .header("authorization", format!("Bearer {}", token))
+            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif.status().as_u16(), 202);
     }
 }

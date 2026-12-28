@@ -23,6 +23,10 @@ pub struct WorkerOutcome {
     pub exit_code: Option<i32>,
     pub cancelled: bool,
     pub timed_out: bool,
+    #[serde(default)]
+    pub stalled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_reason: Option<String>,
     pub elapsed_ms: u64,
     pub workdir: String,
     pub summary: String,
@@ -46,12 +50,136 @@ pub struct BackgroundJobInfo {
     pub recent_steps: Vec<String>,
 }
 
+/// Runtime watchdog thresholds for early-stopping stuck, looping, or silent workers.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerStallPolicy {
+    pub silence_sec: u64,
+    pub max_consecutive_tool_errors: u32,
+    pub loop_repeat_threshold: usize,
+    pub no_progress_sec: u64,
+    pub no_progress_min_steps: u64,
+}
+
+impl Default for WorkerStallPolicy {
+    fn default() -> Self {
+        Self {
+            silence_sec: 120,
+            max_consecutive_tool_errors: 5,
+            loop_repeat_threshold: 4,
+            no_progress_sec: 150,
+            no_progress_min_steps: 10,
+        }
+    }
+}
+
+impl WorkerStallPolicy {
+    pub fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Ok(v) = std::env::var("DIVE_WORKER_SILENCE_SEC") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                p.silence_sec = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DIVE_WORKER_MAX_TOOL_ERRORS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                p.max_consecutive_tool_errors = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DIVE_WORKER_LOOP_REPEAT") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                p.loop_repeat_threshold = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DIVE_WORKER_NO_PROGRESS_SEC") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                p.no_progress_sec = n;
+            }
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerWatchdogSnapshot {
+    pub silence_sec: u64,
+    pub step_count: u64,
+    pub tool_error_streak: u32,
+    pub loop_tool: Option<String>,
+    pub desktop_actions: u64,
+}
+
+#[derive(Debug)]
+struct WorkerWatchdogState {
+    last_activity_at: Instant,
+    step_count: u64,
+    tool_error_streak: u32,
+    recent_tool_sigs: VecDeque<String>,
+    desktop_actions: u64,
+}
+
+impl Default for WorkerWatchdogState {
+    fn default() -> Self {
+        Self {
+            last_activity_at: Instant::now(),
+            step_count: 0,
+            tool_error_streak: 0,
+            recent_tool_sigs: VecDeque::new(),
+            desktop_actions: 0,
+        }
+    }
+}
+
+/// Evaluate whether a running worker should be early-stopped for a stall, error storm,
+/// or repetitive loop. Pure helper for deterministic testing.
+pub fn evaluate_worker_stall(
+    policy: WorkerStallPolicy,
+    elapsed_sec: u64,
+    snap: &WorkerWatchdogSnapshot,
+    workspace_changed: bool,
+) -> Option<String> {
+    if policy.silence_sec > 0 && snap.silence_sec >= policy.silence_sec {
+        return Some(format!(
+            "后台连续 {}s 无输出或工具活动，疑似卡死，已提前止损",
+            snap.silence_sec
+        ));
+    }
+    if policy.max_consecutive_tool_errors > 0
+        && snap.tool_error_streak >= policy.max_consecutive_tool_errors
+    {
+        return Some(format!(
+            "连续 {} 次工具调用失败，已提前止损",
+            snap.tool_error_streak
+        ));
+    }
+    if policy.loop_repeat_threshold > 0 {
+        if let Some(ref sig) = snap.loop_tool {
+            return Some(format!(
+                "检测到重复工具调用死循环（{}），已提前止损",
+                clip_str(sig, 48)
+            ));
+        }
+    }
+    if policy.no_progress_sec > 0
+        && elapsed_sec >= policy.no_progress_sec
+        && snap.step_count >= policy.no_progress_min_steps
+        && snap.desktop_actions == 0
+        && !workspace_changed
+    {
+        return Some(format!(
+            "已执行 {} 步且超过 {}s 仍无文件或桌面进展，已提前止损",
+            snap.step_count, elapsed_sec
+        ));
+    }
+    None
+}
+
 /// Thread-safe live execution progress updated in real time as the external worker
-/// streams NDJSON events or stdout lines.
+/// streams NDJSON events, stdout lines, or MCP desktop bridge calls.
 #[derive(Debug, Default)]
 pub struct WorkerLiveProgress {
     stage: std::sync::Mutex<String>,
     steps: std::sync::Mutex<VecDeque<String>>,
+    watchdog: std::sync::Mutex<WorkerWatchdogState>,
 }
 
 impl WorkerLiveProgress {
@@ -73,10 +201,87 @@ impl WorkerLiveProgress {
             return;
         }
         if let Ok(mut g) = self.steps.lock() {
-            if g.len() >= 6 {
+            if g.len() >= 8 {
                 g.pop_front();
             }
             g.push_back(step);
+        }
+    }
+
+    pub fn touch_activity(&self) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+        }
+    }
+
+    pub fn note_step(&self, step: u64) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            w.step_count = w.step_count.max(step);
+        }
+    }
+
+    pub fn note_tool_call(&self, sig: String) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            if w.recent_tool_sigs.len() >= 6 {
+                w.recent_tool_sigs.pop_front();
+            }
+            w.recent_tool_sigs.push_back(sig);
+        }
+    }
+
+    pub fn note_tool_result(&self, ok: bool) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            if ok {
+                w.tool_error_streak = 0;
+            } else {
+                w.tool_error_streak = w.tool_error_streak.saturating_add(1);
+            }
+        }
+    }
+
+    /// Record a live desktop observation/actuation dispatched via the in-process MCP bridge.
+    pub fn note_desktop_action(&self, label: &str, ok: bool, mutating: bool) {
+        let step_line = if ok {
+            format!("桌面 · {}", clip_str(label, 68))
+        } else {
+            format!("桌面异常 · {}", clip_str(label, 64))
+        };
+        self.set_stage(step_line.clone());
+        self.push_step(step_line);
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            if ok {
+                w.tool_error_streak = 0;
+                if mutating {
+                    w.desktop_actions = w.desktop_actions.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    pub fn watchdog_snapshot(&self, loop_threshold: usize) -> WorkerWatchdogSnapshot {
+        let w = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loop_tool = None;
+        if loop_threshold > 0 && w.recent_tool_sigs.len() >= loop_threshold {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for s in &w.recent_tool_sigs {
+                let c = counts.entry(s.as_str()).or_insert(0);
+                *c += 1;
+                if *c >= loop_threshold {
+                    loop_tool = Some(s.clone());
+                    break;
+                }
+            }
+        }
+        WorkerWatchdogSnapshot {
+            silence_sec: w.last_activity_at.elapsed().as_secs(),
+            step_count: w.step_count,
+            tool_error_streak: w.tool_error_streak,
+            loop_tool,
+            desktop_actions: w.desktop_actions,
         }
     }
 
@@ -129,6 +334,7 @@ pub struct BackgroundWorkerManager {
     recent: Mutex<VecDeque<CompletedJobEntry>>,
     completion_sink: Mutex<Option<WorkerCompletionSink>>,
     proxy_base_url: Mutex<Option<String>>,
+    mcp_bridge: Mutex<Option<(String, String)>>,
 }
 
 impl Default for BackgroundWorkerManager {
@@ -155,11 +361,30 @@ impl BackgroundWorkerManager {
             recent: Mutex::new(VecDeque::new()),
             completion_sink: Mutex::new(None),
             proxy_base_url: Mutex::new(None),
+            mcp_bridge: Mutex::new(None),
         }
     }
 
     pub async fn set_proxy_base_url(&self, url: Option<String>) {
         *self.proxy_base_url.lock().await = url;
+    }
+
+    pub async fn set_mcp_bridge(&self, bridge: Option<(String, String)>) {
+        *self.mcp_bridge.lock().await = bridge;
+    }
+
+    /// Forward a desktop tool event from the in-process MCP worker bridge into the
+    /// currently executing (non-queued) background job's live HUD progress & watchdog.
+    pub fn note_active_desktop_tool(&self, label: &str, ok: bool, mutating: bool) {
+        if let Ok(map) = self.running.try_lock() {
+            if let Some(job) = map
+                .values()
+                .find(|j| !j.queued.load(Ordering::Acquire))
+                .or_else(|| map.values().next())
+            {
+                job.progress.note_desktop_action(label, ok, mutating);
+            }
+        }
     }
 
     pub async fn proxy_base_url(&self) -> Option<String> {
@@ -236,6 +461,7 @@ impl BackgroundWorkerManager {
         }
 
         let proxy_url_bg = self.proxy_base_url.lock().await.clone();
+        let mcp_bridge_bg = self.mcp_bridge.lock().await.clone();
         let handle = tokio::spawn(async move {
             let permit_opt = if let Ok(p) = Arc::clone(&gate_bg).try_acquire_owned() {
                 queued_run.store(false, Ordering::Relaxed);
@@ -271,6 +497,7 @@ impl BackgroundWorkerManager {
                     Some(progress_run.clone()),
                     Some(job_id_bg.as_str()),
                     proxy_url_bg.as_deref(),
+                    mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
                 )
                 .await
             } else {
@@ -279,6 +506,8 @@ impl BackgroundWorkerManager {
                     exit_code: None,
                     cancelled: true,
                     timed_out: false,
+                    stalled: false,
+                    stall_reason: None,
                     elapsed_ms: 0,
                     workdir: dir_bg.clone(),
                     summary: "后台任务在排队阶段已取消。".into(),
@@ -288,6 +517,8 @@ impl BackgroundWorkerManager {
             };
             let status = if outcome.cancelled {
                 "cancelled"
+            } else if outcome.stalled {
+                "stalled"
             } else if outcome.timed_out {
                 "timed_out"
             } else if outcome.ok {
@@ -881,6 +1112,7 @@ pub fn parse_worker_stream_line(
                     if phase == "step_start" {
                         let step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0);
                         if let Some(p) = progress {
+                            p.note_step(step);
                             p.set_stage(format!("正在执行第 {} 步…", step));
                         }
                         return Some(format!(
@@ -942,6 +1174,7 @@ pub fn parse_worker_stream_line(
                         tool.to_string()
                     };
                     if let Some(p) = progress {
+                        p.note_tool_call(clip_str(&label, 84));
                         p.set_stage(format!("执行 {}", clip_str(&label, 72)));
                         p.push_step(clip_str(&label, 84));
                     }
@@ -952,6 +1185,10 @@ pub fn parse_worker_stream_line(
                         .get("status")
                         .and_then(|x| x.as_str())
                         .unwrap_or("completed");
+                    let is_err = st == "error" || st == "failed";
+                    if let Some(p) = progress {
+                        p.note_tool_result(!is_err);
+                    }
                     let res = v
                         .get("result")
                         .or_else(|| v.get("error"))
@@ -964,7 +1201,7 @@ pub fn parse_worker_stream_line(
                         .map(|l| clip_str(l.trim_end(), 120))
                         .collect::<Vec<_>>()
                         .join("\n   ");
-                    if st == "error" || st == "failed" {
+                    if is_err {
                         return Some(format!(
                             "\x1b[31m✗ [失败]\x1b[0m {}",
                             clip_str(&snippet, 260)
@@ -1004,6 +1241,7 @@ pub fn parse_worker_stream_line(
         }
     }
     if let Some(p) = progress {
+        p.touch_activity();
         p.set_stage(clip_str(trimmed, 72));
     }
     Some(trimmed.to_string())
@@ -1279,6 +1517,7 @@ pub async fn run_worker_with_options(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1305,6 +1544,7 @@ pub async fn run_worker_with_proxy(
         None,
         None,
         proxy_base_url,
+        None,
     )
     .await
 }
@@ -1321,6 +1561,7 @@ async fn run_worker_detailed(
     live_progress: Option<Arc<WorkerLiveProgress>>,
     job_label: Option<&str>,
     proxy_base_url: Option<&str>,
+    mcp_bridge: Option<(&str, &str)>,
 ) -> WorkerOutcome {
     let t0 = Instant::now();
     let explicit_override = workdir_override
@@ -1334,6 +1575,8 @@ async fn run_worker_detailed(
                 exit_code: None,
                 cancelled: false,
                 timed_out: false,
+                stalled: false,
+                stall_reason: None,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 workdir: dir.to_string_lossy().into_owned(),
                 summary: format!(
@@ -1353,6 +1596,8 @@ async fn run_worker_detailed(
                 exit_code: None,
                 cancelled: false,
                 timed_out: false,
+                stalled: false,
+                stall_reason: None,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 workdir: default_dir.to_string_lossy().into_owned(),
                 summary: format!(
@@ -1418,6 +1663,10 @@ async fn run_worker_detailed(
             cmd.env("OPENAI_BASE_URL", proxy_url);
         }
     }
+    if let Some((mcp_url, mcp_tok)) = mcp_bridge {
+        cmd.env("KVDIVE_MCP_URL", mcp_url);
+        cmd.env("KVDIVE_MCP_TOKEN", mcp_tok);
+    }
 
     #[cfg(unix)]
     cmd.process_group(0);
@@ -1432,6 +1681,8 @@ async fn run_worker_detailed(
                 exit_code: None,
                 cancelled: false,
                 timed_out: false,
+                stalled: false,
+                stall_reason: None,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
                 workdir: workdir_str,
                 summary: format!("Failed to spawn worker '{}': {}", cfg.cmd, e),
@@ -1449,16 +1700,20 @@ async fn run_worker_detailed(
     };
 
     let viewer_out = viewer.clone();
-    let progress_out = live_progress.clone();
+    let progress_shared = live_progress.unwrap_or_else(|| Arc::new(WorkerLiveProgress::new()));
+    progress_shared.touch_activity();
+    let progress_out = Arc::clone(&progress_shared);
     let out_task = child.stdout.take().map(|out| {
         tokio::spawn(async move {
             let mut lines = Vec::new();
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(display) = parse_worker_stream_line(&line, progress_out.as_deref()) {
+                if let Some(display) = parse_worker_stream_line(&line, Some(progress_out.as_ref())) {
                     if let Some(ref vw) = viewer_out {
                         vw.write_line(&display);
                     }
+                } else {
+                    progress_out.touch_activity();
                 }
                 if lines.len() >= 400 {
                     lines.remove(0);
@@ -1469,6 +1724,7 @@ async fn run_worker_detailed(
         })
     });
     let viewer_err = viewer.clone();
+    let progress_err = Arc::clone(&progress_shared);
     let err_task = child.stderr.take().map(|err| {
         tokio::spawn(async move {
             let mut lines = Vec::new();
@@ -1476,6 +1732,7 @@ async fn run_worker_detailed(
             while let Ok(Some(line)) = reader.next_line().await {
                 let t = line.trim();
                 if !t.is_empty() && !t.contains("all_proxy names a SOCKS proxy") {
+                    progress_err.touch_activity();
                     if let Some(ref vw) = viewer_err {
                         vw.write_line(&format!("\x1b[31m[stderr] {}\x1b[0m", clip_str(t, 220)));
                     }
@@ -1489,14 +1746,19 @@ async fn run_worker_detailed(
         })
     });
 
+    let stall_policy = WorkerStallPolicy::from_env();
     let timeout = Duration::from_secs(cfg.timeout_sec.clamp(15, 900));
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut stalled = false;
+    let mut stall_reason: Option<String> = None;
     let mut exit_code: Option<i32> = None;
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.tick().await; // consume immediate first tick
+    let mut last_fs_check = Instant::now();
+    let mut workspace_changed_live = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -1512,8 +1774,37 @@ async fn run_worker_detailed(
                 break;
             }
             _ = tick.tick() => {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
                 if let Some(cb) = on_progress {
-                    cb(t0.elapsed().as_millis() as u64);
+                    cb(elapsed_ms);
+                }
+                let elapsed_sec = elapsed_ms / 1000;
+                let wsnap = progress_shared.watchdog_snapshot(stall_policy.loop_repeat_threshold);
+                if !workspace_changed_live
+                    && stall_policy.no_progress_sec > 0
+                    && elapsed_sec >= stall_policy.no_progress_sec
+                    && wsnap.step_count >= stall_policy.no_progress_min_steps
+                    && wsnap.desktop_actions == 0
+                    && last_fs_check.elapsed() >= Duration::from_secs(6)
+                {
+                    last_fs_check = Instant::now();
+                    let cur = snapshot_files(&workdir, 3);
+                    workspace_changed_live = cur
+                        .iter()
+                        .any(|(p, meta)| before.get(p) != Some(meta));
+                }
+                if let Some(reason) = evaluate_worker_stall(
+                    stall_policy,
+                    elapsed_sec,
+                    &wsnap,
+                    workspace_changed_live,
+                ) {
+                    stalled = true;
+                    stall_reason = Some(reason.clone());
+                    progress_shared.set_stage(reason);
+                    kill_worker_tree(&mut child).await;
+                    pg_guard.disarm();
+                    break;
                 }
             }
             status = child.wait() => {
@@ -1570,9 +1861,13 @@ async fn run_worker_detailed(
         }
     }
 
-    let ok = !cancelled && !timed_out && exit_code == Some(0);
+    let ok = !cancelled && !timed_out && !stalled && exit_code == Some(0);
     let summary = if cancelled {
         "已中断后台任务。".to_string()
+    } else if stalled {
+        stall_reason
+            .clone()
+            .unwrap_or_else(|| "后台任务无进展，已提前止损。".to_string())
     } else if timed_out {
         format!("后台任务超过 {} 秒已中止。", cfg.timeout_sec)
     } else {
@@ -1593,6 +1888,8 @@ async fn run_worker_detailed(
         exit_code,
         cancelled,
         timed_out,
+        stalled,
+        stall_reason,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         workdir: workdir_str,
         summary,
@@ -2114,5 +2411,65 @@ mod tests {
         assert!(!open_workspace_file(Some(&cfg), script.to_str().unwrap()));
         assert!(!open_workspace_file(Some(&cfg), "../outside.md"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stall_watchdog_detects_silence_error_storm_loop_and_blind_spinner() {
+        let policy = WorkerStallPolicy::default();
+        let healthy = WorkerWatchdogSnapshot {
+            silence_sec: 12,
+            step_count: 6,
+            tool_error_streak: 1,
+            loop_tool: None,
+            desktop_actions: 0,
+        };
+        assert!(evaluate_worker_stall(policy, 60, &healthy, false).is_none());
+
+        // 1. Output silence
+        let silent = WorkerWatchdogSnapshot {
+            silence_sec: 125,
+            ..healthy.clone()
+        };
+        assert!(evaluate_worker_stall(policy, 130, &silent, false)
+            .unwrap()
+            .contains("125s"));
+
+        // 2. Consecutive tool errors
+        let err_storm = WorkerWatchdogSnapshot {
+            tool_error_streak: 5,
+            ..healthy.clone()
+        };
+        assert!(evaluate_worker_stall(policy, 40, &err_storm, false)
+            .unwrap()
+            .contains("连续 5 次"));
+
+        // 3. Repetitive tool-call loop
+        let prog = WorkerLiveProgress::new();
+        for _ in 0..4 {
+            prog.note_tool_call("bash: ls /missing".into());
+        }
+        let loop_snap = prog.watchdog_snapshot(policy.loop_repeat_threshold);
+        assert!(evaluate_worker_stall(policy, 35, &loop_snap, false)
+            .unwrap()
+            .contains("死循环"));
+
+        // 4. Blind no-progress spinner vs active desktop or file progress
+        let blind = WorkerWatchdogSnapshot {
+            silence_sec: 5,
+            step_count: 11,
+            tool_error_streak: 0,
+            loop_tool: None,
+            desktop_actions: 0,
+        };
+        assert!(evaluate_worker_stall(policy, 160, &blind, false)
+            .unwrap()
+            .contains("11 步"));
+        // Real file or desktop progress keeps the job alive!
+        assert!(evaluate_worker_stall(policy, 160, &blind, true).is_none());
+        let with_desktop = WorkerWatchdogSnapshot {
+            desktop_actions: 2,
+            ..blind
+        };
+        assert!(evaluate_worker_stall(policy, 160, &with_desktop, false).is_none());
     }
 }

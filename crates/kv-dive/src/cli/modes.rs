@@ -2051,6 +2051,8 @@ pub async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHa
             let secs = ev.outcome.elapsed_ms as f64 / 1000.0;
             let status_tag = if ev.outcome.cancelled {
                 "已取消"
+            } else if ev.outcome.stalled {
+                "已提前止损"
             } else if ev.outcome.timed_out {
                 "已超时"
             } else if ev.outcome.ok {
@@ -2099,11 +2101,15 @@ pub async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHa
             let elapsed_ms = ev.outcome.elapsed_ms;
             let was_cancelled = ev.outcome.cancelled;
             let opened_artifacts: Vec<String> = ev.outcome.opened_file.iter().cloned().collect();
+            let ev_mem = ev.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     hud_c.notify_balloon(&label, &body);
                     let busy = match eng_opt {
-                        Some(e) => e.is_busy().await,
+                        Some(ref e) => {
+                            e.record_worker_outcome_in_memory(&ev_mem).await;
+                            e.is_busy().await
+                        }
                         None => false,
                     };
                     if !busy {

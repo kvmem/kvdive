@@ -1,7 +1,10 @@
+use crate::grounding::overlay::annotate_window_ruler_0_to_1000;
 use crate::planner::agent::{
-    assemble_send_keys_chords, attach_ui_diff, format_visible_controls, is_destructive_gui_target,
-    project_control_rows, resolve_window_arg,
+    assemble_send_keys_chords, attach_ui_diff, compile_draw_strokes, format_visible_controls,
+    is_destructive_gui_target, parse_window_bounds, project_control_rows, resolve_window_arg,
 };
+use crate::planner::worker::{expand_path, open_workspace_file};
+use crate::planner::worker_proxy::ForegroundGate;
 use crate::runtime::engine::DesktopEngine;
 use crate::types::{
     ConfirmDecision, ConfirmRequest, DesktopBackend, EngineConfig, HaloStyle, HaloTarget,
@@ -18,6 +21,19 @@ const MCP_SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26"];
 
 pub type VoidHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Telemetry event emitted whenever an external slow-brain worker calls an MCP desktop tool
+/// through the in-process worker bridge.
+#[derive(Debug, Clone)]
+pub struct WorkerMcpEvent {
+    pub tool: String,
+    pub detail: String,
+    pub ok: bool,
+    pub mutating: bool,
+    pub opened_path: Option<String>,
+}
+
+pub type WorkerMcpCallback = Arc<dyn Fn(WorkerMcpEvent) + Send + Sync>;
+
 /// High-speed, zero-dependency native Rust MCP (Model Context Protocol) JSON-RPC 2.0 server.
 ///
 /// Exposes both:
@@ -26,11 +42,16 @@ pub type VoidHook = Arc<dyn Fn() + Send + Sync>;
 /// - **Zero-vision structured accessibility primitives** (`list_windows`, `inspect_window`,
 ///   `act_control`),
 /// - **Native-resolution visual & low-level input primitives** (`screenshot`, `click_point`,
-///   `drag_point`, `send_keys`, `paste_text`, `scroll`, `window_action`, `launch_app`,
-///   `overlay_annotate`), and
+///   `drag_point`, `draw_path`, `send_keys`, `paste_text`, `scroll`, `window_action`,
+///   `launch_app`, `open_file`, `overlay_annotate`), and
 /// - **Real-time safety & takeover controls** (`session_status`, `session_stop`, `session_resume`).
+///
+/// When created via [`McpServer::new_worker_bridge`], omits recursive orchestration (`desktop_do`)
+/// and host safety overrides (`session_stop`/`session_resume`), automatically yields mutating
+/// calls to the shared [`ForegroundGate`], annotates screenshots with 0..1000 border rulers,
+/// and reports every desktop call back to the host HUD & stall watchdog.
 pub struct McpServer {
-    engine: Arc<DesktopEngine>,
+    engine: Option<Arc<DesktopEngine>>,
     backend: Arc<dyn DesktopBackend>,
     cfg: EngineConfig,
     started_at: Instant,
@@ -40,6 +61,9 @@ pub struct McpServer {
     ui_state: tokio::sync::Mutex<(BTreeMap<String, String>, String)>,
     release_hook: Option<VoidHook>,
     clear_cancel_hook: Option<VoidHook>,
+    worker_bridge: bool,
+    foreground_gate: Option<Arc<ForegroundGate>>,
+    worker_event_cb: Option<WorkerMcpCallback>,
 }
 
 impl McpServer {
@@ -49,7 +73,7 @@ impl McpServer {
         cfg: EngineConfig,
     ) -> Self {
         Self {
-            engine,
+            engine: Some(engine),
             backend,
             cfg,
             started_at: Instant::now(),
@@ -59,6 +83,34 @@ impl McpServer {
             ui_state: tokio::sync::Mutex::new((BTreeMap::new(), String::new())),
             release_hook: None,
             clear_cancel_hook: None,
+            worker_bridge: false,
+            foreground_gate: None,
+            worker_event_cb: None,
+        }
+    }
+
+    /// Create an in-process non-recursive desktop bridge for a background slow-brain worker
+    /// sharing the live host's `DesktopBackend` and `ForegroundGate` (zero `Arc<DesktopEngine>` cycle).
+    pub fn new_worker_bridge(
+        backend: Arc<dyn DesktopBackend>,
+        cfg: EngineConfig,
+        foreground_gate: Arc<ForegroundGate>,
+        worker_event_cb: Option<WorkerMcpCallback>,
+    ) -> Self {
+        Self {
+            engine: None,
+            backend,
+            cfg,
+            started_at: Instant::now(),
+            seq: AtomicU64::new(0),
+            warmed: AtomicBool::new(true),
+            paused_reason: Mutex::new(None),
+            ui_state: tokio::sync::Mutex::new((BTreeMap::new(), String::new())),
+            release_hook: None,
+            clear_cancel_hook: None,
+            worker_bridge: true,
+            foreground_gate: Some(foreground_gate),
+            worker_event_cb,
         }
     }
 
@@ -85,7 +137,11 @@ impl McpServer {
                 .unwrap_or_else(|e| e.into_inner());
             *g = Some(reason.to_string());
         }
-        self.engine.stop_and_reset_all(reason).await
+        if let Some(ref eng) = self.engine {
+            eng.stop_and_reset_all(reason).await
+        } else {
+            0
+        }
     }
 
     pub fn is_paused(&self) -> Option<String> {
@@ -121,7 +177,9 @@ impl McpServer {
         // Notifications have no `id` and MUST NOT emit a response.
         if id_opt.is_none() || method.starts_with("notifications/") {
             if method == "notifications/cancelled" {
-                let _ = self.engine.interrupt("mcp_cancelled").await;
+                if let Some(ref eng) = self.engine {
+                    let _ = eng.interrupt("mcp_cancelled").await;
+                }
             }
             return None;
         }
@@ -138,6 +196,11 @@ impl McpServer {
                 } else {
                     MCP_DEFAULT_PROTOCOL
                 };
+                let instructions = if self.worker_bridge {
+                    "KV-Dive live desktop bridge for slow-brain workers. You share eyes and hands with the user's live desktop: use `list_windows` / `inspect_window` / `screenshot` (annotated with a 0..1000 border coordinate ruler) to inspect active GUI apps, export or save unsaved canvases (`send_keys` / `act_control` / `click_point` / `drag_point` / `draw_path`), run precise local Python/CLI processing on exported files, visually inspect results, and call `open_file` to present edited deliverables back on screen. Mutating desktop actions automatically yield whenever the user is active."
+                } else {
+                    "KV-Dive high-speed native desktop MCP server. Prefer `desktop_do` to delegate full multi-step GUI tasks to KV-Dive's local AT-SPI2/UIA + KVMem fast-brain (~1-3s, zero caller vision tokens), or use zero-vision structured `list_windows` -> `inspect_window` -> `act_control` (~0.4px accuracy). Use `screenshot` + `click_point`/`drag_point`/`draw_path` for canvas or custom-drawn UIs, and `open_file` to display deliverables. If physical takeover or `session_stop` pauses the session, inspect `session_status` and call `session_resume` after confirming intent."
+                };
                 Some(rpc_ok(
                     id,
                     json!({
@@ -149,12 +212,15 @@ impl McpServer {
                             "name": "kv-dive",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": "KV-Dive high-speed native desktop MCP server. Prefer `desktop_do` to delegate full multi-step GUI tasks to KV-Dive's local AT-SPI2/UIA + KVMem fast-brain (~1-3s, zero caller vision tokens), or use zero-vision structured `list_windows` -> `inspect_window` -> `act_control` (~0.4px accuracy). Use `screenshot` + `click_point`/`drag_point` for canvas or custom-drawn UIs. If physical takeover or `session_stop` pauses the session, inspect `session_status` and call `session_resume` after confirming intent."
+                        "instructions": instructions
                     }),
                 ))
             }
             "ping" => Some(rpc_ok(id, json!({}))),
-            "tools/list" => Some(rpc_ok(id, json!({ "tools": mcp_tools_schema() }))),
+            "tools/list" => Some(rpc_ok(
+                id,
+                json!({ "tools": mcp_tools_schema_for(self.worker_bridge) }),
+            )),
             "tools/call" => {
                 let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
                     return Some(rpc_error(
@@ -179,19 +245,35 @@ impl McpServer {
     }
 
     async fn dispatch_tool(&self, name: &str, args: &Value) -> Value {
+        if self.worker_bridge && matches!(name, "desktop_do" | "session_stop" | "session_resume") {
+            return mcp_tool_json(
+                json!({
+                    "ok": false,
+                    "error": format!("tool '{}' is disabled in worker_bridge mode", name)
+                }),
+                true,
+            );
+        }
         let is_mutating = matches!(
             name,
             "desktop_do"
                 | "act_control"
                 | "click_point"
                 | "drag_point"
+                | "draw_path"
                 | "send_keys"
                 | "paste_text"
                 | "scroll"
                 | "window_action"
                 | "launch_app"
+                | "open_file"
         );
         if is_mutating {
+            if let Some(ref gate) = self.foreground_gate {
+                if gate.is_active() {
+                    let _ = gate.wait_until_idle(Duration::from_secs(20)).await;
+                }
+            }
             if let Some(reason) = self.is_paused() {
                 return mcp_tool_json(
                     json!({
@@ -209,12 +291,45 @@ impl McpServer {
             }
         }
 
+        let res = self.dispatch_tool_inner(name, args).await;
+        if let Some(ref cb) = self.worker_event_cb {
+            let ok = !res.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+            let detail = summarize_mcp_tool_args(name, args);
+            let opened_path = if name == "open_file" && ok {
+                args.get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| expand_path(s).to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            cb(WorkerMcpEvent {
+                tool: name.to_string(),
+                detail,
+                ok,
+                mutating: is_mutating,
+                opened_path,
+            });
+        }
+        res
+    }
+
+    async fn dispatch_tool_inner(&self, name: &str, args: &Value) -> Value {
         let t0 = Instant::now();
         match name {
             "session_status" => {
                 let paused = self.is_paused();
-                let busy = self.engine.is_busy().await;
-                let caps = self.engine.capabilities().await;
+                let busy = match self.engine {
+                    Some(ref eng) => eng.is_busy().await,
+                    None => self
+                        .foreground_gate
+                        .as_ref()
+                        .map(|g| g.is_active())
+                        .unwrap_or(false),
+                };
+                let has_codesign = match self.engine {
+                    Some(ref eng) => eng.capabilities().await.has_codesign(),
+                    None => true,
+                };
                 let active = self
                     .backend
                     .list_windows(true, false)
@@ -237,7 +352,8 @@ impl McpServer {
                         "seq": self.seq.load(Ordering::SeqCst),
                         "uptime_ms": self.started_at.elapsed().as_millis() as u64,
                         "os": std::env::consts::OS,
-                        "kvmem_codesign": caps.has_codesign(),
+                        "kvmem_codesign": has_codesign,
+                        "worker_bridge": self.worker_bridge,
                         "active_window": active.map(|w| json!({
                             "id": w.id,
                             "pid": w.pid,
@@ -286,6 +402,12 @@ impl McpServer {
                 )
             }
             "desktop_do" => {
+                let Some(ref engine) = self.engine else {
+                    return mcp_tool_json(
+                        json!({"ok": false, "error": "desktop_do unavailable in worker_bridge mode"}),
+                        true,
+                    );
+                };
                 let Some(task) = args
                     .get("task")
                     .and_then(|v| v.as_str())
@@ -299,12 +421,12 @@ impl McpServer {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    self.engine.reset_session().await;
+                    engine.reset_session().await;
                 }
                 if !self.warmed.swap(true, Ordering::SeqCst) {
-                    let _ = self.engine.warm().await;
+                    let _ = engine.warm().await;
                 }
-                let out = self.engine.run(task).await;
+                let out = engine.run(task).await;
                 let kv_hit_pct = if out.prompt_tokens > 0 {
                     ((out.cached_tokens as f64 / out.prompt_tokens as f64) * 1000.0).round() / 10.0
                 } else {
@@ -598,18 +720,30 @@ impl McpServer {
                         true,
                     );
                 };
+                let annotate_ruler = args
+                    .get("annotate_ruler")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(self.worker_bridge);
                 match self.backend.capture_window(&w, max_edge).await {
-                    Ok(url) => mcp_tool_with_image(
-                        json!({
-                            "ok": true,
-                            "mode": "window",
-                            "window_id": w.id,
-                            "title": w.title,
-                            "bounds": w.bounds,
-                            "capture_ms": t0.elapsed().as_millis() as u64,
-                        }),
-                        &url,
-                    ),
+                    Ok(url) => {
+                        let final_url = if annotate_ruler {
+                            annotate_window_ruler_0_to_1000(&url)
+                        } else {
+                            url
+                        };
+                        mcp_tool_with_image(
+                            json!({
+                                "ok": true,
+                                "mode": "window",
+                                "window_id": w.id,
+                                "title": w.title,
+                                "bounds": w.bounds,
+                                "ruler_0_to_1000": annotate_ruler,
+                                "capture_ms": t0.elapsed().as_millis() as u64,
+                            }),
+                            &final_url,
+                        )
+                    }
                     Err(e) => mcp_tool_json(json!({"ok": false, "error": e.to_string()}), true),
                 }
             }
@@ -991,6 +1125,82 @@ impl McpServer {
                     Err(e) => mcp_tool_json(json!({"ok": false, "error": e.to_string()}), true),
                 }
             }
+            "draw_path" => {
+                let Some(strokes_val) = args.get("strokes") else {
+                    return mcp_tool_json(json!({"ok": false, "error": "missing `strokes`"}), true);
+                };
+                let wid = args.get("window_id").and_then(|v| v.as_str());
+                let Some(w) = resolve_window_arg(self.backend.as_ref(), wid).await else {
+                    return mcp_tool_json(json!({"ok": false, "error": "window not found"}), true);
+                };
+                if w.is_self_window() {
+                    return mcp_tool_json(
+                        json!({"ok": false, "error": "protected assistant window"}),
+                        true,
+                    );
+                }
+                let aspect = parse_window_bounds(&w)
+                    .map(|wb| ((wb[2] - wb[0]).max(1) as f64) / ((wb[3] - wb[1]).max(1) as f64))
+                    .unwrap_or(1.5);
+                let compiled = match compile_draw_strokes(strokes_val, aspect) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return mcp_tool_json(
+                            json!({"ok": false, "error": format!("invalid draw_path strokes: {}", e)}),
+                            true,
+                        );
+                    }
+                };
+                let strokes_n = compiled.len();
+                let total_pts: usize = compiled.iter().map(|s| s.len()).sum();
+                let ok = self
+                    .backend
+                    .stroke_paths(&w, &compiled)
+                    .await
+                    .unwrap_or(false);
+                mcp_tool_json(
+                    json!({
+                        "ok": ok,
+                        "window_id": w.id,
+                        "title": w.title,
+                        "strokes": strokes_n,
+                        "total_points": total_pts,
+                        "elapsed_ms": t0.elapsed().as_millis() as u64,
+                    }),
+                    !ok,
+                )
+            }
+            "open_file" => {
+                let Some(raw_path) = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return mcp_tool_json(json!({"ok": false, "error": "missing `path`"}), true);
+                };
+                let ok = open_workspace_file(self.cfg.worker.as_ref(), raw_path);
+                let resolved = expand_path(raw_path).to_string_lossy().into_owned();
+                if ok {
+                    mcp_tool_json(
+                        json!({
+                            "ok": true,
+                            "path": resolved,
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                        }),
+                        false,
+                    )
+                } else {
+                    mcp_tool_json(
+                        json!({
+                            "ok": false,
+                            "path": resolved,
+                            "error": "file not found, blocked executable extension, or parent path traversal refused",
+                        }),
+                        true,
+                    )
+                }
+            }
             "overlay_annotate" => {
                 if args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
                     self.backend.clear_halo();
@@ -1094,6 +1304,41 @@ fn rpc_error(id: Value, code: i32, message: String) -> Value {
         "id": id,
         "error": { "code": code, "message": message },
     })
+}
+
+fn summarize_mcp_tool_args(name: &str, args: &Value) -> String {
+    let pick = match name {
+        "open_file" => args.get("path").and_then(|v| v.as_str()),
+        "launch_app" => args.get("name").and_then(|v| v.as_str()),
+        "send_keys" => args
+            .get("chords")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("key"))
+            .and_then(|v| v.as_str()),
+        "window_action" => args.get("action").and_then(|v| v.as_str()),
+        "act_control" => args.get("key").and_then(|v| v.as_str()),
+        "paste_text" => Some("text"),
+        _ => args.get("window_id").and_then(|v| v.as_str()),
+    };
+    match pick.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            let short: String = d.chars().take(48).collect();
+            format!("{}: {}", name, short)
+        }
+        None => name.to_string(),
+    }
+}
+
+pub fn mcp_tools_schema_for(worker_bridge: bool) -> Vec<Value> {
+    let mut tools = mcp_tools_schema();
+    if worker_bridge {
+        tools.retain(|t| {
+            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            !matches!(name, "desktop_do" | "session_stop" | "session_resume")
+        });
+    }
+    tools
 }
 
 pub fn mcp_tools_schema() -> Vec<Value> {
@@ -1267,6 +1512,29 @@ pub fn mcp_tools_schema() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "draw_path",
+            "description": "Compile mathematical 2D curves (points/bezier/arc/segments in 0..1000 window coordinates) into smooth continuous mouse strokes inside a canvas window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "window_id": { "type": "string" },
+                    "strokes": { "type": "array", "description": "Array of stroke objects (points, bezier, arc, or closed segments in 0..1000 coordinates)" }
+                },
+                "required": ["strokes"]
+            }
+        }),
+        json!({
+            "name": "open_file",
+            "description": "Open a local document, image, or report file in the system default desktop viewer (blocks executables and parent path traversal).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute or workspace-relative file path to open" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
             "name": "overlay_annotate",
             "description": "Draw or clear a non-focus-stealing visual halo rectangle on the desktop at screen pixel coordinates.",
             "inputSchema": {
@@ -1303,4 +1571,11 @@ pub fn mcp_tools_schema() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
+}
+
+#[async_trait::async_trait]
+impl crate::planner::worker_proxy::McpRpcDispatcher for McpServer {
+    async fn handle_rpc_line(&self, raw_line: &str) -> Option<Value> {
+        McpServer::handle_rpc_line(self, raw_line).await
+    }
 }

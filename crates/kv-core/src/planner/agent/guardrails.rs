@@ -710,7 +710,7 @@ pub(crate) fn should_refine_target(
     }
 }
 
-pub(super) fn parse_window_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
+pub(crate) fn parse_window_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
     let nums: Vec<i32> = w
         .bounds
         .as_deref()?
