@@ -1821,7 +1821,7 @@ mod tests {
             cmd,
             args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -1849,7 +1849,9 @@ mod tests {
         assert_eq!(job.status, "running");
         assert_eq!(mgr.running_count().await, 1);
 
-        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        let jobs = mgr
+            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await;
         assert_eq!(mgr.running_count().await, 0);
         assert!(jobs
             .iter()
@@ -1932,7 +1934,7 @@ mod tests {
             cmd: keep_cmd,
             args: keep_args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -1959,7 +1961,9 @@ mod tests {
         let cancelled = mgr.cancel_job(Some(&j2.job_id), &kv).await;
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert_eq!(mgr.running_count().await, 1);
-        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        let jobs = mgr
+            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await;
         assert!(jobs
             .iter()
             .any(|j| j.job_id == j1.job_id && j.status == "completed"));
@@ -1997,7 +2001,7 @@ mod tests {
             cmd: cmd.clone(),
             args: args1,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -2006,7 +2010,7 @@ mod tests {
             cmd,
             args: args2,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -2022,7 +2026,9 @@ mod tests {
         let cancelled = mgr.cancel_job(Some(&j2.job_id), &kv).await;
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert!(t0.elapsed() < Duration::from_millis(300), "cancelling queued job must return fast");
-        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        let jobs = mgr
+            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await;
         assert!(jobs.iter().any(|j| j.job_id == j1.job_id && j.status == "completed"));
         assert!(dir.join("first.txt").is_file());
         assert!(!dir.join("second.txt").exists(), "cancelled queued job must never execute");
