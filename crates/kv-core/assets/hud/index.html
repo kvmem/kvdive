@@ -958,7 +958,8 @@
   }
 
   function calmTitle(state, rawLabel) {
-    if (state === "listening" || state === "preview") return "聆听中";
+    if (state === "listening") return (rawLabel && rawLabel.includes("按住")) ? "按住说话中" : "聆听中";
+    if (state === "preview") return "聆听中";
     if (state === "transcribing" || state === "thinking") return "理解中";
     if (state === "acting") return "执行中";
     if (state === "muted") return "已静音";
@@ -1228,12 +1229,15 @@
           && snap.settings.voice_mode === "session" && !snap.settings.voice_session_active);
     const muted = snap.state === "muted" || isStandby;
     const wakeKey = (snap.settings && snap.settings.ptt_shortcut) || "Alt+V";
+    const hasSinglePttKey = wakeKey !== "Alt+V";
     const micBtnTitle = isStandby
-      ? ("开启语音会话 (" + wakeKey + ")")
+      ? (hasSinglePttKey
+          ? ("开启语音会话 (Alt+V) · 按住 " + wakeKey + " 说话")
+          : "开启语音会话 (Alt+V)")
       : (snap.state === "muted"
           ? "恢复监听 (Alt+Shift+M)"
           : ((snap.settings && snap.settings.voice_mode === "session")
-              ? ("结束语音回待命 (" + wakeKey + ")")
+              ? "结束语音回待命 (Alt+V)"
               : "静音 (Alt+Shift+M)"));
 
     let html = "";
@@ -1296,7 +1300,7 @@
           '</div>' +
         '</div>';
     } else if (mode === "listen") {
-      const sub = snap.prompt || (snap.state === "transcribing" ? "整理指令中…" : "请说出指令…");
+      const sub = snap.prompt || (snap.state === "transcribing" ? "整理指令中…" : (snap.detail || "请说出指令…"));
       html =
         '<div class="listen-bar" data-drag="1">' +
           '<div class="waveform"><span></span><span></span><span></span><span></span><span></span></div>' +
@@ -1345,9 +1349,16 @@
       const isCont = vmode === "continuous";
       const echoMode = st.echo_suppress || "aec";
       const idleSec = (typeof st.voice_idle_sec === "number") ? st.voice_idle_sec : 180;
+      const pttKey = st.ptt_shortcut || "Alt+V";
       const vmodeSub = isSession
-        ? ("轻按 " + (st.ptt_shortcut || "Alt+V") + " 开启连续对话，说「结束语音」自动待命")
-        : (isPtt ? ("按住 " + (st.ptt_shortcut || "Alt+V") + " 说话，松开执行") : "启动即持续监听，静音请按 Alt+Shift+M");
+        ? (pttKey !== "Alt+V"
+            ? ("按住 " + pttKey + " 即说即发，或轻按 Alt+V 开启连续对话")
+            : "轻按 Alt+V 开启连续对话，说「结束语音」自动待命")
+        : (isPtt
+            ? (pttKey !== "Alt+V"
+                ? ("按住 " + pttKey + "（或 Alt+V）说话，松开执行")
+                : "按住 Alt+V 说话，松开执行")
+            : "启动即持续监听，静音请按 Alt+Shift+M");
       const echoSub = echoMode === "off"
         ? (st.media_paused ? "回声消除已关闭 · 外放峰值防误触暂停监听中" : "已关闭（戴耳机时可选）")
         : (st.echo_bypass_headphones

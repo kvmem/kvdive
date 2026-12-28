@@ -108,7 +108,8 @@ DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --mic
 
 | 快捷键 / 操作 | 作用 |
 |---|---|
-| **`Alt+V`** | `session` 模式：轻按开启/退出连续语音会话；`ptt` 模式：按住说话、松开执行 |
+| **`右 Ctrl`（Windows 默认）** | 全局按住说话（`DIVE_PTT_KEY` 可配置，支持 `session` 待命态与 `ptt` 模式；自带 140 ms 尾音保护与静音误触过滤） |
+| **`Alt+V`** | `session` 模式：轻按开启/退出连续语音会话；`ptt` 模式：与 `右 Ctrl` 并行支持按住说话、松开执行 |
 | **`Alt+Space`** | 在屏幕中上方呼出 / 收起 Spotlight 快捷指令栏（Linux 冲突时自动退让为 `Alt+Shift+Space`） |
 | **`Alt+Shift+S`** | **全局急停**：立即中止键鼠操作，并向 KVMem 发送 `< 1 ms` 服务端中断 |
 | **`Alt+Shift+M`** | 切换语音待命 / 麦克风静音（终端内输入 `m` 回车等效） |
@@ -180,7 +181,8 @@ flowchart LR
 | | `DIVE_API_MODE` | `openai_compatible` | 接口协议：`openai_compatible`（默认）/ `openai_responses` / `anthropic_messages`（也可在 `settings.json` 的 `apiMode` 或悬浮窗 `⚙` 中切换） |
 | | `KVMEM_API_KEY` | _(空)_ | 云端接口密钥（OpenAI 模式自动回退 `OPENAI_API_KEY`，Anthropic 模式自动回退 `ANTHROPIC_API_KEY`） |
 | **语音与防误触** | `DIVE_AUDIO_DIR` | `./audio` | 语音模型与 Sherpa 动态库目录 |
-| | `DIVE_VOICE_MODE` | `session` | 触发模式：`session`（语音会话）/ `ptt`（按住 `Alt+V`）/ `continuous` |
+| | `DIVE_VOICE_MODE` | `session` | 触发模式：`session`（默认待命，Windows 按住 `右 Ctrl` 即说即发，或轻按 `Alt+V` 连续对话）/ `ptt`（按住说话）/ `continuous` |
+| | `DIVE_PTT_KEY` | `rctrl` | Windows 全局单键按住说话键位（`rctrl` / `ralt` / `f2` / `f8` / `f9` / `pause` / `scrolllock` / `capslock` / `off`） |
 | | `DIVE_ECHO_SUPPRESS` | `aec` | 外放防误触：`aec`（自适应消除）/ `gate`（强抑制）/ `off`（关闭） |
 | | `DIVE_VOICE_IDLE_SEC` | `180` | `session` 模式下空闲自动待命秒数（`0` 关闭） |
 | | `DIVE_VAD_THRESHOLD` | `0.45` | Silero VAD 灵敏度（`0.25`–`0.85`，麦克风偏轻时可调到 `0.30`） |

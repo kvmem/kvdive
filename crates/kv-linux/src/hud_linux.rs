@@ -1706,6 +1706,10 @@ Gtk.main()
             self.set_voice_hotkey_mode(if enabled { "ptt" } else { "off" });
         }
 
+        pub fn ptt_shortcut_label(&self) -> Option<String> {
+            None
+        }
+
         pub fn begin_turn(&self, prompt: &str) {
             if let Some(ref hub) = self.hub {
                 hub.begin_turn(prompt);
@@ -1867,6 +1871,9 @@ mod stub_hud {
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
+        pub fn ptt_shortcut_label(&self) -> Option<String> {
+            None
+        }
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}

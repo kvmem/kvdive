@@ -21,10 +21,166 @@ use crate::loopback::{spawn_loopback_capture, LoopbackReference};
 use crate::vad::{find_sherpa_lib, SherpaLib, UtteranceDetector, VadOutput};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Tail window kept open after releasing the push-to-talk key so the speaker's
+/// final syllable is not clipped before closing the utterance.
+pub const PTT_RELEASE_TAIL_MS: u64 = 140;
+/// Minimum captured PTT duration (160 ms at 16 kHz s16le) to treat as intentional speech
+/// rather than an accidental tap.
+pub const PTT_MIN_AUDIO_BYTES: usize = 160 * 2 * 16;
+/// Maximum single PTT recording buffer (~30 s at 16 kHz s16le).
+pub const PTT_MAX_AUDIO_BYTES: usize = 16_000 * 2 * 30;
+/// Minimum RMS energy for a PTT recording to be forwarded to ASR (drops silent taps).
+pub const PTT_MIN_RMS: f32 = 0.004;
+
+static PIPELINE_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn now_monotonic_ms() -> u64 {
+    PIPELINE_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1
+}
+
+/// Compute normalized RMS amplitude (`0.0..=1.0`) of 16-bit little-endian mono PCM audio.
+pub fn pcm_s16le_rms(pcm: &[u8]) -> f32 {
+    let n = pcm.len() / 2;
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for i in 0..n {
+        let s = i16::from_le_bytes([pcm[2 * i], pcm[2 * i + 1]]) as f64 / 32768.0;
+        sum_sq += s * s;
+    }
+    (sum_sq / n as f64).sqrt() as f32
+}
+
+/// Returns `true` if a finalized push-to-talk buffer contains enough non-silent audio for ASR.
+pub fn is_valid_ptt_utterance(pcm: &[u8]) -> bool {
+    pcm.len() >= PTT_MIN_AUDIO_BYTES && pcm_s16le_rms(pcm) >= PTT_MIN_RMS
+}
+
+/// Compute the next `ptt_release_until_ms` value when `set_ptt_active(active)` transitions
+/// from `prev_active` -> `active` at monotonic timestamp `now_ms`.
+/// Returns `Some(deadline)` to store, or `None` when no update is needed (redundant release).
+#[inline]
+pub(crate) fn next_ptt_release_deadline(
+    prev_active: bool,
+    active: bool,
+    now_ms: u64,
+) -> Option<u64> {
+    if active {
+        Some(0)
+    } else if prev_active {
+        Some(now_ms.saturating_add(PTT_RELEASE_TAIL_MS))
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn is_in_ptt_release_tail(now_ms: u64, release_until_ms: u64) -> bool {
+    release_until_ms > 0 && now_ms < release_until_ms
+}
+
+/// Decide whether incoming mic frames should be handled by the direct Push-to-Talk capture
+/// path (zero idle VAD CPU, 140 ms release tail, RMS silent-tap guard, instant ASR dispatch
+/// on release) rather than the hands-free Silero VAD loop.
+///
+/// Direct PTT capture is active in:
+/// - `VoiceMode::Ptt` (unless flushing a prior hands-free utterance),
+/// - `VoiceMode::Session` standby (`!session_active` and `!in_speech`), so holding Right Ctrl
+///   on startup immediately records & dispatches a turn and returns cleanly to quiet standby,
+/// - Hands-free modes (`Session` active / `Continuous`) while `media_paused` is gating VAD and
+///   the user holds the PTT key to override playback gating.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn should_use_direct_ptt_capture(
+    mode: VoiceMode,
+    session_active: bool,
+    media_paused: bool,
+    in_speech: bool,
+    ptt_recording: bool,
+    ptt_active: bool,
+    in_ptt_tail: bool,
+) -> bool {
+    if ptt_recording {
+        return true;
+    }
+    if in_speech {
+        return false;
+    }
+    if mode == VoiceMode::Ptt || (mode == VoiceMode::Session && !session_active) {
+        return true;
+    }
+    media_paused && (ptt_active || in_ptt_tail)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PttCaptureBuffer {
+    recording: bool,
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PttStep {
+    Idle,
+    Recording,
+    DropEmpty,
+    ReadyToTranscribe(Vec<u8>),
+}
+
+impl PttCaptureBuffer {
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    pub(crate) fn push_frame(
+        &mut self,
+        chunk: &[u8],
+        muted: bool,
+        ptt_active: bool,
+        in_ptt_tail: bool,
+    ) -> PttStep {
+        if muted {
+            if self.recording {
+                self.recording = false;
+                self.buf.clear();
+                return PttStep::DropEmpty;
+            }
+            return PttStep::Idle;
+        }
+        if ptt_active || in_ptt_tail {
+            if !self.recording {
+                self.recording = true;
+                self.buf.clear();
+            }
+            let remaining = PTT_MAX_AUDIO_BYTES.saturating_sub(self.buf.len());
+            if remaining > 0 {
+                let take = chunk.len().min(remaining);
+                self.buf.extend_from_slice(&chunk[..take]);
+            }
+            return PttStep::Recording;
+        }
+        if self.recording {
+            self.recording = false;
+            let pcm = std::mem::take(&mut self.buf);
+            if is_valid_ptt_utterance(&pcm) {
+                return PttStep::ReadyToTranscribe(pcm);
+            }
+            return PttStep::DropEmpty;
+        }
+        PttStep::Idle
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiceMode {
@@ -92,6 +248,7 @@ pub struct VoicePipeline {
     voice_mode: Arc<AtomicU8>,
     session_active: Arc<AtomicBool>,
     ptt_active: Arc<AtomicBool>,
+    ptt_release_until_ms: Arc<AtomicU64>,
     echo_mode: Arc<AtomicU8>,
     aec_bypassed: Arc<AtomicBool>,
     media_paused: Arc<AtomicBool>,
@@ -105,6 +262,7 @@ pub struct VoicePipeline {
     asr: Arc<AsrServer>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn should_gate_vad_to_silence(
     in_speech: bool,
     echo_guard_active: bool,
@@ -112,7 +270,11 @@ fn should_gate_vad_to_silence(
     mode: VoiceMode,
     session_active: bool,
     ptt_active: bool,
+    in_ptt_release_tail: bool,
 ) -> bool {
+    if ptt_active || in_ptt_release_tail {
+        return false;
+    }
     match mode {
         VoiceMode::Session => {
             if !session_active || media_paused {
@@ -122,14 +284,7 @@ fn should_gate_vad_to_silence(
             }
             !in_speech && echo_guard_active
         }
-        VoiceMode::Ptt => {
-            if !ptt_active {
-                // When PTT key is not held, feed silence: prevents accidental wakes while idle
-                // AND cleanly closes an active utterance into VadOutput::Final on key release.
-                return true;
-            }
-            false
-        }
+        VoiceMode::Ptt => true,
         VoiceMode::Continuous => {
             if media_paused {
                 return true;
@@ -142,9 +297,9 @@ fn should_gate_vad_to_silence(
 fn should_drop_media_gated_segment(
     media_paused: bool,
     mode: VoiceMode,
-    ptt_active: bool,
+    utterance_used_ptt: bool,
 ) -> bool {
-    media_paused && mode != VoiceMode::Ptt && !ptt_active
+    media_paused && mode != VoiceMode::Ptt && !utterance_used_ptt
 }
 
 fn is_silent_tail_extension(cand: &[u8], full: &[u8]) -> bool {
@@ -205,6 +360,7 @@ impl VoicePipeline {
         let voice_mode = Arc::new(AtomicU8::new(VoiceMode::Session.to_u8()));
         let session_active = Arc::new(AtomicBool::new(false));
         let ptt_active = Arc::new(AtomicBool::new(false));
+        let ptt_release_until_ms = Arc::new(AtomicU64::new(0));
         let echo_mode = Arc::new(AtomicU8::new(init_echo.to_u8()));
         let aec_bypassed = Arc::new(AtomicBool::new(init_aec_bypass));
         let media_paused = Arc::new(AtomicBool::new(false));
@@ -235,9 +391,11 @@ impl VoicePipeline {
         let asr_bg = asr.clone();
         let cancel_bg = cancel.clone();
         let ev_tx_bg = ev_tx.clone();
+        let muted_bg = muted.clone();
         let voice_mode_bg = voice_mode.clone();
         let session_active_bg = session_active.clone();
         let ptt_active_bg = ptt_active.clone();
+        let ptt_release_bg = ptt_release_until_ms.clone();
         let echo_mode_bg = echo_mode.clone();
         let aec_bypassed_bg = aec_bypassed.clone();
         let media_paused_bg = media_paused.clone();
@@ -250,6 +408,8 @@ impl VoicePipeline {
                 tokio::task::JoinHandle<Result<asr::AsrResult>>,
             )> = None;
             let mut in_speech = false;
+            let mut utterance_used_ptt = false;
+            let mut ptt_capture = PttCaptureBuffer::default();
             let mut aec = EchoCanceller::new(if init_aec_bypass {
                 EchoSuppressMode::Off
             } else {
@@ -267,10 +427,68 @@ impl VoicePipeline {
                         None => break,
                     }
                 };
+                // Always drain the loopback ring in lockstep so latency stays bounded.
+                let ref_samples = loopback_ref_bg.drain_frame(chunk.len() / 2);
+
+                let now_ms = now_monotonic_ms();
                 let mode = VoiceMode::from_u8(voice_mode_bg.load(Ordering::Relaxed));
                 let sess_on = session_active_bg.load(Ordering::Relaxed);
+                let is_muted = muted_bg.load(Ordering::Relaxed);
                 let ptt_on = ptt_active_bg.load(Ordering::Relaxed);
+                let in_ptt_tail =
+                    is_in_ptt_release_tail(now_ms, ptt_release_bg.load(Ordering::Relaxed));
                 let is_media_paused = media_paused_bg.load(Ordering::Relaxed);
+
+                if should_use_direct_ptt_capture(
+                    mode,
+                    sess_on,
+                    is_media_paused,
+                    in_speech,
+                    ptt_capture.is_recording(),
+                    ptt_on,
+                    in_ptt_tail,
+                ) {
+                    match ptt_capture.push_frame(&chunk, is_muted, ptt_on, in_ptt_tail) {
+                        PttStep::Idle => {}
+                        PttStep::Recording => {
+                            if last_level_emit.elapsed() >= std::time::Duration::from_millis(60) {
+                                let rms = pcm_s16le_rms(&chunk);
+                                let level = ((rms * 6.5).sqrt()).clamp(0.0, 1.0);
+                                let _ = ev_tx.send(VoiceEvent::AudioLevel(level));
+                                last_level_emit = std::time::Instant::now();
+                            }
+                        }
+                        PttStep::DropEmpty => {
+                            let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
+                            let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                        }
+                        PttStep::ReadyToTranscribe(pcm) => {
+                            let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
+                            let _ = ev_tx.send(VoiceEvent::Transcribing);
+                            match asr_bg.transcribe(&pcm, false, cancel_bg.clone()).await {
+                                Ok(r) if !r.text.is_empty() => {
+                                    let _ = ev_tx.send(VoiceEvent::Transcript {
+                                        text: r.text,
+                                        asr_ms: r.ms,
+                                        reused: false,
+                                    });
+                                }
+                                Ok(_) => {
+                                    let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(VoiceEvent::Error(e.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (ptt_on || in_ptt_tail) && in_speech {
+                    utterance_used_ptt = true;
+                }
+
                 let gate_silence = should_gate_vad_to_silence(
                     in_speech,
                     chime::is_chime_echo_guard_active(),
@@ -278,10 +496,8 @@ impl VoicePipeline {
                     mode,
                     sess_on,
                     ptt_on,
+                    in_ptt_tail,
                 );
-
-                // Always drain the loopback ring in lockstep so latency stays bounded.
-                let ref_samples = loopback_ref_bg.drain_frame(chunk.len() / 2);
 
                 let processed_buf: Vec<u8>;
                 let vad_slice: &[u8] = if gate_silence {
@@ -312,18 +528,17 @@ impl VoicePipeline {
                 }
 
                 for out in detector.feed(vad_slice) {
-                    let drop_gated = should_drop_media_gated_segment(
-                        media_paused_bg.load(Ordering::Relaxed),
-                        mode,
-                        ptt_on,
-                    );
+                    let cur_media_paused = media_paused_bg.load(Ordering::Relaxed);
                     match out {
                         VadOutput::SpeechStart => {
-                            if drop_gated {
+                            let ptt_here = ptt_on || in_ptt_tail;
+                            if should_drop_media_gated_segment(cur_media_paused, mode, ptt_here) {
                                 in_speech = false;
+                                utterance_used_ptt = false;
                                 continue;
                             }
                             in_speech = true;
+                            utterance_used_ptt = ptt_here;
                             if let Some(tok) = active_preview_cancel.take() {
                                 tok.cancel();
                             }
@@ -331,7 +546,11 @@ impl VoicePipeline {
                             let _ = ev_tx.send(VoiceEvent::SpeechStart);
                         }
                         VadOutput::Rolling(pcm) => {
-                            if drop_gated {
+                            if should_drop_media_gated_segment(
+                                cur_media_paused,
+                                mode,
+                                utterance_used_ptt || ptt_on || in_ptt_tail,
+                            ) {
                                 continue;
                             }
                             if cached_preview.is_none() && active_preview_cancel.is_none() {
@@ -349,7 +568,11 @@ impl VoicePipeline {
                             }
                         }
                         VadOutput::Candidate(pcm) => {
-                            if drop_gated {
+                            if should_drop_media_gated_segment(
+                                cur_media_paused,
+                                mode,
+                                utterance_used_ptt || ptt_on || in_ptt_tail,
+                            ) {
                                 continue;
                             }
                             if let Some(tok) = active_preview_cancel.take() {
@@ -372,9 +595,11 @@ impl VoicePipeline {
                             cached_preview = Some((pcm, handle));
                         }
                         VadOutput::Final(pcm) => {
+                            let used_ptt = utterance_used_ptt || ptt_on || in_ptt_tail;
                             in_speech = false;
+                            utterance_used_ptt = false;
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
-                            if drop_gated {
+                            if should_drop_media_gated_segment(cur_media_paused, mode, used_ptt) {
                                 if let Some(tok) = active_preview_cancel.take() {
                                     tok.cancel();
                                 }
@@ -434,6 +659,7 @@ impl VoicePipeline {
             voice_mode,
             session_active,
             ptt_active,
+            ptt_release_until_ms,
             echo_mode,
             aec_bypassed,
             media_paused,
@@ -522,10 +748,9 @@ impl VoicePipeline {
 
     pub fn set_voice_mode(&self, mode: VoiceMode) {
         self.voice_mode.store(mode.to_u8(), Ordering::SeqCst);
-        if mode != VoiceMode::Ptt {
-            self.ptt_active.store(false, Ordering::SeqCst);
-        }
         if mode == VoiceMode::Continuous {
+            self.ptt_active.store(false, Ordering::SeqCst);
+            self.ptt_release_until_ms.store(0, Ordering::SeqCst);
             self.session_active.store(true, Ordering::SeqCst);
         }
     }
@@ -555,11 +780,21 @@ impl VoicePipeline {
     }
 
     pub fn set_ptt_active(&self, active: bool) {
-        self.ptt_active.store(active, Ordering::SeqCst);
+        let prev = self.ptt_active.swap(active, Ordering::SeqCst);
+        if let Some(deadline) = next_ptt_release_deadline(prev, active, now_monotonic_ms()) {
+            self.ptt_release_until_ms.store(deadline, Ordering::SeqCst);
+        }
     }
 
     pub fn is_ptt_active(&self) -> bool {
         self.ptt_active.load(Ordering::Relaxed)
+    }
+
+    pub fn is_in_ptt_release_tail(&self) -> bool {
+        is_in_ptt_release_tail(
+            now_monotonic_ms(),
+            self.ptt_release_until_ms.load(Ordering::Relaxed),
+        )
     }
 
     pub fn set_echo_suppress_mode(&self, mode: EchoSuppressMode) {
@@ -598,6 +833,9 @@ impl VoicePipeline {
 
     pub fn set_muted(&self, m: bool) {
         self.muted.store(m, Ordering::SeqCst);
+        if m {
+            self.ptt_release_until_ms.store(0, Ordering::SeqCst);
+        }
     }
 
     pub fn is_muted(&self) -> bool {
@@ -640,12 +878,13 @@ mod tests {
 
     #[test]
     fn gating_handles_session_ptt_and_continuous_modes() {
-        // Session mode: standby always gates (closing utterance on sleep); active passes except idle chime
+        // Session mode: standby always gates unless PTT held/tail; active passes except idle chime
         assert!(should_gate_vad_to_silence(
             false,
             false,
             false,
             VoiceMode::Session,
+            false,
             false,
             false
         ));
@@ -655,142 +894,462 @@ mod tests {
             false,
             VoiceMode::Session,
             false,
+            false,
             false
         ));
+        // Session standby with PTT held or in 140 ms release tail -> never gated
         assert!(!should_gate_vad_to_silence(
             false,
             false,
             false,
             VoiceMode::Session,
-            true,
-            false
-        ));
-        assert!(should_gate_vad_to_silence(
             false,
-            true,
-            false,
-            VoiceMode::Session,
             true,
             false
         ));
         assert!(!should_gate_vad_to_silence(
             true,
-            true,
-            false,
-            VoiceMode::Session,
-            true,
-            false
-        ));
-        // Session mode with active speaker media peak gate -> gated both idle and mid-speech
-        assert!(should_gate_vad_to_silence(
-            false,
             false,
             true,
             VoiceMode::Session,
-            true,
-            false
-        ));
-        assert!(should_gate_vad_to_silence(
-            true,
             false,
-            true,
-            VoiceMode::Session,
-            true,
-            false
-        ));
-
-        // Continuous mode: idle chime gates; active media peak gate always gates
-        assert!(!should_gate_vad_to_silence(
-            false,
-            false,
-            false,
-            VoiceMode::Continuous,
-            false,
-            false
-        ));
-        assert!(should_gate_vad_to_silence(
-            false,
-            true,
-            false,
-            VoiceMode::Continuous,
-            false,
-            false
-        ));
-        assert!(!should_gate_vad_to_silence(
-            true,
-            true,
-            false,
-            VoiceMode::Continuous,
-            false,
-            false
-        ));
-        assert!(should_gate_vad_to_silence(
-            false,
-            false,
-            true,
-            VoiceMode::Continuous,
-            false,
-            false
-        ));
-        assert!(should_gate_vad_to_silence(
-            true,
-            false,
-            true,
-            VoiceMode::Continuous,
-            false,
-            false
-        ));
-
-        // PTT mode: released always gates, held always passes (even while media_paused is active)
-        assert!(should_gate_vad_to_silence(
-            false,
-            false,
-            false,
-            VoiceMode::Ptt,
-            false,
-            false
-        ));
-        assert!(should_gate_vad_to_silence(
-            true,
-            false,
-            false,
-            VoiceMode::Ptt,
-            false,
-            false
-        ));
-        assert!(!should_gate_vad_to_silence(
-            false,
-            false,
-            false,
-            VoiceMode::Ptt,
             false,
             true
         ));
         assert!(!should_gate_vad_to_silence(
+            false,
+            false,
+            false,
+            VoiceMode::Session,
+            true,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            false,
+            true,
+            false,
+            VoiceMode::Session,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
+            true,
+            true,
+            false,
+            VoiceMode::Session,
+            true,
+            false,
+            false
+        ));
+        // Session mode with active speaker media peak gate -> gated unless PTT held/tail
+        assert!(should_gate_vad_to_silence(
+            false,
+            false,
+            true,
+            VoiceMode::Session,
+            true,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            true,
+            false,
+            true,
+            VoiceMode::Session,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
+            true,
+            false,
+            true,
+            VoiceMode::Session,
+            true,
+            false,
+            true
+        ));
+
+        // Continuous mode: idle chime gates; active media peak gate gates unless PTT held/tail
+        assert!(!should_gate_vad_to_silence(
+            false,
+            false,
+            false,
+            VoiceMode::Continuous,
+            false,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            false,
+            true,
+            false,
+            VoiceMode::Continuous,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
+            true,
+            true,
+            false,
+            VoiceMode::Continuous,
+            false,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            false,
+            false,
+            true,
+            VoiceMode::Continuous,
+            false,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            true,
+            false,
+            true,
+            VoiceMode::Continuous,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
+            false,
+            false,
+            true,
+            VoiceMode::Continuous,
+            false,
+            true,
+            false
+        ));
+
+        // PTT mode: released outside tail always gates, held or within tail always passes
+        assert!(should_gate_vad_to_silence(
+            false,
+            false,
+            false,
+            VoiceMode::Ptt,
+            false,
+            false,
+            false
+        ));
+        assert!(should_gate_vad_to_silence(
+            true,
+            false,
+            false,
+            VoiceMode::Ptt,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
+            false,
+            false,
+            false,
+            VoiceMode::Ptt,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
             true,
             true,
             true,
             VoiceMode::Ptt,
             false,
+            true,
+            false
+        ));
+        assert!(!should_gate_vad_to_silence(
+            true,
+            true,
+            true,
+            VoiceMode::Ptt,
+            false,
+            false,
             true
         ));
 
-        // Media-gated segment drops apply to hands-free modes, never PTT
+        // Media-gated segment drops apply to hands-free modes, never PTT-originated utterances
         assert!(should_drop_media_gated_segment(
             true,
             VoiceMode::Session,
             false
         ));
+        assert!(!should_drop_media_gated_segment(
+            true,
+            VoiceMode::Session,
+            true
+        ));
         assert!(should_drop_media_gated_segment(
             true,
             VoiceMode::Continuous,
             false
+        ));
+        assert!(!should_drop_media_gated_segment(
+            true,
+            VoiceMode::Continuous,
+            true
         ));
         assert!(!should_drop_media_gated_segment(true, VoiceMode::Ptt, false));
         assert!(!should_drop_media_gated_segment(true, VoiceMode::Ptt, true));
         assert!(!should_drop_media_gated_segment(
             false,
             VoiceMode::Session,
+            false
+        ));
+    }
+
+    #[test]
+    fn pcm_s16le_rms_and_ptt_utterance_filter_reject_short_or_silent_taps() {
+        assert_eq!(pcm_s16le_rms(&[]), 0.0);
+        assert_eq!(pcm_s16le_rms(&[0]), 0.0);
+        assert!(!is_valid_ptt_utterance(&[]));
+
+        // Short loud tap (< 160 ms = 5120 bytes): rejected even with strong energy
+        let short_loud: Vec<u8> = (0..500).flat_map(|_| (8000i16).to_le_bytes()).collect();
+        assert!(pcm_s16le_rms(&short_loud) > 0.2);
+        assert!(!is_valid_ptt_utterance(&short_loud));
+
+        // Long silent tap (>= 160 ms, RMS = 0.0): rejected
+        let long_silent = vec![0u8; PTT_MIN_AUDIO_BYTES * 2];
+        assert_eq!(pcm_s16le_rms(&long_silent), 0.0);
+        assert!(!is_valid_ptt_utterance(&long_silent));
+
+        // Long sub-threshold room hiss (amplitude 60 => RMS ~0.0018 < 0.004): rejected
+        let quiet_noise: Vec<u8> = (0..(PTT_MIN_AUDIO_BYTES / 2 + 128))
+            .flat_map(|_| (60i16).to_le_bytes())
+            .collect();
+        assert!(pcm_s16le_rms(&quiet_noise) < PTT_MIN_RMS);
+        assert!(!is_valid_ptt_utterance(&quiet_noise));
+
+        // Valid speech (>= 160 ms and RMS >= 0.004): accepted
+        let valid_speech: Vec<u8> = (0..(PTT_MIN_AUDIO_BYTES / 2 + 200))
+            .flat_map(|_| (3000i16).to_le_bytes())
+            .collect();
+        assert!(pcm_s16le_rms(&valid_speech) >= PTT_MIN_RMS);
+        assert!(is_valid_ptt_utterance(&valid_speech));
+    }
+
+    #[test]
+    fn ptt_release_tail_deadline_preserves_140ms_window_only_on_release_edge() {
+        // Pressing clears any lingering tail
+        assert_eq!(next_ptt_release_deadline(false, true, 1000), Some(0));
+        assert_eq!(next_ptt_release_deadline(true, true, 1000), Some(0));
+        // Transitioning held -> released opens a 140 ms tail window
+        assert_eq!(
+            next_ptt_release_deadline(true, false, 1000),
+            Some(1000 + PTT_RELEASE_TAIL_MS)
+        );
+        // Redundant false -> false does NOT re-open or extend tail
+        assert_eq!(next_ptt_release_deadline(false, false, 1050), None);
+
+        let deadline = 1000 + PTT_RELEASE_TAIL_MS;
+        assert!(is_in_ptt_release_tail(1000, deadline));
+        assert!(is_in_ptt_release_tail(deadline - 1, deadline));
+        assert!(!is_in_ptt_release_tail(deadline, deadline));
+        assert!(!is_in_ptt_release_tail(1000, 0));
+    }
+
+    #[test]
+    fn session_standby_ptt_capture_keeps_release_tail_and_drops_silent_taps() {
+        let speech_frame: Vec<u8> = (0..512).flat_map(|_| (4000i16).to_le_bytes()).collect(); // 1024 B = 32 ms
+        let tail_frame: Vec<u8> = (0..512).flat_map(|_| (2500i16).to_le_bytes()).collect();
+        let silent_frame = vec![0u8; 1024];
+
+        // Default startup state: VoiceMode::Session + session_active=false -> direct PTT capture
+        assert!(should_use_direct_ptt_capture(
+            VoiceMode::Session,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+
+        let mut cap = PttCaptureBuffer::default();
+        // Idle standby frames stay Idle
+        assert_eq!(cap.push_frame(&speech_frame, false, false, false), PttStep::Idle);
+        assert!(!cap.is_recording());
+
+        // Hold Right Ctrl for 5 frames (~160 ms)
+        for _ in 0..5 {
+            assert_eq!(
+                cap.push_frame(&speech_frame, false, true, false),
+                PttStep::Recording
+            );
+        }
+        assert!(cap.is_recording());
+
+        // Release Right Ctrl: during the 140 ms release tail, final syllable frames keep collecting
+        for _ in 0..4 {
+            assert_eq!(
+                cap.push_frame(&tail_frame, false, false, true),
+                PttStep::Recording
+            );
+        }
+
+        // Release tail expires -> finalized PCM contains BOTH held frames AND 140 ms tail frames
+        let step = cap.push_frame(&silent_frame, false, false, false);
+        match step {
+            PttStep::ReadyToTranscribe(pcm) => {
+                assert_eq!(pcm.len(), (5 + 4) * 1024);
+                assert_eq!(&pcm[..1024], &speech_frame[..]);
+                assert_eq!(&pcm[5 * 1024..6 * 1024], &tail_frame[..]);
+            }
+            other => panic!("expected ReadyToTranscribe, got {:?}", other),
+        }
+        assert!(!cap.is_recording());
+        // Returns seamlessly to quiet standby
+        assert_eq!(cap.push_frame(&speech_frame, false, false, false), PttStep::Idle);
+
+        // Accidental quick tap (< 160 ms) in Session standby -> dropped as DropEmpty
+        assert_eq!(
+            cap.push_frame(&speech_frame, false, true, false),
+            PttStep::Recording
+        );
+        assert_eq!(
+            cap.push_frame(&speech_frame, false, false, true),
+            PttStep::Recording
+        );
+        assert_eq!(
+            cap.push_frame(&silent_frame, false, false, false),
+            PttStep::DropEmpty
+        );
+
+        // Silent hold (>= 160 ms, RMS = 0) -> dropped as DropEmpty
+        for _ in 0..8 {
+            assert_eq!(
+                cap.push_frame(&silent_frame, false, true, false),
+                PttStep::Recording
+            );
+        }
+        assert_eq!(
+            cap.push_frame(&silent_frame, false, false, false),
+            PttStep::DropEmpty
+        );
+
+        // Muting mid-hold cancels capture cleanly
+        assert_eq!(
+            cap.push_frame(&speech_frame, false, true, false),
+            PttStep::Recording
+        );
+        assert_eq!(
+            cap.push_frame(&speech_frame, true, true, false),
+            PttStep::DropEmpty
+        );
+        assert!(!cap.is_recording());
+
+        // 30 s cap (`PTT_MAX_AUDIO_BYTES`) bounds buffer memory
+        let big_frame = vec![0x20u8; 32_768];
+        for _ in 0..40 {
+            assert_eq!(
+                cap.push_frame(&big_frame, false, true, false),
+                PttStep::Recording
+            );
+        }
+        match cap.push_frame(&silent_frame, false, false, false) {
+            PttStep::ReadyToTranscribe(pcm) => assert_eq!(pcm.len(), PTT_MAX_AUDIO_BYTES),
+            other => panic!("expected capped ReadyToTranscribe, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn handsfree_modes_stay_uninterrupted_while_media_paused_and_ptt_mode_work() {
+        // VoiceMode::Ptt always uses direct PTT capture when not flushing VAD speech
+        assert!(should_use_direct_ptt_capture(
+            VoiceMode::Ptt,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(should_use_direct_ptt_capture(
+            VoiceMode::Ptt,
+            false,
+            true,
+            false,
+            false,
+            true,
+            false
+        ));
+
+        // Active Session (session_active=true) & Continuous with media_paused=false:
+        // keep hands-free VAD running uninterrupted even if PTT key is pressed
+        assert!(!should_use_direct_ptt_capture(
+            VoiceMode::Session,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_use_direct_ptt_capture(
+            VoiceMode::Session,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_use_direct_ptt_capture(
+            VoiceMode::Continuous,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+
+        // Active Session / Continuous with media_paused=true: idle stays in gated VAD,
+        // holding PTT (or in release tail) engages direct PTT override cleanly
+        assert!(!should_use_direct_ptt_capture(
+            VoiceMode::Session,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(should_use_direct_ptt_capture(
+            VoiceMode::Session,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(should_use_direct_ptt_capture(
+            VoiceMode::Continuous,
+            true,
+            true,
+            false,
+            false,
+            false,
+            true
+        ));
+
+        // Exiting hands-free Session while mid-speech (`in_speech=true`): let VAD flush first
+        assert!(!should_use_direct_ptt_capture(
+            VoiceMode::Session,
+            false,
+            false,
+            true,
+            false,
+            false,
             false
         ));
     }
