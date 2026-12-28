@@ -1967,14 +1967,12 @@ impl AgentSession {
                                                         .is_some_and(|s| {
                                                             s.starts_with("confirmed/clipboard")
                                                         })
-                                                    && !v
-                                                        .get("ui_added")
+                                                    && v.get("ui_added")
                                                         .and_then(|x| x.as_array())
-                                                        .is_some_and(|a| !a.is_empty())
-                                                    && !v
-                                                        .get("ui_changed")
+                                                        .is_none_or(|a| a.is_empty())
+                                                    && v.get("ui_changed")
                                                         .and_then(|x| x.as_array())
-                                                        .is_some_and(|a| !a.is_empty())
+                                                        .is_none_or(|a| a.is_empty())
                                                 {
                                                     let cur_clicked_ctrl = v
                                                         .get("clicked_control")

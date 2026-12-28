@@ -1183,7 +1183,7 @@ pub async fn run_mic_mode(
                 if line.eq_ignore_ascii_case("m") || line.eq_ignore_ascii_case("mute") {
                     if let Some(ref v) = voice {
                         if settings_ctx.voice_mode == "session" {
-                            let next = !(v.is_session_active() && !v.is_muted());
+                            let next = !v.is_session_active() || v.is_muted();
                             v.set_muted(false);
                             v.set_session_active(next);
                             if next {
@@ -1246,7 +1246,7 @@ pub async fn run_mic_mode(
                     HudSignal::ToggleVoiceSession | HudSignal::Mute => {
                         if let Some(ref v) = voice {
                             if settings_ctx.voice_mode == "session" {
-                                let wake = !(v.is_session_active() && !v.is_muted());
+                                let wake = !v.is_session_active() || v.is_muted();
                                 v.set_muted(false);
                                 v.set_session_active(wake);
                                 if wake {
