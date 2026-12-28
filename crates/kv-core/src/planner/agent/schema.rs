@@ -548,7 +548,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "delegate_worker",
-                "description": "Delegate local file/workspace analysis, batch file organization, scripting, SQLite/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent in ONE complete call. NEVER use delegate_worker for live on-screen GUI buttons, browser dialogs/wizards, canvas clicks, or visual UI steps — handle those directly with GUI tools. Pass explicit `workdir` whenever the user names a folder. Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view the resulting file on screen.",
+                "description": "Delegate heavy multi-step analysis, batch file organization, scripting, image/data processing, multi-source web/document research, and office document generation (.xlsx/.docx/.pptx/.pdf/.html/.md/.csv/charts) to the external slow-brain coding agent in ONE complete call. Keep short direct GUI clicks, dialog confirmations, and quick single-app navigation on foreground GUI tools; when delegating a task that starts from an open window or unsaved canvas, include the active window title/context so the worker can inspect/export via its live desktop MCP bridge and display results back on screen. Pass explicit `workdir` whenever the user names a folder. Keep `open_output=false` by default; set `open_output=true` ONLY when the user explicitly asks to open/view the resulting file on screen.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -424,7 +424,7 @@ async fn mcp_handshake_tools_list_and_protocol_errors() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 4. tools/list exposes all 16 fast/full desktop tools
+    // 4. tools/list exposes all 18 fast/full desktop tools
     let list = srv
         .handle_rpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
         .await
@@ -435,7 +435,7 @@ async fn mcp_handshake_tools_list_and_protocol_errors() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 18);
     for required in [
         "desktop_do",
         "list_windows",

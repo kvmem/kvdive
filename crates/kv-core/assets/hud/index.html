@@ -193,7 +193,7 @@
   }
 
   .shell.mode-pill            { width: 188px; border-radius: var(--radius-pill); }
-  .shell.mode-pill.has-worker { width: 256px; }
+  .shell.mode-pill.has-worker { width: 356px; border-radius: 14px; }
   .shell.mode-listen          { width: 312px; border-radius: var(--radius-pill); }
   .shell.mode-live            { width: 376px; }
   .shell.mode-drawer          { width: 424px; }
@@ -1283,9 +1283,11 @@
         '</div>';
     } else if (mode === "pill") {
       const histCount = (snap.history || []).length;
-      const titleTxt = isStandby
-        ? ("待命 · " + wakeKey)
-        : (snap.state === "muted" ? "已静音" : (snap.worker ? humanWorkerTitle(snap.worker) : "KV-Dive"));
+      const titleTxt = snap.worker
+        ? humanWorkerTitle(snap.worker)
+        : (isStandby
+            ? ("待命 · " + wakeKey)
+            : (snap.state === "muted" ? "已静音" : "KV-Dive"));
       html =
         '<div class="pill-bar" data-drag="1">' +
           '<span class="orb' + (snap.worker ? ' pulse' : '') + '"></span>' +
@@ -1298,7 +1300,8 @@
             '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="' + escHtml(micBtnTitle) + '">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
             '<button class="icon-btn" data-act="open-drawer" title="展开详情">' + ICONS.chevDown + '</button>' +
           '</div>' +
-        '</div>';
+        '</div>' +
+        (snap.worker ? renderWorkerDock() : '');
     } else if (mode === "listen") {
       const sub = snap.prompt || (snap.state === "transcribing" ? "整理指令中…" : (snap.detail || "请说出指令…"));
       html =
