@@ -1275,17 +1275,26 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
                 match backend.capture_window(&w, cfg.visual_max_edge).await {
-                    Ok(url) => (
-                        json!({
+                    Ok(url) => {
+                        let mut receipt = json!({
                             "ok": true,
                             "window_id": w.id,
                             "title": w.title,
                             "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the top X and left Y rulers; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
-                        })
-                        .to_string(),
-                        Some(url),
-                        false,
-                    ),
+                        });
+                        if let Some(wb) = parse_window_bounds(&w) {
+                            let ww = (wb[2] - wb[0]).max(1);
+                            let wh = (wb[3] - wb[1]).max(1);
+                            let ar = ((ww as f64 / wh as f64) * 100.0).round() / 100.0;
+                            receipt["window_size_px"] = json!([ww, wh]);
+                            receipt["aspect_ratio"] = json!(ar);
+                            receipt["circle_ry_note"] = json!(format!(
+                                "In normalized 0..1000 space on this window, a true circle of horizontal radius rx has vertical radius ry = round(rx * {:.2})",
+                                ar
+                            ));
+                        }
+                        (receipt.to_string(), Some(url), false)
+                    }
                     Err(e) => (format!("error: {}", e), None, true),
                 }
             }
@@ -2232,6 +2241,179 @@ pub(super) async fn execute_agent_tool(
             }
             if ok && (visual_changed || screen_changed) {
                 receipt["moved_to"] = json!([end_x, end_y]);
+            }
+            (receipt.to_string(), None, !ok)
+        }
+        "draw_path" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let Some(strokes_val) = args.get("strokes") else {
+                return ("error: draw_path missing required `strokes` array".into(), None, true);
+            };
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
+            if last_visual.is_none() {
+                return (
+                    "error: capture a live screenshot of the drawing window first (call screenshot(full_screen=false)) so you can see the exact blank canvas boundaries below any top toolbar/ribbon before calling draw_path.".into(),
+                    None,
+                    true,
+                );
+            }
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let before_win = if cfg.verify_enabled {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
+            let wb_opt = parse_window_bounds(&before_win);
+            let aspect = wb_opt
+                .map(|wb| ((wb[2] - wb[0]).max(1) as f64) / ((wb[3] - wb[1]).max(1) as f64))
+                .unwrap_or(1.5);
+            let compiled = match super::draw::compile_draw_strokes(strokes_val, aspect) {
+                Ok(c) => c,
+                Err(e) => return (format!("error: invalid draw_path strokes: {}", e), None, true),
+            };
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let strokes_n = compiled.len();
+            let total_pts: usize = compiled.iter().map(|s| s.len()).sum();
+            telemetry.action(if desc.is_empty() {
+                format!("绘制路径 · {} 笔", strokes_n)
+            } else {
+                format!(
+                    "绘制 · {} ({} 笔)",
+                    desc.chars().take(20).collect::<String>(),
+                    strokes_n
+                )
+            });
+            if let (Some(wb), Some(first_pt)) = (wb_opt, compiled.first().and_then(|s| s.first())) {
+                let (hx, hy) = map_point(*first_pt, wb);
+                backend.emit_halo(&HaloTarget {
+                    x: hx,
+                    y: hy,
+                    width: Some(48),
+                    height: Some(36),
+                    label: if desc.is_empty() {
+                        format!("绘制 {} 笔", strokes_n)
+                    } else {
+                        format!("绘制 · {}", desc.chars().take(14).collect::<String>())
+                    },
+                    style: HaloStyle::Preview,
+                });
+            }
+            let before_gray = if cfg.verify_enabled {
+                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+            } else {
+                None
+            };
+            let ok = backend
+                .stroke_paths(&w, &compiled)
+                .await
+                .unwrap_or(false);
+            if ok {
+                if let (Some(wb), Some(last_pt)) = (wb_opt, compiled.last().and_then(|s| s.last())) {
+                    let (ex, ey) = map_point(*last_pt, wb);
+                    backend.emit_halo(&HaloTarget {
+                        x: ex,
+                        y: ey,
+                        width: Some(40),
+                        height: Some(36),
+                        label: "绘制完成".into(),
+                        style: HaloStyle::Click,
+                    });
+                }
+            }
+            let mut after_win: Option<WindowInfo> = None;
+            let mut after_title = w.title.clone();
+            let mut visual_changed = false;
+            let mut changed_px = 0usize;
+            if ok {
+                for delay_ms in [70u64, 90] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(cur) = backend
+                        .list_windows(true, cfg.verify_enabled)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                    {
+                        after_title = cur.title.clone();
+                        let v_changed =
+                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                        visual_changed = visual_changed || v_changed;
+                        after_win = Some(cur);
+                    }
+                    if let Some((bw, bh, ref bgray)) = before_gray {
+                        if let Some((aw, ah, agray)) =
+                            capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                        {
+                            if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
+                                let (hi_changed, px) = super::reanchor::detect_stroke_visual_change(
+                                    bw, bh, bgray, &aligned,
+                                );
+                                changed_px = px;
+                                if hi_changed {
+                                    visual_changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if visual_changed {
+                        break;
+                    }
+                }
+            }
+            let after_wid = after_win
+                .as_ref()
+                .map(|x| x.id.clone())
+                .unwrap_or_else(|| before_win.id.clone());
+            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            let title_changed = after_title != before_win.title;
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (1000i32, 1000i32, 0i32, 0i32);
+            for s in &compiled {
+                for p in s {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+            }
+            let mut receipt = json!({
+                "ok": ok,
+                "window_id": w.id,
+                "strokes_drawn": strokes_n,
+                "total_points": total_pts,
+                "stroke_bounds": [min_x, min_y, max_x, max_y],
+                "aspect_ratio": (aspect * 100.0).round() / 100.0,
+                "before_title": before_win.title,
+                "active_title": after_title,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+                "title_changed": title_changed,
+                "visual_changed": visual_changed,
+                "screen_changed": visual_changed,
+                "verify": if visual_changed {
+                    format!("confirmed/draw_visual({}px)", changed_px)
+                } else {
+                    "unchanged/none".into()
+                },
+            });
+            if let Some(wb) = wb_opt {
+                receipt["window_size_px"] = json!([(wb[2] - wb[0]).max(1), (wb[3] - wb[1]).max(1)]);
             }
             (receipt.to_string(), None, !ok)
         }

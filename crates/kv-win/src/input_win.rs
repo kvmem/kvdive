@@ -288,6 +288,138 @@ pub fn drag_window_relative_sync(
     send_at(ex, ey, abs | MOUSEEVENTF_LEFTUP)
 }
 
+/// Trace one or more continuous freehand mouse strokes (`0..1000` window-relative points)
+/// using adaptive pixel-space stepping so drawing/whiteboard apps capture smooth curves
+/// without stair-stepping or skipped segments.
+pub fn stroke_paths_window_relative_sync(
+    target: &WindowInfo,
+    strokes: &[Vec<[i32; 2]>],
+) -> bool {
+    if strokes.is_empty() {
+        return false;
+    }
+    let Some(hwnd) = id_to_hwnd(&target.id) else {
+        return false;
+    };
+    if unsafe { GetForegroundWindow() != hwnd } {
+        return false;
+    }
+    let Some(rect) = clamped_window_rect(hwnd)
+        .or_else(|| window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom]))
+    else {
+        return false;
+    };
+
+    // Map all strokes to screen pixels and reject the batch if any point hits a protected area.
+    let mut pixel_strokes: Vec<Vec<(i32, i32)>> = Vec::with_capacity(strokes.len());
+    for stroke in strokes {
+        if stroke.len() < 2 {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(stroke.len());
+        for pt in stroke {
+            let (px, py) = map_window_thousandths(rect, pt[0], pt[1]);
+            if is_protected_at(px, py) {
+                return false;
+            }
+            pts.push((px, py));
+        }
+        pixel_strokes.push(pts);
+    }
+    if pixel_strokes.is_empty() {
+        return false;
+    }
+
+    let send_at = |x: i32, y: i32, flags| -> bool {
+        let (ax, ay) = to_abs_virtual(x, y);
+        unsafe {
+            let inp = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ax,
+                        dy: ay,
+                        mouseData: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1
+        }
+    };
+    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+    for (s_idx, pts) in pixel_strokes.iter().enumerate() {
+        let (sx, sy) = pts[0];
+        if !send_at(sx, sy, abs | MOUSEEVENTF_MOVE) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(22));
+        if !send_at(sx, sy, abs | MOUSEEVENTF_LEFTDOWN) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(22));
+
+        let mut last = (sx, sy);
+        let mut since_sleep_px = 0.0f64;
+        for idx in 1..pts.len() {
+            let (nx, ny) = pts[idx];
+            let dx = nx - last.0;
+            let dy = ny - last.1;
+            let dist_px = ((dx * dx + dy * dy) as f64).sqrt();
+            if dist_px < 0.5 && idx + 1 < pts.len() {
+                continue;
+            }
+            // Flush WM_MOUSEMOVE at sharp vertices (> ~18 deg turn) and every ~12 px along smooth
+            // curves so curves stay sub-pixel smooth (<0.3px sagitta) while keeping multi-stroke
+            // batches fast even under Windows' default 15.6 ms timer tick.
+            let is_corner = if idx + 1 < pts.len() {
+                let (px, py) = pts[idx + 1];
+                let ndx = (px - nx) as f64;
+                let ndy = (py - ny) as f64;
+                let nlen = (ndx * ndx + ndy * ndy).sqrt();
+                if dist_px > 1.0 && nlen > 1.0 {
+                    let cos_a = ((dx as f64) * ndx + (dy as f64) * ndy) / (dist_px * nlen);
+                    cos_a < 0.95
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if dist_px > 14.0 {
+                let substeps = ((dist_px / 12.0).ceil() as i32).clamp(2, 32);
+                for k in 1..=substeps {
+                    let ix = last.0 + (dx * k) / substeps;
+                    let iy = last.1 + (dy * k) / substeps;
+                    let _ = send_at(ix, iy, abs | MOUSEEVENTF_MOVE);
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                since_sleep_px = 0.0;
+            } else {
+                let _ = send_at(nx, ny, abs | MOUSEEVENTF_MOVE);
+                since_sleep_px += dist_px;
+                if since_sleep_px >= 12.0 || is_corner {
+                    std::thread::sleep(Duration::from_millis(4));
+                    since_sleep_px = 0.0;
+                }
+            }
+            last = (nx, ny);
+        }
+
+        std::thread::sleep(Duration::from_millis(22));
+        if !send_at(last.0, last.1, abs | MOUSEEVENTF_LEFTUP) {
+            return false;
+        }
+        if s_idx + 1 < pixel_strokes.len() {
+            std::thread::sleep(Duration::from_millis(24));
+        }
+    }
+    true
+}
+
 pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
     let Some(hwnd) = id_to_hwnd(&target.id) else {
         return false;

@@ -344,6 +344,23 @@ mod win_impl {
             Ok(ok)
         }
 
+        async fn stroke_paths(
+            &self,
+            target: &WindowInfo,
+            strokes: &[Vec<[i32; 2]>],
+        ) -> Result<bool> {
+            let t = target.clone();
+            let s = strokes.to_vec();
+            let ok = tokio::task::spawn_blocking(move || {
+                input_win::stroke_paths_window_relative_sync(&t, &s)
+            })
+            .await?;
+            if ok {
+                capture_win::invalidate_capture_cache();
+            }
+            Ok(ok)
+        }
+
         async fn read_uia(
             &self,
             target: &WindowInfo,

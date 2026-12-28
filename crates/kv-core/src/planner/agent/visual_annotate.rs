@@ -265,11 +265,12 @@ pub(super) type ProcessedScreenshotWithSom = (
     Option<(u32, u32, Vec<u8>)>,
     bool,
     Vec<super::visual_som::SomCandidate>,
+    Option<[i32; 4]>,
 );
 
 /// Single-pass screenshot processor with optional on-demand pure-CPU Set-of-Mark overlay.
-/// Extracts the unannotated grayscale buffer BEFORE drawing rulers/crosshair/SoM badges so
-/// `reanchor_point` and frame-diff logic always operate on pristine pixels.
+/// Extracts the unannotated grayscale buffer and optional bounded inner artboard/canvas box
+/// BEFORE drawing rulers/crosshair/SoM badges so detectors operate on pristine pixels.
 pub(super) fn process_window_screenshot_with_som(
     raw_data_url: &str,
     last_ptr: Option<(i32, i32)>,
@@ -277,9 +278,10 @@ pub(super) fn process_window_screenshot_with_som(
     enable_som: bool,
 ) -> ProcessedScreenshotWithSom {
     let Some(mut img) = decode_rgb(raw_data_url) else {
-        return (raw_data_url.to_string(), None, false, Vec::new());
+        return (raw_data_url.to_string(), None, false, Vec::new(), None);
     };
     let gray = super::reanchor::rgb_to_gray_downscaled(&img, reanchor_w);
+    let canvas_box = super::reanchor::detect_inner_canvas_box(&img);
     let som_candidates = if enable_som {
         if let Some((gw, gh, ref gbuf)) = gray {
             let cands = super::visual_som::propose_som_candidates(gw, gh, gbuf, 24);
@@ -306,7 +308,7 @@ pub(super) fn process_window_screenshot_with_som(
         }
     }
     let encoded = encode_jpeg_url(&img, 86).unwrap_or_else(|| raw_data_url.to_string());
-    (encoded, gray, ptr_marked, som_candidates)
+    (encoded, gray, ptr_marked, som_candidates, canvas_box)
 }
 
 /// Single-pass screenshot processor: decodes `raw_data_url` ONCE into `RgbImage`, extracts
@@ -318,7 +320,7 @@ pub(super) fn process_window_screenshot_once(
     last_ptr: Option<(i32, i32)>,
     reanchor_w: u32,
 ) -> ProcessedScreenshot {
-    let (encoded, gray, marked, _) =
+    let (encoded, gray, marked, _, _) =
         process_window_screenshot_with_som(raw_data_url, last_ptr, reanchor_w, false);
     (encoded, gray, marked)
 }

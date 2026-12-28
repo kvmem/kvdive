@@ -541,6 +541,31 @@ pub trait DesktopBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Trace one or more continuous freehand mouse strokes (`[[x, y], ...]` in `0..1000`
+    /// window-relative coordinates) with left button held throughout each stroke.
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool> {
+        if strokes.is_empty() {
+            return Ok(false);
+        }
+        let mut any_ok = false;
+        for stroke in strokes {
+            if stroke.len() < 2 {
+                continue;
+            }
+            for win in stroke.windows(2) {
+                let ok = self
+                    .drag_window_relative(target, win[0][0], win[0][1], win[1][0], win[1][1])
+                    .await?;
+                any_ok |= ok;
+            }
+        }
+        Ok(any_ok)
+    }
+
     async fn read_uia(
         &self,
         target: &WindowInfo,
@@ -696,6 +721,11 @@ pub trait InputDriver: Send + Sync {
         to_x: i32,
         to_y: i32,
     ) -> Result<bool>;
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool>;
 }
 
 #[async_trait]
@@ -794,6 +824,13 @@ impl<T: DesktopBackend + ?Sized> InputDriver for T {
         ty: i32,
     ) -> Result<bool> {
         DesktopBackend::drag_window_relative(self, target, fx, fy, tx, ty).await
+    }
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool> {
+        DesktopBackend::stroke_paths(self, target, strokes).await
     }
 }
 

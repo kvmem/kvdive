@@ -856,6 +856,199 @@ pub fn drag_window_relative_sync(
     .unwrap_or(false)
 }
 
+pub fn stroke_paths_window_relative_sync(
+    target: &WindowInfo,
+    strokes: &[Vec<[i32; 2]>],
+) -> bool {
+    if strokes.is_empty() {
+        return false;
+    }
+    let Some(win) = parse_window_id(&target.id) else {
+        return false;
+    };
+    with_x11(|conn, _sn, root, sw, sh, atoms| {
+        let _ = focus_window_x11(conn, atoms, root, win);
+        let Some(r) = window_rect_root(conn, root, win) else {
+            return Ok(false);
+        };
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        let (bx, by, bw, bh) = if rr > l && bb > t {
+            (l, t, rr - l, bb - t)
+        } else {
+            (r.left, r.top, r.width(), r.height())
+        };
+
+        let mut pixel_strokes: Vec<Vec<(i32, i32)>> = Vec::with_capacity(strokes.len());
+        for stroke in strokes {
+            if stroke.len() < 2 {
+                continue;
+            }
+            let pts: Vec<(i32, i32)> = stroke
+                .iter()
+                .map(|p| {
+                    (
+                        bx + (bw * p[0].clamp(0, 1000)) / 1000,
+                        by + (bh * p[1].clamp(0, 1000)) / 1000,
+                    )
+                })
+                .collect();
+            pixel_strokes.push(pts);
+        }
+        if pixel_strokes.is_empty() {
+            return Ok(false);
+        }
+
+        if let Ok(c) = conn.query_pointer(root) {
+            if let Ok(rep) = c.reply() {
+                if rep.mask.contains(KeyButMask::BUTTON1) {
+                    let _ = conn.xtest_fake_input(
+                        BUTTON_RELEASE_EVENT,
+                        1,
+                        x11rb::CURRENT_TIME,
+                        x11rb::NONE,
+                        0,
+                        0,
+                        0,
+                    );
+                    mark_button_released(1);
+                    let _ = conn.sync();
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            }
+        }
+
+        for (s_idx, pts) in pixel_strokes.iter().enumerate() {
+            if is_input_cancelled() {
+                let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+                return Ok(false);
+            }
+            let (sx, sy) = pts[0];
+            record_synthetic_pointer(sx, sy, 950);
+            crate::hud_linux::suppress_takeover_for(950);
+            conn.xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                0,
+                x11rb::CURRENT_TIME,
+                root,
+                sx as i16,
+                sy as i16,
+                0,
+            )?
+            .check()?;
+            std::thread::sleep(Duration::from_millis(20));
+            mark_button_held(1);
+            conn.xtest_fake_input(
+                BUTTON_PRESS_EVENT,
+                1,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )?
+            .check()?;
+            std::thread::sleep(Duration::from_millis(22));
+
+            let mut last = (sx, sy);
+            let mut since_sleep_px = 0.0f64;
+            for idx in 1..pts.len() {
+                if is_input_cancelled() {
+                    let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+                    return Ok(false);
+                }
+                let (nx, ny) = pts[idx];
+                let dx = nx - last.0;
+                let dy = ny - last.1;
+                let dist_px = ((dx * dx + dy * dy) as f64).sqrt();
+                if dist_px < 0.5 && idx + 1 < pts.len() {
+                    continue;
+                }
+                let is_corner = if idx + 1 < pts.len() {
+                    let (px, py) = pts[idx + 1];
+                    let ndx = (px - nx) as f64;
+                    let ndy = (py - ny) as f64;
+                    let nlen = (ndx * ndx + ndy * ndy).sqrt();
+                    if dist_px > 1.0 && nlen > 1.0 {
+                        let cos_a = ((dx as f64) * ndx + (dy as f64) * ndy) / (dist_px * nlen);
+                        cos_a < 0.95
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if dist_px > 14.0 {
+                    let substeps = ((dist_px / 12.0).ceil() as i32).clamp(2, 32);
+                    for k in 1..=substeps {
+                        if is_input_cancelled() {
+                            let _ = release_all_inputs_on_conn(conn, root, Instant::now());
+                            return Ok(false);
+                        }
+                        let ix = last.0 + (dx * k) / substeps;
+                        let iy = last.1 + (dy * k) / substeps;
+                        record_synthetic_pointer(ix, iy, 350);
+                        crate::hud_linux::suppress_takeover_for(350);
+                        let _ = conn.xtest_fake_input(
+                            MOTION_NOTIFY_EVENT,
+                            0,
+                            x11rb::CURRENT_TIME,
+                            root,
+                            ix as i16,
+                            iy as i16,
+                            0,
+                        );
+                        let _ = conn.flush();
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    since_sleep_px = 0.0;
+                } else {
+                    record_synthetic_pointer(nx, ny, 350);
+                    crate::hud_linux::suppress_takeover_for(350);
+                    let _ = conn.xtest_fake_input(
+                        MOTION_NOTIFY_EVENT,
+                        0,
+                        x11rb::CURRENT_TIME,
+                        root,
+                        nx as i16,
+                        ny as i16,
+                        0,
+                    );
+                    let _ = conn.flush();
+                    since_sleep_px += dist_px;
+                    if since_sleep_px >= 12.0 || is_corner {
+                        std::thread::sleep(Duration::from_millis(4));
+                        since_sleep_px = 0.0;
+                    }
+                }
+                last = (nx, ny);
+            }
+
+            std::thread::sleep(Duration::from_millis(22));
+            record_synthetic_pointer(last.0, last.1, 350);
+            let rel = conn.xtest_fake_input(
+                BUTTON_RELEASE_EVENT,
+                1,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            );
+            mark_button_released(1);
+            rel?.check()?;
+            conn.sync()?;
+            if s_idx + 1 < pixel_strokes.len() {
+                std::thread::sleep(Duration::from_millis(24));
+            }
+        }
+        Ok(true)
+    })
+    .unwrap_or(false)
+}
+
 pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
     with_x11(|conn, screen_num, root, sw, sh, atoms| {
         if x < 0 || y < 0 || x >= sw || y >= sh {

@@ -482,6 +482,21 @@ impl DesktopBackend for StatefulMockBackend {
         Ok(true)
     }
 
+    async fn stroke_paths(&self, target: &WindowInfo, strokes: &[Vec<[i32; 2]>]) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        let total_pts: usize = strokes.iter().map(|s| s.len()).sum();
+        st.actions.push(format!(
+            "stroke_paths:{}:{}:{}",
+            target.id,
+            strokes.len(),
+            total_pts
+        ));
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(80);
+        }
+        Ok(true)
+    }
+
     async fn read_uia(
         &self,
         target: &WindowInfo,
@@ -5758,5 +5773,172 @@ async fn e2e_click_point_toggle_state_transition_preserves_visual_change_without
     assert!(
         !last_msg.contains("times in a row"),
         "legitimate toggle state flip must NOT trigger repeat-click nudge: {last_msg}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_draw_path_requires_screenshot_compiles_curves_and_auto_screenshots_hybrid_window() {
+    // Hybrid UIA+canvas app (e.g. Paint with ribbon buttons + blank canvas):
+    // 1. Calling draw_path before screenshot returns a clear guard error.
+    // 2. screenshot() returns window_size_px + aspect_ratio.
+    // 3. draw_path() compiles aspect-corrected arc + cubic bezier + smooth polyline,
+    //    dispatches stroke_paths in ONE call, and attaches an automatic post-stroke screenshot!
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc0".into(),
+            "draw_path".into(),
+            json!({
+                "description": "premature draw before screenshot",
+                "strokes": [{"arc": {"cx": 500, "cy": 500, "rx": 80, "start_deg": 0, "end_deg": 360}}]
+            }),
+        )]),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({
+                "description": "crescent and circle",
+                "strokes": [
+                    {"arc": {"cx": 300, "cy": 500, "rx": 80, "start_deg": 0, "end_deg": 360}},
+                    {"bezier": [[620, 360], [500, 440], [500, 560], [620, 640]]},
+                    {"points": [[620, 360], [560, 500], [620, 640]], "smooth": true}
+                ]
+            }),
+        )]),
+        MockReply::Content("已完成多笔画绘制并截图确认。".into()),
+    ])
+    .await;
+
+    let ribbon_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "无标题 - 画图".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "brush".into(),
+                kind: "Button".into(),
+                name: "画笔".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([200, 80, 260, 120]),
+            },
+            UiaElement {
+                key: "yellow".into(),
+                kind: "Button".into(),
+                name: "黄色".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([680, 80, 710, 110]),
+            },
+        ],
+    };
+
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let encode_solid = |v: u8| -> String {
+        let img = RgbImage::from_pixel(320, 200, Rgb([v, v, v]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("无标题 - 画图")],
+        uia_snapshots: VecDeque::from(vec![ribbon_snap]),
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![encode_solid(245), encode_solid(210)]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("在画布上画一个太阳和一个弯弯的月亮").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["draw_path", "screenshot", "draw_path"]);
+    assert!(out.reply.contains("已完成多笔画绘制"));
+
+    // Verify backend received compiled stroke_paths with 3 strokes and rich sampled points (>80 pts).
+    let actions = backend.st.lock().unwrap().actions.clone();
+    let stroke_act = actions
+        .iter()
+        .find(|a| a.starts_with("stroke_paths:100:3:"))
+        .expect("expected stroke_paths dispatch with 3 strokes");
+    let pts: usize = stroke_act.rsplit(':').next().unwrap().parse().unwrap();
+    assert!(pts >= 80, "expected smoothly sampled curves, got {pts} pts");
+
+    // Verify receipts & auto-attached post-stroke screenshot.
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+
+    // tc0 rejected before screenshot
+    let tc0_msg = agent_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tc0_msg.contains("capture a live screenshot"),
+        "expected screenshot-first guard error, got: {tc0_msg}"
+    );
+
+    // tc1 screenshot reported window_size_px & aspect_ratio
+    let tc1_msg = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_msg).unwrap();
+    assert_eq!(tc1_val["window_size_px"], json!([1600, 1000]));
+    assert_eq!(tc1_val["aspect_ratio"], json!(1.6));
+
+    // tc2 draw_path returned auto_screenshot=true and attached a fresh image_url on hybrid UIA window!
+    let tc2_msgs = agent_reqs[3].body["messages"].as_array().unwrap();
+    let tc2_tool = tc2_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc2_val: Value = serde_json::from_str(tc2_tool).unwrap();
+    assert_eq!(tc2_val["ok"], json!(true));
+    assert_eq!(tc2_val["strokes_drawn"], json!(3));
+    assert_eq!(tc2_val["auto_screenshot"], json!(true));
+    assert!(
+        tc2_msgs.last().unwrap().to_string().contains("image_url"),
+        "draw_path must attach updated post-stroke screenshot even on UIA-rich hybrid window"
     );
 }
