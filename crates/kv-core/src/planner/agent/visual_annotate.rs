@@ -315,7 +315,7 @@ pub(super) fn process_window_screenshot_with_som(
 /// the unannotated grayscale `LastVisualFrame` buffer, draws the 0..1000 border rulers and
 /// optional red last-pointer crosshair in-place, and encodes JPEG ONCE (eliminating 2 extra
 /// JPEG decodes + 1 re-encode per screenshot).
-pub(super) fn process_window_screenshot_once(
+pub(crate) fn process_window_screenshot_once(
     raw_data_url: &str,
     last_ptr: Option<(i32, i32)>,
     reanchor_w: u32,

@@ -2635,13 +2635,33 @@ async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
         && b["prefill_only"] == Value::Bool(true)
         && b["prompt_cache_key"] == "dive-agent-live"));
-    assert!(
-        logged.iter().any(|(p, _)| p == "/v1/vision/preencode"),
-        "expected sparse-UIA SpeechStart to fire concurrent /v1/vision/preencode"
+    let preencoded_url = logged
+        .iter()
+        .find(|(p, _)| p == "/v1/vision/preencode")
+        .and_then(|(_, b)| b["image_url"].as_str())
+        .expect("expected sparse-UIA SpeechStart to fire concurrent /v1/vision/preencode");
+    let turn1_img_url = logged
+        .iter()
+        .find(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b["kv_priority"] == "interactive"
+                && b["prompt_cache_key"] == "dive-agent-live"
+        })
+        .and_then(|(_, b)| b["messages"].as_array())
+        .and_then(|msgs| {
+            msgs.iter().find_map(|m| {
+                m["content"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|part| part["type"] == "image_url")
+                        .and_then(|part| part["image_url"]["url"].as_str())
+                })
+            })
+        })
+        .expect("expected Turn 1 agent request to carry prewarmed image_url");
+    assert_eq!(
+        preencoded_url, turn1_img_url,
+        "Turn 1 agent image_url MUST match pre-encoded /v1/vision/preencode bytes verbatim for VisionShm cache hit"
     );
-    assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
-        && b["kv_priority"] == "interactive"
-        && b["prompt_cache_key"] == "dive-agent-live"));
 }
 
 #[tokio::test]

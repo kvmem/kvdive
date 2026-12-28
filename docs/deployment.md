@@ -134,7 +134,7 @@ Agents deploying KV-Dive can verify every layer deterministically without intera
 ./kv-dive --version
 ./kv-dive --dump-config
 
-# 2. Structured 7-point health probe (expect JSON "ok": true)
+# 2. Structured 8-point health probe (expect JSON "ok": true)
 DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive doctor --json
 
 # 3. Live single-turn desktop smoke check (non-empty window list, no 401/connection error)
@@ -163,4 +163,5 @@ DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --test-audio sample.wav
 | Slow or failing voice asset downloads | Restricted access to HuggingFace / GitHub | Re-run with `--mirror` (`-UseMirror` on Windows), optional `GITHUB_MIRROR` prefix, or `--skip-voice` |
 | Linux HUD falls back to basic X11 card | Missing GTK3/WebKit2 GI bindings | Run `bash scripts/setup-linux.sh --install-deps` (auto-selects `gir1.2-webkit2-4.1` on 24.04 or `4.0` on 22.04) |
 | Speaker playback triggers voice commands | `echoSuppress` off or `continuous` mode active | Set `voiceMode: "session"` and `echoSuppress: "aec"` (or `"gate"`); ensure `pulseaudio-utils` is installed on Linux |
+| `doctor` warns on `local_gpu_kvmem` (Windows 8 GB GPU / BelowNormal priority) | Local 35B GGUF running under Task Scheduler `Priority=7` (`BelowNormal`) or tight WDDM VRAM (`< 900 MiB` free) | Set Task Scheduler `New-ScheduledTaskSettingsSet -Priority 4` (`Normal`), pass `--vision-elastic --elastic-physical-reserve-mib 1024`, or use a cloud API endpoint |
 | `sherpa-onnx` load failure | Version mismatch (`v1.x` instead of `v2.0.4`) | Remove old `.so`/`.dll` and re-run `setup-linux.sh` / `setup-win.ps1` |

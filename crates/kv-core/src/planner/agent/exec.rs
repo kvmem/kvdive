@@ -135,6 +135,7 @@ pub(super) async fn execute_agent_tool(
     just_zoomed: bool,
     escalate_refine: bool,
     visual_only_window: bool,
+    fast_intermediate: bool,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -1703,43 +1704,54 @@ pub(super) async fn execute_agent_tool(
             let mut after_title = w.title.clone();
             let mut visual_changed = typed_ok;
             if ok {
-                // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 45ms
-                // instead of sleeping 500ms on small icon/toggle/canvas updates.
-                let waits: &[u64] = if button == MouseButton::Hover {
-                    &[120u64, 120]
+                if fast_intermediate && button != MouseButton::Hover && compound_text.is_none() {
+                    // Intermediate click inside a multi-action batch: let the UI process the
+                    // click cleanly without spending 230 ms on redundant per-click verification
+                    // loops; the final action in the batch performs full settle + screenshot.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    visual_changed = true;
                 } else {
-                    &[45u64, 75, 110]
-                };
-                for (iter_idx, &delay_ms) in waits.iter().enumerate() {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    if let Some(cur) = backend
-                        .list_windows(true, cfg.verify_enabled)
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
-                    {
-                        after_title = cur.title.clone();
-                        let t_changed = after_title != before_win.title;
-                        let mut v_changed =
-                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
-                        if !v_changed && iter_idx <= 1 {
-                            if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
-                                if let Some((cw, ch, cgray)) =
-                                    capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 45ms
+                    // instead of sleeping 500ms on small icon/toggle/canvas updates.
+                    let waits: &[u64] = if button == MouseButton::Hover {
+                        &[120u64, 120]
+                    } else {
+                        &[45u64, 75, 110]
+                    };
+                    for (iter_idx, &delay_ms) in waits.iter().enumerate() {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if let Some(cur) = backend
+                            .list_windows(true, cfg.verify_enabled)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                        {
+                            after_title = cur.title.clone();
+                            let t_changed = after_title != before_win.title;
+                            let mut v_changed =
+                                assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                            if !v_changed && iter_idx <= 1 {
+                                if let Some(ref_frame) =
+                                    last_visual.filter(|f| f.window_id == w.id)
                                 {
-                                    let roi_mad = roi_visual_diff_mad(
-                                        ref_frame, &cgray, cw, ch, click_x, click_y,
-                                    );
-                                    if roi_mad >= 3.5 {
-                                        v_changed = true;
+                                    if let Some((cw, ch, cgray)) =
+                                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH)
+                                            .await
+                                    {
+                                        let roi_mad = roi_visual_diff_mad(
+                                            ref_frame, &cgray, cw, ch, click_x, click_y,
+                                        );
+                                        if roi_mad >= 3.5 {
+                                            v_changed = true;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        visual_changed = visual_changed || v_changed;
-                        after_win = Some(cur);
-                        if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
-                            break;
+                            visual_changed = visual_changed || v_changed;
+                            after_win = Some(cur);
+                            if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
+                                break;
+                            }
                         }
                     }
                 }

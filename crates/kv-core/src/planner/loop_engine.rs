@@ -1,13 +1,15 @@
 use crate::grounding::overlay::{
-    annotate_crop_anchor_ticks, annotate_window_ruler_0_to_1000, map_point, needs_crop_refinement,
-    query_vision_hit, query_vision_point, WINDOW_REFINE_POLICY, WINDOW_VISUAL_POLICY,
+    annotate_crop_anchor_ticks, map_point, needs_crop_refinement, query_vision_hit,
+    query_vision_point, WINDOW_REFINE_POLICY, WINDOW_VISUAL_POLICY,
 };
 use crate::grounding::surface::{
     has_substantive_controls, is_open_only_request, is_search_results_title, lookup_compact_key,
     merge_view, validate_decision, CompactAction, CompactHistoryEntry, ScreenPatch,
     SurfaceProjector, COMPACT_POLICY,
 };
-use crate::planner::agent::format_agent_prewarm_context;
+use crate::planner::agent::{
+    format_agent_prewarm_context, process_window_screenshot_once, REANCHOR_WORK_WIDTH,
+};
 use crate::planner::verify::{assess_change, Verdict, VerifyBudget};
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{
@@ -20,6 +22,16 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// A captured window image whose 0..1000 four-edge coordinate rulers have already been
+/// rendered once, paired with its unannotated grayscale working frame. Keeping the exact
+/// ruled JPEG bytes unchanged from `SpeechStart` `preencode_vision` into Turn 1 guarantees
+/// a byte-exact `VisionShm` cache hit and eliminates duplicate JPEG decode/re-encode work.
+#[derive(Debug, Clone)]
+pub struct PrewarmedVisual {
+    pub data_url: String,
+    pub gray: Option<(u32, u32, Vec<u8>)>,
+}
+
 pub struct PrewarmedScreen {
     pub window_id: String,
     pub window_title: String,
@@ -27,11 +39,26 @@ pub struct PrewarmedScreen {
     pub patch: ScreenPatch,
     pub projector: SurfaceProjector,
     pub prefilled_compact: bool,
-    pub image_data_url: Option<String>,
+    pub visual: Option<PrewarmedVisual>,
     pub vision_preencoded: bool,
     pub agent_context: Option<String>,
     pub agent_prefilled: bool,
     pub prefilled_at: Instant,
+}
+
+fn build_prewarmed_visual(raw_img: &str) -> Option<PrewarmedVisual> {
+    if raw_img.is_empty() {
+        return None;
+    }
+    let (ruled_url, gray_opt, _) =
+        process_window_screenshot_once(raw_img, None, REANCHOR_WORK_WIDTH);
+    if ruled_url.is_empty() {
+        return None;
+    }
+    Some(PrewarmedVisual {
+        data_url: ruled_url,
+        gray: gray_opt,
+    })
 }
 
 fn uia_snapshot_fingerprint(snap: &UiaTreeSnapshot) -> u64 {
@@ -82,15 +109,17 @@ pub async fn prefill_active_screen(
         if !vision_ok {
             return None;
         }
-        let img_opt = backend
+        let visual_opt = backend
             .capture_window(window, cfg.visual_max_edge)
             .await
-            .ok();
+            .ok()
+            .and_then(|raw| build_prewarmed_visual(&raw));
         let vis_fut = async {
-            if let Some(ref img) = img_opt {
+            if let Some(ref pv) = visual_opt {
                 if caps.vision_preencode {
                     return matches!(
-                        kv.preencode_vision(img, CancellationToken::new()).await,
+                        kv.preencode_vision(&pv.data_url, CancellationToken::new())
+                            .await,
                         Ok(true)
                     );
                 }
@@ -125,7 +154,7 @@ pub async fn prefill_active_screen(
             patch,
             projector,
             prefilled_compact: false,
-            image_data_url: img_opt,
+            visual: visual_opt,
             vision_preencoded,
             agent_context: agent_ctx_opt,
             agent_prefilled,
@@ -162,20 +191,22 @@ pub async fn prefill_active_screen(
             if !want_sparse_vision {
                 return (None, false);
             }
-            let img_opt = backend
+            let visual_opt = backend
                 .capture_window(window, cfg.visual_max_edge)
                 .await
-                .ok();
-            let ok = match img_opt.as_deref() {
-                Some(img) => matches!(
-                    kv.preencode_vision(img, CancellationToken::new()).await,
+                .ok()
+                .and_then(|raw| build_prewarmed_visual(&raw));
+            let ok = match visual_opt.as_ref() {
+                Some(pv) => matches!(
+                    kv.preencode_vision(&pv.data_url, CancellationToken::new())
+                        .await,
                     Ok(true)
                 ),
                 None => false,
             };
-            (img_opt, ok)
+            (visual_opt, ok)
         };
-        let (prefilled_compact, (image_data_url, vision_preencoded)) =
+        let (prefilled_compact, (visual, vision_preencoded)) =
             tokio::join!(text_fut, vis_fut);
         if prefilled_compact || vision_preencoded {
             return Some(PrewarmedScreen {
@@ -185,7 +216,7 @@ pub async fn prefill_active_screen(
                 patch,
                 projector,
                 prefilled_compact,
-                image_data_url,
+                visual,
                 vision_preencoded,
                 agent_context: agent_ctx_opt,
                 agent_prefilled: false,
@@ -220,20 +251,22 @@ pub async fn prefill_active_screen(
             if !want_sparse_vision {
                 return (None, false);
             }
-            let img_opt = backend
+            let visual_opt = backend
                 .capture_window(window, cfg.visual_max_edge)
                 .await
-                .ok();
-            let ok = match img_opt.as_deref() {
-                Some(img) => matches!(
-                    kv.preencode_vision(img, CancellationToken::new()).await,
+                .ok()
+                .and_then(|raw| build_prewarmed_visual(&raw));
+            let ok = match visual_opt.as_ref() {
+                Some(pv) => matches!(
+                    kv.preencode_vision(&pv.data_url, CancellationToken::new())
+                        .await,
                     Ok(true)
                 ),
                 None => false,
             };
-            (img_opt, ok)
+            (visual_opt, ok)
         };
-        let (agent_prefilled, (image_data_url, vision_preencoded)) =
+        let (agent_prefilled, (visual, vision_preencoded)) =
             tokio::join!(text_fut, vis_fut);
         if agent_prefilled || vision_preencoded {
             return Some(PrewarmedScreen {
@@ -243,7 +276,7 @@ pub async fn prefill_active_screen(
                 patch,
                 projector,
                 prefilled_compact: false,
-                image_data_url,
+                visual,
                 vision_preencoded,
                 agent_context: agent_ctx_opt,
                 agent_prefilled,
@@ -268,7 +301,7 @@ pub enum CompactOutcome {
         compact_final_hits: usize,
         visual_calls: usize,
         handoff: Option<String>,
-        handoff_image: Option<String>,
+        handoff_image: Option<PrewarmedVisual>,
     },
 }
 
@@ -443,7 +476,7 @@ pub async fn run_compact_loop(
                     pw.projector,
                     pw.patch,
                     Some(anchor.screen_user_msg),
-                    pw.image_data_url,
+                    pw.visual,
                     sig,
                 )
             }
@@ -453,7 +486,7 @@ pub async fn run_compact_loop(
                     && pw.prefilled_at.elapsed() <= Duration::from_secs(15) =>
             {
                 let sig = uia_snapshot_fingerprint(&pw.snap);
-                (pw.projector, pw.patch, None, pw.image_data_url, sig)
+                (pw.projector, pw.patch, None, pw.visual, sig)
             }
             _ => {
                 telemetry.observe(format!(
@@ -487,7 +520,7 @@ pub async fn run_compact_loop(
                 cfg,
                 window,
                 spoken,
-                prewarm_image.as_deref(),
+                prewarm_image.as_ref(),
                 &mut visual_calls,
                 telemetry,
                 cancel.clone(),
@@ -506,11 +539,12 @@ pub async fn run_compact_loop(
             handoff_image = live_img;
         } else if vision_ok {
             handoff_image = match prewarm_image {
-                Some(u) if !u.is_empty() => Some(u),
-                _ => backend
+                Some(pv) => Some(pv),
+                None => backend
                     .capture_window(window, cfg.visual_max_edge)
                     .await
-                    .ok(),
+                    .ok()
+                    .and_then(|raw| build_prewarmed_visual(&raw)),
             };
         }
         return CompactOutcome::Delegate {
@@ -673,7 +707,8 @@ pub async fn run_compact_loop(
                 handoff_image = backend
                     .capture_window(window, cfg.visual_max_edge)
                     .await
-                    .ok();
+                    .ok()
+                    .and_then(|raw| build_prewarmed_visual(&raw));
             }
             return CompactOutcome::Delegate {
                 compact_calls,
@@ -1472,16 +1507,21 @@ async fn try_window_visual(
     cfg: &EngineConfig,
     window: &WindowInfo,
     spoken: &str,
-    prewarm_image: Option<&str>,
+    prewarm_visual: Option<&PrewarmedVisual>,
     visual_calls: &mut usize,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
-) -> (Option<String>, Option<String>) {
-    let img = match prewarm_image {
-        Some(u) if !u.is_empty() => u.to_string(),
-        _ => match backend.capture_window(window, cfg.visual_max_edge).await {
-            Ok(i) => i,
-            Err(_) => return (None, None),
+) -> (Option<String>, Option<PrewarmedVisual>) {
+    let visual = match prewarm_visual {
+        Some(pv) if !pv.data_url.is_empty() => pv.clone(),
+        _ => match backend
+            .capture_window(window, cfg.visual_max_edge)
+            .await
+            .ok()
+            .and_then(|raw| build_prewarmed_visual(&raw))
+        {
+            Some(pv) => pv,
+            None => return (None, None),
         },
     };
     let prompt = format!(
@@ -1489,21 +1529,20 @@ async fn try_window_visual(
         serde_json::to_string(spoken).unwrap_or_default(),
         serde_json::to_string(&window.title).unwrap_or_default(),
     );
-    let ruled_img = annotate_window_ruler_0_to_1000(&img);
     *visual_calls += 1;
     let Some(hit) = query_vision_hit(
         kv,
         &cfg.model,
         WINDOW_VISUAL_POLICY,
         &prompt,
-        &ruled_img,
+        &visual.data_url,
         8,
         992,
         cancel.clone(),
     )
     .await
     else {
-        return (None, Some(img));
+        return (None, Some(visual));
     };
     let coarse_pt = hit.point;
     let mut label = hit.label;
@@ -1593,7 +1632,7 @@ async fn try_window_visual(
                             label = fine_label;
                         }
                     } else {
-                        return (None, Some(img));
+                        return (None, Some(visual));
                     }
                 }
             }
@@ -1759,7 +1798,7 @@ async fn try_window_visual(
             )
         }
     } else {
-        (None, Some(img))
+        (None, Some(visual))
     }
 }
 
