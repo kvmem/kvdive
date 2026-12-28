@@ -1,5 +1,7 @@
 # KV-Dive Architecture
 
+[简体中文](architecture.zh-CN.md) | English | [Documentation home](README.md)
+
 KV-Dive is organized around strict unidirectional boundaries so that OS automation, voice I/O, LLM transport, HUD presentation, MCP integration, and evaluation evolve independently without cross-layer coupling.
 
 ## Crate Dependency Graph

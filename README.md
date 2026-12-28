@@ -1,6 +1,6 @@
 # KV-Dive
 
-English | [简体中文](README.zh-CN.md) | [Deployment Guide](docs/deployment.md) | [中文部署手册](docs/deployment.zh-CN.md)
+[简体中文](README.zh-CN.md) | English | [Documentation](docs/README.md) | [Deployment Guide](docs/deployment.md) | [中文部署手册](docs/deployment.zh-CN.md)
 
 **KV-Dive** is a native Rust, local-first voice and MCP desktop agent for **Windows and Linux**, engineered for low-latency computer use alongside [KVMem](https://github.com/kvmem/kvmem).
 
@@ -269,6 +269,8 @@ See [benchmarks/README.md](benchmarks/README.md) for all 14 reproducible suites 
 
 ## Documentation & Community
 
+- [Documentation home](docs/README.md) — Bilingual navigation for getting started, configuration, architecture, deployment, and protocol reference.
+- [Configuration reference](docs/en/configuration.md) ([中文配置参考](docs/zh-CN/configuration.md)) — Settings file, provider modes, safety, voice, tracing, and environment overrides.
 - [CHANGELOG.md](CHANGELOG.md) — Release history and version highlights.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local dev workflow, test gates, and PR hygiene rules.
 - [docs/deployment.md](docs/deployment.md) ([中文部署手册](docs/deployment.zh-CN.md)) — End-to-end human & agent deployment guide (backend recipes, one-click Windows/Linux scripts, machine-verifiable checklist, troubleshooting).
