@@ -205,6 +205,7 @@ impl MediaGateTracker {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedLinuxSink {
     pub index: Option<String>,
@@ -322,6 +323,7 @@ pub fn classify_linux_sink_form_factor(
 }
 
 /// Parse `pactl list sinks` output and extract the block matching `default_sink`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_pactl_default_sink(
     default_sink: &str,
     sinks_text: &str,
