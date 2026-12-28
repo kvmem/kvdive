@@ -676,21 +676,46 @@ impl McpServer {
                     .and_then(|v| v.as_u64())
                     .map(|v| v as u32)
                     .unwrap_or(self.cfg.visual_max_edge);
+                let save_path_opt = args
+                    .get("save_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
                     if arr.len() >= 3 {
                         let cx = arr[0].as_i64().unwrap_or(0) as i32;
                         let cy = arr[1].as_i64().unwrap_or(0) as i32;
                         let sz = arr[2].as_u64().unwrap_or(420).clamp(64, 1600) as u32;
                         return match self.backend.crop_screen(cx, cy, sz).await {
-                            Ok(crop) => mcp_tool_with_image(
-                                json!({
+                            Ok(crop) => {
+                                let mut meta = json!({
                                     "ok": true,
                                     "mode": "region_crop",
                                     "crop_bounds": crop.crop_bounds,
                                     "capture_ms": t0.elapsed().as_millis() as u64,
-                                }),
-                                &crop.image_data_url,
-                            ),
+                                });
+                                if let Some(sp) = save_path_opt {
+                                    match save_clean_capture_data_url(
+                                        self.cfg.worker.as_ref(),
+                                        sp,
+                                        &crop.image_data_url,
+                                    ) {
+                                        Ok((saved, w_px, h_px)) => {
+                                            meta["saved_path"] =
+                                                json!(saved.to_string_lossy().into_owned());
+                                            meta["image_width"] = json!(w_px);
+                                            meta["image_height"] = json!(h_px);
+                                        }
+                                        Err(err) => {
+                                            return mcp_tool_json(
+                                                json!({"ok": false, "error": err}),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
+                                mcp_tool_with_image(meta, &crop.image_data_url)
+                            }
                             Err(e) => {
                                 mcp_tool_json(json!({"ok": false, "error": e.to_string()}), true)
                             }
@@ -699,17 +724,37 @@ impl McpServer {
                 }
                 if full_screen {
                     return match self.backend.capture_screen(max_edge).await {
-                        Ok(sc) => mcp_tool_with_image(
-                            json!({
+                        Ok(sc) => {
+                            let mut meta = json!({
                                 "ok": true,
                                 "mode": "full_screen",
                                 "screen": [sc.screen.left, sc.screen.top, sc.screen.right, sc.screen.bottom],
                                 "protected_count": sc.protected.len(),
                                 "overlays": sc.overlays,
                                 "capture_ms": t0.elapsed().as_millis() as u64,
-                            }),
-                            &sc.image_data_url,
-                        ),
+                            });
+                            if let Some(sp) = save_path_opt {
+                                match save_clean_capture_data_url(
+                                    self.cfg.worker.as_ref(),
+                                    sp,
+                                    &sc.image_data_url,
+                                ) {
+                                    Ok((saved, w_px, h_px)) => {
+                                        meta["saved_path"] =
+                                            json!(saved.to_string_lossy().into_owned());
+                                        meta["image_width"] = json!(w_px);
+                                        meta["image_height"] = json!(h_px);
+                                    }
+                                    Err(err) => {
+                                        return mcp_tool_json(
+                                            json!({"ok": false, "error": err}),
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                            mcp_tool_with_image(meta, &sc.image_data_url)
+                        }
                         Err(e) => mcp_tool_json(json!({"ok": false, "error": e.to_string()}), true),
                     };
                 }
@@ -726,23 +771,38 @@ impl McpServer {
                     .unwrap_or(self.worker_bridge);
                 match self.backend.capture_window(&w, max_edge).await {
                     Ok(url) => {
+                        let mut meta = json!({
+                            "ok": true,
+                            "mode": "window",
+                            "window_id": w.id,
+                            "title": w.title,
+                            "bounds": w.bounds,
+                            "ruler_0_to_1000": annotate_ruler,
+                            "capture_ms": t0.elapsed().as_millis() as u64,
+                        });
+                        if let Some(sp) = save_path_opt {
+                            // Always save the clean ruler-free image BEFORE overlaying 0..1000 rulers.
+                            match save_clean_capture_data_url(self.cfg.worker.as_ref(), sp, &url) {
+                                Ok((saved, w_px, h_px)) => {
+                                    meta["saved_path"] =
+                                        json!(saved.to_string_lossy().into_owned());
+                                    meta["image_width"] = json!(w_px);
+                                    meta["image_height"] = json!(h_px);
+                                }
+                                Err(err) => {
+                                    return mcp_tool_json(
+                                        json!({"ok": false, "error": err}),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
                         let final_url = if annotate_ruler {
                             annotate_window_ruler_0_to_1000(&url)
                         } else {
                             url
                         };
-                        mcp_tool_with_image(
-                            json!({
-                                "ok": true,
-                                "mode": "window",
-                                "window_id": w.id,
-                                "title": w.title,
-                                "bounds": w.bounds,
-                                "ruler_0_to_1000": annotate_ruler,
-                                "capture_ms": t0.elapsed().as_millis() as u64,
-                            }),
-                            &final_url,
-                        )
+                        mcp_tool_with_image(meta, &final_url)
                     }
                     Err(e) => mcp_tool_json(json!({"ok": false, "error": e.to_string()}), true),
                 }
@@ -1259,6 +1319,61 @@ fn normalize_key(raw: &str) -> &str {
     }
 }
 
+fn save_clean_capture_data_url(
+    worker_cfg: Option<&crate::types::WorkerConfig>,
+    raw_path: &str,
+    data_url: &str,
+) -> Result<(std::path::PathBuf, u32, u32), String> {
+    use base64::Engine as _;
+    use std::path::{Component, Path};
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("save_path is empty".into());
+    }
+    let expanded = expand_path(trimmed);
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("save_path must not contain parent directory traversal ('..')".into());
+    }
+    let ext = expanded
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return Err(format!(
+            "save_path must end with .png, .jpg, .jpeg, or .webp (got '{}')",
+            trimmed
+        ));
+    }
+    let target = if expanded.is_absolute() {
+        expanded
+    } else {
+        let base_dir = worker_cfg
+            .and_then(|w| w.workdir.as_deref())
+            .map(expand_path)
+            .unwrap_or_else(|| expand_path("~/KV-Dive-Workspace"));
+        base_dir.join(expanded)
+    };
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {}", parent.display(), e))?;
+    }
+    let (_, b64) = split_data_url(data_url);
+    let raw_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("failed to decode capture base64: {}", e))?;
+    let img = image::load_from_memory(&raw_bytes)
+        .map_err(|e| format!("failed to decode capture image: {}", e))?;
+    let (w, h) = (img.width(), img.height());
+    img.save(Path::new(&target))
+        .map_err(|e| format!("failed to write '{}': {}", target.display(), e))?;
+    Ok((target, w, h))
+}
+
 fn split_data_url(url: &str) -> (&str, &str) {
     if let Some(rest) = url.strip_prefix("data:") {
         if let Some((meta, b64)) = rest.split_once(",") {
@@ -1393,7 +1508,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "screenshot",
-            "description": "Capture a native-resolution screenshot (focused window, full screen via X11 MIT-SHM, or 1:1 region crop) returning an MCP image block and bounds metadata.",
+            "description": "Capture a native-resolution screenshot (focused window, full screen via X11 MIT-SHM, or 1:1 region crop) returning an MCP image block and bounds metadata. Optionally pass `save_path` (.png/.jpg/.webp) to export the raw ruler-free image to disk for direct pixel analysis, cropping, or image editing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1406,7 +1521,9 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                         "maxItems": 3,
                         "description": "Optional 1:1 screen crop [center_x, center_y, size_px]"
                     },
-                    "max_edge": { "type": "integer", "description": "Optional max edge downscale (0 for native 1:1)" }
+                    "max_edge": { "type": "integer", "description": "Optional max edge downscale (0 for native 1:1)" },
+                    "annotate_ruler": { "type": "boolean", "description": "Overlay 0..1000 border coordinate rulers on the returned image (default true in worker bridge)" },
+                    "save_path": { "type": "string", "description": "Optional .png/.jpg/.webp path (absolute or workspace-relative) to save the raw ruler-free capture on disk" }
                 }
             }
         }),
