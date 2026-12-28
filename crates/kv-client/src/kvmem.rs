@@ -68,6 +68,12 @@ pub struct ServerCapabilities {
     pub kvmem_budget: u64,
     #[serde(default)]
     pub kvmem_sparse_paging: bool,
+    #[serde(default)]
+    pub expert_cache_pct: Option<u8>,
+    #[serde(default)]
+    pub tight_vram_moe: bool,
+    #[serde(default)]
+    pub stale_vision_eviction: bool,
 }
 
 impl ServerCapabilities {
@@ -787,6 +793,7 @@ impl KvMemClient {
                                 "pin_registry" => caps.pin_registry = true,
                                 "vision_preencode" => caps.vision_preencode = true,
                                 "sparse_context_paging" => caps.kvmem_sparse_paging = true,
+                                "stale_vision_eviction" => caps.stale_vision_eviction = true,
                                 _ => {}
                             }
                         }
@@ -800,16 +807,35 @@ impl KvMemClient {
                     if let Some(sp) = v["kvmem_sparse_paging"].as_bool() {
                         caps.kvmem_sparse_paging = sp;
                     }
+                    if v["stale_vision_keep_recent"].as_u64().unwrap_or(0) > 0 {
+                        caps.stale_vision_eviction = true;
+                    }
+                    if let (Some(experts), Some(expert_slots)) =
+                        (v["experts"].as_u64(), v["expert_slots"].as_u64())
+                    {
+                        if let Some(raw_pct) = expert_slots.saturating_mul(100).checked_div(experts)
+                        {
+                            let all_cached = v["all_cached"].as_bool().unwrap_or(false)
+                                || v["all_cached"].as_u64().unwrap_or(0) >= 1;
+                            caps.expert_cache_pct = Some(raw_pct.min(100) as u8);
+                            caps.tight_vram_moe =
+                                !all_cached && expert_slots.saturating_mul(3) < experts;
+                        }
+                    }
                 }
             }
         }
-        // Fallback: probe `/metrics` for KVMem duplex deployments exposing
-        // `engine.duplex_protocol` / `engine.vision_preencode` without `/v1/kv/capabilities`.
-        if caps.codesign_version == 0 {
+        // Probe `/metrics` for KVMem deployments that expose engine telemetry
+        // (expert VRAM cache ratio, duplex fallback, sparse context metadata)
+        // without duplicating every hardware metric in `/v1/kv/capabilities`.
+        // Skip for v1 endpoints that already answered `/v1/kv/capabilities`.
+        if caps.codesign_version == 0
+            || (caps.codesign_version >= 2 && caps.expert_cache_pct.is_none())
+        {
             if let Ok(resp) = http
                 .get(self.endpoint_url("/metrics"))
                 .header("authorization", self.auth_header())
-                .timeout(Duration::from_millis(1500))
+                .timeout(Duration::from_millis(1200))
                 .send()
                 .await
             {
@@ -2312,6 +2338,36 @@ fn apply_metrics_capabilities(v: &Value, caps: &mut ServerCapabilities) {
     if !caps.kvmem_sparse_paging && caps.max_context > caps.kvmem_budget && caps.kvmem_budget > 0 {
         caps.kvmem_sparse_paging = true;
     }
+    if caps.expert_cache_pct.is_none() {
+        let experts = eng
+            .get("experts")
+            .and_then(|x| x.as_u64())
+            .or_else(|| eng.get("vram").and_then(|vr| vr.get("experts")).and_then(|x| x.as_u64()));
+        let expert_slots = eng
+            .get("expert_slots")
+            .and_then(|x| x.as_u64())
+            .or_else(|| {
+                eng.get("vram")
+                    .and_then(|vr| vr.get("expert_slots"))
+                    .and_then(|x| x.as_u64())
+            });
+        if let (Some(total), Some(slots)) = (experts, expert_slots) {
+            if let Some(raw_pct) = slots.saturating_mul(100).checked_div(total) {
+                let all_cached = eng
+                    .get("all_cached")
+                    .and_then(|x| x.as_bool().or_else(|| x.as_u64().map(|n| n >= 1)))
+                    .or_else(|| {
+                        eng.get("vram")
+                            .and_then(|vr| vr.get("all_cached"))
+                            .and_then(|x| x.as_bool().or_else(|| x.as_u64().map(|n| n >= 1)))
+                    })
+                    .unwrap_or(false);
+                caps.expert_cache_pct = Some(raw_pct.min(100) as u8);
+                caps.tight_vram_moe = !all_cached && slots.saturating_mul(3) < total;
+                caps.probed = true;
+            }
+        }
+    }
 }
 
 pub fn strip_json_fence(raw: &str) -> &str {
@@ -2486,6 +2542,34 @@ mod tests {
         assert!(caps.pin_registry);
         assert!(caps.vision_preencode);
         assert_eq!(caps.vision_available, Some(true));
+        assert_eq!(caps.expert_cache_pct, None);
+        assert!(!caps.tight_vram_moe);
+
+        // Tight 8 GB MoE VRAM profile (1454 / 10496 = 13% resident -> tight_vram_moe = true)
+        let metrics_8gb = json!({
+            "engine": {
+                "experts": 10496,
+                "expert_slots": 1454,
+                "all_cached": 0
+            }
+        });
+        let mut caps_8gb = ServerCapabilities::default();
+        apply_metrics_capabilities(&metrics_8gb, &mut caps_8gb);
+        assert_eq!(caps_8gb.expert_cache_pct, Some(13));
+        assert!(caps_8gb.tight_vram_moe);
+
+        // Generous 16 GB MoE VRAM profile (8206 / 10496 = 78% resident -> tight_vram_moe = false)
+        let metrics_16gb = json!({
+            "engine": {
+                "experts": 10496,
+                "expert_slots": 8206,
+                "all_cached": 0
+            }
+        });
+        let mut caps_16gb = ServerCapabilities::default();
+        apply_metrics_capabilities(&metrics_16gb, &mut caps_16gb);
+        assert_eq!(caps_16gb.expert_cache_pct, Some(78));
+        assert!(!caps_16gb.tight_vram_moe);
     }
 
     #[test]

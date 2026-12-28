@@ -2,6 +2,7 @@
 
 pub mod eval;
 pub mod modes;
+pub mod replay;
 pub mod setup;
 
 use clap::{Parser, Subcommand};
@@ -92,6 +93,27 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect recent per-turn traces, diagnose latency/KV anomalies, or export anonymized fixtures
+    Replay {
+        /// Number of recent turns to display (default: 15)
+        #[arg(long, default_value_t = 15)]
+        last: usize,
+        /// Explicit path to a turns.jsonl trace file (defaults to platform trace path)
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Sort displayed turns by slowest total elapsed_ms first
+        #[arg(long)]
+        slowest: bool,
+        /// Show only turns flagged with anomalies (LOW_KV_HIT, SLOW_TTFA, TOOL_ERROR, etc.)
+        #[arg(long)]
+        anomalies: bool,
+        /// Output machine-readable JSON summary and turn details
+        #[arg(long)]
+        json: bool,
+        /// Export selected turns as a PII-scrubbed anonymized regression fixture JSON file
+        #[arg(long, value_name = "OUT_PATH")]
+        export_fixture: Option<PathBuf>,
+    },
 }
 
 #[cfg(test)]
@@ -121,5 +143,27 @@ mod tests {
 
         let g = CliArgs::try_parse_from(["kv-dive", "--test-audio", "sample.wav"]).unwrap();
         assert_eq!(g.test_audio.as_deref(), Some("sample.wav"));
+
+        let h = CliArgs::try_parse_from([
+            "kv-dive",
+            "replay",
+            "--last",
+            "20",
+            "--anomalies",
+            "--json",
+            "--export-fixture",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            h.command,
+            Some(CliCommand::Replay {
+                last: 20,
+                anomalies: true,
+                json: true,
+                export_fixture: Some(_),
+                ..
+            })
+        ));
     }
 }
