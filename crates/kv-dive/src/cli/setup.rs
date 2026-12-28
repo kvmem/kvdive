@@ -95,7 +95,7 @@ pub async fn run_init(
             cfg.kvmem_url,
             cfg.api_mode.display_label()
         );
-        println!("         Start local KVMem or configure KVMEM_URL + DIVE_API_MODE (openai_compatible / openai_responses / anthropic_messages).");
+        println!("         Start local KVMem or configure DIVE_KVMEM_URL / KVMEM_URL + DIVE_API_MODE (openai_compatible / openai_responses / anthropic_messages).");
     }
 
     // Check optional local voice assets
@@ -115,6 +115,9 @@ pub async fn run_init(
         );
         println!("         - Text chat works immediately:  kv-dive --chat");
         println!("         - MCP server works immediately: kv-dive --mcp");
+        #[cfg(windows)]
+        println!("         - For voice (`--mic`), run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\setup-win.ps1 (add -UseMirror in CN)");
+        #[cfg(not(windows))]
         println!("         - For voice (`--mic`), place silero_vad.onnx, sherpa-onnx C-API, and SenseVoice-Small ONNX in {}", audio_dir.display());
     }
     println!("\nNext step: run `kv-dive doctor` to inspect all runtime checks.");
@@ -159,7 +162,21 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     }
 
     // 2. Permissions & settings.json
-    if prefs.source_path.is_some() && cfg.allow_apps && cfg.allow_system_input {
+    if let Some((ref bad_path, ref err)) = prefs.parse_error {
+        checks.push(DoctorCheck {
+            id: "permissions".into(),
+            status: "fail".into(),
+            summary: format!(
+                "Settings file {} failed to parse as JSON: {}",
+                bad_path.display(),
+                err
+            ),
+            fix: Some(format!(
+                "Fix the JSON syntax error in {} or run `kv-dive init --yes --force` to regenerate defaults",
+                bad_path.display()
+            )),
+        });
+    } else if prefs.source_path.is_some() && cfg.allow_apps && cfg.allow_system_input {
         checks.push(DoctorCheck {
             id: "permissions".into(),
             status: "ok".into(),
@@ -215,7 +232,7 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
                 cfg.kvmem_url,
                 cfg.api_mode.as_str()
             ),
-            fix: Some("Start local KVMem on 127.0.0.1:18200 or configure KVMEM_URL, DIVE_API_MODE, and API key".into()),
+            fix: Some("Start local KVMem on 127.0.0.1:18200 or configure DIVE_KVMEM_URL / KVMEM_URL, DIVE_API_MODE, and API key".into()),
         });
     }
 
@@ -356,6 +373,9 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
                 "ACTION REQUIRED (fix FAIL items above)"
             }
         );
+    }
+    if !report.ok {
+        std::process::exit(1);
     }
     Ok(())
 }

@@ -847,9 +847,8 @@ async fn e2e_fast_folder_ops_and_safety_validation() {
 #[tokio::test]
 async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
     let (url, rec) = spawn_mock_kvmem(vec![
-        // warm() 3 lanes
+        // warm() 2 lanes by default (fast + agent; dive-compact is lazy unless DIVE_WARM_COMPACT=1)
         MockReply::Content(r#"{"op":"cancel"}"#.into()),
-        MockReply::Content(r#"{"ready":true}"#.into()),
         MockReply::Content("Ready".into()),
         // fast -> controls
         MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
@@ -1267,9 +1266,8 @@ async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
 #[tokio::test]
 async fn e2e_kvmem_eviction_triggers_idle_one_turn_reseed() {
     let (url, rec) = spawn_mock_kvmem(vec![
-        // 3 warm_lane seeds (fast, compact, agent)
+        // 2 warm_lane seeds by default (fast + agent; dive-compact is lazy to save a retained KV slot)
         MockReply::Content(r#"{"op":"cancel"}"#.into()),
-        MockReply::Content(r#"{"done":true,"evidence":"idle"}"#.into()),
         MockReply::Content("Ready.".into()),
         // Simulated cache eviction on dive-fast: prompt=1340, cached=0!
         MockReply::ContentWithUsage {
@@ -1300,11 +1298,18 @@ async fn e2e_kvmem_eviction_triggers_idle_one_turn_reseed() {
 
     let reqs = rec.lock().unwrap();
     assert!(
-        reqs.len() >= 5,
+        reqs.len() >= 4,
         "expected automatic idle 1-turn reseed after cache miss, got {} requests",
         reqs.len()
     );
-    let reseed_req = &reqs[4].body;
+    // Verify warm() did NOT pre-warm zero-hit dive-compact by default
+    assert!(
+        reqs.iter()
+            .take(2)
+            .all(|r| r.body["prompt_cache_key"].as_str() != Some("dive-compact")),
+        "warm() must skip dive-compact by default unless DIVE_WARM_COMPACT=1"
+    );
+    let reseed_req = &reqs[3].body;
     assert_eq!(reseed_req["prompt_cache_key"], "dive-fast");
     assert_eq!(
         reseed_req["messages"].as_array().map(|a| a.len()),

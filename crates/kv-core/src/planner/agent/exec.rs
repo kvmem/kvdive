@@ -921,6 +921,10 @@ pub(super) async fn execute_agent_tool(
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
+            let is_tab_close = chords.iter().any(|(k, m)| {
+                (k.eq_ignore_ascii_case("w") || k.eq_ignore_ascii_case("f4"))
+                    && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
+            });
             let may_change_window = has_modifier
                 || chords.iter().any(|(k, _)| {
                     matches!(
@@ -977,6 +981,11 @@ pub(super) async fn execute_agent_tool(
                     {
                         break;
                     }
+                }
+                if is_tab_close {
+                    // Browser tab-strip close animation lags window-title updates by ~150ms on
+                    // Windows; wait briefly so attach_ui_diff reads the post-close TabItem list.
+                    tokio::time::sleep(Duration::from_millis(160)).await;
                 }
             }
             let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
@@ -1407,13 +1416,14 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = should_refine_target(
-                args.get("refine").and_then(|v| v.as_bool()),
-                target_desc,
-                just_zoomed,
-            );
+            let explicit_refine = args.get("refine").and_then(|v| v.as_bool());
             let mut click_x = (x as i32).clamp(1, 999);
             let mut click_y = (y as i32).clamp(1, 999);
+            let uia_grounded_non_tiny = explicit_refine.is_none()
+                && point_matches_ctrl_map(last_ctrl_map, click_x, click_y)
+                && !super::guardrails::is_tiny_or_ordinal_target(target_desc);
+            let want_refine = !uia_grounded_non_tiny
+                && should_refine_target(explicit_refine, target_desc, just_zoomed);
             let mut refined_json: Option<Value> = None;
             let mut refined_label = target_desc.to_string();
 
@@ -1482,7 +1492,7 @@ pub(super) async fn execute_agent_tool(
                     let (cx, cy) = map_point([click_x, click_y], wb);
                     let crop_sz = (((wb[2] - wb[0]) as f64) * 0.17)
                         .round()
-                        .clamp(520.0, 540.0) as u32;
+                        .clamp(448.0, 480.0) as u32;
                     if let Ok(crop) = backend.crop_screen(cx, cy, crop_sz).await {
                         telemetry.observe(format!(
                             "1:1 局部精定位 · {}",
@@ -1499,7 +1509,7 @@ pub(super) async fn execute_agent_tool(
                         let marked_crop =
                             annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
                         let refine_prompt = format!(
-                            "User request: {}\nTarget to click: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Stay on the row/group near y={} unless it is blank space, count carefully within that cluster from its visible left border, and return the EXACT visual center of the requested target (x,y in 2..998 of THIS crop). If this target is NOT visible anywhere inside this crop, return {{\"blocked\":true}}.",
+                            "Task: {}\nTarget: {}\nCoarse tick anchor: ({}, {}). Stay near row y={} unless blank; return exact target center (x,y in 2..998) or {{\"blocked\":true}}.",
                             serde_json::to_string(spoken).unwrap_or_default(),
                             serde_json::to_string(target_desc).unwrap_or_default(),
                             anchor_nx,
@@ -1920,7 +1930,7 @@ pub(super) async fn execute_agent_tool(
                         let marked_crop =
                             annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
                         let refine_prompt = format!(
-                            "User request: {}\nDraggable object/handle to grab at drag start: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Return the EXACT horizontal and vertical visual center of the ENTIRE draggable object/text phrase (NOT one edge or single letter) in 2..998 of THIS crop so dragging its center lands accurately. If this target is NOT visible anywhere inside this crop, return {{\"blocked\":true}}.",
+                            "Task: {}\nDraggable start target: {}\nCoarse tick anchor: ({}, {}). Return exact center of the ENTIRE draggable object/text (x,y in 2..998) or {{\"blocked\":true}}.",
                             serde_json::to_string(spoken).unwrap_or_default(),
                             serde_json::to_string(target_desc).unwrap_or_default(),
                             anchor_nx,

@@ -12,7 +12,8 @@ use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
-    default_settings_write_path, save_preferences_patch, Preferences, PreferencesPatch,
+    default_settings_write_path, load_preferences, save_preferences_patch, Preferences,
+    PreferencesPatch,
 };
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
@@ -21,7 +22,8 @@ use kv_core::types::{DesktopBackend, EngineConfig, HudEvent, WorkerHudStatus};
 use kv_linux::{HudHandle, HudSignal};
 #[cfg(not(target_os = "linux"))]
 use kv_win::{HudHandle, HudSignal};
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -279,6 +281,14 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         "  Permissions: allowDesktopApps={} allowSystemInput={}",
         cfg.allow_apps, cfg.allow_system_input
     );
+    let prefs_diag = load_preferences(None);
+    if let Some((ref bad_path, ref err)) = prefs_diag.parse_error {
+        println!(
+            "  Settings JSON ERROR ({}): {} (fix JSON or run `kv-dive init --yes --force`)",
+            bad_path.display(),
+            err
+        );
+    }
 
     if !kv_ok {
         std::process::exit(1);
@@ -756,6 +766,24 @@ impl RuntimeSettingsCtx {
     }
 }
 
+enum ChatEvent {
+    StdinLine(String),
+    StdinEof,
+    HudPrompt(String),
+}
+
+fn is_chat_exit_command(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "/quit" | "/exit" | ":q" | ":quit" | "quit" | "exit" | "退出"
+    )
+}
+
 pub async fn run_chat_mode(
     engine: Arc<DesktopEngine>,
     hud: HudHandle,
@@ -780,7 +808,7 @@ pub async fn run_chat_mode(
         if caps.has_codesign() { "ON" } else { "STOCK" },
         proxy_info
     );
-    println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；空行退出。");
+    println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；输入 /quit、exit 或空行退出。");
     if ep_ok {
         hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
     } else {
@@ -789,70 +817,145 @@ pub async fn run_chat_mode(
 
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-    let stdin_tx_bg = stdin_tx.clone();
+    let stdin_is_tty = io::stdin().is_terminal();
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<ChatEvent>();
+    let input_tx_bg = input_tx.clone();
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut line = String::new();
-        while stdin.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-            let trimmed = line.trim().to_string();
-            let _ = stdin_tx_bg.send(trimmed);
-            line.clear();
+        loop {
+            match stdin.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = input_tx_bg.send(ChatEvent::StdinEof);
+                    break;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim().to_string();
+                    let _ = input_tx_bg.send(ChatEvent::StdinLine(trimmed));
+                    line.clear();
+                }
+                Err(_) => {
+                    let _ = input_tx_bg.send(ChatEvent::StdinEof);
+                    break;
+                }
+            }
         }
     });
 
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pending_piped: VecDeque<String> = VecDeque::new();
+    let mut eof_received = false;
+
+    let spawn_chat_turn = |line: String,
+                           eng: Arc<DesktopEngine>,
+                           hud_c: HudHandle,
+                           done_notify: mpsc::UnboundedSender<()>|
+     -> tokio::task::JoinHandle<()> {
+        clear_os_input_cancel();
+        tokio::spawn(async move {
+            hud_c.begin_turn(&line);
+            let res = eng.run(&line).await;
+            println!("{}", format_turn_banner(&res));
+            if res.cancelled {
+                hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+            } else {
+                hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+            }
+            let _ = done_notify.send(());
+        })
+    };
+
     loop {
         tokio::select! {
-            Some(line) = stdin_rx.recv() => {
-                if line.is_empty() {
-                    break;
+            Some(()) = done_rx.recv() => {
+                if active_task.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
+                    active_task = None;
                 }
-                if line == ":prewarm" {
-                    let ok = engine.on_speech_start().await;
-                    let hit = if ok { engine.await_speech_prefill().await } else { false };
-                    println!("[预热] screen_prefill={}", hit);
-                    continue;
-                }
-                if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
-                    let had_fg = active_task
-                        .as_ref()
-                        .map(|h| !h.is_finished())
-                        .unwrap_or(false);
-                    if had_fg {
-                        let stop_ms = engine.stop_and_reset("chat_barge_in").await;
-                        if let Some(h) = active_task.take() {
-                            drain_or_abort(h, 150).await;
+                if active_task.is_none() {
+                    let mut should_exit = false;
+                    while let Some(next_line) = pending_piped.pop_front() {
+                        if is_chat_exit_command(&next_line) {
+                            should_exit = true;
+                            break;
                         }
-                        println!("[打断 {}ms] 已停止当前操作", stop_ms);
-                    } else if engine.running_workers_count().await > 0 {
-                        let ids = engine.cancel_workers(None).await;
-                        println!("[已取消后台任务] {:?}", ids);
-                    } else {
-                        println!("[已停止] 当前无进行中任务");
+                        if next_line == ":prewarm" {
+                            let ok = engine.on_speech_start().await;
+                            let hit = if ok { engine.await_speech_prefill().await } else { false };
+                            println!("[预热] screen_prefill={}", hit);
+                            continue;
+                        }
+                        active_task = Some(spawn_chat_turn(
+                            next_line,
+                            engine.clone(),
+                            hud.clone(),
+                            done_tx.clone(),
+                        ));
+                        break;
                     }
-                    hud_state(&hud, "ready", "已停止", "等待下一条指令");
-                    continue;
-                }
-                if let Some(h) = active_task.take() {
-                    let stop_ms = engine.interrupt("chat_steer").await;
-                    drain_or_abort(h, 200).await;
-                    println!("[改口 {}ms] 保留进度并切换至新指令：{}", stop_ms, line);
-                }
-                let eng = engine.clone();
-                let hud_c = hud.clone();
-                clear_os_input_cancel();
-                active_task = Some(tokio::spawn(async move {
-                    hud_c.begin_turn(&line);
-                    let res = eng.run(&line).await;
-                    println!("{}", format_turn_banner(&res));
-                    if res.cancelled {
-                        hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
-                    } else {
-                        hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
-                        kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                    if should_exit || (eof_received && active_task.is_none()) {
+                        break;
                     }
-                }));
+                }
+            }
+            Some(ev) = input_rx.recv() => {
+                match ev {
+                    ChatEvent::StdinEof => {
+                        eof_received = true;
+                        let busy = active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false);
+                        if !busy && pending_piped.is_empty() {
+                            break;
+                        }
+                    }
+                    ChatEvent::StdinLine(line) | ChatEvent::HudPrompt(line) => {
+                        let is_busy = active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false);
+                        // On non-TTY piped stdin, queue lines sequentially so a follow-up line or
+                        // `/quit` does not immediately cancel the previous turn at 0ms.
+                        if !stdin_is_tty && is_busy {
+                            pending_piped.push_back(line);
+                            continue;
+                        }
+                        if is_chat_exit_command(&line) {
+                            break;
+                        }
+                        if line == ":prewarm" {
+                            let ok = engine.on_speech_start().await;
+                            let hit = if ok { engine.await_speech_prefill().await } else { false };
+                            println!("[预热] screen_prefill={}", hit);
+                            continue;
+                        }
+                        if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
+                            if is_busy {
+                                let stop_ms = engine.stop_and_reset("chat_barge_in").await;
+                                if let Some(h) = active_task.take() {
+                                    drain_or_abort(h, 150).await;
+                                }
+                                println!("[打断 {}ms] 已停止当前操作", stop_ms);
+                            } else if engine.running_workers_count().await > 0 {
+                                let ids = engine.cancel_workers(None).await;
+                                println!("[已取消后台任务] {:?}", ids);
+                            } else {
+                                println!("[已停止] 当前无进行中任务");
+                            }
+                            hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                            continue;
+                        }
+                        if let Some(h) = active_task.take() {
+                            if !h.is_finished() {
+                                let stop_ms = engine.interrupt("chat_steer").await;
+                                drain_or_abort(h, 200).await;
+                                println!("[改口 {}ms] 保留进度并切换至新指令：{}", stop_ms, line);
+                            }
+                        }
+                        active_task = Some(spawn_chat_turn(
+                            line,
+                            engine.clone(),
+                            hud.clone(),
+                            done_tx.clone(),
+                        ));
+                    }
+                }
             }
             Some(sig) = sig_rx.recv() => {
                 match sig {
@@ -910,7 +1013,7 @@ pub async fn run_chat_mode(
                         );
                     }
                     HudSignal::SubmitPrompt(text) => {
-                        let _ = stdin_tx.send(text);
+                        let _ = input_tx.send(ChatEvent::HudPrompt(text));
                     }
                     HudSignal::ToggleVoiceSession | HudSignal::PttState(_) => {}
                     HudSignal::ToggleAutostart => {
@@ -1333,7 +1436,7 @@ pub async fn run_mic_mode(
                 if line.eq_ignore_ascii_case("m") || line.eq_ignore_ascii_case("mute") {
                     if let Some(ref v) = voice {
                         if settings_ctx.voice_mode == "session" {
-                            let next = !(v.is_session_active() && !v.is_muted());
+                            let next = !v.is_session_active() || v.is_muted();
                             v.set_muted(false);
                             v.set_session_active(next);
                             if next {
@@ -1396,7 +1499,7 @@ pub async fn run_mic_mode(
                     HudSignal::ToggleVoiceSession | HudSignal::Mute => {
                         if let Some(ref v) = voice {
                             if settings_ctx.voice_mode == "session" {
-                                let wake = !(v.is_session_active() && !v.is_muted());
+                                let wake = !v.is_session_active() || v.is_muted();
                                 v.set_muted(false);
                                 v.set_session_active(wake);
                                 if wake {
@@ -2008,4 +2111,19 @@ pub fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {
         }
         hud.push_activity(&ev);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_exit_commands_match_explicit_exits_without_catching_normal_tasks() {
+        for cmd in ["", "   ", "/quit", "/QUIT", "/exit", ":q", ":quit", "quit", "exit", "退出"] {
+            assert!(is_chat_exit_command(cmd), "should exit on {:?}", cmd);
+        }
+        for prompt in ["退出浏览器", "quit Chrome", "你好", "停", "/help"] {
+            assert!(!is_chat_exit_command(prompt), "should not exit on {:?}", prompt);
+        }
+    }
 }

@@ -126,6 +126,10 @@ impl AgentSession {
         self.compacted_up_to = 0;
     }
 
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty()
+    }
+
     /// Repair conversation history after a mid-turn interrupt / steer so all completed
     /// tool observations and KV prefixes are preserved while any dangling assistant
     /// `tool_calls` batch without matching tool responses is cleanly trimmed.
@@ -663,6 +667,8 @@ impl AgentSession {
         let mut stopped_by_repeat = false;
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
+        let mut same_out_nudges_total = 0usize;
+        let mut search_files_streak = 0usize;
         let mut retried_ctx_compact = false;
         let mut vision_compact_retries = 0usize;
         let mut retry_temperature: Option<f64> = None;
@@ -1961,14 +1967,12 @@ impl AgentSession {
                                                         .is_some_and(|s| {
                                                             s.starts_with("confirmed/clipboard")
                                                         })
-                                                    && !v
-                                                        .get("ui_added")
+                                                    && v.get("ui_added")
                                                         .and_then(|x| x.as_array())
-                                                        .is_some_and(|a| !a.is_empty())
-                                                    && !v
-                                                        .get("ui_changed")
+                                                        .is_none_or(|a| a.is_empty())
+                                                    && v.get("ui_changed")
                                                         .and_then(|x| x.as_array())
-                                                        .is_some_and(|a| !a.is_empty())
+                                                        .is_none_or(|a| a.is_empty())
                                                 {
                                                     let cur_clicked_ctrl = v
                                                         .get("clicked_control")
@@ -2345,12 +2349,18 @@ impl AgentSession {
                     } else if is_action_tool && !is_err {
                         last_clicked_control = None;
                     }
+                    if tc.name == "search_files" {
+                        search_files_streak += 1;
+                    } else {
+                        search_files_streak = 0;
+                    }
                     if repeat_count >= 2
                         || exact_sig_streak >= 4
                         || visual_noop_streak >= 4
                         || nearby_noop_streak >= 4
                         || total_no_change_streak >= 6
                         || focus_cycle_wraps >= 2
+                        || search_files_streak >= 6
                     {
                         stopped_by_repeat = true;
                     }
@@ -2562,7 +2572,9 @@ impl AgentSession {
                 }));
             }
 
-            if same_out_streak >= 4 {
+            if same_out_streak >= 4
+                || (same_out_streak >= 2 && same_out_nudges_total >= 1 && last_tool_name == "search_files")
+            {
                 tracing::info!(
                     "agent detected {} consecutive identical outputs from '{}'; synthesizing final reply",
                     same_out_streak + 1,
@@ -2571,6 +2583,7 @@ impl AgentSession {
                 break;
             } else if same_out_streak == 2 && !same_out_nudged {
                 same_out_nudged = true;
+                same_out_nudges_total += 1;
                 tracing::info!(
                     "agent nudging out of 3x identical-output streak on '{}'",
                     last_tool_name

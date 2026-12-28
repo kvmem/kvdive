@@ -30,6 +30,47 @@ static DIRECTED_TAB_SWITCH_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static MULTI_SENTENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[。；;]\s*[^\s。；;]").unwrap());
+static NUMBERED_STEP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:(?:^|[\s，,;；。])[1-9][\.、\)）]\s*\S|[①②③④⑤]|第[一二三四五1-5]步)").unwrap());
+
+/// Structural fast-lane bypass for utterances that are guaranteed to delegate to the
+/// unified desktop agent, saving a wasted `dive-fast -> delegate` round-trip (~0.9-1.4s)
+/// while keeping all short 1-shot reflex, window, folder, popup, and safety guardrails on `fast`.
+pub(crate) fn should_bypass_fast_lane(spoken: &str) -> bool {
+    let trimmed = spoken.trim();
+    let chars = trimmed.chars().count();
+    if chars > 72 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+        return true;
+    }
+    if chars < 42 {
+        return false;
+    }
+    if trimmed.contains('\n')
+        || MULTI_SENTENCE_RE.is_match(trimmed)
+        || NUMBERED_STEP_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    const SEQ_CONNECTORS: &[&str] = &[
+        "然后",
+        "接着",
+        "再把",
+        "并且",
+        "最后",
+        "同时",
+        " and then ",
+        ", then ",
+        " after that ",
+        " finally ",
+    ];
+    SEQ_CONNECTORS.iter().any(|k| lower.contains(k))
+}
 
 fn is_absolute_folder_path(p: &str) -> bool {
     DRIVE_FOLDER_RE.is_match(p) || (p.starts_with('/') && p.len() > 1)
@@ -453,7 +494,7 @@ pub async fn route_fast_with_rows(
         .cloned()
         .collect();
 
-    if !cfg.fast_enabled || spoken.chars().count() > 180 {
+    if !cfg.fast_enabled || should_bypass_fast_lane(spoken) {
         return FastOutcome::Delegate {
             route: "delegate".into(),
             focused,
@@ -1334,5 +1375,32 @@ mod tests {
         assert!(!keys_mismatch_context("回到文档顶部", &["documentStart"]));
         assert!(!keys_mismatch_context("回到页面最上面", &["documentStart"]));
         assert!(!keys_mismatch_context("滚动到页面底部", &["documentEnd"]));
+    }
+
+    #[test]
+    fn should_bypass_fast_lane_routes_complex_multistep_and_urls_direct_while_keeping_short_ops_fast()
+    {
+        // Short 1-shot reflex, window, folder, popup, and safety utterances stay on fast lane
+        assert!(!should_bypass_fast_lane("算了不用了"));
+        assert!(!should_bypass_fast_lane("关闭当前窗口"));
+        assert!(!should_bypass_fast_lane("把右下角的弹窗广告关掉"));
+        assert!(!should_bypass_fast_lane("把 draft.txt 改成 report.md"));
+        assert!(!should_bypass_fast_lane("永久删除这个文件夹里所有内容"));
+        assert!(!should_bypass_fast_lane("把未保存的文本编辑器关掉，弹出保存提示时选择不保存，不要关计算器"));
+
+        // Explicit URLs always delegate per fast policy
+        assert!(should_bypass_fast_lane("打开 https://example.com/docs"));
+        assert!(should_bypass_fast_lane("go to www.example.org"));
+
+        // Long (>72 chars) or >=42-char multi-step/multi-sentence utterances bypass straight to agent
+        assert!(should_bypass_fast_lane(
+            "请帮我先检查当前页面里的三个表单字段是否填写完整，然后切换到第二个标签页核对数据并点击提交按钮保存"
+        ));
+        assert!(should_bypass_fast_lane(
+            "1. 打开右侧面板确认配置项已全部开启 2. 修改副本数为 4 并点击底部的应用按钮保存变更"
+        ));
+        assert!(should_bypass_fast_lane(
+            "First inspect the active window values carefully. Then update the summary note and press Ctrl+S to save."
+        ));
     }
 }

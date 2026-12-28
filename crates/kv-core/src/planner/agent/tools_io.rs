@@ -1149,6 +1149,50 @@ fn name_matches_pattern(name: &str, pat: &str) -> bool {
     true
 }
 
+/// Extract a character-safe snippet centered around `[byte_start..byte_end]` so matches deep
+/// inside long lines (e.g. single-line JSON/HTML) remain clearly visible to the agent.
+fn extract_match_snippet(
+    line: &str,
+    byte_start: usize,
+    byte_end: usize,
+    radius_chars: usize,
+) -> String {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    if chars.len() <= radius_chars * 2 + 20 {
+        return line.trim().to_string();
+    }
+    let start_idx = chars
+        .iter()
+        .position(|(b, _)| *b >= byte_start)
+        .unwrap_or(0);
+    let end_idx = chars
+        .iter()
+        .position(|(b, _)| *b >= byte_end)
+        .unwrap_or(chars.len());
+    let win_start = start_idx.saturating_sub(radius_chars);
+    let win_end = (end_idx + radius_chars).min(chars.len());
+    let slice: String = chars[win_start..win_end].iter().map(|(_, c)| *c).collect();
+    let trimmed = slice.trim();
+    match (win_start > 0, win_end < chars.len()) {
+        (true, true) => format!("…{}…", trimmed),
+        (true, false) => format!("…{}", trimmed),
+        (false, true) => format!("{}…", trimmed),
+        (false, false) => trimmed.to_string(),
+    }
+}
+
+fn is_minified_web_asset(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "html" | "htm" | "js" | "mjs" | "cjs" | "css" | "svg" | "map"
+            )
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
     let raw_root = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let root = resolve_user_path(raw_root, default_cwd);
@@ -1180,8 +1224,10 @@ pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (Str
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
     let mut hits: Vec<(SystemTime, PathBuf, u64, Vec<Value>)> = Vec::new();
     let mut visited = 0usize;
+    let mut skipped_minified = 0usize;
     const MAX_VISITED: usize = 4000;
     const MAX_DEPTH: usize = 6;
+    const MINIFIED_LINE_LIMIT: usize = 16 * 1024;
 
     while let Some((dir, depth)) = stack.pop() {
         if visited >= MAX_VISITED {
@@ -1234,16 +1280,24 @@ pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (Str
                     continue;
                 }
                 let text = String::from_utf8_lossy(&bytes);
+                let web_asset = is_minified_web_asset(&p);
+                let mut file_skipped_minified = false;
                 for (i, line) in text.lines().enumerate() {
-                    let is_match = if let Some(ref re) = content_re {
-                        re.is_match(line)
+                    if web_asset && line.len() > MINIFIED_LINE_LIMIT {
+                        file_skipped_minified = true;
+                        continue;
+                    }
+                    let match_span = if let Some(ref re) = content_re {
+                        re.find(line).map(|m| (m.start(), m.end()))
                     } else if let Some(ref low) = content_low {
-                        line.to_lowercase().contains(low)
+                        line.to_lowercase()
+                            .find(low)
+                            .map(|pos| (pos, (pos + low.len()).min(line.len())))
                     } else {
-                        false
+                        None
                     };
-                    if is_match {
-                        let snippet: String = line.trim().chars().take(160).collect();
+                    if let Some((ms, me)) = match_span {
+                        let snippet = extract_match_snippet(line, ms, me, 80);
                         matched_lines.push(json!({"line": i + 1, "text": snippet}));
                         if matched_lines.len() >= 3 {
                             break;
@@ -1251,6 +1305,9 @@ pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (Str
                     }
                 }
                 if matched_lines.is_empty() {
+                    if file_skipped_minified {
+                        skipped_minified += 1;
+                    }
                     continue;
                 }
             }
@@ -1288,6 +1345,7 @@ pub(crate) fn tool_search_files(args: &Value, default_cwd: Option<&str>) -> (Str
             "ok": true,
             "root": root.to_string_lossy(),
             "scanned_files": visited,
+            "skipped_minified_files": skipped_minified,
             "total_matches": total_hits,
             "truncated": truncated,
             "results": results,
@@ -2098,6 +2156,35 @@ mod tests {
         let sv: Value = serde_json::from_str(&sout).unwrap();
         assert_eq!(sv["total_matches"], 1);
         assert_eq!(sv["results"][0]["matches"][0]["line"], 2);
+
+        // Long single-line file: match deep in the line must appear in centered snippet
+        let long_prefix = "x".repeat(2500);
+        let long_suffix = "y".repeat(2500);
+        std::fs::write(
+            dir.join("long_data.txt"),
+            format!("{}Release Code: ZETA-9901{}", long_prefix, long_suffix),
+        )
+        .unwrap();
+        // Minified 24KB single-line HTML bundle must be skipped rather than polluting results
+        std::fs::write(
+            dir.join("bundle.html"),
+            format!("<script>{}Release Code: NOISE-0000{}</script>", "a".repeat(20_000), "b".repeat(5_000)),
+        )
+        .unwrap();
+        let (lsout, lserr) = tool_search_files(
+            &json!({"path": ".", "content_pattern": "Release Code:\\s*[A-Z0-9-]+"}),
+            Some(&dir_s),
+        );
+        assert!(!lserr, "long-line search_files failed: {}", lsout);
+        let lsv: Value = serde_json::from_str(&lsout).unwrap();
+        assert_eq!(lsv["total_matches"], 1, "minified HTML bundle should be skipped");
+        assert_eq!(lsv["skipped_minified_files"], 1);
+        let snip = lsv["results"][0]["matches"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            snip.contains("Release Code: ZETA-9901"),
+            "snippet must center on match instead of line prefix: {}",
+            snip
+        );
 
         // preview_doc on PNG image
         let img = image::RgbImage::from_pixel(32, 24, image::Rgb([30, 120, 210]));

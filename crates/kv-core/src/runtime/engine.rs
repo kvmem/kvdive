@@ -887,18 +887,48 @@ impl DesktopEngine {
         } else {
             raw
         };
-        let fast_memory = self.snapshot_fast_memory().await;
-        let fast_res = route_fast_with_rows(
-            self.backend.as_ref(),
-            &self.kv,
-            &cfg,
-            fast_text,
-            cached_rows,
-            fast_memory.as_ref(),
-            &telemetry,
-            cancel.clone(),
-        )
-        .await;
+        // Active multi-turn agent continuation bypass: when the unified agent already holds
+        // live conversation history on GPU (`dive-agent-live`) and the user sends a substantive
+        // steer/follow-up (>28 chars), go straight into `agent` without parking `dive-agent-live`
+        // for a redundant `dive-fast -> delegate` hop.
+        let active_agent_followup = matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
+            && raw.chars().count() > 28
+            && self.agent.lock().await.has_history();
+        let fast_res = if active_agent_followup {
+            let rows = match cached_rows {
+                Some(r) => r,
+                None => self
+                    .backend
+                    .list_windows(false, false)
+                    .await
+                    .unwrap_or_default(),
+            };
+            let focused = rows.iter().find(|w| w.active && !w.min).cloned();
+            let others: Vec<WindowInfo> = rows
+                .iter()
+                .filter(|w| !w.active && !w.min)
+                .take(5)
+                .cloned()
+                .collect();
+            FastOutcome::Delegate {
+                route: "delegate".into(),
+                focused,
+                others,
+            }
+        } else {
+            let fast_memory = self.snapshot_fast_memory().await;
+            route_fast_with_rows(
+                self.backend.as_ref(),
+                &self.kv,
+                &cfg,
+                fast_text,
+                cached_rows,
+                fast_memory.as_ref(),
+                &telemetry,
+                cancel.clone(),
+            )
+            .await
+        };
 
         let mut prewarm_hit = false;
         let mut outcome = match fast_res {
