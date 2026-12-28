@@ -130,6 +130,282 @@ pub struct StreamProgress {
     pub elapsed_ms: u64,
 }
 
+const STREAM_FIRST_BYTE_MIN: Duration = Duration::from_secs(180);
+const STREAM_FIRST_BYTE_LARGE_IDLE_FLOOR: Duration = Duration::from_secs(240);
+const STREAM_FIRST_BYTE_MAX: Duration = Duration::from_secs(300);
+const STREAM_TOTAL_MIN: Duration = Duration::from_secs(600);
+const STREAM_PAYLOAD_BASE_BYTES: usize = 64 * 1024;
+const STREAM_PAYLOAD_BYTES_PER_EXTRA_SEC: usize = 2 * 1024;
+const STREAM_TEST_FIRST_BYTE_MULTIPLIER: u32 = 4;
+const STREAM_TOTAL_IDLE_MULTIPLIER: u32 = 10;
+
+/// Split timeout policy for SSE chat completion streams.
+///
+/// Unlike `reqwest::RequestBuilder::timeout` (which enforces a hard total
+/// wall-clock cap from request send through full response body completion),
+/// SSE streaming splits timeouts into three phases:
+/// - `first_byte_timeout`: covers waiting for HTTP response headers and the
+///   first non-empty SSE body bytes (tolerating model load, vision encoding,
+///   queue admission, or silent cold prefill on backends without heartbeats).
+/// - `idle_timeout`: per-chunk SSE read timeout once streaming starts; any
+///   received non-empty bytes — including PolyStrata's `: keep-alive\n\n`
+///   heartbeats and provider ping frames — reset this timer.
+/// - `total_timeout`: generous overall safety cap for the entire request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamTimeouts {
+    pub first_byte_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub total_timeout: Duration,
+}
+
+impl StreamTimeouts {
+    /// Compute split SSE timeouts from a caller's per-chunk `idle_timeout` and
+    /// serialized JSON payload size in bytes.
+    ///
+    /// For normal requests (`idle_timeout >= 1s`):
+    /// - `first_byte_timeout` scales across `180..=300s` with `payload_bytes`
+    ///   (at least `240s` when `idle_timeout >= 60s`, and always `>= idle_timeout`).
+    /// - `idle_timeout` is preserved verbatim as the per-chunk SSE read timeout.
+    /// - `total_timeout` is `max(idle_timeout * 10, 600s)` and at least
+    ///   `first_byte_timeout + idle_timeout`.
+    ///
+    /// For sub-second `idle_timeout` values (used in unit tests), `first_byte_timeout`
+    /// (`4x`) and `total_timeout` (`10x`) scale proportionally so multi-heartbeat
+    /// streams and timeout failure modes execute deterministically in milliseconds.
+    pub fn for_request(idle_timeout: Duration, payload_bytes: usize) -> Self {
+        let idle = idle_timeout.max(Duration::from_millis(1));
+        if idle < Duration::from_secs(1) {
+            return Self {
+                first_byte_timeout: idle.saturating_mul(STREAM_TEST_FIRST_BYTE_MULTIPLIER),
+                idle_timeout: idle,
+                total_timeout: idle.saturating_mul(STREAM_TOTAL_IDLE_MULTIPLIER),
+            };
+        }
+        let base_first_byte = idle
+            .saturating_mul(4)
+            .clamp(STREAM_FIRST_BYTE_MIN, STREAM_FIRST_BYTE_LARGE_IDLE_FLOOR);
+        let extra_bytes = payload_bytes.saturating_sub(STREAM_PAYLOAD_BASE_BYTES);
+        let extra_secs = (extra_bytes / STREAM_PAYLOAD_BYTES_PER_EXTRA_SEC) as u64;
+        let first_byte = base_first_byte
+            .saturating_add(Duration::from_secs(extra_secs))
+            .min(STREAM_FIRST_BYTE_MAX)
+            .max(idle);
+        let total = idle
+            .saturating_mul(STREAM_TOTAL_IDLE_MULTIPLIER)
+            .max(STREAM_TOTAL_MIN)
+            .max(first_byte.saturating_add(idle));
+        Self {
+            first_byte_timeout: first_byte,
+            idle_timeout: idle,
+            total_timeout: total,
+        }
+    }
+}
+
+struct StagedStreamTiming {
+    label: &'static str,
+    payload_bytes: usize,
+    first_byte_timeout: Duration,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    t0: Instant,
+    tokio_t0: tokio::time::Instant,
+    first_byte_deadline: tokio::time::Instant,
+    total_deadline: tokio::time::Instant,
+}
+
+impl StagedStreamTiming {
+    fn new(label: &'static str, payload_bytes: usize, timeouts: StreamTimeouts) -> Self {
+        let first_byte_timeout = timeouts.first_byte_timeout.max(Duration::from_millis(1));
+        let idle_timeout = timeouts.idle_timeout.max(Duration::from_millis(1));
+        let total_timeout = timeouts.total_timeout.max(Duration::from_millis(1));
+        let t0 = Instant::now();
+        let tokio_t0 = tokio::time::Instant::now();
+        Self {
+            label,
+            payload_bytes,
+            first_byte_timeout,
+            idle_timeout,
+            total_timeout,
+            t0,
+            tokio_t0,
+            first_byte_deadline: tokio_t0 + first_byte_timeout,
+            total_deadline: tokio_t0 + total_timeout,
+        }
+    }
+
+    fn into_reader<S>(self, stream: S) -> StagedSseReader<S> {
+        StagedSseReader {
+            stream,
+            label: self.label,
+            payload_bytes: self.payload_bytes,
+            first_byte_timeout: self.first_byte_timeout,
+            idle_timeout: self.idle_timeout,
+            total_timeout: self.total_timeout,
+            t0: self.t0,
+            first_byte_deadline: self.first_byte_deadline,
+            total_deadline: self.total_deadline,
+            last_activity: self.tokio_t0,
+            received_any_body_bytes: false,
+            total_body_bytes: 0,
+            raw_buf: Vec::new(),
+        }
+    }
+}
+
+struct StagedSseReader<S> {
+    stream: S,
+    label: &'static str,
+    payload_bytes: usize,
+    first_byte_timeout: Duration,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+    t0: Instant,
+    first_byte_deadline: tokio::time::Instant,
+    total_deadline: tokio::time::Instant,
+    last_activity: tokio::time::Instant,
+    received_any_body_bytes: bool,
+    total_body_bytes: usize,
+    raw_buf: Vec<u8>,
+}
+
+impl<S, B> StagedSseReader<S>
+where
+    S: futures_util::Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    /// Read the next non-empty SSE transport chunk and drain any complete
+    /// `\n`-terminated UTF-8 lines into `lines_out`. Returns `Ok(false)` on
+    /// clean upstream EOF.
+    async fn next_lines(
+        &mut self,
+        cancel: &CancellationToken,
+        lines_out: &mut Vec<String>,
+    ) -> Result<bool> {
+        lines_out.clear();
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= self.total_deadline {
+                return Err(anyhow!(
+                    "{} SSE total timeout: stream exceeded {} total limit ({} bytes received)",
+                    self.label,
+                    format_duration(self.total_timeout),
+                    self.total_body_bytes,
+                ));
+            }
+            let (step_deadline, waiting_first_byte, capped_by_total) =
+                if !self.received_any_body_bytes {
+                    if now >= self.first_byte_deadline {
+                        return Err(anyhow!(
+                            "{} prefill/first-byte timeout: no SSE data/heartbeat received within {} (payload {} bytes)",
+                            self.label,
+                            format_duration(self.first_byte_timeout),
+                            self.payload_bytes,
+                        ));
+                    }
+                    let capped = self.total_deadline < self.first_byte_deadline;
+                    (
+                        self.first_byte_deadline.min(self.total_deadline),
+                        true,
+                        capped,
+                    )
+                } else {
+                    let idle_deadline = self.last_activity + self.idle_timeout;
+                    if now >= idle_deadline {
+                        return Err(anyhow!(
+                            "{} SSE idle timeout: no data or keepalive received for {} (elapsed {:.1}s, {} bytes received)",
+                            self.label,
+                            format_duration(self.idle_timeout),
+                            self.t0.elapsed().as_secs_f64(),
+                            self.total_body_bytes,
+                        ));
+                    }
+                    let capped = self.total_deadline < idle_deadline;
+                    (idle_deadline.min(self.total_deadline), false, capped)
+                };
+
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
+                res = tokio::time::timeout_at(step_deadline, self.stream.next()) => match res {
+                    Ok(item) => item,
+                    Err(_elapsed) => {
+                        if capped_by_total {
+                            return Err(anyhow!(
+                                "{} SSE total timeout: stream exceeded {} total limit ({} bytes received)",
+                                self.label,
+                                format_duration(self.total_timeout),
+                                self.total_body_bytes,
+                            ));
+                        }
+                        if waiting_first_byte {
+                            return Err(anyhow!(
+                                "{} prefill/first-byte timeout: no SSE data/heartbeat received within {} (payload {} bytes)",
+                                self.label,
+                                format_duration(self.first_byte_timeout),
+                                self.payload_bytes,
+                            ));
+                        }
+                        return Err(anyhow!(
+                            "{} SSE idle timeout: no data or keepalive received for {} (elapsed {:.1}s, {} bytes received)",
+                            self.label,
+                            format_duration(self.idle_timeout),
+                            self.t0.elapsed().as_secs_f64(),
+                            self.total_body_bytes,
+                        ));
+                    }
+                }
+            };
+
+            let Some(chunk_res) = next else {
+                return Ok(false);
+            };
+            let bytes = match chunk_res {
+                Ok(b) => b,
+                Err(e) => {
+                    let detail = format_error_chain(&e);
+                    let kind = if e.is_timeout() {
+                        "timeout"
+                    } else {
+                        "upstream disconnect/read error"
+                    };
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "{} SSE {} after {:.1}s ({} bytes received): {}",
+                        self.label,
+                        kind,
+                        self.t0.elapsed().as_secs_f64(),
+                        self.total_body_bytes,
+                        detail
+                    )));
+                }
+            };
+            let slice = bytes.as_ref();
+            if slice.is_empty() {
+                continue;
+            }
+            // Any non-empty received bytes — including SSE keepalive comment lines
+            // (`: keep-alive\n\n`) — advance activity and reset the idle timer.
+            self.received_any_body_bytes = true;
+            self.total_body_bytes += slice.len();
+            self.last_activity = tokio::time::Instant::now();
+
+            self.raw_buf.extend_from_slice(slice);
+            while let Some(nl) = self.raw_buf.iter().position(|&b| b == b'\n') {
+                let drained = self.raw_buf.drain(..=nl);
+                let line = String::from_utf8_lossy(drained.as_slice())
+                    .trim()
+                    .to_string();
+                lines_out.push(line);
+            }
+            return Ok(true);
+        }
+    }
+
+    fn total_body_bytes(&self) -> usize {
+        self.total_body_bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScreenAnchorInfo {
     pub window_id: String,
@@ -1322,8 +1598,19 @@ impl KvMemClient {
             .json(payload)
             .send();
         let resp = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-            r = req => r.context("KVMem HTTP error")?,
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let detail = format_error_chain(&e);
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "KVMem HTTP error after {:.1}s: {}",
+                        t0.elapsed().as_secs_f64(),
+                        detail
+                    )));
+                }
+            },
         };
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1386,8 +1673,19 @@ impl KvMemClient {
             .json(&request)
             .send();
         let resp = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-            r = req => r.context("LLM HTTP error")?,
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let detail = format_error_chain(&e);
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "LLM HTTP error after {:.1}s: {}",
+                        t0.elapsed().as_secs_f64(),
+                        detail
+                    )));
+                }
+            },
         };
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1421,7 +1719,12 @@ impl KvMemClient {
     }
 
     /// Streaming SSE completion with instant mid-prefill / mid-decode abort and
-    /// automatic KVMem co-design priority & pin enrichment.
+    /// automatic KVMem co-design priority enrichment.
+    ///
+    /// `timeout` is treated as the per-chunk SSE **idle read timeout** (reset by any
+    /// received bytes, including `: keep-alive\n\n` heartbeats during long cold prefill),
+    /// rather than a hard total wall-clock cap. First-byte and overall safety caps are
+    /// derived via [`StreamTimeouts::for_request`].
     pub async fn complete_stream(
         &self,
         payload: &Value,
@@ -1434,6 +1737,11 @@ impl KvMemClient {
 
     /// Streaming SSE completion that periodically notifies `on_progress` (~350ms cadence)
     /// while generating long tool-call arguments or replies so HUDs stay responsive.
+    ///
+    /// `timeout` is treated as the per-chunk SSE **idle read timeout** (reset by any
+    /// received bytes, including `: keep-alive\n\n` heartbeats during long cold prefill),
+    /// rather than a hard total wall-clock cap. First-byte and overall safety caps are
+    /// derived via [`StreamTimeouts::for_request`].
     pub async fn complete_stream_with_progress<F>(
         &self,
         payload: &Value,
@@ -1444,63 +1752,196 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
-        match self.api_mode() {
-            LlmApiMode::OpenAiCompatible => {
-                self.complete_stream_with_progress_openai_compatible(
-                    payload,
-                    timeout,
-                    cancel,
-                    on_progress,
-                )
-                .await
-            }
-            mode => {
-                self.complete_stream_with_progress_provider(
-                    mode,
-                    payload,
-                    timeout,
-                    cancel,
-                    on_progress,
-                )
-                .await
-            }
-        }
+        let mode = self.api_mode();
+        let (path, body_bytes) = self.prepare_stream_request(mode, payload).await?;
+        let timeouts = StreamTimeouts::for_request(timeout, body_bytes.len());
+        self.complete_stream_prepared(mode, path, body_bytes, timeouts, cancel, on_progress)
+            .await
     }
 
-    async fn complete_stream_with_progress_openai_compatible<F>(
+    /// Streaming SSE completion with explicit [`StreamTimeouts`] control across all
+    /// supported wire protocol modes (`OpenAiCompatible`, `OpenAiResponses`, `AnthropicMessages`).
+    pub async fn complete_stream_with_timeouts<F>(
         &self,
         payload: &Value,
-        timeout: Duration,
+        timeouts: StreamTimeouts,
         cancel: CancellationToken,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<ChatResult>
     where
         F: FnMut(StreamProgress) + Send,
     {
+        let mode = self.api_mode();
+        let (path, body_bytes) = self.prepare_stream_request(mode, payload).await?;
+        self.complete_stream_prepared(mode, path, body_bytes, timeouts, cancel, on_progress)
+            .await
+    }
+
+    async fn prepare_stream_request(
+        &self,
+        mode: LlmApiMode,
+        payload: &Value,
+    ) -> Result<(&'static str, Vec<u8>)> {
         self.cancel_background().await;
-        let mut p = payload.clone();
-        p["stream"] = Value::Bool(true);
-        p["stream_options"] = json!({"include_usage": true});
-        self.enrich_codesign_fields(&mut p).await;
-        let t0 = Instant::now();
-        let send_fut = self
-            .http_client()
-            .post(self.endpoint_url("/v1/chat/completions"))
-            .header("authorization", self.auth_header())
-            .header("content-type", "application/json")
-            .timeout(timeout)
-            .json(&p)
-            .send();
-        let resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-            r = send_fut => r.context("KVMem stream HTTP error")?,
+        match mode {
+            LlmApiMode::OpenAiCompatible => {
+                let mut p = payload.clone();
+                p["stream"] = Value::Bool(true);
+                p["stream_options"] = json!({"include_usage": true});
+                self.enrich_codesign_fields(&mut p).await;
+                let body = serde_json::to_vec(&p).context("KVMem serialize stream payload")?;
+                Ok(("/v1/chat/completions", body))
+            }
+            LlmApiMode::OpenAiResponses => {
+                let req = openai_responses::build_request(payload, true);
+                let body = serde_json::to_vec(&req).context("LLM serialize stream payload")?;
+                Ok(("/v1/responses", body))
+            }
+            LlmApiMode::AnthropicMessages => {
+                let req = anthropic::build_request(payload, true);
+                let body = serde_json::to_vec(&req).context("LLM serialize stream payload")?;
+                Ok(("/v1/messages", body))
+            }
+        }
+    }
+
+    async fn open_staged_stream(
+        &self,
+        mode: LlmApiMode,
+        path: &str,
+        body_bytes: Vec<u8>,
+        timeouts: StreamTimeouts,
+        cancel: &CancellationToken,
+    ) -> Result<(reqwest::Response, StagedStreamTiming)> {
+        let label = if mode == LlmApiMode::OpenAiCompatible {
+            "KVMem"
+        } else {
+            "LLM"
         };
+        let timing = StagedStreamTiming::new(label, body_bytes.len(), timeouts);
+
+        // Intentionally omit `reqwest::RequestBuilder::timeout(...)`: reqwest's
+        // per-request timeout is a hard total wall-clock cap from send through full
+        // response body completion and would kill healthy long prefills/streams even
+        // when the server actively sends `: keep-alive\n\n` heartbeats.
+        let send_fut = self
+            .apply_auth(mode, self.http_client().post(self.endpoint_url(path)))
+            .header("content-type", "application/json")
+            .body(body_bytes)
+            .send();
+
+        let header_deadline = timing.first_byte_deadline.min(timing.total_deadline);
+        let header_capped_by_total = timing.total_deadline < timing.first_byte_deadline;
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
+            res = tokio::time::timeout_at(header_deadline, send_fut) => match res {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    let detail = format_error_chain(&e);
+                    return Err(anyhow::Error::new(e).context(format!(
+                        "{} stream upstream HTTP error after {:.1}s: {}",
+                        timing.label,
+                        timing.t0.elapsed().as_secs_f64(),
+                        detail
+                    )));
+                }
+                Err(_elapsed) => {
+                    if header_capped_by_total {
+                        return Err(anyhow!(
+                            "{} SSE total timeout: stream exceeded {} total limit while awaiting response headers",
+                            timing.label,
+                            format_duration(timing.total_timeout),
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "{} prefill/first-byte timeout: no response headers received within {} (payload {} bytes)",
+                        timing.label,
+                        format_duration(timing.first_byte_timeout),
+                        timing.payload_bytes,
+                    ));
+                }
+            }
+        };
+
         if !resp.status().is_success() {
             let status = resp.status();
-            return Err(anyhow!("KVMem stream HTTP {}", status));
+            let remaining_total = timing
+                .total_deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            let err_body_wait = timing
+                .idle_timeout
+                .min(Duration::from_secs(5))
+                .min(remaining_total);
+            let body = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
+                res = tokio::time::timeout(err_body_wait, resp.text()) => {
+                    res.ok().and_then(|r| r.ok()).unwrap_or_default()
+                }
+            };
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow!("{} stream HTTP {}", timing.label, status));
+            }
+            let max_snippet = if mode == LlmApiMode::OpenAiCompatible {
+                200
+            } else {
+                500
+            };
+            return Err(anyhow!(
+                "{} stream HTTP {}: {}",
+                timing.label,
+                status,
+                truncate_utf8(trimmed, max_snippet)
+            ));
         }
-        let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+
+        Ok((resp, timing))
+    }
+
+    async fn complete_stream_prepared<F>(
+        &self,
+        mode: LlmApiMode,
+        path: &str,
+        body_bytes: Vec<u8>,
+        timeouts: StreamTimeouts,
+        cancel: CancellationToken,
+        on_progress: F,
+    ) -> Result<ChatResult>
+    where
+        F: FnMut(StreamProgress) + Send,
+    {
+        let (resp, timing) = self
+            .open_staged_stream(mode, path, body_bytes, timeouts, &cancel)
+            .await?;
+        let t0 = timing.t0;
+        let reader = timing.into_reader(resp.bytes_stream());
+        match mode {
+            LlmApiMode::OpenAiCompatible => {
+                self.consume_stream_openai_compatible(reader, t0, cancel, on_progress)
+                    .await
+            }
+            mode => {
+                self.consume_stream_provider(mode, reader, t0, cancel, on_progress)
+                    .await
+            }
+        }
+    }
+
+    async fn consume_stream_openai_compatible<S, B, F>(
+        &self,
+        mut reader: StagedSseReader<S>,
+        t0: Instant,
+        cancel: CancellationToken,
+        mut on_progress: F,
+    ) -> Result<ChatResult>
+    where
+        S: futures_util::Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
+        F: FnMut(StreamProgress) + Send,
+    {
+        let mut lines = Vec::new();
         let mut content = String::new();
         let mut usage = Usage::default();
         let mut finish_reason: Option<String> = None;
@@ -1513,17 +1954,8 @@ impl KvMemClient {
         let mut total_args_bytes = 0usize;
         let mut total_reasoning_bytes = 0usize;
 
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-                item = stream.next() => item,
-            };
-            let Some(chunk_res) = next else { break };
-            let bytes = chunk_res.context("SSE read error")?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
+        while reader.next_lines(&cancel, &mut lines).await? {
+            for line in &lines {
                 if line.is_empty() || line.starts_with(':') {
                     continue;
                 }
@@ -1614,7 +2046,11 @@ impl KvMemClient {
             return Err(anyhow!("KVMem engine error (finish_reason=error)"));
         }
         if !saw_done && content.is_empty() && tc_map.is_empty() {
-            return Err(anyhow!("Truncated SSE stream"));
+            return Err(anyhow!(
+                "Truncated SSE stream: upstream closed connection after {:.1}s without [DONE] or output ({} bytes received)",
+                t0.elapsed().as_secs_f64(),
+                reader.total_body_bytes(),
+            ));
         }
         if saw_done
             && content.is_empty()
@@ -1657,68 +2093,29 @@ impl KvMemClient {
         })
     }
 
-    async fn complete_stream_with_progress_provider<F>(
+    async fn consume_stream_provider<S, B, F>(
         &self,
         mode: LlmApiMode,
-        payload: &Value,
-        timeout: Duration,
+        mut reader: StagedSseReader<S>,
+        t0: Instant,
         cancel: CancellationToken,
         mut on_progress: F,
     ) -> Result<ChatResult>
     where
+        S: futures_util::Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
+        B: AsRef<[u8]>,
         F: FnMut(StreamProgress) + Send,
     {
-        self.cancel_background().await;
-        let t0 = Instant::now();
-        let (path, request) = match mode {
-            LlmApiMode::OpenAiResponses => {
-                ("/v1/responses", openai_responses::build_request(payload, true))
-            }
-            LlmApiMode::AnthropicMessages => {
-                ("/v1/messages", anthropic::build_request(payload, true))
-            }
-            LlmApiMode::OpenAiCompatible => unreachable!(),
-        };
-        let req = self
-            .apply_auth(mode, self.http_client().post(self.endpoint_url(path)))
-            .header("content-type", "application/json")
-            .timeout(timeout)
-            .json(&request)
-            .send();
-        let resp = tokio::select! {
-            _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-            r = req => r.context("LLM stream HTTP error")?,
-        };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "LLM stream HTTP {}: {}",
-                status,
-                truncate_utf8(&body, 500)
-            ));
-        }
-
-        let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut lines = Vec::new();
         let mut event_name = String::new();
         let mut ttft_ms = 0u64;
         let mut last_progress_at = Instant::now();
         let mut oa_acc = openai_responses::SseAccumulator::default();
         let mut an_acc = anthropic::SseAccumulator::default();
 
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-                item = stream.next() => item,
-            };
-            let Some(chunk_res) = next else { break };
-            let bytes = chunk_res.context("SSE read error")?;
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim().to_string();
-                buf.drain(..=nl);
-                if line.is_empty() {
+        while reader.next_lines(&cancel, &mut lines).await? {
+            for line in &lines {
+                if line.is_empty() || line.starts_with(':') {
                     continue;
                 }
                 if let Some(name) = line.strip_prefix("event:") {
@@ -1806,10 +2203,21 @@ impl KvMemClient {
         }
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
-        let result = match mode {
-            LlmApiMode::OpenAiResponses => oa_acc.finish(elapsed_ms, ttft_ms)?,
-            LlmApiMode::AnthropicMessages => an_acc.finish(elapsed_ms, ttft_ms)?,
+        let finished = match mode {
+            LlmApiMode::OpenAiResponses => oa_acc.finish(elapsed_ms, ttft_ms),
+            LlmApiMode::AnthropicMessages => an_acc.finish(elapsed_ms, ttft_ms),
             LlmApiMode::OpenAiCompatible => unreachable!(),
+        };
+        let result = match finished {
+            Ok(res) => res,
+            Err(e) if e.to_string() == "Truncated SSE stream" => {
+                return Err(anyhow!(
+                    "Truncated SSE stream: upstream closed connection after {:.1}s without completion event or output ({} bytes received)",
+                    t0.elapsed().as_secs_f64(),
+                    reader.total_body_bytes(),
+                ));
+            }
+            Err(e) => return Err(e),
         };
         self.record_call_usage(&result.usage, result.ttft_ms).await;
         Ok(result)
@@ -1902,6 +2310,35 @@ pub fn strip_json_fence(raw: &str) -> &str {
         }
     }
     t
+}
+
+fn format_duration(d: Duration) -> String {
+    if d >= Duration::from_secs(1) && d.subsec_millis() == 0 {
+        format!("{}s", d.as_secs())
+    } else if d >= Duration::from_secs(1) {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+/// Format an error together with its full `std::error::Error::source` chain for
+/// diagnostic reporting, omitting empty entries and consecutive duplicates.
+pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let first = err.to_string();
+    if !first.is_empty() {
+        parts.push(first);
+    }
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && parts.last().map(|p| p.as_str()) != Some(s.as_str()) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
 }
 
 
@@ -2322,5 +2759,837 @@ mod tests {
         let caps = client.probe_capabilities().await;
         assert!(caps.probed);
         assert!(!caps.has_codesign());
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while let Ok(n) = sock.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                if raw.len() >= he + content_len {
+                    break;
+                }
+            }
+        }
+        let head_end = header_end.unwrap_or(raw.len());
+        let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+        let body = raw[head_end..].to_vec();
+        (head, body)
+    }
+
+    fn encode_http_chunk(data: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:x}\r\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    #[test]
+    fn stream_timeouts_scale_production_and_test_regimes() {
+        let agent_small = StreamTimeouts::for_request(Duration::from_secs(60), 10 * 1024);
+        assert_eq!(agent_small.idle_timeout, Duration::from_secs(60));
+        assert_eq!(agent_small.first_byte_timeout, Duration::from_secs(240));
+        assert_eq!(agent_small.total_timeout, Duration::from_secs(600));
+
+        let agent_large_104k = StreamTimeouts::for_request(Duration::from_secs(60), 400 * 1024);
+        assert_eq!(agent_large_104k.idle_timeout, Duration::from_secs(60));
+        assert_eq!(
+            agent_large_104k.first_byte_timeout,
+            Duration::from_secs(300)
+        );
+        assert_eq!(agent_large_104k.total_timeout, Duration::from_secs(600));
+
+        let fast_small = StreamTimeouts::for_request(Duration::from_secs(20), 4 * 1024);
+        assert_eq!(fast_small.idle_timeout, Duration::from_secs(20));
+        assert_eq!(fast_small.first_byte_timeout, Duration::from_secs(180));
+        assert_eq!(fast_small.total_timeout, Duration::from_secs(600));
+
+        // 50s idle at exact 64 KiB base threshold -> 4 * 50s = 200s (between 180s and 240s floor)
+        let mid_idle = StreamTimeouts::for_request(Duration::from_secs(50), 64 * 1024);
+        assert_eq!(mid_idle.idle_timeout, Duration::from_secs(50));
+        assert_eq!(mid_idle.first_byte_timeout, Duration::from_secs(200));
+        assert_eq!(mid_idle.total_timeout, Duration::from_secs(600));
+
+        // 30s idle + 200 KiB payload -> 180s + (200 - 64) / 2 = 248s
+        let summary_medium = StreamTimeouts::for_request(Duration::from_secs(30), 200 * 1024);
+        assert_eq!(summary_medium.idle_timeout, Duration::from_secs(30));
+        assert_eq!(summary_medium.first_byte_timeout, Duration::from_secs(248));
+        assert_eq!(summary_medium.total_timeout, Duration::from_secs(600));
+
+        let very_long_idle = StreamTimeouts::for_request(Duration::from_secs(120), 4 * 1024);
+        assert_eq!(very_long_idle.idle_timeout, Duration::from_secs(120));
+        assert_eq!(very_long_idle.first_byte_timeout, Duration::from_secs(240));
+        assert_eq!(very_long_idle.total_timeout, Duration::from_secs(1200));
+
+        // Very large idle (> 300s) still guarantees first_byte_timeout >= idle_timeout
+        let huge_idle = StreamTimeouts::for_request(Duration::from_secs(350), 4 * 1024);
+        assert_eq!(huge_idle.idle_timeout, Duration::from_secs(350));
+        assert_eq!(huge_idle.first_byte_timeout, Duration::from_secs(350));
+        assert_eq!(huge_idle.total_timeout, Duration::from_secs(3500));
+
+        let unit_test = StreamTimeouts::for_request(Duration::from_millis(150), 256);
+        assert_eq!(unit_test.idle_timeout, Duration::from_millis(150));
+        assert_eq!(unit_test.first_byte_timeout, Duration::from_millis(600));
+        assert_eq!(unit_test.total_timeout, Duration::from_millis(1500));
+
+        let zero_idle = StreamTimeouts::for_request(Duration::ZERO, 0);
+        assert_eq!(zero_idle.idle_timeout, Duration::from_millis(1));
+        assert_eq!(zero_idle.first_byte_timeout, Duration::from_millis(4));
+        assert_eq!(zero_idle.total_timeout, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn format_duration_formats_seconds_fractional_and_millis() {
+        assert_eq!(format_duration(Duration::from_secs(180)), "180s");
+        assert_eq!(format_duration(Duration::from_millis(1500)), "1.5s");
+        assert_eq!(format_duration(Duration::from_millis(150)), "150ms");
+    }
+
+    #[test]
+    fn format_error_chain_joins_nested_sources_and_deduplicates() {
+        #[derive(Debug)]
+        struct TestErr {
+            msg: &'static str,
+            source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+        }
+        impl std::fmt::Display for TestErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for TestErr {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let leaf = TestErr {
+            msg: "connection reset by peer",
+            source: None,
+        };
+        assert_eq!(format_error_chain(&leaf), "connection reset by peer");
+
+        let nested = TestErr {
+            msg: "error decoding response body",
+            source: Some(Box::new(TestErr {
+                msg: "hyper body error",
+                source: Some(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF during chunk size line",
+                ))),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&nested),
+            "error decoding response body: hyper body error: unexpected EOF during chunk size line"
+        );
+
+        let dedup_and_empty = TestErr {
+            msg: "outer",
+            source: Some(Box::new(TestErr {
+                msg: "outer",
+                source: Some(Box::new(TestErr {
+                    msg: "",
+                    source: Some(Box::new(TestErr {
+                        msg: "root cause",
+                        source: None,
+                    })),
+                })),
+            })),
+        };
+        assert_eq!(format_error_chain(&dedup_and_empty), "outer: root cause");
+    }
+
+    #[tokio::test]
+    async fn stream_long_keepalives_and_chunks_exceeding_idle_timeout_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Simulate long cold prefill emitting PolyStrata-style `: keep-alive\n\n`
+            // heartbeats spaced 65ms apart across >2x the 150ms idle_timeout.
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                sock.write_all(&encode_http_chunk(b": keep-alive\n\n"))
+                    .await
+                    .unwrap();
+                sock.flush().await.unwrap();
+            }
+
+            // Stream multi-byte UTF-8 content split across two TCP chunks + tool call deltas.
+            let cjk_frame = format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": "你好"}}]})
+            );
+            let split_at = cjk_frame.find('好').unwrap() + 1; // split inside a 3-byte UTF-8 char
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            sock.write_all(&encode_http_chunk(&cjk_frame.as_bytes()[..split_at]))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            sock.write_all(&encode_http_chunk(&cjk_frame.as_bytes()[split_at..]))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+
+            let tc_frames = [
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "function": {"name": "act_control", "arguments": "{\"key\":"}}]}}]})
+                ),
+                format!(
+                    "data: {}\n\n",
+                    json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"btn_ok\"}"}}]}, "finish_reason": "tool_calls"}]})
+                ),
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices": [], "usage": {"prompt_tokens": 104450, "completion_tokens": 18, "prompt_tokens_details": {"cached_tokens": 0}}})
+                ),
+            ];
+            for frame in tc_frames {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                sock.write_all(&encode_http_chunk(frame.as_bytes()))
+                    .await
+                    .unwrap();
+                sock.flush().await.unwrap();
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "long prefill test"}]
+        });
+        // Total stream lasts ~650ms (>4x the 150ms idle timeout), yet succeeds because
+        // every keepalive comment and data chunk resets the per-chunk idle timer.
+        let res = client
+            .complete_stream_with_progress(
+                &payload,
+                Duration::from_millis(150),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .expect("long keepalive stream must not hit hard total timeout");
+
+        assert_eq!(res.content, "你好");
+        assert_eq!(res.tool_calls.len(), 1);
+        assert_eq!(res.tool_calls[0].id, "call_1");
+        assert_eq!(res.tool_calls[0].name, "act_control");
+        assert_eq!(res.tool_calls[0].arguments, "{\"key\":\"btn_ok\"}");
+        assert_eq!(res.usage.prompt_tokens, 104450);
+        assert_eq!(res.usage.completion_tokens, 18);
+        assert_eq!(res.finish_reason.as_deref(), Some("tool_calls"));
+        assert!(
+            res.elapsed_ms >= 500,
+            "expected stream to exceed 3x idle_timeout (elapsed={}ms)",
+            res.elapsed_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_slow_first_byte_prefill_wait_exceeding_idle_timeout_succeeds() {
+        // Variant A: silent before HTTP response headers for 2x idle_timeout.
+        // Variant B: immediate HTTP headers, then silent before first SSE body byte for 2x idle_timeout.
+        for delay_before_headers in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                let hdr = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Transfer-Encoding: chunked\r\n",
+                    "Connection: close\r\n\r\n"
+                );
+                if delay_before_headers {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                } else {
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let frame = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "choices": [{"delta": {"content": "ready"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 50000, "completion_tokens": 1}
+                    })
+                );
+                sock.write_all(&encode_http_chunk(frame.as_bytes()))
+                    .await
+                    .unwrap();
+                sock.write_all(b"0\r\n\r\n").await.unwrap();
+                sock.flush().await.unwrap();
+            });
+
+            let client = KvMemClient::new(format!("http://{}", addr), true, false);
+            let payload = json!({
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "cold prefill"}]
+            });
+            // idle_timeout = 150ms -> first_byte_timeout = 600ms, so 300ms wait succeeds.
+            let res = client
+                .complete_stream(&payload, Duration::from_millis(150), CancellationToken::new())
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "slow first-byte wait (delay_before_headers={}) should succeed: {:#}",
+                        delay_before_headers, e
+                    )
+                });
+            assert_eq!(res.content, "ready");
+            assert!(res.elapsed_ms >= 250);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_genuinely_stalled_fails_promptly_with_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&encode_http_chunk(b": keep-alive\n\n"))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            // Hold connection open silently past idle_timeout.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "stall test"}]
+        });
+        let started = Instant::now();
+        let err = client
+            .complete_stream(&payload, Duration::from_millis(150), CancellationToken::new())
+            .await
+            .expect_err("stalled stream must fail with SSE idle timeout");
+        let elapsed = started.elapsed();
+        server.abort();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SSE idle timeout"),
+            "expected SSE idle timeout error, got: {}",
+            msg
+        );
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "idle timeout should fire promptly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_silent_past_first_byte_timeout_reports_prefill_timeout() {
+        for send_headers_first in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                if send_headers_first {
+                    let hdr = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Transfer-Encoding: chunked\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+
+            let client = KvMemClient::new(format!("http://{}", addr), true, false);
+            let payload = json!({
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "prefill hang"}]
+            });
+            let timeouts = StreamTimeouts {
+                first_byte_timeout: Duration::from_millis(180),
+                idle_timeout: Duration::from_millis(80),
+                total_timeout: Duration::from_secs(2),
+            };
+            let err = client
+                .complete_stream_with_timeouts(
+                    &payload,
+                    timeouts,
+                    CancellationToken::new(),
+                    |_| {},
+                )
+                .await
+                .expect_err("silent prefill past first_byte_timeout must fail");
+            server.abort();
+
+            let msg = err.to_string();
+            assert!(
+                msg.contains("prefill/first-byte timeout"),
+                "expected prefill/first-byte timeout (send_headers_first={}), got: {}",
+                send_headers_first,
+                msg
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_runaway_keepalives_fails_with_total_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            loop {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if sock
+                    .write_all(&encode_http_chunk(b": keep-alive\n\n"))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "infinite keepalive"}]
+        });
+        let timeouts = StreamTimeouts {
+            first_byte_timeout: Duration::from_millis(200),
+            idle_timeout: Duration::from_millis(150),
+            total_timeout: Duration::from_millis(320),
+        };
+        let err = client
+            .complete_stream_with_timeouts(&payload, timeouts, CancellationToken::new(), |_| {})
+            .await
+            .expect_err("infinite keepalives must hit total_timeout safety cap");
+        server.abort();
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SSE total timeout"),
+            "expected SSE total timeout error, got: {}",
+            msg
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_upstream_premature_disconnect_reports_clear_error() {
+        // Case 1: chunked transfer abruptly drops socket without terminating `0\r\n\r\n`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            let partial = format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": "half"}}]})
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&encode_http_chunk(partial.as_bytes()))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            // Drop socket abruptly without sending terminating `0\r\n\r\n`.
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "disconnect test"}]
+        });
+        let err = client
+            .complete_stream(&payload, Duration::from_secs(2), CancellationToken::new())
+            .await
+            .expect_err("premature chunked EOF must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("upstream disconnect/read error"),
+            "expected upstream disconnect/read error, got: {}",
+            msg
+        );
+        assert!(
+            err.downcast_ref::<reqwest::Error>().is_some(),
+            "underlying reqwest::Error should remain preserved in error chain"
+        );
+
+        // Case 2: non-chunked stream sends only a keepalive and closes without `[DONE]`.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                ": keep-alive\n\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let client2 = KvMemClient::new(format!("http://{}", addr2), true, false);
+        let err2 = client2
+            .complete_stream(&payload, Duration::from_secs(2), CancellationToken::new())
+            .await
+            .expect_err("clean close without [DONE] or output must fail");
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("Truncated SSE stream"),
+            "expected Truncated SSE stream error, got: {}",
+            msg2
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_cancellation_during_wait_returns_inference_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "cancel test"}]
+        });
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_bg.cancel();
+        });
+
+        let started = Instant::now();
+        let err = client
+            .complete_stream(&payload, Duration::from_secs(5), cancel)
+            .await
+            .expect_err("cancelled stream must return error");
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert_eq!(err.to_string(), "Inference cancelled");
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "cancellation should abort promptly, took {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_non_2xx_error_includes_body_snippet() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let body = r#"{"error":{"message":"vision encoder unavailable"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let err = client
+            .complete_stream(
+                &json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}]}),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("HTTP 400 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("400"), "must preserve HTTP status: {}", msg);
+        assert!(
+            msg.contains("vision encoder unavailable"),
+            "must include body snippet: {}",
+            msg
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_streams_honor_staged_timeouts_keepalives_and_split_utf8() {
+        // 1) OpenAI Responses stream: keep-alive comments reset idle timeout + split CJK UTF-8
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                sock.write_all(&encode_http_chunk(b": keep-alive\n\n"))
+                    .await
+                    .unwrap();
+                sock.flush().await.unwrap();
+            }
+
+            let delta_frame = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\n\n";
+            let split_at = delta_frame.find('好').unwrap() + 1;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            sock.write_all(&encode_http_chunk(&delta_frame.as_bytes()[..split_at]))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            sock.write_all(&encode_http_chunk(&delta_frame.as_bytes()[split_at..]))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+
+            let done_frame = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":6,\"output_tokens\":2},\"output\":[]}}\n\n";
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            sock.write_all(&encode_http_chunk(done_frame.as_bytes()))
+                .await
+                .unwrap();
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let openai = KvMemClient::new_with_api_mode(
+            format!("http://{}", addr),
+            true,
+            false,
+            LlmApiMode::OpenAiResponses,
+        );
+        let res = openai
+            .complete_stream(
+                &json!({"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}]}),
+                Duration::from_millis(150),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("OpenAI Responses keep-alive stream should succeed");
+        assert_eq!(res.content, "你好");
+        assert_eq!(res.usage.prompt_tokens, 6);
+
+        // 2) Anthropic Messages stream: ping events reset idle timeout + runaway total timeout enforcement
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            loop {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if sock
+                    .write_all(&encode_http_chunk(
+                        b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let anthropic = KvMemClient::new_with_api_mode(
+            format!("http://{}", addr2),
+            true,
+            false,
+            LlmApiMode::AnthropicMessages,
+        );
+        let timeouts = StreamTimeouts {
+            first_byte_timeout: Duration::from_millis(200),
+            idle_timeout: Duration::from_millis(150),
+            total_timeout: Duration::from_millis(320),
+        };
+        let err = anthropic
+            .complete_stream_with_timeouts(
+                &json!({"model": "claude-test", "messages": [{"role": "user", "content": "hi"}]}),
+                timeouts,
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .expect_err("Anthropic runaway pings must hit total_timeout");
+        server2.abort();
+        assert!(
+            err.to_string().contains("SSE total timeout"),
+            "expected SSE total timeout on Anthropic stream, got: {}",
+            err
+        );
+
+        // 3) Provider stream stalled after first heartbeat fails promptly with SSE idle timeout
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = tokio::spawn(async move {
+            let (mut sock, _) = listener3.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let hdr = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n"
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&encode_http_chunk(
+                b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            ))
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let anthropic_stall = KvMemClient::new_with_api_mode(
+            format!("http://{}", addr3),
+            true,
+            false,
+            LlmApiMode::AnthropicMessages,
+        );
+        let err3 = anthropic_stall
+            .complete_stream(
+                &json!({"model": "claude-test", "messages": [{"role": "user", "content": "hi"}]}),
+                Duration::from_millis(150),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("stalled Anthropic stream must hit idle timeout");
+        server3.abort();
+        assert!(
+            err3.to_string().contains("LLM SSE idle timeout"),
+            "expected LLM SSE idle timeout, got: {}",
+            err3
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_upstream_drop_before_headers_reports_full_error_chain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            // Close immediately without sending any HTTP status line/headers.
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let err = client
+            .complete_stream(
+                &json!({"model": "qwen4", "messages": [{"role": "user", "content": "drop"}]}),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("upstream close before headers must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("KVMem stream upstream HTTP error"),
+            "expected upstream HTTP error context, got: {}",
+            msg
+        );
+        let inner = err
+            .downcast_ref::<reqwest::Error>()
+            .expect("underlying reqwest::Error must be preserved");
+        let chain = format_error_chain(inner);
+        assert!(
+            msg.contains(&chain),
+            "formatted error message should include full error chain ({:?}), got: {}",
+            chain,
+            msg
+        );
     }
 }
