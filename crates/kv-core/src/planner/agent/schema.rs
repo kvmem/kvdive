@@ -80,7 +80,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "launch_app",
-                "description": "Launch or activate a desktop application by name (and optional English/official alt name) and return its foreground window.",
+                "description": "Launch or activate a desktop application by name (and optional English/official alt name) and return its window receipt. May focus an already-running window (`reused_existing: true`) and does not guarantee creating a new blank document, page, canvas, or tab; when creation is requested and `reused_existing` is true or null, use the app's New action and verify the result.",
                 "parameters": {
                     "type": "object",
                     "properties": {

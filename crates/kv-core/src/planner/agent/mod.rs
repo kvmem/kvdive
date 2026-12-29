@@ -1513,7 +1513,7 @@ impl AgentSession {
         let mut missing_crop_nudged = false;
         let mut last_missing_crop_pt: Option<(i32, i32)> = None;
         let mut last_succeeded_drag: Option<(i32, i32, i32, i32, i32, i32)> = None;
-        let mut last_region: Option<[i32; 4]> = None;
+        let mut last_region: Option<(String, [i32; 4])> = None;
         let mut action_since_last_shot = false;
         let mut moved_this_turn = false;
         let mut screenshot_seq = if took_screenshot_this_turn { 1usize } else { 0usize };
@@ -1564,6 +1564,8 @@ impl AgentSession {
         let mut visual_mutations = 0usize;
         let mut commit_action_performed = false;
         let mut final_verify_nudged = false;
+        let mut non_launch_action_succeeded = false;
+        let mut launch_evidence = LaunchTurnEvidence::default();
 
         let max_ctx = caps.effective_max_context();
         let compact_budget_chars: usize = watermarks.hard_budget_chars();
@@ -1863,6 +1865,7 @@ impl AgentSession {
                     } else {
                         None
                     };
+                    let (launch_reused_existing, _) = launch_evidence.effective_state();
                     if let Some(nudge) = final_verify::evaluate_final_verification(
                         &final_verify::FinalVerifyInput {
                             prompt,
@@ -1876,6 +1879,9 @@ impl AgentSession {
                             took_screenshot_this_turn,
                             used_saved_draw_shot,
                             action_since_last_shot,
+                            only_launch_app_action: launch_evidence.any_launch_succeeded
+                                && !non_launch_action_succeeded,
+                            launch_reused_existing,
                             active_window_title: active_title_opt.as_deref(),
                             ctrl_map: &last_ctrl_map,
                             default_cwd: default_cwd.as_deref(),
@@ -1897,7 +1903,30 @@ impl AgentSession {
                         continue;
                     }
                 }
-                final_reply = candidate;
+                let only_launch_app_action =
+                    launch_evidence.any_launch_succeeded && !non_launch_action_succeeded;
+                let (launch_reused_existing, launch_focused_after) =
+                    launch_evidence.effective_state();
+                final_reply = if final_verify_nudged
+                    && final_verify::check_unverified_creation(
+                        prompt,
+                        &candidate,
+                        only_launch_app_action,
+                        launch_reused_existing,
+                    )
+                    .is_some()
+                {
+                    tracing::warn!(
+                        "agent substituted honest fallback after repeated unverified creation claim"
+                    );
+                    final_verify::honest_unverified_creation_fallback(
+                        prompt,
+                        launch_reused_existing,
+                        launch_focused_after,
+                    )
+                } else {
+                    candidate
+                };
                 self.history
                     .push(json!({"role": "assistant", "content": final_reply}));
                 break;
@@ -1984,6 +2013,7 @@ impl AgentSession {
                                     async_worker_enabled,
                                     telemetry,
                                     cancel_c,
+                                    None,
                                 )
                                 .await
                             }
@@ -2169,7 +2199,12 @@ impl AgentSession {
                                             ])
                                         });
                                     if let Some(reg) = region_opt {
-                                        last_region = Some(reg);
+                                        let reg_wid = v
+                                            .get("window_id")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        last_region = Some((reg_wid, reg));
                                         model_img =
                                             annotate_region_ruler_0_to_1000(&model_img, reg);
                                         img_caption = format!(
@@ -2318,6 +2353,7 @@ impl AgentSession {
                     let sig = format!("{}:{}", tc.name, tc.arguments);
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
+                    let mut launched_window_info: Option<WindowInfo> = None;
                     let mut captured_window: Option<WindowInfo> = None;
                     let mut draw_used_saved_shot = false;
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
@@ -2332,7 +2368,30 @@ impl AgentSession {
                     } else {
                         match serde_json::from_str::<Value>(&tc.arguments) {
                             Ok(mut args) => {
-                                if let Some(reg) = last_region {
+                                if let Some((ref reg_wid, reg)) = last_region {
+                                    let explicit_wid = args
+                                        .get("window_id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty());
+                                    let region_matches_target = if reg_wid.is_empty()
+                                        || !matches!(tc.name.as_str(), "click_point" | "drag_point")
+                                    {
+                                        false
+                                    } else if let Some(ew) = explicit_wid {
+                                        ew == reg_wid
+                                    } else {
+                                        backend
+                                            .list_windows(true, false)
+                                            .await
+                                            .ok()
+                                            .and_then(|ws| {
+                                                ws.into_iter()
+                                                    .find(|w| w.active && !w.min)
+                                                    .map(|w| w.id)
+                                            })
+                                            .as_deref()
+                                            == Some(reg_wid.as_str())
+                                    };
                                     let hits_known_uia = tc.name == "click_point"
                                         && args
                                             .get("x")
@@ -2345,9 +2404,12 @@ impl AgentSession {
                                                     py as i32,
                                                 )
                                             });
-                                    if matches!(tc.name.as_str(), "click_point" | "drag_point")
-                                        && !hits_known_uia
-                                    {
+                                    if region_matches_target && !hits_known_uia {
+                                        if explicit_wid.is_none() {
+                                            if let Some(obj) = args.as_object_mut() {
+                                                obj.insert("window_id".into(), json!(reg_wid));
+                                            }
+                                        }
                                         remap_out_of_region_local_coords(&mut args, reg);
                                     }
                                 }
@@ -2569,6 +2631,7 @@ impl AgentSession {
                                         async_worker_enabled,
                                         telemetry,
                                         cancel.clone(),
+                                        Some(&mut launched_window_info),
                                     )
                                     .await
                                 }
@@ -2718,6 +2781,7 @@ impl AgentSession {
                         })
                         .to_string();
                     }
+                    let mut launch_parsed_receipt: Option<Value> = None;
                     if is_action_tool && !is_err {
                         telemetry.record_action();
                         action_since_last_shot = true;
@@ -2725,6 +2789,89 @@ impl AgentSession {
                         last_missing_crop_pt = None;
                         if draw_used_saved_shot {
                             used_saved_draw_shot = true;
+                        }
+                        let receipt_val = serde_json::from_str::<Value>(&out_text).ok();
+                        let mut step_non_launch_succeeded = false;
+                        if tc.name == "launch_app" {
+                            let reused_opt = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("reused_existing").and_then(|x| x.as_bool()));
+                            let already_focused = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("already_focused").and_then(|x| x.as_bool()));
+                            let focused_after = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("focused_after").and_then(|x| x.as_bool()));
+                            let wid_opt = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("window_id").and_then(|x| x.as_str()))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            launch_evidence.record(
+                                launched_window_info.as_ref(),
+                                reused_opt,
+                                focused_after,
+                            );
+
+                            last_region = None;
+                            if let Some(wid) = wid_opt {
+                                let identity_changed =
+                                    wid != last_active_win_id || reused_opt == Some(false);
+                                let focus_contradicted =
+                                    focused_after == Some(false) && wid == last_active_win_id;
+                                let cached_visual_other_win = last_visual
+                                    .as_ref()
+                                    .is_some_and(|lv| lv.window_id != wid)
+                                    || prior_shot
+                                        .as_ref()
+                                        .is_some_and(|s| s.window.id != wid)
+                                    || latest_turn_shot
+                                        .as_ref()
+                                        .is_some_and(|s| s.window.id != wid)
+                                    || just_zoomed_win
+                                        .as_ref()
+                                        .is_some_and(|(zw, _)| zw != wid)
+                                    || last_region
+                                        .as_ref()
+                                        .is_some_and(|(rw, _)| !rw.is_empty() && rw != wid);
+                                let should_invalidate = identity_changed
+                                    || focus_contradicted
+                                    || already_focused != Some(true)
+                                    || cached_visual_other_win;
+                                if should_invalidate {
+                                    last_ctrl_map.clear();
+                                    last_visual = None;
+                                    prior_shot = None;
+                                    latest_turn_shot = None;
+                                    latest_state_digest = None;
+                                    last_pointer = None;
+                                    last_region = None;
+                                    last_som_candidates.clear();
+                                    just_zoomed_win = None;
+                                    failure_guard.reset();
+                                }
+                                match focused_after {
+                                    Some(true) => {
+                                        last_active_win_id = wid.to_string();
+                                    }
+                                    None if should_invalidate => {
+                                        last_active_win_id.clear();
+                                    }
+                                    Some(false) if wid == last_active_win_id => {
+                                        last_active_win_id.clear();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            launch_parsed_receipt = receipt_val;
+                        } else if non_launch_action_tool_succeeded(
+                            &tc.name,
+                            is_err,
+                            &out_text,
+                            receipt_val.as_ref(),
+                        ) {
+                            step_non_launch_succeeded = true;
+                            non_launch_action_succeeded = true;
                         }
                         if let Ok(parsed_args) = serde_json::from_str::<Value>(&tc.arguments) {
                             if final_verify::is_commit_tool_call(
@@ -2757,7 +2904,8 @@ impl AgentSession {
                         ) {
                             visual_mutations += 1;
                         }
-                        if matches!(tc.name.as_str(), "drag_point" | "send_keys")
+                        if step_non_launch_succeeded
+                            && matches!(tc.name.as_str(), "drag_point" | "send_keys")
                             && !out_text.contains("\"no_op\":true")
                         {
                             moved_this_turn = true;
@@ -2819,28 +2967,6 @@ impl AgentSession {
                                 !still_open && rem == 0
                             })
                             .unwrap_or(true);
-                    if !is_err && tc.name == "launch_app" {
-                        if let Some(wid) = serde_json::from_str::<Value>(&out_text)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("window_id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .filter(|s| !s.is_empty())
-                        {
-                            if wid != last_active_win_id {
-                                last_active_win_id = wid;
-                                last_ctrl_map.clear();
-                                last_visual = None;
-                                prior_shot = None;
-                                latest_turn_shot = None;
-                                latest_state_digest = None;
-                                last_pointer = None;
-                                failure_guard.reset();
-                            }
-                        }
-                    }
                     let drag_switched_win = tc.name == "drag_point"
                         && out_text.contains("\"active_window_changed\":true");
                     let is_pure_visual_send_keys = tc.name == "send_keys"
@@ -3032,14 +3158,16 @@ impl AgentSession {
                                         ])
                                     });
                                 if let Some(reg) = region_opt {
-                                    last_region = Some(reg);
-                                    if let Some(wid) = parsed
+                                    let reg_wid = parsed
                                         .get("window_id")
                                         .and_then(|s| s.as_str())
                                         .filter(|s| !s.is_empty())
-                                    {
-                                        just_zoomed_win = Some((wid.to_string(), Instant::now()));
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if !reg_wid.is_empty() {
+                                        just_zoomed_win = Some((reg_wid.clone(), Instant::now()));
                                     }
+                                    last_region = Some((reg_wid, reg));
                                     let decorated = annotate_region_ruler_0_to_1000(&raw_img, reg);
                                     img_caption = format!(
                                         "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
@@ -3192,6 +3320,7 @@ impl AgentSession {
                                 latest_turn_shot = None;
                                 latest_state_digest = None;
                                 last_pointer = None;
+                                last_region = None;
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
                                 visual_only_window = false;
@@ -3211,6 +3340,7 @@ impl AgentSession {
                                 }
                                 last_visual = None;
                                 last_pointer = None;
+                                last_region = None;
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
                             } else if let (Some(wid), Some(arr)) = (
@@ -3748,7 +3878,9 @@ impl AgentSession {
                         is_err,
                         out_text.chars().take(600).collect::<String>()
                     );
-                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
+                    let parsed_receipt = launch_parsed_receipt
+                        .take()
+                        .or_else(|| serde_json::from_str::<Value>(&out_text).ok());
                     let focused_now = parsed_receipt
                         .as_ref()
                         .and_then(|v| v.get("focused_control"))
@@ -4654,9 +4786,20 @@ impl AgentSession {
 
         if final_reply.is_empty() && !steps.is_empty() && !cancel.is_cancelled() {
             let mut sum_hist = self.history.clone();
+            let mut sum_prompt = String::from(
+                "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success.",
+            );
+            let only_launch_app_action =
+                launch_evidence.any_launch_succeeded && !non_launch_action_succeeded;
+            let (launch_reused_existing, launch_focused_after) = launch_evidence.effective_state();
+            if only_launch_app_action && launch_reused_existing != Some(false) {
+                sum_prompt.push_str(
+                    " Note: only launch_app succeeded in this turn and it did not confirm a newly created window (it reused an existing window or reuse status was unconfirmed); do NOT claim a new document, page, canvas, or tab was created.",
+                );
+            }
             sum_hist.push(json!({
                 "role": "user",
-                "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success."
+                "content": sum_prompt
             }));
             let messages = kv.anchored_messages("agent", &sys, sum_hist.clone()).await;
             // Forced fallback summary must stay short and bounded so it never stalls 30s
@@ -4696,7 +4839,25 @@ impl AgentSession {
                 telemetry.record_llm_call("agent-summary", calls, &res);
                 let txt = res.content.trim().to_string();
                 if !txt.is_empty() {
-                    final_reply = txt;
+                    final_reply = if final_verify::check_unverified_creation(
+                        prompt,
+                        &txt,
+                        only_launch_app_action,
+                        launch_reused_existing,
+                    )
+                    .is_some()
+                    {
+                        tracing::warn!(
+                            "agent forced fallback summary made unsupported creation claim; substituting honest fallback"
+                        );
+                        final_verify::honest_unverified_creation_fallback(
+                            prompt,
+                            launch_reused_existing,
+                            launch_focused_after,
+                        )
+                    } else {
+                        txt
+                    };
                     self.history
                         .push(json!({"role": "assistant", "content": final_reply}));
                 }
@@ -5318,6 +5479,101 @@ fn is_parallel_readonly_tool(name: &str) -> bool {
         name,
         "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows" | "inspect_dom"
     )
+}
+
+#[derive(Default)]
+struct LaunchTurnEvidence {
+    any_launch_succeeded: bool,
+    fresh_windows: Vec<WindowInfo>,
+    unresolved: Vec<(Option<WindowInfo>, Option<bool>, Option<bool>)>,
+}
+
+impl LaunchTurnEvidence {
+    fn record(
+        &mut self,
+        launched: Option<&WindowInfo>,
+        reused_existing: Option<bool>,
+        focused_after: Option<bool>,
+    ) {
+        self.any_launch_succeeded = true;
+        if reused_existing == Some(false) {
+            if let Some(w) = launched {
+                if !self.fresh_windows.iter().any(|fw| fw.same_identity(w)) {
+                    self.fresh_windows.push(w.clone());
+                }
+            }
+            return;
+        }
+        if let Some(w) = launched {
+            if self.fresh_windows.iter().any(|fw| fw.same_identity(w)) {
+                return;
+            }
+            if let Some(existing) = self
+                .unresolved
+                .iter_mut()
+                .find(|(uw, _, _)| uw.as_ref().is_some_and(|u| u.same_identity(w)))
+            {
+                if existing.1.is_none() && reused_existing == Some(true) {
+                    existing.1 = Some(true);
+                }
+                existing.2 = focused_after;
+                return;
+            }
+            self.unresolved
+                .push((Some(w.clone()), reused_existing, focused_after));
+        } else {
+            self.unresolved.push((None, reused_existing, focused_after));
+        }
+    }
+
+    fn effective_state(&self) -> (Option<bool>, Option<bool>) {
+        if !self.unresolved.is_empty() {
+            let effective_reused = if self.unresolved.iter().any(|(_, r, _)| *r == Some(true)) {
+                Some(true)
+            } else {
+                None
+            };
+            let effective_focused = if self.unresolved.iter().any(|(_, _, f)| *f == Some(false)) {
+                Some(false)
+            } else if self.unresolved.iter().all(|(_, _, f)| *f == Some(true)) {
+                Some(true)
+            } else {
+                None
+            };
+            (effective_reused, effective_focused)
+        } else if self.any_launch_succeeded {
+            (Some(false), Some(true))
+        } else {
+            (None, None)
+        }
+    }
+}
+
+fn non_launch_action_tool_succeeded(
+    tool_name: &str,
+    is_err: bool,
+    out_text: &str,
+    receipt_val: Option<&Value>,
+) -> bool {
+    if is_err || tool_name == "launch_app" {
+        return false;
+    }
+    if tool_name == "desktop_overlay" {
+        return out_text.starts_with("已在桌面点击");
+    }
+    match receipt_val {
+        Some(v) => {
+            if v.get("cancelled_by_user").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("no_op").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+            {
+                return false;
+            }
+            v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("accepted").and_then(|x| x.as_bool()) == Some(true)
+        }
+        None => false,
+    }
 }
 
 fn is_visual_mutating_tool(name: &str) -> bool {
@@ -8623,6 +8879,112 @@ mod tests {
         assert!(is_non_url_gui_typing_call(
             "send_keys",
             &json!({"text": "Benchmark GPU-42"})
+        ));
+    }
+
+    #[test]
+    fn launch_turn_evidence_is_order_independent_and_distinguishes_recycled_window_ids() {
+        let win = |id: &str, pid: u32, start: &str, name: &str| WindowInfo {
+            id: id.into(),
+            pid,
+            start: start.into(),
+            exe: format!("C:\\Apps\\{}.exe", name),
+            name: name.into(),
+            title: name.into(),
+            ..Default::default()
+        };
+        let a_fresh = win("810", 81, "s1", "AppA");
+        let a_recycled = win("810", 99, "s2", "AppA");
+        let b_reused = win("800", 80, "s0", "DrawApp");
+
+        // Order 1: fresh A then reused B -> unresolved B remains guarded
+        let mut ev1 = LaunchTurnEvidence::default();
+        ev1.record(Some(&a_fresh), Some(false), Some(true));
+        ev1.record(Some(&b_reused), Some(true), Some(false));
+        assert_eq!(ev1.effective_state(), (Some(true), Some(false)));
+
+        // Order 2 (reverse): reused B then fresh A -> unresolved B STILL remains guarded!
+        let mut ev2 = LaunchTurnEvidence::default();
+        ev2.record(Some(&b_reused), Some(true), Some(false));
+        ev2.record(Some(&a_fresh), Some(false), Some(true));
+        assert_eq!(ev2.effective_state(), (Some(true), Some(false)));
+
+        // Same freshly created window re-launched -> stays confirmed fresh
+        let mut ev3 = LaunchTurnEvidence::default();
+        ev3.record(Some(&a_fresh), Some(false), Some(true));
+        ev3.record(Some(&a_fresh), Some(true), Some(true));
+        assert_eq!(ev3.effective_state(), (Some(false), Some(true)));
+
+        // Recycled HWND with different PID/start for same app -> NOT treated as same fresh instance!
+        let mut ev4 = LaunchTurnEvidence::default();
+        ev4.record(Some(&a_fresh), Some(false), Some(true));
+        ev4.record(Some(&a_recycled), Some(true), Some(true));
+        assert_eq!(ev4.effective_state(), (Some(true), Some(true)));
+
+        // Reused A (unfocused), reused B (focused), reused A (unfocused) -> must NOT fabricate Some(true) focus!
+        let mut ev5 = LaunchTurnEvidence::default();
+        ev5.record(Some(&a_fresh), Some(true), Some(false));
+        ev5.record(Some(&b_reused), Some(true), Some(true));
+        ev5.record(Some(&a_fresh), Some(true), Some(false));
+        assert_eq!(ev5.effective_state(), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn non_launch_action_tool_succeeded_rejects_failures_cancellations_noops_and_failed_overlay() {
+        assert!(!non_launch_action_tool_succeeded(
+            "launch_app",
+            false,
+            r#"{"ok":true}"#,
+            Some(&json!({"ok": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "send_keys",
+            true,
+            r#"{"ok":true}"#,
+            Some(&json!({"ok": true}))
+        ));
+        // Explicit ok:false takes precedence even if accepted:true is present
+        assert!(!non_launch_action_tool_succeeded(
+            "delegate_worker",
+            false,
+            r#"{"ok":false,"accepted":true}"#,
+            Some(&json!({"ok": false, "accepted": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "click_point",
+            false,
+            r#"{"ok":false,"cancelled_by_user":true}"#,
+            Some(&json!({"ok": false, "cancelled_by_user": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "drag_point",
+            false,
+            r#"{"ok":true,"no_op":true,"already_aligned":true}"#,
+            Some(&json!({"ok": true, "no_op": true, "already_aligned": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "desktop_overlay",
+            false,
+            "当前无法捕获整个桌面画面，未能处理弹窗，请手动关闭。",
+            None
+        ));
+        assert!(non_launch_action_tool_succeeded(
+            "desktop_overlay",
+            false,
+            "已在桌面点击「关闭」，目标弹窗已关闭。",
+            None
+        ));
+        assert!(non_launch_action_tool_succeeded(
+            "send_keys",
+            false,
+            r#"{"ok":true}"#,
+            Some(&json!({"ok": true}))
+        ));
+        assert!(non_launch_action_tool_succeeded(
+            "delegate_worker",
+            false,
+            r#"{"async":true,"accepted":true}"#,
+            Some(&json!({"async": true, "accepted": true}))
         ));
     }
 }

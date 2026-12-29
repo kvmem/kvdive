@@ -383,6 +383,53 @@ fn unwrap_backend_bool(res: anyhow::Result<bool>) -> (bool, Option<String>) {
         Err(e) => (false, Some(e.to_string())),
     }
 }
+
+pub(crate) const LAUNCH_REUSED_EXISTING_HINT: &str = "This window already existed. Launching or activating an app does not confirm creation of a new document, page, or tab. Use the app's New action and verify the resulting content if creation was requested.";
+pub(crate) const LAUNCH_FOCUS_UNCONFIRMED_NOTE: &str = "Activation/focus of the target window was not confirmed; verify the foreground window before sending input.";
+
+pub(crate) fn build_launch_app_receipt(
+    w: &WindowInfo,
+    pre_windows: Option<&[WindowInfo]>,
+    post_foreground: Option<&[WindowInfo]>,
+) -> Value {
+    let (reused_existing, already_focused) = match pre_windows {
+        Some(rows) => match rows.iter().find(|prev| prev.same_identity(w)) {
+            Some(prev) => (Some(true), Some(prev.active && !prev.min)),
+            None => (Some(false), Some(false)),
+        },
+        None => (None, None),
+    };
+    let matched_post = post_foreground.and_then(|rows| rows.iter().find(|r| r.same_identity(w)));
+    let focused_after = post_foreground.map(|rows| {
+        rows.iter()
+            .find(|r| r.active && !r.min)
+            .is_some_and(|aw| aw.same_identity(w))
+    });
+    let title = matched_post
+        .map(|r| r.title.as_str())
+        .filter(|t| !t.is_empty())
+        .unwrap_or(w.title.as_str());
+    let mut obj = json!({
+        "ok": true,
+        "window_id": w.id,
+        "app": w.uwp.as_deref().unwrap_or(&w.name),
+        "title": title,
+        "reused_existing": reused_existing,
+        "already_focused": already_focused,
+        "focused_after": focused_after,
+    });
+    let mut hint_parts: Vec<&str> = Vec::new();
+    if reused_existing == Some(true) {
+        hint_parts.push(LAUNCH_REUSED_EXISTING_HINT);
+    }
+    if focused_after == Some(false) {
+        hint_parts.push(LAUNCH_FOCUS_UNCONFIRMED_NOTE);
+    }
+    if !hint_parts.is_empty() {
+        obj["hint"] = json!(hint_parts.join(" "));
+    }
+    obj
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -407,6 +454,7 @@ pub(super) async fn execute_agent_tool(
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
+    launched_window_out: Option<&mut Option<WindowInfo>>,
 ) -> (String, Option<String>, bool) {
     match name {
         "list_windows" => match backend.list_windows(false, false).await {
@@ -467,14 +515,25 @@ pub(super) async fn execute_agent_tool(
                 return ("error: missing name".into(), None, true);
             };
             let alt = args.get("alt").and_then(|v| v.as_str());
+            let pre_windows = backend.list_windows(false, false).await.ok();
+            if !telemetry.gate_action(&cancel).await {
+                return ("error: cancelled by user".into(), None, true);
+            }
             match backend.launch_app(app_name, alt).await {
-                Ok(Some(w)) => (
-                    json!({"ok": true, "window_id": w.id, "app": w.uwp.as_deref().unwrap_or(&w.name), "title": w.title})
-                        .to_string(),
+                Ok(Some(w)) => {
+                    let post_fg = backend.list_windows(true, false).await.ok();
+                    let receipt =
+                        build_launch_app_receipt(&w, pre_windows.as_deref(), post_fg.as_deref());
+                    if let Some(slot) = launched_window_out {
+                        *slot = Some(w);
+                    }
+                    (receipt.to_string(), None, false)
+                }
+                Ok(None) => (
+                    format!("error: app '{}' not found or failed to open", app_name),
                     None,
-                    false,
+                    true,
                 ),
-                Ok(None) => (format!("error: app '{}' not found or failed to open", app_name), None, true),
                 Err(e) => (format!("error: {}", e), None, true),
             }
         }
@@ -4056,6 +4115,183 @@ mod tests {
             parse_completed_strokes_from_err("interrupted after 9/3 strokes"),
             None
         );
+    }
+
+    fn test_window(id: &str, pid: u32, start: &str, app: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            id: id.into(),
+            pid,
+            start: start.into(),
+            exe: format!("/usr/bin/{}", app.to_lowercase()),
+            name: app.into(),
+            title: title.into(),
+            bounds: Some("0,0,1000,700".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn launch_app_receipt_distinguishes_reused_focused_background_minimized_and_fresh() {
+        // 1. Already-focused existing window
+        let mut focused_existing = test_window("100", 42, "t1", "CanvasApp", "Drawing 1");
+        focused_existing.active = true;
+        let receipt = build_launch_app_receipt(
+            &focused_existing,
+            Some(std::slice::from_ref(&focused_existing)),
+            Some(std::slice::from_ref(&focused_existing)),
+        );
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["window_id"], "100");
+        assert_eq!(receipt["app"], "CanvasApp");
+        assert_eq!(receipt["title"], "Drawing 1");
+        assert_eq!(receipt["reused_existing"], true);
+        assert_eq!(receipt["already_focused"], true);
+        assert_eq!(receipt["focused_after"], true);
+        assert_eq!(receipt["hint"], LAUNCH_REUSED_EXISTING_HINT);
+
+        // 2. Background existing window brought to foreground + post-launch title refresh
+        let mut bg_before = test_window("101", 43, "t1", "CanvasApp", "Old Title");
+        bg_before.active = false;
+        let mut other_active = test_window("200", 99, "t0", "BrowserApp", "Docs");
+        other_active.active = true;
+        let mut bg_after = bg_before.clone();
+        bg_after.active = true;
+        bg_after.title = "Refreshed Title".into();
+        let receipt_bg = build_launch_app_receipt(
+            &bg_before,
+            Some(&[other_active.clone(), bg_before.clone()]),
+            Some(std::slice::from_ref(&bg_after)),
+        );
+        assert_eq!(receipt_bg["reused_existing"], true);
+        assert_eq!(receipt_bg["already_focused"], false);
+        assert_eq!(receipt_bg["focused_after"], true);
+        assert_eq!(receipt_bg["title"], "Refreshed Title");
+        assert_eq!(receipt_bg["hint"], LAUNCH_REUSED_EXISTING_HINT);
+
+        // 3. Minimized existing window restored -> still recognized as reused (min NOT filtered!)
+        let mut min_before = test_window("102", 44, "t1", "CanvasApp", "Minimized Doc");
+        min_before.min = true;
+        min_before.active = false;
+        let mut restored_after = min_before.clone();
+        restored_after.min = false;
+        restored_after.active = true;
+        let receipt_min = build_launch_app_receipt(
+            &min_before,
+            Some(&[other_active.clone(), min_before.clone()]),
+            Some(std::slice::from_ref(&restored_after)),
+        );
+        assert_eq!(receipt_min["reused_existing"], true);
+        assert_eq!(receipt_min["already_focused"], false);
+        assert_eq!(receipt_min["focused_after"], true);
+        assert_eq!(receipt_min["hint"], LAUNCH_REUSED_EXISTING_HINT);
+
+        // 4. Newly appeared window -> reused_existing=false, already_focused=false, NO reuse hint
+        let mut fresh = test_window("103", 55, "t2", "CanvasApp", "Untitled");
+        fresh.active = true;
+        let receipt_fresh = build_launch_app_receipt(
+            &fresh,
+            Some(std::slice::from_ref(&other_active)),
+            Some(std::slice::from_ref(&fresh)),
+        );
+        assert_eq!(receipt_fresh["reused_existing"], false);
+        assert_eq!(receipt_fresh["already_focused"], false);
+        assert_eq!(receipt_fresh["focused_after"], true);
+        assert!(
+            receipt_fresh.get("hint").is_none(),
+            "fresh window must not emit reuse hint: {}",
+            receipt_fresh
+        );
+    }
+
+    #[test]
+    fn launch_app_receipt_matches_exact_same_identity_and_handles_snapshot_errors_and_focus_mismatch(
+    ) {
+        // 5. Multiple windows of same app matched by exact returned same_identity()
+        let mut win_a = test_window("10", 500, "t1", "DocEditor", "Doc A");
+        win_a.active = true;
+        let mut win_b = test_window("20", 500, "t1", "DocEditor", "Doc B");
+        win_b.active = false;
+        let mut win_b_after = win_b.clone();
+        win_b_after.active = true;
+        let receipt_b = build_launch_app_receipt(
+            &win_b,
+            Some(&[win_a.clone(), win_b.clone()]),
+            Some(std::slice::from_ref(&win_b_after)),
+        );
+        assert_eq!(receipt_b["reused_existing"], true);
+        assert_eq!(
+            receipt_b["already_focused"], false,
+            "must reflect win_b.active (false), not sibling win_a.active (true)"
+        );
+
+        let mut win_c = test_window("30", 500, "t1", "DocEditor", "Untitled");
+        win_c.active = true;
+        let receipt_c = build_launch_app_receipt(
+            &win_c,
+            Some(&[win_a.clone(), win_b.clone()]),
+            Some(std::slice::from_ref(&win_c)),
+        );
+        assert_eq!(receipt_c["reused_existing"], false);
+        assert_eq!(receipt_c["already_focused"], false);
+        assert!(receipt_c.get("hint").is_none());
+
+        // 6. Same window ID ("10") but different PID -> NOT misclassified as reused!
+        let mut reused_hwnd_new_pid = test_window("10", 999, "t2", "DocEditor", "Fresh Doc");
+        reused_hwnd_new_pid.active = true;
+        let receipt_new_pid = build_launch_app_receipt(
+            &reused_hwnd_new_pid,
+            Some(std::slice::from_ref(&win_a)),
+            Some(std::slice::from_ref(&reused_hwnd_new_pid)),
+        );
+        assert_eq!(receipt_new_pid["reused_existing"], false);
+        assert_eq!(receipt_new_pid["already_focused"], false);
+        assert!(receipt_new_pid.get("hint").is_none());
+
+        // 7. Pre-snapshot failure -> reused_existing=null, already_focused=null (NEVER false!)
+        let receipt_pre_err = build_launch_app_receipt(
+            &win_a,
+            None,
+            Some(std::slice::from_ref(&win_a)),
+        );
+        assert_eq!(receipt_pre_err.get("reused_existing"), Some(&Value::Null));
+        assert_eq!(receipt_pre_err.get("already_focused"), Some(&Value::Null));
+        assert_eq!(receipt_pre_err["focused_after"], true);
+        assert!(receipt_pre_err.get("hint").is_none());
+
+        // 8. Post-launch focus mismatch -> focused_after=false + concise note, keeps w.title
+        let mut other_fg = test_window("999", 888, "t0", "OtherApp", "Still Focused");
+        other_fg.active = true;
+        let receipt_unfocused = build_launch_app_receipt(
+            &win_b,
+            Some(&[other_fg.clone(), win_b.clone()]),
+            Some(std::slice::from_ref(&other_fg)),
+        );
+        assert_eq!(receipt_unfocused["reused_existing"], true);
+        assert_eq!(receipt_unfocused["already_focused"], false);
+        assert_eq!(receipt_unfocused["focused_after"], false);
+        assert_eq!(receipt_unfocused["title"], "Doc B");
+        let hint = receipt_unfocused["hint"].as_str().unwrap_or("");
+        assert!(hint.contains(LAUNCH_REUSED_EXISTING_HINT));
+        assert!(hint.contains(LAUNCH_FOCUS_UNCONFIRMED_NOTE));
+
+        // Fresh window that failed to take focus -> only focus note, no reuse hint
+        let receipt_fresh_unfocused = build_launch_app_receipt(
+            &win_c,
+            Some(std::slice::from_ref(&other_fg)),
+            Some(std::slice::from_ref(&other_fg)),
+        );
+        assert_eq!(receipt_fresh_unfocused["reused_existing"], false);
+        assert_eq!(receipt_fresh_unfocused["focused_after"], false);
+        assert_eq!(receipt_fresh_unfocused["hint"], LAUNCH_FOCUS_UNCONFIRMED_NOTE);
+
+        // Post-snapshot failure -> focused_after=null, no spurious focus mismatch note
+        let receipt_post_err = build_launch_app_receipt(
+            &win_c,
+            Some(std::slice::from_ref(&other_fg)),
+            None,
+        );
+        assert_eq!(receipt_post_err.get("focused_after"), Some(&Value::Null));
+        assert!(receipt_post_err.get("hint").is_none());
     }
 
     #[test]
