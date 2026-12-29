@@ -146,6 +146,82 @@ static UIA_BUTTON_ROW_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\[[^\]]+\]\s+Button\s+"([^"]+)""#).unwrap()
 });
 
+const EN_CREATION_MODIFIERS: &str = "blank|empty|fresh|clean|white|untitled|plain|text|rich|drawing|paint|browser|private|incognito|editor|markdown|code|presentation|slide|note|work|sketch";
+const EN_CREATION_TARGETS: &str = "page|document|doc|canvas|tab|window|file|drawing|sketch|note|sheet|spreadsheet|slide|draft|board|workbook";
+const ZH_CREATION_TARGETS: &str = r"(?:页面|页|文档|画布|画板|画纸|标签页|窗口|文件(?:[^夹]|$)|笔记|草稿|表格|工作簿|幻灯片|演示文稿|绘图)";
+
+static PROMPT_CLAUSE_SEP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:[，,。；;！!？?\n]+|\.(?:\s+|$))").unwrap());
+
+static PROMPT_NEGATION_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:不要|请勿|切勿|勿|不用|无需|不需要|严禁|禁止|不可|不得|免得|不必|并非|(?:^|[^分特个区识类])别|\b(?:do\s+not|don'?t|never|without|no\s+need\s+to|not\s+to|avoid|stop)\b)[^\n，,。；;！!？?]{0,20}$|不(?:再)?\s*$)"
+    )
+    .unwrap()
+});
+
+static PROMPT_NEW_CREATION_ZH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?:(?:新建|创建|新开|另开|重开)[^\n，,。；;！!？?]{{0,12}}?(?:空白|{t})|(?:打开|启动|开启|开|来|建|起|准备|弄)(?:一个|个|一张|张|一份|份)?(?:(?:新的[^\n，,。；;！!？?]{{0,8}}?|空白的?[^\n，,。；;！!？?]{{0,8}}?|新)(?:空白)?{t}|空白(?:页面|页|文档|画布|画板|画纸)))",
+        t = ZH_CREATION_TARGETS,
+    ))
+    .unwrap()
+});
+
+static PROMPT_NEW_CREATION_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)(?:\b(?:create|start|make|begin)\s+(?:a\s+|an\s+|one\s+)?(?:(?:new|blank|empty|fresh)(?:\s+(?:{m})){{0,2}}\s+(?:{t})|(?:blank|empty)\s+(?:{t})|(?:{t}))\b|\b(?:open|launch|add)\s+(?:(?:a|an|one)\s+)?(?:new|blank|empty|fresh)(?:\s+(?:{m})){{0,2}}\s+(?:{t})\b|(?:^|\bplease\s+)(?:new|blank)(?:\s+(?:{m})){{0,2}}\s+(?:{t})\b)",
+        m = EN_CREATION_MODIFIERS,
+        t = EN_CREATION_TARGETS,
+    ))
+    .unwrap()
+});
+
+static REPLY_CLAUSE_SEP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:[，,。；;！!？?\n]+|\.(?:\s+|$)|\b(?:but|however|although|though)\b|但是|不过|然而|但)",
+    )
+    .unwrap()
+});
+
+static REPLY_CLAUSE_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:不能|不会|不可|不要|不必|不用|不是|并非|并不|不太|不确定|不清楚|不确认|不够|没能|没有|尚未|还未|还没|还没有|并未|并没有|暂未|未能|无法|失败|未|没|\b(?:not|never|no|haven't|hasn't|hadn't|didn't|doesn't|don't|cannot|can't|couldn't|unable|failed|without)\b)"
+    )
+    .unwrap()
+});
+
+static REPLY_CLAUSE_QUESTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:请问|需要|要不要|是否)[^\n。！？!?]{0,18}(?:新建|创建|新开|保存|放弃|覆盖)|吗\s*$|\b(?:would\s+you\s+like|do\s+you\s+want|should\s+i|shall\s+i)\b)"
+    )
+    .unwrap()
+});
+
+static REPLY_EXPLICIT_CREATION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)(?:(?:已|已经)(?:为?你|为?您|帮?你|帮?您)?(?:成功)?(?:新建|创建|新开|另开|生成了?(?:新的?|空白)|准备好了?(?:新的?|空白)|(?:打开|开启)了?(?:一个|个|一张|张|一份|份)?(?:新的|空白|新(?:空白)?{zt}))|(?:新建|创建|新开|另开)(?:了|好了?|完成|成功)|(?:打开|开启)了(?:一个|个|一张|张|一份|份)?(?:新的|空白|新(?:空白)?{zt})|(?:新的?|空白)(?:页面|画布|画板|文档|标签页|窗口|文件)[^\n，,。；;！!？?]{{0,10}}(?:已|已经|好了|就绪|准备好|创建(?:了|完成|成功)|打开(?:了|完成|成功))|\b(?:i(?:'ve|\s+have)?\s+)?(?:created|started|made|prepared)\s+(?:a\s+|an\s+|the\s+)?(?:(?:new|blank|empty|fresh)(?:\s+(?:{m})){{0,2}}\s+(?:{t})|(?:{t}))\b|\b(?:i(?:'ve|\s+have)?\s+)?opened\s+(?:a\s+|an\s+|the\s+)?(?:new|blank|empty|fresh)(?:\s+(?:{m})){{0,2}}\s+(?:{t})\b|\b(?:a\s+|an\s+|the\s+)?(?:new|blank|empty|fresh)(?:\s+(?:{m})){{0,2}}\s+(?:{t})\s+(?:is\s+|was\s+|has\s+been\s+|had\s+been\s+)?(?:ready|created|opened|open|started|made)\b)",
+        zt = ZH_CREATION_TARGETS,
+        m = EN_CREATION_MODIFIERS,
+        t = EN_CREATION_TARGETS,
+    ))
+    .unwrap()
+});
+
+static REPLY_GENERIC_COMPLETION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:已完成|完成了|已搞定|搞定了|已就绪|\b(?:done|all\s+set|completed|finished)\b)",
+    )
+    .unwrap()
+});
+
+static REPLY_HONEST_REUSE_OR_ASK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:尚未|还未|还没|还没有|并未|并没有|暂未|没有|未)(?:新建|创建|新开|生成|打开|确认)|(?:仅|只|只是|仅仅)(?:激活|聚焦|切回|切换|唤起|复用)|(?:已有|已存在|已经打开|原本就(?:存在|打开)|原先的?|现成的?)的?(?:窗口|应用|程序|实例|画布|文档|页面|标签页)|复用(?:了)?(?:已有|现有|当前)|(?:需要|要|是否|要不要|请问)[^\n。！？!?]{0,18}(?:新建|创建|新开|保存|放弃|覆盖)|\b(?:only|just)\s+(?:focused|activated|switched\s+to|brought\s+(?:up|to\s+front)|reused|raised)\b|\balready\s+(?:open|opened|running|existed|exists)\b|\bexisting\s+(?:window|instance|app|application|canvas|document|page|tab)\b|\breus(?:ed|ing)\s+(?:the\s+)?(?:existing|open|running)\b|\b(?:have\s+not|haven't|did\s+not|didn't|not\s+yet|not\s+confirm(?:ed)?|without)\s+(?:creat(?:ed|ing)|start(?:ed|ing)|open(?:ed|ing)|mak(?:e|ing)|confirm(?:ed|ing))\b|\b(?:would\s+you\s+like|do\s+you\s+want|should\s+i|shall\s+i)\b[^.!?\n]{0,40}\b(?:create|start|new|blank|save|discard|overwrite)\b)"
+    )
+    .unwrap()
+});
+
 /// Returns true when the tool call represents an explicit UI commit/save action.
 pub(crate) fn is_commit_tool_call(
     tool_name: &str,
@@ -836,6 +912,225 @@ pub fn check_unseen_visual_mutation(
     )
 }
 
+fn normalize_apostrophes(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(['\u{2019}', '\u{2018}', '\u{2032}']) {
+        std::borrow::Cow::Owned(s.replace(['\u{2019}', '\u{2018}', '\u{2032}'], "'"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// Strip historical steer/followup context prefixes inserted by `TurnTracker`
+/// (`[语音改口上下文：...]\n<latest>` / `[上下文：...]\n<latest>`) so creation intent is
+/// evaluated strictly against the latest user instruction.
+fn latest_user_instruction(prompt: &str) -> &str {
+    let trimmed = prompt.trim();
+    const STEER_END: &str = "不要重复已被否定的部分。]\n";
+    const FOLLOWUP_END: &str = "请按最新要求续做或修正。]\n";
+    if trimmed.starts_with("[语音改口上下文：") {
+        if let Some(idx) = trimmed.rfind(STEER_END) {
+            let rest = trimmed[idx + STEER_END.len()..].trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    } else if trimmed.starts_with("[上下文：") {
+        if let Some(idx) = trimmed.rfind(FOLLOWUP_END) {
+            let rest = trimmed[idx + FOLLOWUP_END.len()..].trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    if trimmed.starts_with("[语音改口上下文：") || trimmed.starts_with("[上下文：") {
+        if let Some((_, rest)) = trimmed.rsplit_once("]\n") {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    trimmed
+}
+
+fn has_unnegated_prompt_match(clause: &str, re: &Regex) -> bool {
+    re.find_iter(clause)
+        .any(|m| !PROMPT_NEGATION_PREFIX_RE.is_match(&clause[..m.start()]))
+}
+
+/// Strip matched quoted literals (`"..."`, `“...”`, `` `...` ``, `'...'`, and CJK
+/// `「...」`/`『...』`/`《...》`/`【...】`) while preserving apostrophes inside contractions/names
+/// like `don't` or `O'Brien` (flanked on both sides by ASCII letters) and leaving any
+/// unmatched quote untouched.
+fn strip_quoted_literals(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let is_single_delim = |idx: usize| -> bool {
+        if chars[idx] != '\'' {
+            return false;
+        }
+        let prev_alpha = idx > 0 && chars[idx - 1].is_ascii_alphabetic();
+        let next_alpha = idx + 1 < chars.len() && chars[idx + 1].is_ascii_alphabetic();
+        !(prev_alpha && next_alpha)
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let close_target = match c {
+            '"' => Some('"'),
+            '`' => Some('`'),
+            '\u{201C}' => Some('\u{201D}'),
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '《' => Some('》'),
+            '【' => Some('】'),
+            '\'' if is_single_delim(i) => Some('\''),
+            _ => None,
+        };
+        if let Some(closing) = close_target {
+            let mut j = i + 1;
+            let mut found = None;
+            while j < chars.len() && chars[j] != '\n' {
+                let matches_close = if closing == '\'' {
+                    is_single_delim(j)
+                } else {
+                    chars[j] == closing
+                };
+                if matches_close {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(close_idx) = found {
+                out.push(' ');
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn prompt_requests_new_creation(prompt: &str) -> bool {
+    let latest = latest_user_instruction(prompt);
+    let norm = normalize_apostrophes(latest);
+    // Strip quoted filenames/titles (e.g. `"report, new draft.docx"`, `'O'Brien, new draft.docx'`)
+    // before clause splitting so punctuation or words inside quoted literals never fabricate
+    // a creation command.
+    let stripped = strip_quoted_literals(&norm);
+    PROMPT_CLAUSE_SEP_RE.split(&stripped).any(|raw| {
+        let clause = raw.trim();
+        !clause.is_empty()
+            && (has_unnegated_prompt_match(clause, &PROMPT_NEW_CREATION_ZH_RE)
+                || has_unnegated_prompt_match(clause, &PROMPT_NEW_CREATION_EN_RE))
+    })
+}
+
+fn clause_has_unnegated_claim(clause: &str, claim_re: &Regex) -> bool {
+    if REPLY_CLAUSE_QUESTION_RE.is_match(clause) {
+        return false;
+    }
+    claim_re.find_iter(clause).any(|m| {
+        !REPLY_CLAUSE_NEGATION_RE.is_match(&clause[..m.start()])
+            && !REPLY_CLAUSE_NEGATION_RE.is_match(m.as_str())
+    })
+}
+
+fn reply_claims_creation_succeeded(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = normalize_apostrophes(trimmed);
+    // Tier 1: any unnegated non-question clause explicitly claiming creation succeeded is caught
+    // even if another clause mentions an existing window, asks a follow-up question, or reports
+    // an unrelated failure (e.g. "I created a new document but could not save it.").
+    for clause in REPLY_CLAUSE_SEP_RE.split(&norm) {
+        let c = clause.trim();
+        if !c.is_empty() && clause_has_unnegated_claim(c, &REPLY_EXPLICIT_CREATION_CLAIM_RE) {
+            return true;
+        }
+    }
+    // Tier 2: generic completion claims ("Done.", "已完成。") only trigger when the reply does
+    // not honestly report reuse, ask before creating, or report failure/refusal.
+    if FAILURE_OR_REFUSAL_RE.is_match(&norm) || REPLY_HONEST_REUSE_OR_ASK_RE.is_match(&norm) {
+        return false;
+    }
+    REPLY_CLAUSE_SEP_RE.split(&norm).any(|clause| {
+        let c = clause.trim();
+        !c.is_empty() && clause_has_unnegated_claim(c, &REPLY_GENERIC_COMPLETION_RE)
+    })
+}
+
+/// Deterministic honest fallback message used without another LLM call when the model still
+/// claims creation succeeded after only a reused/unconfirmed `launch_app` (either after the
+/// single `final_verify` nudge or during the forced fallback summary).
+pub fn honest_unverified_creation_fallback(
+    prompt: &str,
+    launch_reused_existing: Option<bool>,
+    launch_focused_after: Option<bool>,
+) -> String {
+    let latest = latest_user_instruction(prompt);
+    let has_cjk = latest
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    if has_cjk {
+        match (launch_reused_existing, launch_focused_after) {
+            (Some(true), Some(true)) => {
+                "当前仅切回了已打开的应用窗口，尚未执行应用内新建操作，因此无法确认已创建新的空白页面、文档或标签页。".into()
+            }
+            (Some(true), _) => {
+                "检测到应用窗口原本已存在，且未能确认该窗口已激活到前台或已执行应用内新建操作，因此无法确认已创建新的空白页面、文档或标签页。".into()
+            }
+            _ => {
+                "当前仅执行了打开/激活应用操作，未能确认打开的是全新窗口，且尚未执行应用内新建操作，因此无法确认已创建新的空白页面、文档或标签页。".into()
+            }
+        }
+    } else {
+        match (launch_reused_existing, launch_focused_after) {
+            (Some(true), Some(true)) => {
+                "I only focused an already-existing application window and have not executed its New action yet, so I cannot confirm that a new blank page, document, or tab was created.".into()
+            }
+            (Some(true), _) => {
+                "An application window already existed, and neither foreground activation nor an in-app New action was confirmed, so I cannot confirm that a new blank page, document, or tab was created.".into()
+            }
+            _ => {
+                "I only ran app launch/activation without confirming a newly created window or executing an in-app New action, so I cannot confirm that a new blank page, document, or tab was created.".into()
+            }
+        }
+    }
+}
+
+/// Narrow guard against claiming creation of a new blank page/document/canvas/tab/window
+/// when the only successful action tool executed in this turn was `launch_app` and it
+/// reused an existing window (or could not confirm a newly created window).
+pub fn check_unverified_creation(
+    prompt: &str,
+    candidate_reply: &str,
+    only_launch_app_action: bool,
+    launch_reused_existing: Option<bool>,
+) -> Option<String> {
+    if !only_launch_app_action
+        || launch_reused_existing == Some(false)
+        || !prompt_requests_new_creation(prompt)
+        || !reply_claims_creation_succeeded(candidate_reply)
+    {
+        return None;
+    }
+    let detail = if launch_reused_existing == Some(true) {
+        "reused an already-existing window (`reused_existing: true`)"
+    } else {
+        "could not confirm a newly created window (`reused_existing: null`)"
+    };
+    Some(format!(
+        "SYSTEM VERIFY: The user asked to create/start a new blank page, document, canvas, tab, or window, yet the only successful action in this turn was `launch_app`, which {}. Perform the app's New action and verify the resulting blank document/page/tab before claiming creation succeeded, or report honestly if you only focused the existing window and cannot confirm creation.",
+        detail
+    ))
+}
+
 pub(crate) struct FinalVerifyInput<'a> {
     pub prompt: &'a str,
     pub candidate_reply: &'a str,
@@ -847,6 +1142,8 @@ pub(crate) struct FinalVerifyInput<'a> {
     pub commit_action_performed: bool,
     pub took_screenshot_this_turn: bool,
     pub action_since_last_shot: bool,
+    pub only_launch_app_action: bool,
+    pub launch_reused_existing: Option<bool>,
     pub active_window_title: Option<&'a str>,
     pub ctrl_map: &'a BTreeMap<String, String>,
     pub default_cwd: Option<&'a str>,
@@ -888,6 +1185,16 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
         input.default_cwd,
         input.open_doc_paths,
         input.turn_started_sys,
+    ) {
+        return Some(nudge);
+    }
+
+    // 4. Unverified creation claim when only a reused/unconfirmed launch_app ran.
+    if let Some(nudge) = check_unverified_creation(
+        input.prompt,
+        input.candidate_reply,
+        input.only_launch_app_action,
+        input.launch_reused_existing,
     ) {
         return Some(nudge);
     }
@@ -1285,5 +1592,241 @@ mod tests {
         assert!(extract_requested_input_files(&prompt_canary, None, &[]).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_creation_guard_is_narrow_and_blocks_false_creation_claims() {
+        // 1. Triggers on "新建画图页面" with only reused launch_app + completion claim
+        let nudge = check_unverified_creation(
+            "新建画图页面",
+            "已为你新建画图页面。",
+            true,
+            Some(true),
+        )
+        .expect("must catch unverified creation after reused launch_app");
+        assert!(nudge.contains("SYSTEM VERIFY"));
+        assert!(nudge.contains("reused_existing: true"));
+
+        // Also triggers when reply asks a follow-up after claiming creation succeeded
+        assert!(check_unverified_creation(
+            "新建画图页面",
+            "已为你新建好画图页面，接下来要画什么？",
+            true,
+            Some(true)
+        )
+        .is_some());
+
+        // Also triggers when pre-snapshot failed (reused_existing == None)
+        let nudge_unknown = check_unverified_creation(
+            "Create a new blank document",
+            "I have created a new blank document for you.",
+            true,
+            None,
+        )
+        .expect("must catch unverified creation when reused_existing is null");
+        assert!(nudge_unknown.contains("reused_existing: null"));
+
+        // 2. Does NOT trigger when a fresh window WAS confirmed (reused_existing == Some(false))
+        assert!(check_unverified_creation(
+            "新建画图页面",
+            "已为你新建画图页面。",
+            true,
+            Some(false)
+        )
+        .is_none());
+
+        // 3. Does NOT trigger on plain open/launch/switch, negated creation, or superseded steer prompts
+        for non_creation_prompt in [
+            "打开画图",
+            "启动记事本",
+            "切换到画图窗口",
+            "打开新闻页面",
+            "打开新版本说明页面",
+            "查看新标签页",
+            "只打开应用，不要新建文档",
+            "只打开应用，不新建文档",
+            "只打开应用，请勿新建文档。",
+            "不要新建页面，只切换过去。",
+            "别开新窗口",
+            "不用新建文档",
+            "[语音改口上下文：上一条被打断的指令是「新建文档」，当时状态：「尚未派发桌面操作」。请以最新指令为准调整操作，不要重复已被否定的部分。]\n只打开应用，不要新建文档",
+            "[语音改口上下文：上一条被打断的指令是「[任务]\n新建文档」，当时状态：「尚未派发桌面操作」。请以最新指令为准调整操作，不要重复已被否定的部分。]\n只打开应用，不新建文档",
+            "[上下文：上一条指令是「新建画图页面」，上一步结果：「...」。请按最新要求续做或修正。]\n算了，只打开已有窗口",
+            "open notepad",
+            "launch calculator",
+            "switch to the new window",
+            "open news page",
+            "open new york times page",
+            "Open a New York Times page",
+            "Open the existing file \"report.new draft.docx\".",
+            "Open the existing file \"report, new draft.docx\".",
+            "Open the existing file \u{201C}report, new draft.docx\u{201D}.",
+            "请打开文件'report, new draft.docx'。",
+            "请打开文件《报告，新页面.docx》。",
+            "Open 'O\u{2019}Brien, new draft.docx'.",
+            "Open the browser, do not open a new tab",
+            "Open the browser, don\u{2019}t open a new tab.",
+            "Open the browser. Do not open a new tab.",
+            "Open the browser without opening a new tab",
+            "Do not create a new document, just focus the editor",
+        ] {
+            assert!(
+                check_unverified_creation(
+                    non_creation_prompt,
+                    "Done.",
+                    true,
+                    Some(true)
+                )
+                .is_none(),
+                "must NOT trigger on non-creation or negated prompt: {}",
+                non_creation_prompt
+            );
+        }
+
+        // Long (>160 char) quoted filename containing ", new draft.docx" must still be stripped
+        let long_quoted_prompt = format!(
+            "Open the existing file \"{}, new draft.docx\".",
+            "a".repeat(180)
+        );
+        assert!(
+            check_unverified_creation(&long_quoted_prompt, "Done.", true, Some(true)).is_none(),
+            "long quoted filename must not fabricate creation intent"
+        );
+
+        // Positive bilingual prompts (including clause after unrelated negation / period / followup)
+        for creation_prompt in [
+            "新建画图页面",
+            "在不同窗口新建文档",
+            "请在两个窗口分别新建文档。",
+            "不要保存旧文件，直接新建空白页面",
+            "[上下文：上一条指令是「打开画图」。请按最新要求续做或修正。]\n帮我新建一个空白页面",
+            "Create a document",
+            "Create a new blank document",
+            "Open a new browser tab",
+            "Open a new private tab.",
+            "Do not close old windows. Create a new document.",
+        ] {
+            assert!(
+                check_unverified_creation(creation_prompt, "Done.", true, Some(true)).is_some(),
+                "must trigger on creation prompt: {}",
+                creation_prompt
+            );
+        }
+
+        // Explicit creation claims must still be caught even alongside follow-up questions,
+        // English sentence boundaries, existing-window mentions, passive voice, or unrelated failures
+        for false_claim_reply in [
+            "已新建文档，需要保存吗？",
+            "我创建了一个新文档。",
+            "我打开了一个新页面，但没保存。",
+            "I opened a new tab in the existing window.",
+            "I created a new document but could not save it.",
+            "I created a new document. Would you like me to save it?",
+            "A new tab has been opened.",
+            "A new tab was opened.",
+            "A new private tab was opened.",
+        ] {
+            assert!(
+                check_unverified_creation("Create a new document", false_claim_reply, true, Some(true))
+                    .is_some(),
+                "must catch explicit creation claim: {}",
+                false_claim_reply
+            );
+        }
+
+        // 4. Does NOT trigger when any non-launch in-app action succeeded
+        assert!(check_unverified_creation(
+            "新建画图页面",
+            "已为你新建画图页面。",
+            false,
+            Some(true)
+        )
+        .is_none());
+
+        // 5. Does NOT trigger when reply honestly reports reusing existing window, negates completion, asks what to do, or reports failure
+        for honest_reply in [
+            "当前只是切回了已有的画图窗口，尚未新建空白页面。",
+            "已打开已有文档，尚未新建文档。",
+            "已打开新闻页面，尚未新建标签页。",
+            "已开启新闻页面，尚未新建标签页。",
+            "新文档尚未打开。",
+            "还没完成。",
+            "已聚焦已有窗口，未新建页面，请问需要我直接新建空白画布吗？",
+            "已打开画图，请问需要我再帮你新建一个空白页面吗？",
+            "当前画布上已有内容，请问要先保存还是直接新建空白页面？",
+            "未能确认创建新页面。",
+            "I'm not done yet.",
+            "I\u{2019}m not done yet.",
+            "I only focused the existing window and have not created a new blank page yet.",
+            "I opened the New York Times window. No new tab was opened.",
+            "The app window was already open; would you like me to create a new blank document?",
+            "Should I save the existing canvas before starting a new blank page?",
+            "Focused the app window.",
+        ] {
+            assert!(
+                check_unverified_creation(
+                    "新建画图页面",
+                    honest_reply,
+                    true,
+                    Some(true)
+                )
+                .is_none(),
+                "must NOT trigger on honest/question reply: {}",
+                honest_reply
+            );
+        }
+
+        // Deterministic honest fallback respects prompt language, reuse state, AND focus evidence
+        let zh_focused = honest_unverified_creation_fallback("新建画图页面", Some(true), Some(true));
+        assert!(zh_focused.contains("已打开的应用窗口") && zh_focused.contains("无法确认"));
+        assert!(check_unverified_creation("新建画图页面", &zh_focused, true, Some(true)).is_none());
+
+        let zh_unfocused =
+            honest_unverified_creation_fallback("新建画图页面", Some(true), Some(false));
+        assert!(
+            zh_unfocused.contains("未能确认该窗口已激活") && !zh_unfocused.contains("已切回"),
+            "unfocused fallback must not fabricate focus success: {}",
+            zh_unfocused
+        );
+        assert!(check_unverified_creation("新建画图页面", &zh_unfocused, true, Some(true)).is_none());
+
+        let en_unfocused =
+            honest_unverified_creation_fallback("Create a new page", Some(true), None);
+        assert!(
+            en_unfocused.contains("neither foreground activation")
+                && !en_unfocused.contains("only focused"),
+            "unknown-focus fallback must not fabricate focus success: {}",
+            en_unfocused
+        );
+        assert!(check_unverified_creation("Create a new page", &en_unfocused, true, Some(true)).is_none());
+
+        let en_unknown = honest_unverified_creation_fallback("Create a new page", None, Some(true));
+        assert!(en_unknown.contains("cannot confirm"));
+        assert!(check_unverified_creation("Create a new page", &en_unknown, true, None).is_none());
+
+        // 6. Wired cleanly through evaluate_final_verification
+        let fv_nudge = evaluate_final_verification(&FinalVerifyInput {
+            prompt: "帮我新建一个空白画布",
+            candidate_reply: "已完成，已为你打开新的空白画布。",
+            steps_count: 1,
+            edited_gui_content: false,
+            saw_explicit_save_after_edit: false,
+            visual_only_window: false,
+            visual_mutations: 0,
+            commit_action_performed: false,
+            took_screenshot_this_turn: false,
+            action_since_last_shot: true,
+            only_launch_app_action: true,
+            launch_reused_existing: Some(true),
+            active_window_title: None,
+            ctrl_map: &BTreeMap::new(),
+            default_cwd: None,
+            open_doc_paths: &[],
+            turn_started_sys: SystemTime::now(),
+        });
+        assert!(
+            fv_nudge.is_some(),
+            "evaluate_final_verification must trigger check_unverified_creation"
+        );
     }
 }

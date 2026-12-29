@@ -263,6 +263,29 @@ async fn spawn_mock_kvmem(replies: Vec<MockReply>) -> (String, Arc<Mutex<Vec<Rec
     (format!("http://{}", addr), recorded)
 }
 
+#[derive(Clone)]
+enum LaunchAppMockMode {
+    ReuseById {
+        id: String,
+        focus_after: bool,
+        refreshed_title: Option<String>,
+    },
+    ReuseByIdFocusStolen {
+        id: String,
+        stolen_by_id: String,
+    },
+    ReplaceSameIdNewPid {
+        id: String,
+        new_pid: u32,
+        new_start: String,
+        new_title: String,
+    },
+    FreshWindow {
+        window: Box<WindowInfo>,
+    },
+    Sequence(VecDeque<LaunchAppMockMode>),
+}
+
 #[derive(Default)]
 struct BackendState {
     windows: Vec<WindowInfo>,
@@ -289,6 +312,11 @@ struct BackendState {
     stroke_paths_errors: VecDeque<Option<String>>,
     click_errors: VecDeque<Option<String>>,
     drag_errors: VecDeque<Option<String>>,
+    send_keys_errors: VecDeque<Option<String>>,
+    list_windows_errors: VecDeque<Option<String>>,
+    list_windows_calls: usize,
+    list_windows_pause_gate: Option<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    launch_app_override: Option<LaunchAppMockMode>,
 }
 
 struct StatefulMockBackend {
@@ -308,7 +336,27 @@ impl DesktopBackend for StatefulMockBackend {
         foreground_only: bool,
         with_frame: bool,
     ) -> Result<Vec<WindowInfo>> {
+        let pause_pair = {
+            let mut st = self.st.lock().unwrap();
+            st.list_windows_calls += 1;
+            if let Some((target_call, ref entered, ref release)) = st.list_windows_pause_gate {
+                if st.list_windows_calls == target_call {
+                    Some((entered.clone(), release.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((entered, release)) = pause_pair {
+            entered.notify_one();
+            release.notified().await;
+        }
         let mut st = self.st.lock().unwrap();
+        if let Some(Some(err)) = st.list_windows_errors.pop_front() {
+            return Err(anyhow::anyhow!(err));
+        }
         if foreground_only {
             if let Some(next_title) = st.title_sequence_on_poll.pop_front() {
                 if let Some(w) = st.windows.iter_mut().find(|w| w.active) {
@@ -384,6 +432,9 @@ impl DesktopBackend for StatefulMockBackend {
             .collect();
         st.actions
             .push(format!("keys:{}:{}", target.id, desc.join(",")));
+        if let Some(Some(err)) = st.send_keys_errors.pop_front() {
+            return Err(anyhow::anyhow!(err));
+        }
         if st.mutate_on_action {
             if chords
                 .iter()
@@ -669,6 +720,86 @@ impl DesktopBackend for StatefulMockBackend {
     async fn launch_app(&self, query: &str, _: Option<&str>) -> Result<Option<WindowInfo>> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("launch:{}", query));
+        let mode_opt = match st.launch_app_override.as_mut() {
+            Some(LaunchAppMockMode::Sequence(q)) => q.pop_front(),
+            other => other.cloned(),
+        };
+        if let Some(mode) = mode_opt {
+            match mode {
+                LaunchAppMockMode::ReuseById {
+                    id,
+                    focus_after,
+                    refreshed_title,
+                } => {
+                    let pre = st.windows.iter().find(|w| w.id == id).cloned();
+                    if let Some(pre_win) = pre {
+                        if focus_after {
+                            for w in &mut st.windows {
+                                if w.id == id {
+                                    w.active = true;
+                                    w.min = false;
+                                    if let Some(ref t) = refreshed_title {
+                                        w.title = t.clone();
+                                    }
+                                } else {
+                                    w.active = false;
+                                }
+                            }
+                        } else if let Some(ref t) = refreshed_title {
+                            if let Some(w) = st.windows.iter_mut().find(|w| w.id == id) {
+                                w.title = t.clone();
+                            }
+                        }
+                        return Ok(Some(pre_win));
+                    }
+                    return Ok(None);
+                }
+                LaunchAppMockMode::ReuseByIdFocusStolen { id, stolen_by_id } => {
+                    let pre = st.windows.iter().find(|w| w.id == id).cloned();
+                    if let Some(pre_win) = pre {
+                        for w in &mut st.windows {
+                            w.active = w.id == stolen_by_id;
+                        }
+                        return Ok(Some(pre_win));
+                    }
+                    return Ok(None);
+                }
+                LaunchAppMockMode::ReplaceSameIdNewPid {
+                    id,
+                    new_pid,
+                    new_start,
+                    new_title,
+                } => {
+                    for existing in &mut st.windows {
+                        existing.active = false;
+                    }
+                    st.windows.retain(|w| w.id != id);
+                    let w = WindowInfo {
+                        id,
+                        pid: new_pid,
+                        start: new_start,
+                        exe: format!("C:\\Apps\\{}.exe", query),
+                        name: query.to_string(),
+                        title: new_title,
+                        active: true,
+                        bounds: Some("100,100,900,700".into()),
+                        ..Default::default()
+                    };
+                    st.windows.push(w.clone());
+                    return Ok(Some(w));
+                }
+                LaunchAppMockMode::FreshWindow { mut window } => {
+                    for existing in &mut st.windows {
+                        existing.active = false;
+                    }
+                    window.active = true;
+                    let w = *window;
+                    st.windows.push(w.clone());
+                    return Ok(Some(w));
+                }
+                LaunchAppMockMode::Sequence(_) => {}
+            }
+        }
         let w = WindowInfo {
             id: "500".into(),
             pid: 500,
@@ -9678,4 +9809,1038 @@ async fn e2e_drag_nearby_noop_nudges_for_drag_and_allows_save_recovery_before_st
         saw_repeat_save_override,
         "expected stopped_by_repeat override nudge when Save was still uncommitted"
     );
+}
+
+fn find_last_tool_receipt(reqs: &[RecordedRequest], tool_call_id: &str) -> serde_json::Value {
+    for req in reqs.iter().rev() {
+        if let Some(msgs) = req.body["messages"].as_array() {
+            for m in msgs.iter().rev() {
+                if m["role"] == "tool" && m["tool_call_id"] == tool_call_id {
+                    let s = m["content"].as_str().unwrap_or("");
+                    return serde_json::from_str(s)
+                        .unwrap_or_else(|e| panic!("invalid tool receipt JSON ({e}): {s}"));
+                }
+            }
+        }
+    }
+    panic!("tool receipt for call_id={} not found", tool_call_id);
+}
+
+#[tokio::test]
+async fn e2e_launch_app_receipt_covers_reuse_minimized_same_id_new_pid_snapshot_err_and_focus_mismatch(
+) {
+    let make_canvas_win = |id: &str, pid: u32, start: &str, title: &str, active: bool, min: bool| {
+        WindowInfo {
+            id: id.into(),
+            pid,
+            start: start.into(),
+            exe: "C:\\Apps\\CanvasApp.exe".into(),
+            name: "CanvasApp".into(),
+            title: title.into(),
+            active,
+            min,
+            bounds: Some("100,100,1000,760".into()),
+            ..Default::default()
+        }
+    };
+
+    // Case 1: Already-focused existing window -> reused_existing=true, already_focused=true + hint
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_focused".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("已确认窗口在前台。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![make_canvas_win("700", 70, "s1", "Sketch 1", true, false)],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "700".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开 CanvasApp").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_focused");
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["window_id"], "700");
+        assert_eq!(receipt["reused_existing"], true);
+        assert_eq!(receipt["already_focused"], true);
+        assert_eq!(receipt["focused_after"], true);
+        assert!(receipt["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("This window already existed."));
+    }
+
+    // Case 2: Minimized existing window restored with refreshed post-launch title
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_min".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("已恢复并切回已有窗口。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![
+                browser_win("Browser"),
+                make_canvas_win("701", 71, "s1", "Stale Pre Title", false, true),
+            ],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "701".into(),
+                focus_after: true,
+                refreshed_title: Some("Restored Live Title".into()),
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开 CanvasApp").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_min");
+        assert_eq!(receipt["reused_existing"], true);
+        assert_eq!(receipt["already_focused"], false);
+        assert_eq!(receipt["focused_after"], true);
+        assert_eq!(receipt["title"], "Restored Live Title");
+        assert!(receipt["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not confirm creation of a new document, page, or tab"));
+    }
+
+    // Case 3: Same window ID ("702") but different PID -> NOT misclassified as reused
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_new_pid".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("已打开新窗口。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![make_canvas_win("702", 72, "s1", "Old Instance", true, false)],
+            launch_app_override: Some(LaunchAppMockMode::ReplaceSameIdNewPid {
+                id: "702".into(),
+                new_pid: 999,
+                new_start: "s2".into(),
+                new_title: "Fresh Instance".into(),
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开 CanvasApp").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_new_pid");
+        assert_eq!(receipt["reused_existing"], false);
+        assert_eq!(receipt["already_focused"], false);
+        assert_eq!(receipt["focused_after"], true);
+        assert_eq!(receipt["title"], "Fresh Instance");
+        assert!(receipt.get("hint").is_none());
+    }
+
+    // Case 4: Pre-snapshot failure -> reused_existing=null, already_focused=null (NEVER false!)
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_pre_err".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("已激活窗口。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![make_canvas_win("703", 73, "s1", "Doc", true, false)],
+            // Call #1 happens in DesktopEngine::run turn setup; fail call #2 (pre-snapshot
+            // right before launch_app) while letting call #3 (post-snapshot) succeed.
+            list_windows_errors: VecDeque::from(vec![
+                None,
+                Some("transient enum failure".into()),
+                None,
+            ]),
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "703".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开 CanvasApp").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_pre_err");
+        assert_eq!(
+            receipt.get("reused_existing"),
+            Some(&Value::Null),
+            "pre-snapshot error must yield explicit null reused_existing, got: {}",
+            receipt
+        );
+        assert_eq!(
+            receipt.get("already_focused"),
+            Some(&Value::Null),
+            "pre-snapshot error must yield explicit null already_focused, got: {}",
+            receipt
+        );
+        assert_eq!(receipt["focused_after"], true);
+    }
+
+    // Case 4b: Post-snapshot failure -> focused_after=null, reused_existing=true, no focus-mismatch note
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_post_err".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("已激活窗口。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![make_canvas_win("703", 73, "s1", "Doc", true, false)],
+            list_windows_errors: VecDeque::from(vec![
+                None,
+                None,
+                Some("transient post-focus enum failure".into()),
+            ]),
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "703".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开 CanvasApp").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_post_err");
+        assert_eq!(receipt["reused_existing"], true);
+        assert_eq!(receipt["already_focused"], true);
+        assert_eq!(
+            receipt.get("focused_after"),
+            Some(&Value::Null),
+            "post-snapshot error must yield explicit null focused_after, got: {}",
+            receipt
+        );
+        let hint = receipt["hint"].as_str().unwrap_or("");
+        assert!(hint.contains("This window already existed."));
+        assert!(
+            !hint.contains("not confirmed"),
+            "post-snapshot error must not fabricate a focus mismatch note: {}",
+            hint
+        );
+    }
+
+    // Case 5: Post-launch focus mismatch -> focused_after=false + concise note in hint
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_unfocused".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("目标窗口尚未确认切到前台。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![
+                browser_win("Foreground Browser"),
+                make_canvas_win("704", 74, "s1", "Background Canvas", false, false),
+            ],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "704".into(),
+                focus_after: false,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        // Use a localized alias so engine pre-focus doesn't focus "CanvasApp" before launch_app runs
+        let _ = engine.run("打开绘图工具").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_unfocused");
+        assert_eq!(receipt["reused_existing"], true);
+        assert_eq!(receipt["already_focused"], false);
+        assert_eq!(receipt["focused_after"], false);
+        let hint = receipt["hint"].as_str().unwrap_or("");
+        assert!(
+            hint.contains("not confirmed"),
+            "focus mismatch must include concise unconfirmed-focus note, got: {}",
+            hint
+        );
+    }
+
+    // Case 6: Background (non-minimized) existing window brought to foreground
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_bg".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+            MockReply::Content("已切换至后台已有窗口。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![
+                browser_win("Foreground Browser"),
+                make_canvas_win("705", 75, "s1", "Background Canvas", false, false),
+            ],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "705".into(),
+                focus_after: true,
+                refreshed_title: Some("Background Canvas (Active)".into()),
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开绘图工具").await;
+        let reqs = rec.lock().unwrap();
+        let receipt = find_last_tool_receipt(&reqs, "l_bg");
+        assert_eq!(receipt["reused_existing"], true);
+        assert_eq!(receipt["already_focused"], false);
+        assert_eq!(receipt["focused_after"], true);
+        assert_eq!(receipt["title"], "Background Canvas (Active)");
+        assert!(receipt["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("This window already existed."));
+    }
+
+    // Case 7: Cancellation during pre-launch snapshot must abort BEFORE calling backend.launch_app
+    {
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "l_cancelled".into(),
+                "launch_app".into(),
+                json!({"name": "CanvasApp"}),
+            )]),
+        ])
+        .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Foreground Browser")],
+            // Call #1 is engine turn setup; call #2 is launch_app's pre-snapshot -> pause right there!
+            list_windows_pause_gate: Some((2, entered.clone(), release.clone())),
+            ..Default::default()
+        });
+        let engine = Arc::new(make_engine(backend.clone(), url, false));
+        let eng_bg = engine.clone();
+        let handle = tokio::spawn(async move { eng_bg.run("打开绘图工具").await });
+        entered.notified().await;
+        engine.pause().await;
+        release.notify_one();
+        let out = handle.await.unwrap();
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("launch:")),
+            "cancelled pre-launch snapshot must NOT dispatch backend.launch_app, actions={:?}, reply={}",
+            actions,
+            out.reply
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_unverified_creation_guard_nudges_reused_launch_and_preserves_clean_paths() {
+    let existing_canvas = || WindowInfo {
+        id: "800".into(),
+        pid: 80,
+        start: "s1".into(),
+        exe: "C:\\Apps\\DrawApp.exe".into(),
+        name: "DrawApp".into(),
+        title: "Existing Sketch - DrawApp".into(),
+        active: true,
+        min: false,
+        bounds: Some("0,0,1200,800".into()),
+        ..Default::default()
+    };
+
+    // A. Creation prompt ("新建画图页面") + reused launch_app only + premature completion claim
+    // -> final_verify nudges once, then model runs Ctrl+N and confirms cleanly.
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            // Premature false completion claim before performing New
+            MockReply::Content("已为你新建画图页面。".into()),
+            // After SYSTEM VERIFY nudge, model performs Ctrl+N
+            MockReply::ToolCalls(vec![(
+                "c2".into(),
+                "send_keys".into(),
+                json!({"window_id": "800", "chords": [{"key": "n", "mods": ["ctrl"]}]}),
+            )]),
+            MockReply::Content("已通过快捷键新建空白画图页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建画图页面").await;
+        assert_eq!(out.steps, vec!["launch_app", "send_keys"]);
+        assert!(out.reply.contains("新建空白画图页面"));
+
+        let reqs = rec.lock().unwrap();
+        let saw_creation_nudge = reqs.iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["content"].as_str().is_some_and(|s| {
+                        s.contains("SYSTEM VERIFY") && s.contains("reused_existing: true")
+                    })
+                })
+            })
+        });
+        assert!(
+            saw_creation_nudge,
+            "expected final_verify unverified-creation nudge on reused launch_app"
+        );
+    }
+
+    // B. Plain open prompt ("打开画图") + reused launch_app -> MUST NOT trigger creation nudge
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::Content("已打开画图。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("打开画图").await;
+        assert_eq!(out.steps, vec!["launch_app"]);
+        let reqs = rec.lock().unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "plain open prompt must not trigger unverified creation nudge"
+        );
+    }
+
+    // C. Creation prompt + reused launch_app + in-app send_keys -> MUST NOT trigger creation nudge
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "c2".into(),
+                "send_keys".into(),
+                json!({"window_id": "800", "chords": [{"key": "n", "mods": ["ctrl"]}]}),
+            )]),
+            MockReply::Content("已新建画图页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建画图页面").await;
+        assert_eq!(out.steps, vec!["launch_app", "send_keys"]);
+        let reqs = rec.lock().unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "turn with in-app send_keys must not trigger unverified creation nudge"
+        );
+    }
+
+    // D. Creation prompt + reused launch_app + honest reply -> MUST NOT trigger creation nudge
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::Content("当前只是切回了已有的画图窗口，尚未新建空白页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建画图页面").await;
+        assert_eq!(out.steps, vec!["launch_app"]);
+        let reqs = rec.lock().unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "honest reuse reply must not trigger unverified creation nudge"
+        );
+    }
+
+    // E. Repeated identical reused launch_app -> stopped_by_repeat -> forced fallback summary
+    // includes honest reuse note AND deterministically substitutes honest fallback if model still fabricates success!
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "r1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "r2".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "r3".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            // Dishonest forced fallback summary claiming creation succeeded
+            MockReply::Content("已为你新建画图页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建画图页面").await;
+        assert!(
+            out.reply.contains("无法确认") && !out.reply.contains("已为你新建画图页面"),
+            "dishonest forced fallback summary must be replaced with honest fallback, got: {}",
+            out.reply
+        );
+        let reqs = rec.lock().unwrap();
+        let saw_forced_summary_note = reqs.iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["content"].as_str().is_some_and(|s| {
+                        s.contains("only launch_app succeeded in this turn")
+                            && s.contains("do NOT claim a new document, page, canvas, or tab was created")
+                    })
+                })
+            })
+        });
+        assert!(
+            saw_forced_summary_note,
+            "forced fallback summary after reused-only launch_app must include honest reuse note"
+        );
+    }
+
+    // F. Model ignores the single SYSTEM VERIFY nudge and repeats false creation claim
+    // -> deterministically replaced with honest fallback without another LLM call!
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::Content("已为你新建画图页面。".into()),
+            MockReply::Content("已新建画图页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建画图页面").await;
+        assert!(
+            out.reply.contains("无法确认") && out.reply.contains("已打开的应用窗口"),
+            "repeated unsupported creation claim after nudge must substitute honest fallback, got: {}",
+            out.reply
+        );
+        // 1 delegate + 1 launch + 1 initial reply + 1 post-nudge reply = 4 requests (no extra LLM call)
+        assert_eq!(rec.lock().unwrap().len(), 4);
+    }
+
+    // G. Failed send_keys (Err) and user-cancelled click_point (ok=false, cancelled_by_user=true)
+    // must NOT suppress unverified creation verification!
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "c2".into(),
+                "send_keys".into(),
+                json!({"window_id": "800", "chords": [{"key": "n", "mods": ["ctrl"]}]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "c3".into(),
+                "click_point".into(),
+                json!({"window_id": "800", "x": 500, "y": 500, "target": "Delete All Tasks", "refine": false}),
+            )]),
+            MockReply::Content("已为你新建画图页面。".into()),
+            MockReply::Content("当前仅切回已有窗口，尚未新建空白页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            send_keys_errors: VecDeque::from(vec![Some("UIPI blocked".into())]),
+            confirm_decision: Some(ConfirmDecision::Cancelled),
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建画图页面").await;
+        assert!(out.reply.contains("已有窗口"));
+        let reqs = rec.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "failed send_keys + cancelled click must NOT suppress unverified creation guard"
+        );
+    }
+
+    // H. Mixed fresh App A + reused App B in one turn STILL triggers guard for reused B,
+    // while re-launching freshly created App A keeps fresh confirmation!
+    {
+        let fresh_a = WindowInfo {
+            id: "810".into(),
+            pid: 81,
+            start: "s2".into(),
+            exe: "C:\\Apps\\AppA.exe".into(),
+            name: "AppA".into(),
+            title: "AppA".into(),
+            active: true,
+            min: false,
+            bounds: Some("0,0,800,600".into()),
+            ..Default::default()
+        };
+        // H1: fresh App A followed by reused DrawApp B -> guard MUST trigger!
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "m1".into(),
+                "launch_app".into(),
+                json!({"name": "AppA"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "m2".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::Content("已新建画图页面。".into()),
+            MockReply::Content("仅切回了已有画图窗口，尚未新建页面。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::Sequence(VecDeque::from(vec![
+                LaunchAppMockMode::FreshWindow {
+                    window: Box::new(fresh_a.clone()),
+                },
+                LaunchAppMockMode::ReuseById {
+                    id: "800".into(),
+                    focus_after: true,
+                    refreshed_title: None,
+                },
+            ]))),
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let _ = engine.run("打开 AppA 并新建画图页面").await;
+        assert!(
+            rec.lock().unwrap().iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "fresh launch of unrelated AppA must NOT disable guard for reused DrawApp"
+        );
+
+        // H2: REVERSE order — reused DrawApp B followed by fresh App A -> guard MUST STILL trigger!
+        let (url_rev, rec_rev) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "mr1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "mr2".into(),
+                "launch_app".into(),
+                json!({"name": "AppA"}),
+            )]),
+            MockReply::Content("已新建画图页面。".into()),
+            MockReply::Content("仅切回了已有画图窗口，尚未新建页面。".into()),
+        ])
+        .await;
+        let backend_rev = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas()],
+            launch_app_override: Some(LaunchAppMockMode::Sequence(VecDeque::from(vec![
+                LaunchAppMockMode::ReuseById {
+                    id: "800".into(),
+                    focus_after: true,
+                    refreshed_title: None,
+                },
+                LaunchAppMockMode::FreshWindow {
+                    window: Box::new(fresh_a.clone()),
+                },
+            ]))),
+            ..Default::default()
+        });
+        let engine_rev = make_engine(backend_rev, url_rev, false);
+        let _ = engine_rev.run("新建画图页面并打开 AppA").await;
+        assert!(
+            rec_rev.lock().unwrap().iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "reused DrawApp followed by fresh AppA must remain guarded (order-independent)"
+        );
+
+        // H3: fresh App A followed by re-launching App A (same window_id & PID) -> stays fresh, NO nudge!
+        let (url2, rec2) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "s1".into(),
+                "launch_app".into(),
+                json!({"name": "AppA"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "s2".into(),
+                "launch_app".into(),
+                json!({"name": "AppA"}),
+            )]),
+            MockReply::Content("已新建画图页面。".into()),
+        ])
+        .await;
+        let backend2 = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Browser")],
+            launch_app_override: Some(LaunchAppMockMode::Sequence(VecDeque::from(vec![
+                LaunchAppMockMode::FreshWindow {
+                    window: Box::new(fresh_a),
+                },
+                LaunchAppMockMode::ReuseById {
+                    id: "810".into(),
+                    focus_after: true,
+                    refreshed_title: None,
+                },
+            ]))),
+            ..Default::default()
+        });
+        let engine2 = make_engine(backend2, url2, false);
+        let _ = engine2.run("新建画图页面").await;
+        assert!(
+            !rec2.lock().unwrap().iter().any(|r| r.body.to_string().contains("SYSTEM VERIFY")),
+            "re-launching the SAME freshly created window must stay confirmed fresh"
+        );
+    }
+
+    // I. Focus mismatch on launch_app invalidates stale visual cache so draw_path on target B
+    // cannot use window A's earlier screenshot!
+    {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+        let img = RgbImage::from_pixel(320, 200, Rgb([240, 240, 240]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        );
+        let mut bg_draw = existing_canvas();
+        bg_draw.active = false;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            // Capture screenshot of Foreground Browser (id=100)
+            MockReply::ToolCalls(vec![(
+                "v1".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            // launch_app returns unfocused DrawApp (id=800, focused_after=false)
+            MockReply::ToolCalls(vec![(
+                "v2".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            // Attempting draw_path on id=800 without screenshotting id=800 must be rejected!
+            MockReply::ToolCalls(vec![(
+                "v3".into(),
+                "draw_path".into(),
+                json!({
+                    "window_id": "800",
+                    "strokes": [{"points": [[200, 200], [400, 300]]}]
+                }),
+            )]),
+            MockReply::Content("需要先对目标绘图窗口截图。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Foreground Browser"), bg_draw],
+            capture_frames: VecDeque::from(vec![png]),
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: false,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let _ = engine.run("打开绘图工具并画一条线").await;
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("stroke_paths:")),
+            "draw_path must NOT execute using another window's stale screenshot, actions={:?}",
+            actions
+        );
+        let reqs = rec.lock().unwrap();
+        let saw_shot_required_err = reqs.iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["role"] == "tool"
+                        && m["tool_call_id"] == "v3"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("capture a live screenshot"))
+                })
+            })
+        });
+        assert!(
+            saw_shot_required_err,
+            "draw_path on window 800 after focus-mismatched launch_app must return screenshot-required error"
+        );
+    }
+
+    // J. Cross-window launch_app clears window-bound last_region so a subsequent click_point on
+    // window B is NOT remapped using window A's crop region; and same-window focus mismatch
+    // (reused_existing=true, focused_after=false) emits focus-honest fallback (never claims "已切回")!
+    {
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+        let img = RgbImage::from_pixel(320, 200, Rgb([235, 235, 235]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        );
+        let mut bg_draw = existing_canvas();
+        bg_draw.active = false;
+
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            // Take a region screenshot on window A (id=100) -> sets last_region = [400, 400, 800, 800]
+            MockReply::ToolCalls(vec![(
+                "rg1".into(),
+                "screenshot".into(),
+                json!({"region": [400, 400, 800, 800]}),
+            )]),
+            // Launch window B (id=800) -> must clear last_region!
+            MockReply::ToolCalls(vec![(
+                "rg2".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            // Click (100, 100) on window B: if stale last_region=[400,400,800,800] survived,
+            // remap_out_of_region_local_coords would remap (100, 100) into (440, 440)!
+            MockReply::ToolCalls(vec![(
+                "rg3".into(),
+                "click_point".into(),
+                json!({"window_id": "800", "x": 100, "y": 100, "refine": false}),
+            )]),
+            MockReply::Content("已点击目标窗口左上角。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Foreground Browser"), bg_draw],
+            capture_frames: VecDeque::from(vec![png.clone(), png.clone()]),
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "800".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let _ = engine.run("打开绘图工具并点击左上角").await;
+        let actions = backend.st.lock().unwrap().actions.clone();
+        // Unremapped normalized (100,100) stays exact (100,100), whereas stale region
+        // [400,400,800,800] remap would have shifted it to (440, 440)!
+        assert!(
+            actions.iter().any(|a| a == "click_rel:800:100,100"),
+            "click_point on window B must NOT be remapped by window A's stale last_region, actions={:?}",
+            actions
+        );
+
+        // J2: Start with A (100) focused -> screenshot(window_id=800, region=[400,400,800,800])
+        // focuses B without changing last_active_win_id -> launch_app(Browser=100) MUST still
+        // invalidate B's crop so click_point(100, 100) on A is NOT remapped to (440, 440)!
+        let (url_ab, _rec_ab) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "ab1".into(),
+                "screenshot".into(),
+                json!({"window_id": "800", "region": [400, 400, 800, 800]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "ab2".into(),
+                "launch_app".into(),
+                json!({"name": "Browser"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "ab3".into(),
+                "click_point".into(),
+                json!({"window_id": "100", "x": 100, "y": 100, "refine": false}),
+            )]),
+            MockReply::Content("已点击浏览器左上角。".into()),
+        ])
+        .await;
+        let mut bg_draw_ab = existing_canvas();
+        bg_draw_ab.active = false;
+        let backend_ab = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Browser A"), bg_draw_ab],
+            capture_frames: VecDeque::from(vec![png.clone(), png.clone()]),
+            launch_app_override: Some(LaunchAppMockMode::ReuseById {
+                id: "100".into(),
+                focus_after: true,
+                refreshed_title: None,
+            }),
+            ..Default::default()
+        });
+        let engine_ab = make_engine(backend_ab.clone(), url_ab, false);
+        let _ = engine_ab.run("查看绘图区域后回到浏览器点击左上角").await;
+        let actions_ab = backend_ab.st.lock().unwrap().actions.clone();
+        assert!(
+            actions_ab.iter().any(|a| a == "click_rel:100:100,100"),
+            "launch_app back to A after region screenshot of B must clear B's crop, actions={:?}",
+            actions_ab
+        );
+
+        // J3: True same-window focus mismatch — start with wid=800 ACTIVE (last_active_win_id="800"),
+        // capture screenshot on 800, then launch_app returns wid=800 (reused_existing=true) while
+        // window 100 steals focus (focused_after=false):
+        // (1) same-window last_visual MUST be invalidated so draw_path on 800 is rejected;
+        // (2) repeated false creation claim returns focus-honest fallback (never claims "已切回")!
+        let (url_uf, rec_uf) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "uf0".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "uf1".into(),
+                "launch_app".into(),
+                json!({"name": "DrawApp"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "uf2".into(),
+                "draw_path".into(),
+                json!({
+                    "window_id": "800",
+                    "strokes": [{"points": [[200, 200], [400, 300]]}]
+                }),
+            )]),
+            MockReply::Content("已为你新建画图页面。".into()),
+            MockReply::Content("已新建画图页面。".into()),
+        ])
+        .await;
+        let mut bg_stealer = browser_win("Stealing Window");
+        bg_stealer.active = false;
+        let backend_uf = StatefulMockBackend::new(BackendState {
+            windows: vec![existing_canvas(), bg_stealer],
+            capture_frames: VecDeque::from(vec![png]),
+            launch_app_override: Some(LaunchAppMockMode::ReuseByIdFocusStolen {
+                id: "800".into(),
+                stolen_by_id: "100".into(),
+            }),
+            ..Default::default()
+        });
+        let engine_uf = make_engine(backend_uf.clone(), url_uf, false);
+        let out_uf = engine_uf.run("新建画图页面").await;
+        let uf_actions = backend_uf.st.lock().unwrap().actions.clone();
+        assert!(
+            !uf_actions.iter().any(|a| a.starts_with("stroke_paths:")),
+            "same-window focus mismatch must invalidate last_visual before draw_path, actions={:?}",
+            uf_actions
+        );
+        let saw_uf_shot_err = rec_uf.lock().unwrap().iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["role"] == "tool"
+                        && m["tool_call_id"] == "uf2"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("capture a live screenshot"))
+                })
+            })
+        });
+        assert!(
+            saw_uf_shot_err,
+            "same-window focus mismatch must force fresh screenshot before draw_path"
+        );
+        assert!(
+            out_uf.reply.contains("未能确认该窗口已激活")
+                && !out_uf.reply.contains("已切回")
+                && !out_uf.reply.contains("已新建画图页面"),
+            "focus-mismatched reused launch fallback must not fabricate focus success, got: {}",
+            out_uf.reply
+        );
+    }
 }
