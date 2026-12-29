@@ -6715,6 +6715,17 @@ async fn e2e_post_turn_bg_compaction_prefills_standby_lane_and_cas_switches_next
             .to_string()
             .contains("[Prior turn screenshot omitted]")
     );
+    let bg_msgs = bg_prefill["messages"].as_array().unwrap();
+    assert_eq!(
+        bg_msgs.last(),
+        Some(&json!({"role": "user", "content": "waiting"})),
+        "background compacted prefill must end with dummy waiting user message so KVMem checkpoints at the assistant<|im_end|>\\n<|im_start|>user\\n boundary"
+    );
+    assert_eq!(
+        bg_msgs[bg_msgs.len() - 2]["role"],
+        "assistant",
+        "dummy waiting user message must immediately follow the compacted assistant reply"
+    );
 
     let interactive_agent_reqs: Vec<&Value> = logged
         .iter()
@@ -6737,6 +6748,18 @@ async fn e2e_post_turn_bg_compaction_prefills_standby_lane_and_cas_switches_next
             .to_string()
             .contains("image_url"),
         "Turn 2 on dive-agent-b must reuse the CAS-committed compacted history"
+    );
+    let turn2_msgs = interactive_agent_reqs[2]["messages"].as_array().unwrap();
+    assert!(
+        !turn2_msgs
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "waiting"),
+        "AgentSession committed history must NOT contain the dummy waiting message"
+    );
+    assert_eq!(
+        &turn2_msgs[..bg_msgs.len() - 1],
+        &bg_msgs[..bg_msgs.len() - 1],
+        "Turn 2 interactive prompt must match the exact compacted prefix before the dummy waiting boundary"
     );
 }
 
