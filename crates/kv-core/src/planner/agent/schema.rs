@@ -171,7 +171,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "send_keys",
-                "description": "Send keyboard chords or a literal keystroke sequence to the active or specified window. For arrow/navigation/special keys, ALWAYS use `chords` (max 12 chords per call; e.g. [{\"key\":\"left\"}], [{\"key\":\"down\"}], [{\"key\":\"enter\"}], [{\"key\":\"a\",\"mods\":[\"ctrl\"]}]) instead of typing key names in `text`. Use `text` for literal typing (e.g. \"12+34=\\n\" where \\n presses Enter and \\t presses Tab). On pure-visual windows, non-modifier keystrokes automatically attach an updated screenshot (`auto_screenshot: true`), so proceed directly to your next move without calling screenshot() again. When both `chords` and `text` are given, leading clear/cursor chords run before `text`, and subsequent chords run after `text`.",
+                "description": "Send keyboard chords or a literal keystroke sequence to the active or specified window. For arrow/navigation/special keys, ALWAYS use `chords` (max 12 chords per call; e.g. [{\"key\":\"left\"}], [{\"key\":\"down\"}], [{\"key\":\"enter\"}], [{\"key\":\"a\",\"mods\":[\"ctrl\"]}]) instead of typing key names in `text`. Each `chords` item is ONE key/combo and `mods` do NOT inherit across items (specify `mods` explicitly on every shortcut item; never pack multiple space-separated keys into one `key` string). Use `text` for literal typing (e.g. \"12+34=\\n\" where \\n presses Enter and \\t presses Tab). On pure-visual windows, non-modifier keystrokes automatically attach an updated screenshot (`auto_screenshot: true`), so proceed directly to your next move without calling screenshot() again. When both `chords` and `text` are given, leading clear/cursor chords run before `text`, and subsequent chords run after `text`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -179,12 +179,13 @@ pub fn agent_tools_schema(
                         "text": {"type": "string", "description": "Optional literal key sequence to type (bypasses IME; '\\n' presses Enter)"},
                         "chords": {
                             "type": "array",
+                            "maxItems": 12,
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "key": {"type": "string"},
-                                    "mods": {"type": "array", "items": {"type": "string"}},
-                                    "repeat": {"type": "integer", "description": "Optional repeat count (1..30, default 1)"}
+                                    "key": {"type": "string", "description": "Single key name or single character for this chord (do not put multiple space-separated keys in one entry)"},
+                                    "mods": {"type": "array", "items": {"type": "string"}, "description": "Modifiers for THIS chord only (ctrl, alt, shift, win); modifiers do NOT inherit to subsequent entries"},
+                                    "repeat": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Optional repeat count (1..30, default 1)"}
                                 },
                                 "required": ["key"]
                             }
@@ -198,7 +199,7 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "paste_text",
-                "description": "Paste non-empty Unicode text into the currently focused field of a window and optionally press Enter. You MUST pass a non-empty `text` string (never omit `text` or call with `{}`).",
+                "description": "Paste non-empty Unicode text into the currently focused field of a window and optionally press Enter. Focuses the target window if inactive, but NEVER clicks arbitrary controls for you — focus the target input first (e.g. via `act_control`, `click_point`, `Ctrl+T`, or `Ctrl+L`). You MUST pass a non-empty `text` string (never omit `text` or call with `{}`).",
                 "parameters": {
                     "type": "object",
                     "properties": {

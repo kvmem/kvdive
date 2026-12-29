@@ -501,11 +501,39 @@ pub(crate) async fn attach_ui_diff(
     last_active_win_id: &mut String,
     out_text: &mut String,
 ) {
+    let _ = attach_ui_diff_with_options(
+        backend,
+        last_ctrl_map,
+        last_active_win_id,
+        None,
+        None,
+        out_text,
+        true,
+        None,
+    )
+    .await;
+}
+
+/// Returns `(ctrl_map_fresh, active_win_queried)` where `ctrl_map_fresh` is `true` when
+/// `last_ctrl_map` was freshly populated from a successful UIA read of the current active window,
+/// and `active_win_queried` is `true` when `list_windows(true, false)` returned an active window
+/// (so callers know whether `last_active_win` was already refreshed from live OS state).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn attach_ui_diff_with_options(
+    backend: &dyn DesktopBackend,
+    last_ctrl_map: &mut std::collections::BTreeMap<String, String>,
+    last_active_win_id: &mut String,
+    last_active_win: Option<&mut Option<WindowInfo>>,
+    target_win: Option<&WindowInfo>,
+    out_text: &mut String,
+    baseline_pre_step: bool,
+    hold_guard: Option<(&crate::runtime::engine::TurnTelemetry, u64)>,
+) -> (bool, bool) {
     let Ok(mut parsed) = serde_json::from_str::<Value>(out_text) else {
-        return;
+        return (false, false);
     };
     let Some(obj) = parsed.as_object_mut() else {
-        return;
+        return (false, false);
     };
     let Some(active_win) = backend
         .list_windows(true, false)
@@ -513,47 +541,199 @@ pub(crate) async fn attach_ui_diff(
         .ok()
         .and_then(|v| v.into_iter().find(|w| w.active && !w.min && !w.id.is_empty()))
     else {
-        return;
+        return (false, false);
     };
-    let window_switched = !last_active_win_id.is_empty() && active_win.id != *last_active_win_id;
+    let session_window_switched = if let Some(prev_win) = last_active_win
+        .as_deref()
+        .and_then(|slot| slot.as_ref())
+    {
+        !active_win.same_identity(prev_win)
+    } else {
+        !last_active_win_id.is_empty() && active_win.id != *last_active_win_id
+    };
     *last_active_win_id = active_win.id.clone();
+    if let Some(prev_slot) = last_active_win {
+        *prev_slot = Some(active_win.clone());
+    }
+    let receipt_ok = obj.get("ok").and_then(|v| v.as_bool()) == Some(true);
+    let target_wid = obj
+        .get("window_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let matches_tool_target = if let Some(tw) = target_win {
+        active_win.same_identity(tw)
+    } else {
+        let recycled_id_reported = obj
+            .get("active_window_changed")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            && obj.get("active_window_id").and_then(|v| v.as_str())
+                == Some(active_win.id.as_str());
+        !recycled_id_reported
+            && target_wid
+                .as_deref()
+                .is_some_and(|tid| tid == active_win.id)
+    };
+    // Detect departure from a confirmed input target even if focus returned to the prior
+    // session window A after focusing & pasting into target window B. Restricted to tools
+    // with `input_dispatched: true` so background `window_action(close)` receipts keep their
+    // own target's `dialog_controls` intact.
+    let departed_confirmed_target = receipt_ok
+        && obj.get("input_dispatched").and_then(|v| v.as_bool()) == Some(true)
+        && target_wid.is_some()
+        && !matches_tool_target;
+    let window_context_changed = session_window_switched || departed_confirmed_target;
+    // Distinguish a tool focusing its own inactive target window (`session_window_switched`
+    // with `matches_tool_target == true`) from focus switching AWAY from the tool's target.
+    let switched_away_from_target = window_context_changed && !matches_tool_target;
 
-    if window_switched {
+    if window_context_changed {
+        // Invalidate the previous window's control baseline immediately so a subsequent
+        // failed UIA read never leaves stale controls from another window in `last_ctrl_map`.
+        last_ctrl_map.clear();
+    }
+
+    let non_submit_visual_no_change =
+        obj.get("visual_changed").and_then(|v| v.as_bool()) == Some(false)
+            && obj.get("submit_dispatched").and_then(|v| v.as_bool()) != Some(true);
+    let mut receipt_mutated = false;
+    if switched_away_from_target {
+        receipt_mutated = true;
         obj.insert("active_window_id".into(), json!(active_win.id));
         obj.insert("active_window_title".into(), json!(active_win.title));
         obj.insert("active_window_changed".into(), json!(true));
+        if obj.contains_key("active_title") {
+            obj.insert("active_title".into(), json!(active_win.title));
+        }
+        if obj.contains_key("title_changed") {
+            obj.insert("title_changed".into(), json!(false));
+        }
+        if obj
+            .get("hint")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.contains("Enter was already dispatched"))
+        {
+            obj.remove("hint");
+        }
+        if receipt_ok
+            && !non_submit_visual_no_change
+            && obj.get("effect_verified").and_then(|v| v.as_bool()) == Some(false)
+        {
+            obj.insert("effect_verified".into(), json!(true));
+        }
         if let Some(ref dp) = active_win.doc_path {
             obj.insert("active_doc_path".into(), json!(dp));
         }
-    } else if !obj.contains_key("active_window_id") {
-        obj.insert("active_window_id".into(), json!(active_win.id));
+    } else {
+        if !obj.contains_key("active_window_id") {
+            obj.insert("active_window_id".into(), json!(active_win.id));
+            receipt_mutated = true;
+        }
+        // Refresh same-window identity, change flags, and title fields together so returning
+        // to the target window or reverting a temporary title between executor poll and UI diff
+        // never leaves stale titles, stale `effect_verified`, or missing submit hints.
+        if matches_tool_target {
+            let wid_stale = obj.get("active_window_id").and_then(|v| v.as_str())
+                != Some(active_win.id.as_str())
+                || obj.get("active_window_changed").and_then(|v| v.as_bool()) == Some(true);
+            let before_t = obj
+                .get("before_title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let late_title_changed = !active_win.title.is_empty()
+                && before_t
+                    .as_deref()
+                    .is_some_and(|bt| active_win.title != bt);
+            let title_stale = obj
+                .get("active_title")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t != active_win.title)
+                || obj
+                    .get("active_window_title")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t != active_win.title)
+                || obj
+                    .get("title_changed")
+                    .and_then(|v| v.as_bool())
+                    .is_some_and(|tc| tc != late_title_changed);
+            if wid_stale || title_stale || late_title_changed {
+                receipt_mutated = true;
+                obj.insert("active_window_id".into(), json!(active_win.id));
+                if obj.contains_key("active_window_changed") {
+                    obj.insert("active_window_changed".into(), json!(false));
+                }
+                if obj.contains_key("active_title") {
+                    obj.insert("active_title".into(), json!(active_win.title));
+                }
+                if obj.contains_key("active_window_title") {
+                    obj.insert("active_window_title".into(), json!(active_win.title));
+                }
+                if obj.contains_key("title_changed") {
+                    obj.insert("title_changed".into(), json!(late_title_changed));
+                }
+                if late_title_changed {
+                    if obj
+                        .get("hint")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|h| h.contains("Enter was already dispatched"))
+                    {
+                        obj.remove("hint");
+                    }
+                    if receipt_ok
+                        && !non_submit_visual_no_change
+                        && obj.get("effect_verified").and_then(|v| v.as_bool()) == Some(false)
+                    {
+                        obj.insert("effect_verified".into(), json!(true));
+                    }
+                } else {
+                    // Focus returned to the unchanged target or a temporary title reverted:
+                    // recompute `effect_verified` and restore the post-submit hint if needed.
+                    if obj.contains_key("effect_verified") {
+                        let vis_true = obj
+                            .get("visual_changed")
+                            .and_then(|v| v.as_bool())
+                            == Some(true);
+                        obj.insert("effect_verified".into(), json!(receipt_ok && vis_true));
+                    }
+                    if obj.get("submit_dispatched").and_then(|v| v.as_bool()) == Some(true)
+                        && !obj.contains_key("hint")
+                    {
+                        obj.insert(
+                            "hint".into(),
+                            json!("Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Check page or window state before pressing Enter again."),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Folder/file-manager windows can contain hundreds of shell list items; keep
     // `last_active_win_id` synced above so switching OUT of a folder window into a newly opened
-    // app or modal chooser reliably triggers `window_switched`, while skipping heavy UIA crawls.
+    // app or modal chooser reliably triggers `session_window_switched`, while skipping heavy UIA crawls.
     if active_win.folder.is_some() {
-        if window_switched {
-            last_ctrl_map.clear();
+        if receipt_mutated {
             *out_text = parsed.to_string();
         }
-        return;
+        return (false, true);
     }
 
     let Ok(snap) = backend.read_uia(&active_win, 360, 28, false).await else {
-        if window_switched {
+        if receipt_mutated {
             *out_text = parsed.to_string();
         }
-        return;
+        return (false, true);
     };
     if let Some(fc) = extract_focused_control(&snap) {
         obj.insert("focused_control".into(), json!(fc));
     }
     let cur_rows = project_control_rows(&snap);
     let mut next_map = std::collections::BTreeMap::new();
-    if window_switched {
-        // A new dialog, modal, or child window took focus — surface its interactive controls
-        // immediately so the agent acts directly on the new window instead of the blocked parent.
+    if window_context_changed {
+        // A new dialog, modal, or newly focused window is now active — surface its interactive
+        // controls when focus switched away from the tool's target window, and establish a fresh
+        // baseline without pretending every existing control is a post-input diff.
         let mut dialog_ctrls = Vec::new();
         let mut live_tabs = Vec::new();
         for (k, row) in cur_rows {
@@ -566,13 +746,16 @@ pub(crate) async fn attach_ui_diff(
             next_map.insert(k, row);
         }
         *last_ctrl_map = next_map;
-        if !dialog_ctrls.is_empty() {
+        let surface_new_window_controls = switched_away_from_target
+            || (session_window_switched
+                && obj.get("still_open").and_then(|v| v.as_bool()) == Some(true));
+        if surface_new_window_controls && !dialog_ctrls.is_empty() {
             if let Some(hint) = detect_modal_chooser_hint(&dialog_ctrls) {
                 obj.insert("modal_focus_hint".into(), json!(hint));
             }
             obj.insert("dialog_controls".into(), json!(dialog_ctrls));
         }
-        if !live_tabs.is_empty() {
+        if !live_tabs.is_empty() && surface_new_window_controls {
             let dup_tabs = detect_duplicate_tab_titles(&live_tabs);
             if !dup_tabs.is_empty() {
                 obj.insert(
@@ -586,9 +769,10 @@ pub(crate) async fn attach_ui_diff(
             obj.insert("open_tabs".into(), json!(live_tabs));
         }
         *out_text = parsed.to_string();
-        return;
+        return (true, true);
     }
 
+    let had_baseline = !last_ctrl_map.is_empty();
     let mut added = Vec::new();
     let mut changed = Vec::new();
     let mut removed_tabs = Vec::new();
@@ -645,6 +829,18 @@ pub(crate) async fn attach_ui_diff(
     if !changed.is_empty() {
         obj.insert("ui_changed".into(), json!(changed));
     }
+    let hold_clean_after_uia = hold_guard
+        .is_none_or(|(t, exp)| !t.is_soft_held() && t.soft_hold_epoch() == exp);
+    if receipt_ok
+        && baseline_pre_step
+        && hold_clean_after_uia
+        && had_baseline
+        && (!added.is_empty() || !changed.is_empty())
+        && !non_submit_visual_no_change
+        && obj.get("effect_verified").and_then(|v| v.as_bool()) == Some(false)
+    {
+        obj.insert("effect_verified".into(), json!(true));
+    }
     if !removed_tabs.is_empty() {
         obj.insert("ui_removed_tabs".into(), json!(removed_tabs));
     }
@@ -666,6 +862,7 @@ pub(crate) async fn attach_ui_diff(
         obj.insert("open_tabs".into(), json!(live_tabs));
     }
     *out_text = parsed.to_string();
+    (true, true)
 }
 
 pub(crate) async fn resolve_window_arg(

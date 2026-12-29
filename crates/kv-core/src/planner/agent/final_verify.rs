@@ -279,6 +279,13 @@ pub(crate) fn is_explicit_save_tool_call(
 }
 
 fn is_ctrl_s_send_keys(args: &Value) -> bool {
+    if let Ok(parsed) = super::guardrails::parse_and_validate_send_keys_chords(args.get("chords")) {
+        return parsed.iter().any(|(k, mods)| {
+            k.eq_ignore_ascii_case("s")
+                && mods.len() == 1
+                && mods[0].eq_ignore_ascii_case("ctrl")
+        });
+    }
     let Some(chords) = args.get("chords").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -289,18 +296,17 @@ fn is_ctrl_s_send_keys(args: &Value) -> bool {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let has_ctrl = c
+        let has_only_ctrl = c
             .get("mods")
             .and_then(|v| v.as_array())
             .is_some_and(|mods| {
-                mods.iter().any(|m| {
-                    matches!(
-                        m.as_str().unwrap_or("").to_ascii_lowercase().as_str(),
+                mods.len() == 1
+                    && matches!(
+                        mods[0].as_str().unwrap_or("").to_ascii_lowercase().as_str(),
                         "ctrl" | "control"
                     )
-                })
             });
-        key == "s" && has_ctrl
+        key == "s" && has_only_ctrl
     })
 }
 
@@ -1885,5 +1891,21 @@ mod tests {
             fv_nudge.is_some(),
             "evaluate_final_verification must trigger check_unverified_creation"
         );
+    }
+
+    #[test]
+    fn ctrl_s_detector_requires_exact_ctrl_modifier() {
+        assert!(is_ctrl_s_send_keys(
+            &serde_json::json!({"chords": [{"key": "s", "mods": ["ctrl"]}]})
+        ));
+        assert!(is_ctrl_s_send_keys(
+            &serde_json::json!({"chords": [{"key": "Ctrl+S"}]})
+        ));
+        assert!(!is_ctrl_s_send_keys(
+            &serde_json::json!({"chords": [{"key": "s", "mods": ["ctrl", "alt"]}]})
+        ));
+        assert!(!is_ctrl_s_send_keys(
+            &serde_json::json!({"chords": [{"key": "s", "mods": ["ctrl", "shift"]}]})
+        ));
     }
 }

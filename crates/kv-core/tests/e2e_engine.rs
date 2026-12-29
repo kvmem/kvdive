@@ -317,6 +317,14 @@ struct BackendState {
     list_windows_calls: usize,
     list_windows_pause_gate: Option<(usize, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     launch_app_override: Option<LaunchAppMockMode>,
+    paste_results: VecDeque<std::result::Result<bool, String>>,
+    send_keys_results: VecDeque<std::result::Result<bool, String>>,
+    focus_fail_ids: Vec<String>,
+    focus_no_activate_ids: Vec<String>,
+    fg_list_override: VecDeque<std::result::Result<Vec<WindowInfo>, String>>,
+    visual_settle_outcomes: VecDeque<kv_core::types::VisualSettleOutcome>,
+    switch_active_window_on_paste: Option<WindowInfo>,
+    switch_active_window_on_visual_watch: Option<WindowInfo>,
 }
 
 struct StatefulMockBackend {
@@ -358,6 +366,9 @@ impl DesktopBackend for StatefulMockBackend {
             return Err(anyhow::anyhow!(err));
         }
         if foreground_only {
+            if let Some(ov) = st.fg_list_override.pop_front() {
+                return ov.map_err(|e| anyhow::anyhow!(e));
+            }
             if let Some(next_title) = st.title_sequence_on_poll.pop_front() {
                 if let Some(w) = st.windows.iter_mut().find(|w| w.active) {
                     w.title = next_title;
@@ -405,6 +416,12 @@ impl DesktopBackend for StatefulMockBackend {
                     .retain(|w| !w.exe.eq_ignore_ascii_case(&target.exe));
             }
             WindowAction::Focus => {
+                if st.focus_fail_ids.iter().any(|id| id == &target.id) {
+                    return Ok(false);
+                }
+                if st.focus_no_activate_ids.iter().any(|id| id == &target.id) {
+                    return Ok(true);
+                }
                 for w in &mut st.windows {
                     w.active = w.id == target.id;
                 }
@@ -434,6 +451,13 @@ impl DesktopBackend for StatefulMockBackend {
             .push(format!("keys:{}:{}", target.id, desc.join(",")));
         if let Some(Some(err)) = st.send_keys_errors.pop_front() {
             return Err(anyhow::anyhow!(err));
+        }
+        if let Some(res) = st.send_keys_results.pop_front() {
+            match res {
+                Ok(false) => return Ok(false),
+                Err(msg) => return Err(anyhow::anyhow!(msg)),
+                Ok(true) => {}
+            }
         }
         if st.mutate_on_action {
             if chords
@@ -477,6 +501,19 @@ impl DesktopBackend for StatefulMockBackend {
     async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("paste:{}:{}", target.id, text));
+        if let Some(res) = st.paste_results.pop_front() {
+            match res {
+                Ok(false) => return Ok(false),
+                Err(msg) => return Err(anyhow::anyhow!(msg)),
+                Ok(true) => {}
+            }
+        }
+        if let Some(new_win) = st.switch_active_window_on_paste.take() {
+            for w in &mut st.windows {
+                w.active = false;
+            }
+            st.windows.push(new_win);
+        }
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(40);
         }
@@ -662,6 +699,33 @@ impl DesktopBackend for StatefulMockBackend {
             return Ok(Some(frame));
         }
         Ok(None)
+    }
+
+    async fn begin_visual_watch(&self, _target: Option<&WindowInfo>) -> Option<u64> {
+        let mut st = self.st.lock().unwrap();
+        if let Some(new_win) = st.switch_active_window_on_visual_watch.take() {
+            for w in &mut st.windows {
+                w.active = false;
+            }
+            st.windows.push(new_win);
+        }
+        if st.visual_settle_outcomes.is_empty() {
+            None
+        } else {
+            Some(1)
+        }
+    }
+
+    async fn wait_for_visual_settle(
+        &self,
+        _target: Option<&WindowInfo>,
+        _token: u64,
+        _quiet_ms: u64,
+        _max_wait_ms: u64,
+        _no_change_timeout_ms: u64,
+    ) -> Option<kv_core::types::VisualSettleOutcome> {
+        let mut st = self.st.lock().unwrap();
+        st.visual_settle_outcomes.pop_front()
     }
 
     async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
@@ -12121,9 +12185,9 @@ async fn e2e_agent_rejects_readonly_document_fill_and_never_auto_targets_passwor
         assert!(saw_ro_error, "expected read-only Document error in tool result");
     }
 
-    // Part B: paste_text with known_non_text_focus on window containing a read-only Document
-    // and a writable password Edit must NEVER auto-click the password Edit; and when click_uia
-    // fails on an editable Document, paste_text must abort without pasting.
+    // Part B: paste_text on a window containing a read-only Document and a writable password Edit
+    // must NEVER implicitly click any UIA control (including password Edit or read-only Document);
+    // it dispatches directly into the currently focused field without stealing focus.
     let (url_pwd, _) = spawn_mock_kvmem(vec![
         MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
         MockReply::ToolCalls(vec![(
@@ -12224,22 +12288,30 @@ async fn e2e_agent_rejects_readonly_document_fill_and_never_auto_targets_passwor
     {
         let st = backend_pwd.st.lock().unwrap();
         assert!(
-            !st.actions
+            !st.actions.iter().any(|a| a.starts_with("click_uia:")),
+            "paste_text must never auto-click read-only Document or password Edit: {:?}",
+            st.actions
+        );
+        assert_eq!(
+            st.actions
                 .iter()
-                .any(|a| a.contains("pwd_edit") || a.contains("ro_doc") || a.starts_with("paste:")),
-            "paste_text must never auto-click read-only Document/password Edit or paste with no safe target: {:?}",
+                .filter(|a| a.as_str() == "paste:100:hello")
+                .count(),
+            1,
+            "paste_text must dispatch directly to the currently focused field: {:?}",
             st.actions
         );
     }
 
-    // Part C: paste_text with known_non_text_focus and fail_uia_actions=true on an editable Document
-    // must abort cleanly without pasting into the wrong control.
+    // Part C: act_control(action="fill") on an editable Document with fail_uia_actions=true
+    // must abort cleanly without pasting when UIA focus/set_value fails (while paste_text itself
+    // never calls click_uia to steal focus).
     let (url_abort, rec_abort) = spawn_mock_kvmem(vec![
         MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
         MockReply::ToolCalls(vec![(
             "tc1".into(),
-            "paste_text".into(),
-            json!({"window_id": "100", "text": "secret draft"}),
+            "act_control".into(),
+            json!({"window_id": "100", "key": "doc_body", "action": "fill", "text": "secret draft"}),
         )]),
         MockReply::Content("Could not focus editor.".into()),
     ])
@@ -12297,34 +12369,34 @@ async fn e2e_agent_rejects_readonly_document_fill_and_never_auto_targets_passwor
     });
     let engine_abort = make_engine(backend_abort.clone(), url_abort, false);
     let out_abort = engine_abort.run("write secret draft").await;
-    assert_eq!(out_abort.steps, vec!["paste_text"]);
+    assert_eq!(out_abort.steps, vec!["act_control"]);
     {
         let st = backend_abort.st.lock().unwrap();
         assert!(
             st.actions.iter().any(|a| a == "click_uia:100:doc_body"),
-            "paste_text must attempt click_uia on editable Document: {:?}",
+            "act_control(fill) must attempt click_uia on editable Document when set_value fails: {:?}",
             st.actions
         );
         assert!(
             !st.actions.iter().any(|a| a.starts_with("paste:")),
-            "paste_text must abort without pasting when click_uia fails: {:?}",
+            "act_control(fill) must abort without pasting when click_uia fails: {:?}",
             st.actions
         );
     }
     {
         let reqs_abort = rec_abort.lock().unwrap();
-        let saw_focus_err = reqs_abort.iter().any(|r| {
+        let saw_fill_fail = reqs_abort.iter().any(|r| {
             r.body["messages"].as_array().is_some_and(|ms| {
                 ms.iter().any(|m| {
                     m["content"]
                         .as_str()
-                        .is_some_and(|s| s.contains("failed to focus editable control"))
+                        .is_some_and(|s| s.contains("act_control failed for key 'doc_body'"))
                 })
             })
         });
         assert!(
-            saw_focus_err,
-            "expected failed-to-focus error when click_uia fails in type_text"
+            saw_fill_fail,
+            "expected act_control failure error when click_uia fails in act_control(fill)"
         );
     }
 
@@ -14343,4 +14415,2146 @@ async fn e2e_saved_window_shot_has_zero_side_effects_on_send_keys_paste_text_and
     }
     // Mutating Turn 2 without a fresh screenshot must leave saved_window_shot == None.
     assert!(!sess.has_saved_window_shot());
+}
+
+#[tokio::test]
+async fn e2e_paste_text_never_clicks_uia_across_focus_states_and_never_retries_on_low_mad() {
+    use kv_core::types::UiaElement;
+
+    // Test every focus state (Edit, Document, Custom, TabItem, None) on a window exposing
+    // multiple writable Edit + Document controls AND identical grayscale frames (zero MAD).
+    let focus_states: [Option<&str>; 5] = [
+        Some("ControlType.Edit"),
+        Some("ControlType.Document"),
+        Some("ControlType.Custom"),
+        Some("ControlType.TabItem"),
+        None,
+    ];
+    let blank_gray = (64u32, 48u32, vec![120u8; 64 * 48]);
+    let multi_ctrl_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Browser — Multi Form".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "doc_body".into(),
+                kind: "Document".into(),
+                name: "Web Page".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+            UiaElement {
+                key: "edit_addr".into(),
+                kind: "Edit".into(),
+                name: "Address and search bar".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+            UiaElement {
+                key: "edit_search".into(),
+                kind: "Edit".into(),
+                name: "Page Search".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: None,
+            },
+        ],
+    };
+
+    for focus_ctrl in focus_states {
+        let mut win = browser_win("Browser — Multi Form");
+        win.control = focus_ctrl.map(|s| s.to_string());
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p1".into(),
+                "paste_text".into(),
+                json!({"text": "https://example.org/search", "submit": false}),
+            )]),
+            MockReply::Content("已粘贴文本。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win],
+            uia_snapshots: VecDeque::from(vec![multi_ctrl_snap.clone()]),
+            capture_gray_frames: VecDeque::from(vec![blank_gray.clone(), blank_gray.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("在当前焦点输入网址").await;
+        assert_eq!(out.steps, vec!["paste_text"], "focus={focus_ctrl:?}");
+
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("click_uia:")),
+            "paste_text must make 0 click_uia calls for focus={focus_ctrl:?}, got: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a.starts_with("keys:")),
+            "weak/zero MAD after successful clipboard paste must NOT re-type via send_keys (focus={focus_ctrl:?}): {actions:?}"
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.as_str() == "paste:100:https://example.org/search")
+                .count(),
+            1,
+            "expected exactly 1 clipboard paste call (focus={focus_ctrl:?}): {actions:?}"
+        );
+
+        let reqs = rec.lock().unwrap();
+        let tool_content = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(tool_content).unwrap();
+        assert_eq!(receipt["ok"], json!(true));
+        assert_eq!(receipt["input_method"], json!("clipboard"));
+        assert_eq!(receipt["input_dispatched"], json!(true));
+        assert_eq!(receipt["submit_dispatched"], json!(false));
+        assert!(
+            receipt["visual_changed"].is_null(),
+            "unmeasured visual diff must report visual_changed=null, got: {receipt}"
+        );
+        assert_eq!(receipt["fallback_typed"], json!(false));
+    }
+}
+
+#[tokio::test]
+async fn e2e_paste_text_submit_guards_focus_failure_paste_failure_and_window_switch() {
+    use kv_core::types::UiaElement;
+
+    // Non-empty browser UIA snapshot with substantive controls so `visual_only_window == false` (standard clipboard path).
+    let browser_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "New Tab — Browser".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "addr".into(),
+                kind: "Edit".into(),
+                name: "Address and search bar".into(),
+                value: None,
+                focused: true,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: None,
+            },
+            UiaElement {
+                key: "search_btn".into(),
+                kind: "Button".into(),
+                name: "Search".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: None,
+            },
+        ],
+    };
+
+    // Case A: submit=true sends at most 1 Enter, and adds a concise hint if title has not changed yet.
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_sub".into(),
+                "paste_text".into(),
+                json!({"text": "https://slow-site.example", "submit": true}),
+            )]),
+            MockReply::Content("已提交导航。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("New Tab — Browser")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false, // Title stays unchanged to exercise post-submit hint
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("打开 slow-site.example").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.as_str() == "paste:100:https://slow-site.example")
+                .count(),
+            1,
+            "expected 1 clipboard paste: {actions:?}"
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.as_str() == "keys:100:enter")
+                .count(),
+            1,
+            "submit=true must dispatch at most 1 Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt_str = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(receipt_str).unwrap();
+        assert_eq!(receipt["ok"], json!(true));
+        assert_eq!(receipt["input_method"], json!("clipboard"));
+        assert_eq!(receipt["input_dispatched"], json!(true));
+        assert_eq!(receipt["submit_dispatched"], json!(true));
+        assert_eq!(receipt["title_changed"], json!(false));
+        assert!(receipt["visual_changed"].is_null());
+        assert_eq!(receipt["effect_verified"], json!(false));
+        assert!(
+            receipt["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("Enter was already dispatched")),
+            "expected post-submit hint when title hasn't changed yet: {receipt}"
+        );
+    }
+
+    // Case B: clipboard paste_text dispatch failure (Ok(false) and Err) MUST send 0 Enter keys.
+    for fail_result in [Ok(false), Err("clipboard busy".to_string())] {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_fail".into(),
+                "paste_text".into(),
+                json!({"text": "https://fail.example", "submit": true}),
+            )]),
+            MockReply::Content("粘贴失败。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("New Tab — Browser")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            paste_results: VecDeque::from(vec![fail_result]),
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("打开 fail.example").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("keys:")),
+            "paste dispatch failure must send 0 Enter keys: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt_str = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(receipt_str).unwrap();
+        assert_eq!(receipt["ok"], json!(false));
+        assert_eq!(receipt["input_method"], json!("clipboard"));
+        assert_eq!(receipt["input_dispatched"], json!(false));
+        assert_eq!(receipt["submit_dispatched"], json!(false));
+    }
+
+    // Case C: active window switching away during paste_text MUST skip Enter.
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_sw".into(),
+                "paste_text".into(),
+                json!({"text": "https://switch.example", "submit": true}),
+            )]),
+            MockReply::Content("窗口焦点已切换，未发送回车。".into()),
+        ])
+        .await;
+        let other_win = WindowInfo {
+            id: "200".into(),
+            name: "Dialog".into(),
+            exe: "dialog.exe".into(),
+            title: "Unexpected Popup".into(),
+            active: true,
+            ..Default::default()
+        };
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("New Tab — Browser")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            switch_active_window_on_paste: Some(other_win),
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("输入并提交").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("keys:")),
+            "active window switch during paste must stop Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt_str = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(receipt_str).unwrap();
+        assert_eq!(receipt["ok"], json!(false));
+        assert_eq!(receipt["input_dispatched"], json!(true));
+        assert_eq!(receipt["submit_dispatched"], json!(false));
+        assert_eq!(receipt["active_window_id"], json!("200"));
+        assert_eq!(receipt["active_window_changed"], json!(true));
+    }
+
+    // Case D: inactive target window whose Focus fails MUST error with 0 paste and 0 Enter.
+    {
+        let mut inactive_win = browser_win("Background Browser");
+        inactive_win.id = "300".into();
+        inactive_win.active = false;
+        let mut fg_win = browser_win("Foreground Editor");
+        fg_win.id = "100".into();
+        fg_win.active = true;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_foc".into(),
+                "paste_text".into(),
+                json!({"window_id": "300", "text": "hello", "submit": true}),
+            )]),
+            MockReply::Content("无法聚焦目标窗口。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![fg_win, inactive_win],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            focus_fail_ids: vec!["300".into()],
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("往后台浏览器输入文本").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("paste:") || a.starts_with("keys:")),
+            "focus failure must not dispatch paste or Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt_str = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(receipt_str).unwrap();
+        assert_eq!(receipt["ok"], json!(false));
+        assert_eq!(receipt["input_dispatched"], json!(false));
+        assert_eq!(receipt["submit_dispatched"], json!(false));
+        assert!(receipt["error"].as_str().is_some());
+    }
+
+    // Case E: pure-visual window single-shot `\0lit:` path stays intact (both success and failure -> 0 Enter).
+    {
+        use base64::Engine as _;
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let mut buf = Vec::new();
+        RgbImage::from_pixel(64, 64, Rgb([50, 60, 70]))
+            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        );
+        let empty_snap = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Pure Canvas".into(),
+            bounds: "0,0,1200,800".into(),
+            truncated: false,
+            elements: vec![],
+        };
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![("s1".into(), "screenshot".into(), json!({}))]),
+            MockReply::ToolCalls(vec![(
+                "p_vis".into(),
+                "paste_text".into(),
+                json!({"text": "Ship 42", "submit": false}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "p_vis_fail".into(),
+                "paste_text".into(),
+                json!({"text": "NoEnter", "submit": true}),
+            )]),
+            MockReply::Content("已在画布输入 Ship 42。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Pure Canvas")],
+            uia_snapshots: VecDeque::from(vec![empty_snap]),
+            capture_frames: VecDeque::from(vec![png.clone(), png]),
+            send_keys_results: VecDeque::from(vec![Ok(true), Ok(false)]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("在画布里输入 Ship 42").await;
+        assert_eq!(out.steps, vec!["screenshot", "paste_text", "paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions.iter().any(|a| a == "keys:100:\0lit:Ship 42"),
+            "pure-visual short paste must keep single-shot \\0lit: path: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a == "keys:100:enter"),
+            "failed literal_keys paste must NOT send Enter: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a.starts_with("paste:")),
+            "pure-visual short paste should route via literal_keys, not clipboard: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let tool_msgs: Vec<serde_json::Value> = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str().and_then(|s| serde_json::from_str(s).ok()))
+            .collect();
+        let ok_receipt = &tool_msgs[1];
+        assert_eq!(ok_receipt["ok"], json!(true));
+        assert_eq!(ok_receipt["input_method"], json!("literal_keys"));
+        assert_eq!(ok_receipt["input_dispatched"], json!(true));
+        assert_eq!(ok_receipt["fallback_typed"], json!(true));
+        assert!(ok_receipt["visual_changed"].is_null());
+
+        let fail_receipt = &tool_msgs[2];
+        assert_eq!(fail_receipt["ok"], json!(false));
+        assert_eq!(fail_receipt["input_method"], json!("literal_keys"));
+        assert_eq!(fail_receipt["input_dispatched"], json!(false));
+        assert_eq!(fail_receipt["submit_dispatched"], json!(false));
+    }
+}
+
+#[tokio::test]
+async fn e2e_send_keys_pre_dispatch_validation_blocks_bad_chords_and_preserves_valid_paths() {
+    // Part 1: All 4 invalid send_keys forms MUST be rejected BEFORE dispatching any key (0 keys: actions).
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "bad1".into(),
+                "send_keys".into(),
+                json!({
+                    "chords": [
+                        {"key": "l", "mods": ["ctrl"]},
+                        {"key": "a"},
+                        {"key": "delete"}
+                    ]
+                }),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "bad2".into(),
+                "send_keys".into(),
+                json!({"chords": [{"key": "ctrl+l a delete"}]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "bad3".into(),
+                "send_keys".into(),
+                json!({"chords": [{"key": "l", "mods": "ctrl"}]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "bad4".into(),
+                "send_keys".into(),
+                json!({"chords": [{"key": "l", "mods": ["ctr"]}]}),
+            )]),
+            MockReply::Content("已拦截异常快捷键。".into()),
+        ])
+        .await;
+
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Browser — Tab")],
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试异常快捷键拦截").await;
+        assert_eq!(out.steps.len(), 4, "steps={:?}", out.steps);
+
+        let key_actions: Vec<String> = backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .filter(|a| a.starts_with("keys:"))
+            .cloned()
+            .collect();
+        assert!(
+            key_actions.is_empty(),
+            "invalid chords must dispatch 0 backend send_keys calls, got: {key_actions:?}"
+        );
+
+        let reqs = rec.lock().unwrap();
+        let all_tool_msgs: Vec<String> = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str().map(|s| s.to_string()))
+            .collect();
+        assert!(
+            all_tool_msgs[0].contains("do NOT inherit")
+                && all_tool_msgs[0].contains("No keys were dispatched"),
+            "expected recoverable ambiguous-chord error, got: {}",
+            all_tool_msgs[0]
+        );
+        assert!(
+            all_tool_msgs[1].contains("space-separated"),
+            "expected multi-op key error, got: {}",
+            all_tool_msgs[1]
+        );
+        assert!(
+            all_tool_msgs[2].contains("malformed `mods`"),
+            "expected malformed mods error, got: {}",
+            all_tool_msgs[2]
+        );
+        assert!(
+            all_tool_msgs[3].contains("unsupported modifier"),
+            "expected unsupported modifier error, got: {}",
+            all_tool_msgs[3]
+        );
+    }
+
+    // Part 2: Valid explicit shortcuts, standalone bare letters, literal URLs, and CJK/emoji all stay 100% intact.
+    {
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "ok1".into(),
+                "send_keys".into(),
+                json!({
+                    "chords": [
+                        {"key": "l", "mods": ["ctrl"]},
+                        {"key": "a", "mods": ["ctrl"]},
+                        {"key": "delete"}
+                    ]
+                }),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "ok2".into(),
+                "send_keys".into(),
+                json!({"chords": [{"key": "g"}]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "ok3".into(),
+                "send_keys".into(),
+                json!({"text": "https://arxiv.org/abs/2501.00001"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "ok4".into(),
+                "send_keys".into(),
+                json!({"text": "你好世界 🚀"}),
+            )]),
+            MockReply::Content("已完成有效快捷键与文本输入。".into()),
+        ])
+        .await;
+
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Browser — Tab")],
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试有效快捷键与文本输入").await;
+        assert_eq!(out.steps.len(), 4, "steps={:?}", out.steps);
+
+        let key_actions: Vec<String> = backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .filter(|a| a.starts_with("keys:"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            key_actions,
+            vec![
+                "keys:100:ctrl+l,ctrl+a,delete".to_string(),
+                "keys:100:g".to_string(),
+                "keys:100:\0lit:https://arxiv.org/abs/2501.00001".to_string(),
+                "keys:100:\0lit:你好世界 🚀".to_string(),
+            ]
+        );
+    }
+
+    // Part 3: Invalid final chord after valid prefix on an INACTIVE target with simultaneous `text`
+    // MUST dispatch 0 Focus calls AND 0 send_keys calls (including `mods:null` and folded `["ctrl","中"]`).
+    {
+        let mut fg_win = browser_win("Active Editor");
+        fg_win.id = "100".into();
+        fg_win.active = true;
+        let mut inactive_win = browser_win("Inactive Browser");
+        inactive_win.id = "300".into();
+        inactive_win.active = false;
+
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "prefix_bad".into(),
+                "send_keys".into(),
+                json!({
+                    "window_id": "300",
+                    "text": "https://example.com",
+                    "chords": [
+                        {"key": "delete"},
+                        {"key": "selectall", "mods": ["ctrl"]}
+                    ]
+                }),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "null_mods".into(),
+                "send_keys".into(),
+                json!({
+                    "window_id": "300",
+                    "chords": [{"key": "l", "mods": null}]
+                }),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "folded_cjk".into(),
+                "send_keys".into(),
+                json!({
+                    "window_id": "300",
+                    "chords": ["ctrl", "中"]
+                }),
+            )]),
+            MockReply::Content("无效快捷键未触发窗口聚焦或按键。".into()),
+        ])
+        .await;
+
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![fg_win, inactive_win],
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试非活跃窗口的无效快捷键零副作用").await;
+        assert_eq!(out.steps.len(), 3, "steps={:?}", out.steps);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions
+                .iter()
+                .any(|a| a.starts_with("window:Focus:") || a.starts_with("keys:")),
+            "invalid chords on inactive target must perform 0 Focus and 0 send_keys calls: {actions:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_paste_text_edge_guards_crlf_failed_enter_focus_circuit_breaker_and_distinct_pastes() {
+    use kv_core::types::{UiaElement, VisualSettleOutcome};
+
+    let browser_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Editor".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "f1".into(),
+                kind: "Edit".into(),
+                name: "Field 1".into(),
+                value: None,
+                focused: true,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: None,
+            },
+            UiaElement {
+                key: "ok_btn".into(),
+                kind: "Button".into(),
+                name: "OK".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: None,
+            },
+        ],
+    };
+
+    // 1. Embedded CR/LF on pure-visual window MUST route via clipboard paste (not `\0lit:`)
+    //    and send at most 1 Enter after foreground verification.
+    {
+        use base64::Engine as _;
+        use image::{ImageFormat, Rgb, RgbImage};
+        use std::io::Cursor;
+
+        let mut buf = Vec::new();
+        RgbImage::from_pixel(64, 64, Rgb([40, 50, 60]))
+            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        );
+        let empty_snap = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Pure Canvas".into(),
+            bounds: "0,0,1200,800".into(),
+            truncated: false,
+            elements: vec![],
+        };
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![("s1".into(), "screenshot".into(), json!({}))]),
+            MockReply::ToolCalls(vec![(
+                "p_nl".into(),
+                "paste_text".into(),
+                json!({"text": "line1\nline2", "submit": true}),
+            )]),
+            MockReply::Content("已粘贴多行文本并提交。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Pure Canvas")],
+            uia_snapshots: VecDeque::from(vec![empty_snap]),
+            capture_frames: VecDeque::from(vec![png.clone(), png]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("在画布里输入多行文本并提交").await;
+        assert_eq!(out.steps, vec!["screenshot", "paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions.iter().any(|a| a == "paste:100:line1\nline2"),
+            "text containing newline must route via clipboard paste, got: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| a.contains("\0lit:")),
+            "text containing newline must NOT use \\0lit: path: {actions:?}"
+        );
+        assert_eq!(
+            actions.iter().filter(|a| a.as_str() == "keys:100:enter").count(),
+            1,
+            "must send at most 1 Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt_str = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(receipt_str).unwrap();
+        assert_eq!(receipt["input_method"], json!("clipboard"));
+        assert_eq!(receipt["submit_dispatched"], json!(true));
+    }
+
+    // 2. Failed Enter dispatch AND unavailable foreground query MUST report truthful null/false receipts.
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            // Enter returns Ok(false)
+            MockReply::ToolCalls(vec![(
+                "p_enter_fail".into(),
+                "paste_text".into(),
+                json!({"text": "hello", "submit": true}),
+            )]),
+            // Foreground query fails (Err) right before submit Enter -> skip Enter, active_window_id=null
+            MockReply::ToolCalls(vec![(
+                "p_fg_err".into(),
+                "paste_text".into(),
+                json!({"text": "world", "submit": true}),
+            )]),
+            MockReply::Content("已处理提交异常。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            send_keys_results: VecDeque::from(vec![Ok(false)]),
+            fg_list_override: VecDeque::from(vec![
+                // Call 1 (pre-input check of p_enter_fail after begin_visual_watch): window 100 active
+                Ok(vec![browser_win("Editor")]),
+                // Call 2 (pre-submit check of p_enter_fail): window 100 active
+                Ok(vec![browser_win("Editor")]),
+                // Call 3 (post-failed-enter active check): unavailable (empty) -> MUST be null, NOT stale!
+                Ok(vec![]),
+                // Call 4 (pre-input check of p_fg_err after begin_visual_watch): window 100 active
+                Ok(vec![browser_win("Editor")]),
+                // Call 5 (pre-submit check of p_fg_err): foreground query fails!
+                Err("foreground unavailable".to_string()),
+            ]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试提交回车失败与前台不可用").await;
+        assert_eq!(out.steps, vec!["paste_text", "paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert_eq!(
+            actions.iter().filter(|a| a.as_str() == "keys:100:enter").count(),
+            1,
+            "second call with unavailable foreground must NOT send Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipts: Vec<serde_json::Value> = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str().and_then(|s| serde_json::from_str(s).ok()))
+            .collect();
+        assert_eq!(receipts[0]["ok"], json!(false));
+        assert_eq!(receipts[0]["input_dispatched"], json!(true));
+        assert_eq!(receipts[0]["submit_dispatched"], json!(false));
+        assert!(
+            receipts[0]["active_window_id"].is_null() && receipts[0]["active_title"].is_null(),
+            "failed Enter + unavailable foreground must report null (not stale pre-Enter): {}",
+            receipts[0]
+        );
+        assert_eq!(receipts[0]["effect_verified"], json!(false));
+
+        assert_eq!(receipts[1]["ok"], json!(false));
+        assert_eq!(receipts[1]["input_dispatched"], json!(true));
+        assert_eq!(receipts[1]["submit_dispatched"], json!(false));
+        assert!(receipts[1]["active_window_id"].is_null());
+        assert!(receipts[1]["active_title"].is_null());
+        assert_eq!(receipts[1]["effect_verified"], json!(false));
+    }
+
+    // 3. Repeated failed focus attempts (including Focus returning Ok(true) without activating)
+    //    MUST NOT falsely set active_window_changed=true, and MUST trip failure_guard at 3x!
+    {
+        let mut fg_win = browser_win("Foreground App");
+        fg_win.id = "100".into();
+        fg_win.active = true;
+        let mut bg_win = browser_win("Stubborn Background");
+        bg_win.id = "300".into();
+        bg_win.active = false;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "f1".into(),
+                "paste_text".into(),
+                json!({"window_id": "300", "text": "a", "submit": true}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "f2".into(),
+                "paste_text".into(),
+                json!({"window_id": "300", "text": "b", "submit": true}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "f3".into(),
+                "paste_text".into(),
+                json!({"window_id": "300", "text": "c", "submit": true}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "f4".into(),
+                "paste_text".into(),
+                json!({"window_id": "300", "text": "d", "submit": true}),
+            )]),
+            MockReply::Content("should break before 4th call".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![fg_win, bg_win],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            // Focus returns Ok(true), yet OS foreground stays on window 100!
+            focus_no_activate_ids: vec!["300".into()],
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("往未激活成功的后台窗口输入").await;
+        assert_eq!(
+            out.steps.len(),
+            3,
+            "consecutive failure guard must hard-break at 3 failed focus attempts: {:?}",
+            out.steps
+        );
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("paste:") || a.starts_with("keys:")),
+            "unconfirmed focus activation must dispatch 0 paste and 0 Enter calls: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let first_receipt: serde_json::Value = serde_json::from_str(
+            reqs[2].body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_receipt["active_window_changed"], json!(false));
+        assert_eq!(first_receipt["title_changed"], json!(false));
+        assert_eq!(first_receipt["effect_verified"], json!(false));
+    }
+
+    // 4. Seven DISTINCT unmeasured successful pastes MUST NOT prematurely terminate via
+    //    `same_out_streak` or `total_no_change_streak`, AND measured NoChange vs Settled
+    //    must report truthful `visual_changed` & `effect_verified` (plus missing UIA baseline
+    //    must NOT falsely promote `effect_verified`).
+    {
+        let mut replies = vec![MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into())];
+        for i in 1..=7 {
+            replies.push(MockReply::ToolCalls(vec![(
+                format!("p{i}"),
+                "paste_text".into(),
+                json!({"text": format!("field-value-{i}"), "submit": false}),
+            )]));
+        }
+        replies.push(MockReply::Content("已填写全部 7 个字段。".into()));
+
+        let (url, _rec) = spawn_mock_kvmem(replies).await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("依次填写 7 个表单字段").await;
+        assert_eq!(
+            out.steps.len(),
+            7,
+            "7 distinct unmeasured successful pastes must complete without false cutoff: {:?}",
+            out.steps
+        );
+        assert!(out.reply.contains("已填写全部 7 个字段"));
+    }
+
+    // 5. Measured VisualSettleOutcome::NoChange vs Settled AND missing UIA baseline!
+    {
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "m1".into(),
+                "paste_text".into(),
+                json!({"text": "first", "submit": false}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "m2".into(),
+                "paste_text".into(),
+                json!({"text": "second", "submit": false}),
+            )]),
+            MockReply::Content("已完成实测视觉变更验证。".into()),
+        ])
+        .await;
+        // Start with an empty initial UIA snapshot (so last_ctrl_map baseline is empty on m1),
+        // then return browser_uia during attach_ui_diff — m1 has NoChange and missing baseline,
+        // so effect_verified MUST remain false! m2 has Settled -> visual_changed=true, effect_verified=true!
+        let empty_snap = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Editor".into(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: vec![],
+        };
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![
+                empty_snap,
+                browser_uia.clone(),
+                browser_uia.clone(),
+            ]),
+            visual_settle_outcomes: VecDeque::from(vec![
+                VisualSettleOutcome::NoChange { elapsed_ms: 60 },
+                VisualSettleOutcome::Settled {
+                    first_change_ms: 12,
+                    settled_ms: 48,
+                    change_events: 2,
+                },
+            ]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("测试 NoChange 与 Settled 视觉回执").await;
+        assert_eq!(out.steps, vec!["paste_text", "paste_text"]);
+
+        let reqs = rec.lock().unwrap();
+        let receipts: Vec<serde_json::Value> = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["content"].as_str().and_then(|s| serde_json::from_str(s).ok()))
+            .collect();
+        assert_eq!(
+            receipts[0]["visual_changed"],
+            json!(false),
+            "measured NoChange must report visual_changed=false: {}",
+            receipts[0]
+        );
+        assert_eq!(
+            receipts[0]["effect_verified"],
+            json!(false),
+            "missing UIA baseline + NoChange must NOT promote effect_verified: {}",
+            receipts[0]
+        );
+        assert_eq!(
+            receipts[1]["visual_changed"],
+            json!(true),
+            "measured Settled must report visual_changed=true: {}",
+            receipts[1]
+        );
+        assert_eq!(
+            receipts[1]["effect_verified"],
+            json!(true),
+            "measured Settled must report effect_verified=true: {}",
+            receipts[1]
+        );
+    }
+
+    // 6. Focusing inactive window B from A and pasting with no observable effect MUST NOT
+    //    falsely mark `active_window_changed=true` or `effect_verified=true` or drop the submit hint.
+    {
+        let mut win_a = browser_win("Window A");
+        win_a.id = "100".into();
+        win_a.active = true;
+        let mut win_b = browser_win("Window B");
+        win_b.id = "200".into();
+        win_b.active = false;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "focus_b".into(),
+                "paste_text".into(),
+                json!({"window_id": "200", "text": "https://b.example", "submit": true}),
+            )]),
+            MockReply::Content("已切到窗口 B 并输入。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a, win_b],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("切到窗口 B 输入并回车").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+
+        let reqs = rec.lock().unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            reqs.last()
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["ok"], json!(true));
+        assert_eq!(receipt["window_id"], json!("200"));
+        assert_eq!(
+            receipt["active_window_changed"],
+            json!(false),
+            "focusing own target window B must not report active_window_changed=true: {receipt}"
+        );
+        assert_eq!(
+            receipt["effect_verified"],
+            json!(false),
+            "focusing inactive target alone must not verify paste effect: {receipt}"
+        );
+        assert!(
+            receipt["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("Enter was already dispatched")),
+            "post-submit hint must be preserved when B title hasn't changed: {receipt}"
+        );
+    }
+
+    // 7. Seven alternating distinct unmeasured paste_text + Tab pairs MUST complete cleanly,
+    //    while semantically identical alternating pastes (`{"text":"x"}` vs `{"text":"x","submit":false}`)
+    //    MUST still trigger repeat protection!
+    {
+        let mut replies = vec![MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into())];
+        for i in 1..=7 {
+            replies.push(MockReply::ToolCalls(vec![(
+                format!("alt_p{i}"),
+                "paste_text".into(),
+                json!({"text": format!("row-{i}")}),
+            )]));
+            replies.push(MockReply::ToolCalls(vec![(
+                format!("alt_tab{i}"),
+                "send_keys".into(),
+                json!({"chords": [{"key": "tab"}]}),
+            )]));
+        }
+        replies.push(MockReply::Content("已完成 7 组交替粘贴与 Tab。".into()));
+
+        let (url, _rec) = spawn_mock_kvmem(replies).await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("交替粘贴并按 Tab 填写 7 个字段").await;
+        assert_eq!(
+            out.steps.len(),
+            14,
+            "7 alternating distinct paste/Tab pairs must complete without false cutoff: {:?}",
+            out.steps
+        );
+    }
+
+    {
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "dup1".into(),
+                "paste_text".into(),
+                json!({"text": "same-val"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "dup2".into(),
+                "paste_text".into(),
+                json!({"text": "same-val", "submit": false}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "dup3".into(),
+                "paste_text".into(),
+                json!({"submit": false, "text": "same-val"}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "dup4".into(),
+                "paste_text".into(),
+                json!({"text": "same-val"}),
+            )]),
+            MockReply::Content("已停止重复粘贴。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("测试语义相同的重复粘贴拦截").await;
+        assert_eq!(
+            out.steps.len(),
+            3,
+            "alternating semantically identical paste_text args must trigger repeat_count>=2 stop at step 3: {:?}",
+            out.steps
+        );
+    }
+
+    // 8. Batched [Ctrl+T, paste_text] where Ctrl+T adds a UIA TabItem MUST NOT falsely promote
+    //    `effect_verified=true` on `paste_text`!
+    {
+        let mut after_tab_uia = browser_uia.clone();
+        after_tab_uia.elements.push(UiaElement {
+            key: "new_tab".into(),
+            kind: "TabItem".into(),
+            name: "New Tab".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            text_editable: false,
+            invoke_pattern: false,
+            select_pattern: true,
+            selected: true,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: None,
+        });
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![
+                (
+                    "t_new".into(),
+                    "send_keys".into(),
+                    json!({"chords": [{"key": "t", "mods": ["ctrl"]}]}),
+                ),
+                (
+                    "p_batch".into(),
+                    "paste_text".into(),
+                    json!({"text": "https://batched.example", "submit": false}),
+                ),
+            ]),
+            MockReply::Content("已批量打开新标签并粘贴。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone(), after_tab_uia]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("新建标签页并粘贴网址").await;
+        assert_eq!(out.steps, vec!["send_keys", "paste_text"]);
+
+        let reqs = rec.lock().unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            reqs.last()
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt["effect_verified"],
+            json!(false),
+            "controls added by earlier batched Ctrl+T must NOT falsely verify paste_text: {receipt}"
+        );
+    }
+
+    // 9. Cross-batch stale UIA baseline: batch 1 `[Ctrl+T, list_windows]` skips UIA refresh,
+    //    so batch 2 standalone `paste_text` MUST NOT inherit Ctrl+T's newly added tab as `effect_verified=true`!
+    {
+        let mut after_tab_uia = browser_uia.clone();
+        after_tab_uia.elements.push(UiaElement {
+            key: "stale_new_tab".into(),
+            kind: "TabItem".into(),
+            name: "New Tab".into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            text_editable: false,
+            invoke_pattern: false,
+            select_pattern: true,
+            selected: true,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: None,
+        });
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![
+                (
+                    "t_new2".into(),
+                    "send_keys".into(),
+                    json!({"chords": [{"key": "t", "mods": ["ctrl"]}]}),
+                ),
+                ("lw".into(), "list_windows".into(), json!({})),
+            ]),
+            MockReply::ToolCalls(vec![(
+                "p_after_stale".into(),
+                "paste_text".into(),
+                json!({"text": "https://stale-baseline.example", "submit": false}),
+            )]),
+            MockReply::Content("已完成跨批次粘贴验证。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia, after_tab_uia]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("先新建标签查窗口再粘贴").await;
+        assert_eq!(out.steps, vec!["send_keys", "list_windows", "paste_text"]);
+
+        let reqs = rec.lock().unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            reqs.last()
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt["effect_verified"],
+            json!(false),
+            "stale UIA baseline after [Ctrl+T, list_windows] must NOT falsely verify next-batch paste_text: {receipt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_paste_text_round8_identity_cache_batch_watch_and_verified_cycle_guards() {
+    let browser_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Window A".into(),
+        bounds: "0,0,1280,720".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "addr".into(),
+                kind: "Edit".into(),
+                name: "Address".into(),
+                value: Some(String::new()),
+                focused: true,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([120, 48, 860, 80]),
+            },
+            UiaElement {
+                key: "btn_go".into(),
+                kind: "Button".into(),
+                name: "Go".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([880, 48, 940, 80]),
+            },
+        ],
+    };
+    let modal_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Recycled Replacement".into(),
+        bounds: "100,100,600,400".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "confirm_ok".into(),
+            kind: "Button".into(),
+            name: "Confirm".into(),
+            value: None,
+            focused: true,
+            enabled: true,
+            value_writable: false,
+            text_editable: false,
+            invoke_pattern: true,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: false,
+            bounds: Some([220, 260, 320, 300]),
+        }],
+    };
+    // Build a valid 64x64 PNG with high-contrast buttons for region/SoM screenshot tests.
+    let make_valid_png_data_url = || -> String {
+        let mut img = image::RgbImage::from_pixel(128, 128, image::Rgb([240, 240, 240]));
+        for y in 20..50 {
+            for x in 20..60 {
+                img.put_pixel(x, y, image::Rgb([20, 90, 200]));
+            }
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )
+    };
+
+    // 1. Recycled window ID (same id="100", different pid=200) MUST remain
+    //    `active_window_changed=true` and `title_changed=false` after UI diff runs!
+    {
+        let mut old_w = browser_win("Old App");
+        old_w.id = "100".into();
+        old_w.pid = 100;
+        let mut recycled_w = browser_win("Recycled Replacement");
+        recycled_w.id = "100".into();
+        recycled_w.pid = 200;
+        recycled_w.active = true;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_recycle".into(),
+                "paste_text".into(),
+                json!({"text": "trigger", "submit": false}),
+            )]),
+            MockReply::Content("窗口已替换为新进程。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![old_w],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone(), modal_uia.clone()]),
+            switch_active_window_on_paste: Some(recycled_w),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("测试复用窗口ID替换").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+
+        let reqs = rec.lock().unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            reqs.last()
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt["active_window_changed"],
+            json!(true),
+            "recycled window ID with different PID must keep active_window_changed=true after UI diff: {receipt}"
+        );
+        assert_eq!(
+            receipt["title_changed"],
+            json!(false),
+            "recycled window ID must NOT report same-window title_changed=true: {receipt}"
+        );
+        assert!(
+            receipt.get("dialog_controls").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()),
+            "replacement window controls should be surfaced as dialog_controls: {receipt}"
+        );
+    }
+
+    // 2. Cropped screenshot `last_region` on window A MUST be cleared on window switch to B
+    //    (both across steps AND mid-batch AND after partially failed paste_text)!
+    {
+        let mut win_a = browser_win("Window A");
+        win_a.id = "100".into();
+        win_a.pid = 100;
+        win_a.active = true;
+        let mut win_b = browser_win("Window B");
+        win_b.id = "200".into();
+        win_b.pid = 200;
+        win_b.active = false;
+        let png = make_valid_png_data_url();
+
+        // 2a: screenshot(region) on A -> paste_text(window_id=200) -> click_point(x=830, y=500)
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "s1".into(),
+                "screenshot".into(),
+                json!({"window_id": "100", "region": [250, 450, 750, 700]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "p1".into(),
+                "paste_text".into(),
+                json!({"window_id": "200", "text": "hello B", "submit": false}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "c1".into(),
+                "click_point".into(),
+                json!({"x": 830, "y": 500, "refine": false}),
+            )]),
+            MockReply::Content("已完成跨窗口点击。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a.clone(), win_b.clone()],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            capture_frames: VecDeque::from(vec![png.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, true);
+        let out = engine.run("裁剪A后粘贴B再点击B").await;
+        assert_eq!(out.steps, vec!["screenshot", "paste_text", "click_point"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions.iter().any(|a| a == "click_rel:200:830,500"),
+            "click on window B must NOT remap x=830 through window A's stale crop [250..750]: {actions:?}"
+        );
+
+        // 2b: mid-batch `[paste_text(window_id=200), click_point(x=830, y=500)]` after crop on A
+        //     AND `[paste_text(window_id=200, submit=true) with failed Enter]` followed by click on B!
+        let (url2, _rec2) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "s_a".into(),
+                "screenshot".into(),
+                json!({"window_id": "100", "region": [250, 450, 750, 700]}),
+            )]),
+            MockReply::ToolCalls(vec![
+                (
+                    "p_b".into(),
+                    "paste_text".into(),
+                    json!({"window_id": "200", "text": "batch B", "submit": false}),
+                ),
+                (
+                    "c_b".into(),
+                    "click_point".into(),
+                    json!({"x": 830, "y": 500, "refine": false}),
+                ),
+            ]),
+            // Switch back to A, crop A again, then partially fail paste_text(submit=true) on B
+            MockReply::ToolCalls(vec![(
+                "s_a2".into(),
+                "screenshot".into(),
+                json!({"window_id": "100", "region": [250, 450, 750, 700]}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "p_b_partial".into(),
+                "paste_text".into(),
+                json!({"window_id": "200", "text": "partial B", "submit": true}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "c_b2".into(),
+                "click_point".into(),
+                json!({"x": 830, "y": 500, "refine": false}),
+            )]),
+            MockReply::Content("已完成批内与部分失败缓存清理验证。".into()),
+        ])
+        .await;
+        let backend2 = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a.clone(), win_b.clone()],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            capture_frames: VecDeque::from(vec![png.clone(), png]),
+            send_keys_results: VecDeque::from(vec![Ok(false)]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine2 = make_engine(backend2.clone(), url2, true);
+        let out2 = engine2.run("测试批内切换和部分失败粘贴后点击B").await;
+        assert_eq!(
+            out2.steps,
+            vec![
+                "screenshot",
+                "paste_text",
+                "click_point",
+                "screenshot",
+                "paste_text",
+                "click_point"
+            ]
+        );
+        let actions2 = backend2.st.lock().unwrap().actions.clone();
+        assert_eq!(
+            actions2.iter().filter(|a| a.as_str() == "click_rel:200:830,500").count(),
+            2,
+            "both mid-batch and post-partial-failure clicks on B must land at exact 830,500: {actions2:?}"
+        );
+    }
+
+    // 3. Rejected `send_keys` in a sequential batch MUST abort subsequent implicit-target
+    //    `paste_text(..., submit=true)` so window A is NEVER mutated!
+    {
+        let mut win_a = browser_win("Window A");
+        win_a.id = "100".into();
+        win_a.active = true;
+        let mut win_b = browser_win("Window B");
+        win_b.id = "200".into();
+        win_b.active = false;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![
+                (
+                    "bad_sk".into(),
+                    "send_keys".into(),
+                    json!({
+                        "window_id": "200",
+                        "chords": [
+                            {"key": "l", "mods": ["ctrl"]},
+                            {"key": "a"},
+                            {"key": "delete"}
+                        ]
+                    }),
+                ),
+                (
+                    "dep_paste".into(),
+                    "paste_text".into(),
+                    json!({"text": "should-never-hit-A", "submit": true}),
+                ),
+            ]),
+            MockReply::Content("已拦截错误快捷键并跳过后续依赖粘贴。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a, win_b],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试批量错误快捷键中止后续粘贴").await;
+        assert_eq!(out.steps, vec!["send_keys"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions.is_empty(),
+            "rejected batched send_keys must execute 0 Focus, 0 send_keys, 0 paste, 0 Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let tool_msgs: Vec<&serde_json::Value> = reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tool_msgs.len(), 2, "both tool_call_ids must have matching tool messages");
+        assert_eq!(tool_msgs[1]["tool_call_id"], json!("dep_paste"));
+        let skipped_body: serde_json::Value =
+            serde_json::from_str(tool_msgs[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(skipped_body["skipped"], json!(true));
+    }
+
+    // 4. Foreground loss / recycled ID during `begin_visual_watch` (with NO soft hold)
+    //    MUST stop `paste_text` before dispatching any clipboard paste or Enter!
+    {
+        let mut win_a = browser_win("Window A");
+        win_a.id = "100".into();
+        win_a.pid = 100;
+        win_a.active = true;
+        let mut recycled_a = browser_win("Recycled Window");
+        recycled_a.id = "100".into();
+        recycled_a.pid = 999;
+        recycled_a.active = true;
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_watch_lost".into(),
+                "paste_text".into(),
+                json!({"text": "must-not-dispatch", "submit": true}),
+            )]),
+            MockReply::Content("检测到前台窗口已变化，已取消粘贴。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            // Swap the foreground window ONLY when `begin_visual_watch` is called (no soft hold):
+            // proves foreground confirmation runs strictly AFTER watch creation, not before.
+            visual_settle_outcomes: VecDeque::from(vec![
+                kv_core::types::VisualSettleOutcome::Settled {
+                    first_change_ms: 10,
+                    settled_ms: 20,
+                    change_events: 1,
+                },
+            ]),
+            switch_active_window_on_visual_watch: Some(recycled_a),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试观察令牌期间前台窗口被替换").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions.is_empty(),
+            "foreground identity loss during watch setup must dispatch 0 paste and 0 Enter: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            reqs.last()
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["ok"], json!(false));
+        assert_eq!(receipt["input_dispatched"], json!(false));
+        assert_eq!(receipt["submit_dispatched"], json!(false));
+    }
+
+    // 5. Three verified repetitions of `paste_text("x") -> send_keys(Tab)` MUST NOT
+    //    prematurely terminate the turn before filling subsequent fields!
+    {
+        let mut replies = vec![MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into())];
+        for i in 1..=3 {
+            replies.push(MockReply::ToolCalls(vec![(
+                format!("vp_{i}"),
+                "paste_text".into(),
+                json!({"text": "x", "submit": false}),
+            )]));
+            replies.push(MockReply::ToolCalls(vec![(
+                format!("vt_{i}"),
+                "send_keys".into(),
+                json!({"chords": [{"key": "tab"}]}),
+            )]));
+        }
+        replies.push(MockReply::ToolCalls(vec![(
+            "vp_final".into(),
+            "paste_text".into(),
+            json!({"text": "final-row", "submit": false}),
+        )]));
+        replies.push(MockReply::Content("已填完所有含相同默认值的字段。".into()));
+
+        let (url, _rec) = spawn_mock_kvmem(replies).await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Form")],
+            uia_snapshots: VecDeque::from(vec![browser_uia]),
+            visual_settle_outcomes: VecDeque::from(vec![
+                kv_core::types::VisualSettleOutcome::Settled {
+                    first_change_ms: 10,
+                    settled_ms: 20,
+                    change_events: 1,
+                },
+                kv_core::types::VisualSettleOutcome::Settled {
+                    first_change_ms: 10,
+                    settled_ms: 20,
+                    change_events: 1,
+                },
+                kv_core::types::VisualSettleOutcome::Settled {
+                    first_change_ms: 10,
+                    settled_ms: 20,
+                    change_events: 1,
+                },
+                kv_core::types::VisualSettleOutcome::Settled {
+                    first_change_ms: 10,
+                    settled_ms: 20,
+                    change_events: 1,
+                },
+            ]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend, url, false);
+        let out = engine.run("给三个表单字段填入x并继续填最后一行").await;
+        assert_eq!(
+            out.steps.len(),
+            7,
+            "verified paste_text('x')->Tab x3 must NOT abort before step 7: {:?}",
+            out.steps
+        );
+        assert!(out.reply.contains("已填完"));
+    }
+}
+
+#[tokio::test]
+async fn e2e_paste_text_round9_focus_confirm_window_id_repeat_and_visual_mode_guards() {
+    let browser_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Window A".into(),
+        bounds: "0,0,1280,720".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "addr".into(),
+                kind: "Edit".into(),
+                name: "Address".into(),
+                value: Some(String::new()),
+                focused: true,
+                enabled: true,
+                value_writable: true,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([120, 48, 860, 80]),
+            },
+            UiaElement {
+                key: "btn_go".into(),
+                kind: "Button".into(),
+                name: "Go".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([880, 48, 940, 80]),
+            },
+        ],
+    };
+
+    // 1. Non-string explicit `window_id` (e.g. numeric 200) MUST be rejected instead of falling
+    //    back to the active window A, and unactivated `send_keys` focus MUST abort batched paste!
+    {
+        let mut win_a = browser_win("Window A");
+        win_a.id = "100".into();
+        win_a.active = true;
+        let mut win_b = browser_win("Window B");
+        win_b.id = "200".into();
+        win_b.active = false;
+
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "num_wid_paste".into(),
+                "paste_text".into(),
+                json!({"window_id": 200, "text": "must-not-hit-A", "submit": true}),
+            )]),
+            MockReply::ToolCalls(vec![(
+                "num_wid_keys".into(),
+                "send_keys".into(),
+                json!({"window_id": 200, "chords": [{"key": "enter"}]}),
+            )]),
+            MockReply::ToolCalls(vec![
+                (
+                    "sk_unactivated".into(),
+                    "send_keys".into(),
+                    json!({"window_id": "200", "chords": [{"key": "l", "mods": ["ctrl"]}]}),
+                ),
+                (
+                    "dep_paste_after_unactivated".into(),
+                    "paste_text".into(),
+                    json!({"text": "must-not-paste-into-A", "submit": true}),
+                ),
+            ]),
+            MockReply::Content("已阻止错误窗口ID与未激活焦点导致的误粘贴。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a, win_b],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            focus_no_activate_ids: vec!["200".into()],
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试数字窗口ID与未激活焦点保护").await;
+        assert_eq!(out.steps, vec!["paste_text", "send_keys", "send_keys"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions
+                .iter()
+                .all(|a| !a.starts_with("paste:") && !a.starts_with("keys:")),
+            "neither numeric window_id nor unactivated send_keys batch may dispatch paste/keys: {actions:?}"
+        );
+    }
+
+    // 2. Duplicate paste batch (`[dup, dup, dup, dup]`) MUST stop at #3 when `stopped_by_repeat`
+    //    fires, skipping #4 instead of dispatching all 4!
+    {
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![
+                (
+                    "d1".into(),
+                    "paste_text".into(),
+                    json!({"text": "dup", "submit": false}),
+                ),
+                (
+                    "d2".into(),
+                    "paste_text".into(),
+                    json!({"text": "dup", "submit": false}),
+                ),
+                (
+                    "d3".into(),
+                    "paste_text".into(),
+                    json!({"text": "dup", "submit": false}),
+                ),
+                (
+                    "d4".into(),
+                    "paste_text".into(),
+                    json!({"text": "dup", "submit": false}),
+                ),
+            ]),
+            MockReply::Content("检测到重复粘贴，已中止后续重复调用。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![browser_win("Editor")],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone()]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("测试批内重复粘贴及时熔断").await;
+        assert_eq!(out.steps.len(), 3, "4th duplicate paste in batch must be skipped: {:?}", out.steps);
+        let paste_count = backend
+            .st
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .filter(|a| a.starts_with("paste:"))
+            .count();
+        assert_eq!(paste_count, 3, "must dispatch at most 3 pastes, never 4");
+    }
+
+    // 3. Clearing `last_ctrl_map` on window switch MUST NOT bypass destructive `act_control`
+    //    confirmation (live UIA lookup restores the control label and fires ConfirmRequest)!
+    {
+        let mut win_a = browser_win("Window A");
+        win_a.id = "100".into();
+        win_a.active = true;
+        let mut win_b = browser_win("Window B");
+        win_b.id = "200".into();
+        win_b.active = false;
+        let destructive_b_uia = UiaTreeSnapshot {
+            window_id: "200".into(),
+            title: "Window B".into(),
+            bounds: "0,0,1280,720".into(),
+            truncated: false,
+            elements: vec![UiaElement {
+                key: "btn_nuke".into(),
+                kind: "Button".into(),
+                name: "Delete All".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([400, 300, 520, 340]),
+            }],
+        };
+
+        let (url, _rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![
+                (
+                    "p_switch_b".into(),
+                    "paste_text".into(),
+                    json!({"window_id": "200", "text": "hello", "submit": false}),
+                ),
+                (
+                    "act_nuke".into(),
+                    "act_control".into(),
+                    json!({"window_id": "200", "key": "btn_nuke", "action": "invoke"}),
+                ),
+                (
+                    "after_cancel".into(),
+                    "paste_text".into(),
+                    json!({"text": "must-be-skipped-after-cancel", "submit": true}),
+                ),
+            ]),
+            MockReply::Content("高风险操作已被确认门拦截。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a, win_b],
+            uia_snapshots: VecDeque::from(vec![browser_uia.clone(), destructive_b_uia]),
+            confirm_decision: Some(ConfirmDecision::Cancelled),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, false);
+        let out = engine.run("切到B后点击高风险删除全部按钮").await;
+        assert_eq!(out.steps, vec!["paste_text", "act_control"]);
+        let st = backend.st.lock().unwrap();
+        assert_eq!(
+            st.confirm_requests.len(),
+            1,
+            "destructive act_control after mid-batch cache invalidation must STILL trigger ConfirmRequest"
+        );
+        assert!(
+            st.actions.iter().all(|a| !a.starts_with("invoke:") && !a.contains("must-be-skipped-after-cancel")),
+            "cancelled confirmation must invoke 0 controls and skip trailing batched paste: {:?}",
+            st.actions
+        );
+    }
+
+    // 4. Ordinary editable window B MUST use clipboard paste (NOT literal_keys) even after
+    //    capturing a screenshot of window A!
+    {
+        let mut win_a = browser_win("Canvas A");
+        win_a.id = "100".into();
+        win_a.active = true;
+        let mut win_b = browser_win("Normal Editor B");
+        win_b.id = "200".into();
+        win_b.active = false;
+        let empty_uia = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Canvas A".into(),
+            bounds: "0,0,1280,720".into(),
+            truncated: false,
+            elements: vec![],
+        };
+
+        let (url, rec) = spawn_mock_kvmem(vec![
+            MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+            MockReply::ToolCalls(vec![(
+                "p_edit_b".into(),
+                "paste_text".into(),
+                json!({"window_id": "200", "text": "ordinary text", "submit": false}),
+            )]),
+            MockReply::Content("已通过剪贴板粘贴到普通窗口B。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win_a, win_b],
+            uia_snapshots: VecDeque::from(vec![empty_uia, browser_uia]),
+            mutate_on_action: false,
+            ..Default::default()
+        });
+        let engine = make_engine(backend.clone(), url, true);
+        let out = engine.run("向普通窗口B粘贴文本").await;
+        assert_eq!(out.steps, vec!["paste_text"]);
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            actions.iter().any(|a| a == "paste:200:ordinary text"),
+            "window B must use clipboard paste, NOT inherit window A's visual_only literal_keys: {actions:?}"
+        );
+        let reqs = rec.lock().unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            reqs.last()
+                .unwrap()
+                .body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["input_method"], json!("clipboard"));
+    }
 }

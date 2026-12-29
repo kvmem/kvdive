@@ -16,14 +16,17 @@ pub use guardrails::{
     spoken_requests_destructive_or_outbound,
 };
 pub(crate) use draw::compile_draw_strokes;
-pub(crate) use exec::parse_completed_strokes_from_err;
+pub(crate) use exec::{parse_completed_strokes_from_err, parse_optional_window_id};
 pub(crate) use guardrails::{
-    assemble_send_keys_chords, parse_window_bounds, visual_click_confirm_label,
+    assemble_send_keys_chords, format_send_keys_chords_summary,
+    parse_and_validate_send_keys_chords, parse_window_bounds, visual_click_confirm_label,
 };
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
-pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
+pub(crate) use ui::{
+    attach_ui_diff, attach_ui_diff_with_options, project_control_rows, resolve_window_arg,
+};
 pub(crate) use visual_annotate::{
     capture_and_process_window_with_som, process_window_screenshot_once,
 };
@@ -37,7 +40,7 @@ use crate::types::{
     DesktopBackend, EngineConfig, ThinkingMode, ThinkingSettings, UiaTreeSnapshot, WindowInfo,
     MAX_THINKING_BUDGET,
 };
-use exec::execute_agent_tool;
+use exec::{execute_agent_tool, PinnedTarget, ToolWindowTrace};
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, ServerCapabilities, AGENT_SEED_USER, LANE_AGENT_A, LANE_AGENT_B};
 use reanchor::LastVisualFrame;
@@ -991,6 +994,8 @@ impl AgentSession {
 
         let mut visual_only_window = false;
         let mut skip_uia_diff_canvas = false;
+        let init_hold_epoch = telemetry.soft_hold_epoch();
+        let mut initial_snap_cold_acquired = false;
         let ctx_line = if let Some(ref anchor) = agent_anchor {
             anchor.context_msg.clone()
         } else if let Some(cached_ctx) = prewarm.as_ref().and_then(|p| p.agent_context.clone()) {
@@ -1000,127 +1005,12 @@ impl AgentSession {
                 if let Some(f) = focused.filter(|w| w.folder.is_none() && !w.id.is_empty()) {
                     telemetry.observe("读取前台窗口控件…");
                     if let Ok(snap) = backend.read_uia(f, 360, 28, false).await {
+                        let (is_vis_only, is_vis_canvas) =
+                            classify_visual_canvas_snap(&snap, Some(f));
+                        skip_uia_diff_canvas = is_vis_canvas;
+                        visual_only_window = is_vis_only;
                         let has_ctrls = has_substantive_controls_in_snap(&snap);
-                        let has_doc_container = snap
-                            .elements
-                            .iter()
-                            .any(|e| e.kind == "Document" || e.inside_doc);
-                        let has_editable_doc = snap
-                            .elements
-                            .iter()
-                            .any(crate::grounding::surface::is_fillable_document);
-                        let doc_interactive_cnt = snap
-                            .elements
-                            .iter()
-                            .filter(|e| {
-                                if !e.enabled || e.password || !e.inside_doc {
-                                    return false;
-                                }
-                                if e.kind == "Document" {
-                                    return crate::grounding::surface::is_fillable_document(e);
-                                }
-                                e.invoke_pattern
-                                    || e.select_pattern
-                                    || e.value_writable
-                                    || matches!(
-                                        e.kind.as_str(),
-                                        "Button"
-                                            | "Hyperlink"
-                                            | "Edit"
-                                            | "Slider"
-                                            | "MenuItem"
-                                            | "CheckBox"
-                                            | "RadioButton"
-                                    )
-                            })
-                            .count();
-                        let win_rect: Option<[i32; 4]> = snap
-                            .bounds
-                            .split(',')
-                            .filter_map(|p| p.trim().parse::<i32>().ok())
-                            .collect::<Vec<_>>()
-                            .try_into()
-                            .ok()
-                            .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1])
-                            .or_else(|| {
-                                f.bounds.as_deref().and_then(|b| {
-                                    b.split(',')
-                                        .filter_map(|p| p.trim().parse::<i32>().ok())
-                                        .collect::<Vec<_>>()
-                                        .try_into()
-                                        .ok()
-                                        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1])
-                                })
-                            });
-                        let (win_w, win_h, top_chrome_cutoff_y) = match win_rect {
-                            Some([wl, wt, wr, wb]) => {
-                                let w = wr - wl;
-                                let h = wb - wt;
-                                (w, h, wt + (h * 18) / 100)
-                            }
-                            None => (0, 0, 0),
-                        };
-                        let viewport_interactive_cnt = snap
-                            .elements
-                            .iter()
-                            .filter(|e| {
-                                if !e.enabled || e.password {
-                                    return false;
-                                }
-                                let is_ctrl = if e.kind == "Document" {
-                                    crate::grounding::surface::is_fillable_document(e)
-                                } else {
-                                    e.invoke_pattern
-                                        || e.select_pattern
-                                        || e.value_writable
-                                        || matches!(
-                                            e.kind.as_str(),
-                                            "Button"
-                                                | "Hyperlink"
-                                                | "Edit"
-                                                | "Slider"
-                                                | "MenuItem"
-                                                | "CheckBox"
-                                                | "RadioButton"
-                                                | "ListItem"
-                                                | "TreeItem"
-                                                | "DataItem"
-                                        )
-                                };
-                                let in_viewport = e
-                                    .bounds
-                                    .map(|b| (b[1] + b[3]) / 2 >= top_chrome_cutoff_y)
-                                    .unwrap_or(true);
-                                is_ctrl && in_viewport
-                            })
-                            .count();
-                        let has_tabbed_toolbar = snap
-                            .elements
-                            .iter()
-                            .any(|e| matches!(e.kind.as_str(), "TabItem" | "ComboBox"));
-                        let tab_count = snap
-                            .elements
-                            .iter()
-                            .filter(|e| e.kind == "TabItem")
-                            .count();
-                        // Attach Turn-1 live screenshot automatically for document/canvas viewports
-                        // with zero interactive DOM controls (pure-<canvas> web apps), lazy-a11y
-                        // single-tab viewports exposing only the top toolbar strip (0 interactive
-                        // controls in the lower 82% viewport), or when compact planner is disabled
-                        // and the window has no substantive controls.
-                        let is_doc_canvas_viewport =
-                            has_doc_container && doc_interactive_cnt == 0 && !has_editable_doc;
-                        let is_lazy_chrome_only_viewport = !has_doc_container
-                            && has_tabbed_toolbar
-                            && tab_count <= 1
-                            && win_w >= 400
-                            && win_h >= 360
-                            && viewport_interactive_cnt == 0;
-                        let is_visual_canvas_viewport =
-                            is_doc_canvas_viewport || is_lazy_chrome_only_viewport;
-                        skip_uia_diff_canvas = is_visual_canvas_viewport;
-                        visual_only_window = is_visual_canvas_viewport || !has_ctrls;
-                        if (is_visual_canvas_viewport || (!cfg.compact_enabled && !has_ctrls))
+                        if (is_vis_canvas || (!cfg.compact_enabled && !has_ctrls))
                             && turn1_visual.is_none()
                             && self.history.is_empty()
                             && include_vision
@@ -1152,6 +1042,7 @@ impl AgentSession {
                             }
                         }
                         initial_snap = Some(snap);
+                        initial_snap_cold_acquired = true;
                     }
                 }
             }
@@ -1174,16 +1065,36 @@ impl AgentSession {
             }
             base_ctx
         };
+        if let Some(ref snap) = initial_snap {
+            let (is_vis_only, is_vis_canvas) = classify_visual_canvas_snap(snap, focused);
+            visual_only_window |= is_vis_only;
+            skip_uia_diff_canvas |= is_vis_canvas;
+        } else if focused.is_some_and(|w| w.folder.is_none())
+            && !ctx_line.contains("[Visible controls")
+            && (turn1_visual.is_some()
+                || ctx_line.contains("0 interactive controls exposed — pure visual/canvas surface"))
+        {
+            visual_only_window = true;
+        }
         let mut last_ctrl_map = initial_snap
             .as_ref()
             .map(snapshot_control_map)
             .unwrap_or_default();
+        let mut ctrl_map_fresh = initial_snap_cold_acquired
+            && !last_ctrl_map.is_empty()
+            && !telemetry.is_soft_held()
+            && telemetry.soft_hold_epoch() == init_hold_epoch;
+        let mut ctrl_map_hold_epoch = init_hold_epoch;
         let mut last_active_win_id = focused.map(|w| w.id.clone()).unwrap_or_default();
+        let mut last_active_win: Option<WindowInfo> = focused.cloned();
         let mut last_visual: Option<LastVisualFrame> = None;
+        let mut last_visual_win: Option<WindowInfo> = None;
         let mut latest_state_digest: Option<CompactGrayGrid> = None;
         let mut last_pointer: Option<(String, i32, i32, Instant)> = None;
         let mut just_zoomed_win: Option<(String, Instant)> = None;
         let mut last_som_candidates: Vec<SomCandidate> = Vec::new();
+        let mut last_som_win_id = String::new();
+        let mut last_som_win: Option<WindowInfo> = None;
 
         // Append-only KV-cache safe dirty refresh: NEVER mutate or strip prior history messages.
         // When prior screenshots exist and the screen changed or the previous turn was interrupted,
@@ -1425,6 +1336,7 @@ impl AgentSession {
                     gray,
                     captured_at: Instant::now(),
                 });
+                last_visual_win = focused.cloned();
             }
             let mut parts = vec![
                 json!({"type": "text", "text": task_msg}),
@@ -1513,7 +1425,7 @@ impl AgentSession {
         let mut missing_crop_nudged = false;
         let mut last_missing_crop_pt: Option<(i32, i32)> = None;
         let mut last_succeeded_drag: Option<(i32, i32, i32, i32, i32, i32)> = None;
-        let mut last_region: Option<(String, [i32; 4])> = None;
+        let mut last_region: Option<(Option<WindowInfo>, String, [i32; 4])> = None;
         let mut action_since_last_shot = false;
         let mut moved_this_turn = false;
         let mut screenshot_seq = if took_screenshot_this_turn { 1usize } else { 0usize };
@@ -2012,7 +1924,7 @@ impl AgentSession {
                                     tc.name,
                                     tc.arguments
                                 );
-                                execute_agent_tool(
+                                Box::pin(execute_agent_tool(
                                     backend,
                                     kv,
                                     cfg,
@@ -2037,7 +1949,8 @@ impl AgentSession {
                                     telemetry,
                                     cancel_c,
                                     None,
-                                )
+                                    None,
+                                ))
                                 .await
                             }
                             Err(e) => (
@@ -2146,25 +2059,34 @@ impl AgentSession {
                             | "scroll"
                     );
                     if is_mutating_gui {
-                        let had_change = focused_changed
-                            || parsed_receipt.as_ref().is_some_and(|v| {
-                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
-                                    || v.get("active_window_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("visual_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("screen_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                    || v.get("ui_added")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
-                                    || v.get("ui_changed")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
+                        let unmeasured_paste = tc.name == "paste_text"
+                            && !is_err
+                            && parsed_receipt.as_ref().is_some_and(|v| {
+                                v.get("input_dispatched").and_then(|x| x.as_bool()) == Some(true)
+                                    && v.get("visual_changed").is_some_and(Value::is_null)
+                                    && v.get("effect_verified").and_then(|x| x.as_bool())
+                                        != Some(true)
                             });
+                        let had_change = !is_err
+                            && (focused_changed
+                                || parsed_receipt.as_ref().is_some_and(|v| {
+                                    v.get("title_changed").and_then(|x| x.as_bool()) == Some(true)
+                                        || v.get("active_window_changed").and_then(|x| x.as_bool())
+                                            == Some(true)
+                                        || v.get("visual_changed").and_then(|x| x.as_bool())
+                                            == Some(true)
+                                        || v.get("screen_changed").and_then(|x| x.as_bool())
+                                            == Some(true)
+                                        || v.get("ui_added")
+                                            .and_then(|x| x.as_array())
+                                            .is_some_and(|a| !a.is_empty())
+                                        || v.get("ui_changed")
+                                            .and_then(|x| x.as_array())
+                                            .is_some_and(|a| !a.is_empty())
+                                }));
                         if had_change {
                             no_change_streak = 0;
-                        } else {
+                        } else if !unmeasured_paste {
                             no_change_streak += 1;
                         }
                     }
@@ -2227,7 +2149,12 @@ impl AgentSession {
                                             .and_then(|s| s.as_str())
                                             .unwrap_or("")
                                             .to_string();
-                                        last_region = Some((reg_wid, reg));
+                                        let reg_win = if !reg_wid.is_empty() {
+                                            resolve_window_arg(backend, Some(reg_wid.as_str())).await
+                                        } else {
+                                            None
+                                        };
+                                        last_region = Some((reg_win, reg_wid, reg));
                                         model_img =
                                             annotate_region_ruler_0_to_1000(&model_img, reg);
                                         img_caption = format!(
@@ -2260,6 +2187,7 @@ impl AgentSession {
                                                 h,
                                                 &gray,
                                             );
+                                            let vis_wid = wid.clone();
                                             last_visual = Some(LastVisualFrame {
                                                 window_id: wid,
                                                 width: w,
@@ -2267,6 +2195,9 @@ impl AgentSession {
                                                 gray,
                                                 captured_at: Instant::now(),
                                             });
+                                            last_visual_win =
+                                                resolve_window_arg(backend, Some(vis_wid.as_str()))
+                                                    .await;
                                         }
                                         model_img = decorated;
                                         last_region = None;
@@ -2365,6 +2296,21 @@ impl AgentSession {
                 let batch_len = res.tool_calls.len();
                 for (tc_idx, tc) in res.tool_calls.iter().enumerate() {
                     if cancel.is_cancelled() {
+                        if tc_idx > 0 {
+                            for rem in &res.tool_calls[tc_idx..] {
+                                self.history.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": rem.id,
+                                    "content": json!({
+                                        "ok": false,
+                                        "skipped": true,
+                                        "cancelled": true,
+                                        "error": format!("skipped batched tool '{}' because turn was cancelled", rem.name)
+                                    })
+                                    .to_string(),
+                                }));
+                            }
+                        }
                         return self.abort_interrupted_turn(calls, steps);
                     }
                     let is_action_tool = matches!(
@@ -2386,6 +2332,21 @@ impl AgentSession {
                             | "delegate_worker"
                     );
                     if is_action_tool && !telemetry.gate_action(&cancel).await {
+                        if tc_idx > 0 {
+                            for rem in &res.tool_calls[tc_idx..] {
+                                self.history.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": rem.id,
+                                    "content": json!({
+                                        "ok": false,
+                                        "skipped": true,
+                                        "cancelled": true,
+                                        "error": format!("skipped batched tool '{}' because turn was cancelled", rem.name)
+                                    })
+                                    .to_string(),
+                                }));
+                            }
+                        }
                         return self.abort_interrupted_turn(calls, steps);
                     }
                     let mut sig = tool_step_sig(&tc.name, &tc.arguments, &last_active_win_id);
@@ -2394,6 +2355,17 @@ impl AgentSession {
                     let mut launched_window_info: Option<WindowInfo> = None;
                     let mut captured_window: Option<WindowInfo> = None;
                     let mut draw_used_saved_shot = false;
+                    let mut tool_win_trace = ToolWindowTrace {
+                        ctrl_map_fresh_for_win: if ctrl_map_fresh
+                            && !telemetry.is_soft_held()
+                            && telemetry.soft_hold_epoch() == ctrl_map_hold_epoch
+                        {
+                            last_active_win.clone()
+                        } else {
+                            None
+                        },
+                        ..ToolWindowTrace::default()
+                    };
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
                         && ((worker_deliverables_done && !final_verify_nudged)
                             || worker_attempts >= if final_verify_nudged { 3 } else { 2 })
@@ -2406,29 +2378,43 @@ impl AgentSession {
                     } else {
                         match serde_json::from_str::<Value>(&tc.arguments) {
                             Ok(mut args) => {
-                                if let Some((ref reg_wid, reg)) = last_region {
-                                    let explicit_wid = args
-                                        .get("window_id")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty());
-                                    let region_matches_target = if reg_wid.is_empty()
-                                        || !matches!(tc.name.as_str(), "click_point" | "drag_point")
-                                    {
-                                        false
-                                    } else if let Some(ew) = explicit_wid {
-                                        ew == reg_wid
+                                let explicit_wid_opt = match parse_optional_window_id(&args) {
+                                    Ok(w) => w.filter(|s| !s.is_empty()),
+                                    Err(_) => None,
+                                };
+                                let needs_live_target = (last_region.is_some()
+                                    && matches!(tc.name.as_str(), "click_point" | "drag_point"))
+                                    || (last_visual.is_some()
+                                        && matches!(
+                                            tc.name.as_str(),
+                                            "click_point" | "drag_point" | "draw_path"
+                                        ))
+                                    || (tc.name == "click_point"
+                                        && args.get("candidate_id").is_some())
+                                    || (tc.name == "paste_text" && visual_only_window)
+                                    || (tc.name == "send_keys"
+                                        && (visual_only_window || last_visual.is_some()));
+                                let live_target_win = if needs_live_target
+                                    && parse_optional_window_id(&args).is_ok()
+                                {
+                                    resolve_window_arg(backend, explicit_wid_opt).await
+                                } else {
+                                    None
+                                };
+                                if needs_live_target && parse_optional_window_id(&args).is_ok() {
+                                    tool_win_trace.pinned_target = match live_target_win.clone() {
+                                        Some(lw) => PinnedTarget::Resolved(Box::new(lw)),
+                                        None => PinnedTarget::Failed,
+                                    };
+                                }
+                                if let Some((ref reg_win, ref reg_wid, reg)) = last_region {
+                                    let same_region_win = if let Some(ref lw) = live_target_win {
+                                        match reg_win {
+                                            Some(rw) => lw.same_identity(rw),
+                                            None => !reg_wid.is_empty() && lw.id == *reg_wid,
+                                        }
                                     } else {
-                                        backend
-                                            .list_windows(true, false)
-                                            .await
-                                            .ok()
-                                            .and_then(|ws| {
-                                                ws.into_iter()
-                                                    .find(|w| w.active && !w.min)
-                                                    .map(|w| w.id)
-                                            })
-                                            .as_deref()
-                                            == Some(reg_wid.as_str())
+                                        false
                                     };
                                     let hits_known_uia = tc.name == "click_point"
                                         && args
@@ -2442,12 +2428,10 @@ impl AgentSession {
                                                     py as i32,
                                                 )
                                             });
-                                    if region_matches_target && !hits_known_uia {
-                                        if explicit_wid.is_none() {
-                                            if let Some(obj) = args.as_object_mut() {
-                                                obj.insert("window_id".into(), json!(reg_wid));
-                                            }
-                                        }
+                                    if same_region_win
+                                        && matches!(tc.name.as_str(), "click_point" | "drag_point")
+                                        && !hits_known_uia
+                                    {
                                         remap_out_of_region_local_coords(&mut args, reg);
                                     }
                                 }
@@ -2615,7 +2599,8 @@ impl AgentSession {
                                         });
                                     let escalate_refine_now =
                                         visual_noop_streak >= 1 || missing_crop_streak >= 1;
-                                    // Resolve optional Set-of-Mark `candidate_id` to exact 0..1000 center.
+                                    // Resolve optional Set-of-Mark `candidate_id` to exact 0..1000 center
+                                    // only when the cached badges match the live target window identity.
                                     let mut resolved_args = args.clone();
                                     if tc.name == "click_point" {
                                         if let Some(cid) = resolved_args
@@ -2623,12 +2608,27 @@ impl AgentSession {
                                             .and_then(|v| v.as_u64())
                                             .map(|n| n as usize)
                                         {
-                                            if let Some(cand) =
-                                                last_som_candidates.iter().find(|c| c.id == cid)
+                                            let som_same_win = if let Some(ref lw) = live_target_win
                                             {
-                                                resolved_args["x"] = json!(cand.cx);
-                                                resolved_args["y"] = json!(cand.cy);
-                                                resolved_args["refine"] = json!(false);
+                                                match last_som_win.as_ref() {
+                                                    Some(sw) => lw.same_identity(sw),
+                                                    None => {
+                                                        !last_som_win_id.is_empty()
+                                                            && lw.id == last_som_win_id
+                                                    }
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            if som_same_win {
+                                                if let Some(cand) = last_som_candidates
+                                                    .iter()
+                                                    .find(|c| c.id == cid)
+                                                {
+                                                    resolved_args["x"] = json!(cand.cx);
+                                                    resolved_args["y"] = json!(cand.cy);
+                                                    resolved_args["refine"] = json!(false);
+                                                }
                                             }
                                         }
                                     }
@@ -2645,7 +2645,48 @@ impl AgentSession {
                                     draw_used_saved_shot = tc.name == "draw_path"
                                         && last_visual.is_none()
                                         && saved_draw_shot_ref.is_some();
-                                    execute_agent_tool(
+                                    // For `paste_text` and `send_keys`, only route through
+                                    // pure-visual mode when the resolved live target matches the
+                                    // known visual window identity (never inherit another window's
+                                    // visual mode or a screenshot taken of an ordinary editor).
+                                    let tool_visual_only =
+                                        if matches!(tc.name.as_str(), "paste_text" | "send_keys") {
+                                            let matches_session =
+                                                live_target_win.as_ref().is_some_and(|lw| {
+                                                    match last_active_win.as_ref() {
+                                                        Some(sw) => lw.same_identity(sw),
+                                                        None => {
+                                                            !last_active_win_id.is_empty()
+                                                                && lw.id == last_active_win_id
+                                                        }
+                                                    }
+                                                });
+                                            if tc.name == "paste_text" {
+                                                visual_only_window && matches_session
+                                            } else {
+                                                let visual_matches_live = live_target_win
+                                                    .as_ref()
+                                                    .is_some_and(|lw| {
+                                                        last_visual_win.as_ref().is_some_and(|vw| {
+                                                            lw.same_identity(vw)
+                                                        })
+                                                    });
+                                                (visual_only_window && matches_session)
+                                                    || visual_matches_live
+                                            }
+                                        } else {
+                                            visual_only_window || last_visual.is_some()
+                                        };
+                                    let last_visual_for_tool = if live_target_win
+                                        .as_ref()
+                                        .zip(last_visual_win.as_ref())
+                                        .is_some_and(|(lw, vw)| !lw.same_identity(vw))
+                                    {
+                                        None
+                                    } else {
+                                        last_visual.as_ref()
+                                    };
+                                    Box::pin(execute_agent_tool(
                                         backend,
                                         kv,
                                         cfg,
@@ -2655,14 +2696,14 @@ impl AgentSession {
                                         default_cwd.as_deref(),
                                         &open_doc_paths,
                                         &last_ctrl_map,
-                                        last_visual.as_ref(),
+                                        last_visual_for_tool,
                                         saved_draw_shot_ref,
                                         ptr_ref,
                                         (had_prior_turn_history || handoff.is_some())
                                             && !took_screenshot_this_turn,
                                         just_zoomed_now,
                                         escalate_refine_now,
-                                        visual_only_window || last_visual.is_some(),
+                                        tool_visual_only,
                                         include_vision,
                                         tc_idx + 1 < batch_len,
                                         Some(&mut captured_window),
@@ -2671,7 +2712,8 @@ impl AgentSession {
                                         telemetry,
                                         cancel.clone(),
                                         Some(&mut launched_window_info),
-                                    )
+                                        Some(&mut tool_win_trace),
+                                    ))
                                     .await
                                 }
                             }
@@ -2821,7 +2863,26 @@ impl AgentSession {
                         .to_string();
                     }
                     let mut launch_parsed_receipt: Option<Value> = None;
-                    if is_action_tool && !is_err {
+                    let receipt_cancelled_or_not_ok = !is_err
+                        && serde_json::from_str::<Value>(&out_text)
+                            .ok()
+                            .is_some_and(|v| {
+                                v.get("cancelled_by_user").and_then(|x| x.as_bool()) == Some(true)
+                                    || v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+                            });
+                    let partial_input_mutated = (is_err || receipt_cancelled_or_not_ok)
+                        && serde_json::from_str::<Value>(&out_text)
+                            .ok()
+                            .is_some_and(|v| {
+                                (tc.name == "paste_text"
+                                    && v.get("input_dispatched").and_then(|x| x.as_bool())
+                                        == Some(true))
+                                    || (tc.name == "send_keys"
+                                        && v.get("sent").and_then(|x| x.as_u64()).unwrap_or(0) > 0)
+                            });
+                    if (is_action_tool && !is_err && !receipt_cancelled_or_not_ok)
+                        || partial_input_mutated
+                    {
                         telemetry.record_action();
                         action_since_last_shot = true;
                         shot_taken_after_last_action = false;
@@ -2854,8 +2915,13 @@ impl AgentSession {
 
                             last_region = None;
                             if let Some(wid) = wid_opt {
-                                let identity_changed =
-                                    wid != last_active_win_id || reused_opt == Some(false);
+                                let identity_changed = window_identity_changed(
+                                    last_active_win.as_ref(),
+                                    &last_active_win_id,
+                                    launched_window_info.as_ref(),
+                                    wid,
+                                ) || last_active_win_id.is_empty()
+                                    || reused_opt == Some(false);
                                 let focus_contradicted =
                                     focused_after == Some(false) && wid == last_active_win_id;
                                 let cached_visual_other_win = last_visual
@@ -2872,32 +2938,44 @@ impl AgentSession {
                                         .is_some_and(|(zw, _)| zw != wid)
                                     || last_region
                                         .as_ref()
-                                        .is_some_and(|(rw, _)| !rw.is_empty() && rw != wid);
+                                        .is_some_and(|(_, rw, _)| !rw.is_empty() && rw != wid);
                                 let should_invalidate = identity_changed
                                     || focus_contradicted
                                     || already_focused != Some(true)
                                     || cached_visual_other_win;
                                 if should_invalidate {
                                     last_ctrl_map.clear();
+                                    ctrl_map_fresh = false;
                                     last_visual = None;
+                                    last_visual_win = None;
                                     prior_shot = None;
                                     latest_turn_shot = None;
                                     latest_state_digest = None;
                                     last_pointer = None;
                                     last_region = None;
                                     last_som_candidates.clear();
+                                    last_som_win_id.clear();
+                                    last_som_win = None;
                                     just_zoomed_win = None;
+                                    visual_only_window = false;
+                                    skip_uia_diff_canvas = false;
                                     failure_guard.reset();
                                 }
                                 match focused_after {
                                     Some(true) => {
                                         last_active_win_id = wid.to_string();
+                                        last_active_win = tool_win_trace
+                                            .observed_active
+                                            .clone()
+                                            .or_else(|| launched_window_info.clone());
                                     }
                                     None if should_invalidate => {
                                         last_active_win_id.clear();
+                                        last_active_win = None;
                                     }
                                     Some(false) if wid == last_active_win_id => {
                                         last_active_win_id.clear();
+                                        last_active_win = None;
                                     }
                                     _ => {}
                                 }
@@ -2913,18 +2991,22 @@ impl AgentSession {
                             non_launch_action_succeeded = true;
                         }
                         if let Ok(parsed_args) = serde_json::from_str::<Value>(&tc.arguments) {
-                            if final_verify::is_commit_tool_call(
-                                &tc.name,
-                                &parsed_args,
-                                &last_ctrl_map,
-                            ) {
+                            if !is_err
+                                && final_verify::is_commit_tool_call(
+                                    &tc.name,
+                                    &parsed_args,
+                                    &last_ctrl_map,
+                                )
+                            {
                                 commit_action_performed = true;
                             }
-                            if final_verify::is_explicit_save_tool_call(
-                                &tc.name,
-                                &parsed_args,
-                                &last_ctrl_map,
-                            ) {
+                            if !is_err
+                                && final_verify::is_explicit_save_tool_call(
+                                    &tc.name,
+                                    &parsed_args,
+                                    &last_ctrl_map,
+                                )
+                            {
                                 saw_explicit_save_after_edit = true;
                             } else if matches!(
                                 tc.name.as_str(),
@@ -2937,10 +3019,12 @@ impl AgentSession {
                                 saw_explicit_save_after_edit = false;
                             }
                         }
-                        if matches!(
-                            tc.name.as_str(),
-                            "click_point" | "drag_point" | "draw_path"
-                        ) {
+                        if !is_err
+                            && matches!(
+                                tc.name.as_str(),
+                                "click_point" | "drag_point" | "draw_path"
+                            )
+                        {
                             visual_mutations += 1;
                         }
                         if step_non_launch_succeeded
@@ -2949,7 +3033,7 @@ impl AgentSession {
                         {
                             moved_this_turn = true;
                         }
-                        if tc.name == "drag_point" {
+                        if !is_err && tc.name == "drag_point" {
                             if let (Ok(v), Ok(a)) = (
                                 serde_json::from_str::<Value>(&out_text),
                                 serde_json::from_str::<Value>(&tc.arguments),
@@ -3118,7 +3202,16 @@ impl AgentSession {
                         } else {
                             (None, None)
                         };
+                    let mut ui_diff_queried_active = false;
                     if should_run_ui_diff {
+                        let pre_diff_hold_epoch = telemetry.soft_hold_epoch();
+                        let baseline_fresh = ctrl_map_fresh
+                            && !telemetry.is_soft_held()
+                            && pre_diff_hold_epoch == ctrl_map_hold_epoch;
+                        let prev_session_win_id = last_active_win_id.clone();
+                        let prev_session_win = last_active_win.clone();
+                        let target_win_ref = tool_win_trace.target_win.as_ref();
+                        let hold_guard = Some((telemetry, pre_diff_hold_epoch));
                         if let Some(ref wid_hint) = overlap_target_wid {
                             let auto_som_overlap =
                                 visual_noop_streak >= 2 || nearby_noop_streak >= 2;
@@ -3133,11 +3226,15 @@ impl AgentSession {
                                 est_chars,
                             );
                             let want_preencode = caps.vision_preencode && !cancel.is_cancelled();
-                            let diff_fut = attach_ui_diff(
+                            let diff_fut = attach_ui_diff_with_options(
                                 backend,
                                 &mut last_ctrl_map,
                                 &mut last_active_win_id,
+                                Some(&mut last_active_win),
+                                target_win_ref,
                                 &mut out_text,
+                                baseline_fresh,
+                                hold_guard,
                             );
                             let cap_fut = async {
                                 let aw =
@@ -3162,16 +3259,221 @@ impl AgentSession {
                                 }
                                 Some((aw, decorated, gray_opt, ptr_marked, som_cands, canvas_box))
                             };
-                            let (_, cap_res) = tokio::join!(diff_fut, cap_fut);
+                            let ((refreshed, queried), cap_res) = tokio::join!(diff_fut, cap_fut);
+                            let post_diff_epoch = telemetry.soft_hold_epoch();
+                            let hold_clean = !telemetry.is_soft_held()
+                                && post_diff_epoch == pre_diff_hold_epoch;
+                            ctrl_map_fresh = refreshed && hold_clean;
+                            if ctrl_map_fresh {
+                                ctrl_map_hold_epoch = post_diff_epoch;
+                            }
+                            ui_diff_queried_active = queried;
                             pre_captured_auto = cap_res;
                         } else {
-                            attach_ui_diff(
+                            let (refreshed, queried) = attach_ui_diff_with_options(
                                 backend,
                                 &mut last_ctrl_map,
                                 &mut last_active_win_id,
+                                Some(&mut last_active_win),
+                                target_win_ref,
                                 &mut out_text,
+                                baseline_fresh,
+                                hold_guard,
                             )
                             .await;
+                            let post_diff_epoch = telemetry.soft_hold_epoch();
+                            let hold_clean = !telemetry.is_soft_held()
+                                && post_diff_epoch == pre_diff_hold_epoch;
+                            ctrl_map_fresh = refreshed && hold_clean;
+                            if ctrl_map_fresh {
+                                ctrl_map_hold_epoch = post_diff_epoch;
+                            }
+                            ui_diff_queried_active = queried;
+                        }
+                        // Invalidate all window-scoped visual/crop/SoM caches whenever the active
+                        // session window changed (including recycled window IDs or focusing the
+                        // tool's own inactive target window) or focus departed the target.
+                        let session_switched = window_identity_changed(
+                            prev_session_win.as_ref(),
+                            &prev_session_win_id,
+                            last_active_win.as_ref(),
+                            &last_active_win_id,
+                        );
+                        if session_switched {
+                            last_visual = None;
+                            last_visual_win = None;
+                            last_region = None;
+                            last_pointer = None;
+                            just_zoomed_win = None;
+                            last_som_candidates.clear();
+                            last_som_win_id.clear();
+                            last_som_win = None;
+                            visual_only_window = false;
+                            skip_uia_diff_canvas = false;
+                            pre_captured_auto = None;
+                        }
+                    } else if is_action_tool {
+                        ctrl_map_fresh = false;
+                    }
+                    if !ui_diff_queried_active {
+                        // Even when UI diff did not run or could not query foreground (mid-batch
+                        // action, failed submit after paste, screenshot focusing another window,
+                        // minimize/close, or transient list_windows error), keep session window
+                        // identity synced and drop stale caches immediately so subsequent calls
+                        // never reuse the prior window's crop, SoM badges, visual frame, or UIA map.
+                        if let Some(ref obs) = tool_win_trace.observed_active {
+                            if !obs.id.is_empty()
+                                && window_identity_changed(
+                                    last_active_win.as_ref(),
+                                    &last_active_win_id,
+                                    Some(obs),
+                                    &obs.id,
+                                )
+                            {
+                                last_active_win_id = obs.id.clone();
+                                last_active_win = Some(obs.clone());
+                                last_ctrl_map.clear();
+                                ctrl_map_fresh = false;
+                                last_visual = None;
+                                last_visual_win = None;
+                                last_region = None;
+                                last_pointer = None;
+                                just_zoomed_win = None;
+                                last_som_candidates.clear();
+                                last_som_win_id.clear();
+                                last_som_win = None;
+                                visual_only_window = false;
+                                skip_uia_diff_canvas = false;
+                                pre_captured_auto = None;
+                            }
+                        } else if !is_err && is_closing_window_action {
+                            // Minimizing or closing the current session window with no observed
+                            // active fallback still invalidates prior window-scoped caches.
+                            let closed_active = tool_win_trace.target_win.as_ref().is_none_or(|tw| {
+                                !window_identity_changed(
+                                    last_active_win.as_ref(),
+                                    &last_active_win_id,
+                                    Some(tw),
+                                    &tw.id,
+                                )
+                            });
+                            if closed_active {
+                                last_active_win = None;
+                                last_active_win_id.clear();
+                                last_ctrl_map.clear();
+                                ctrl_map_fresh = false;
+                                last_visual = None;
+                                last_visual_win = None;
+                                last_region = None;
+                                last_pointer = None;
+                                just_zoomed_win = None;
+                                last_som_candidates.clear();
+                                last_som_win_id.clear();
+                                last_som_win = None;
+                                visual_only_window = false;
+                                skip_uia_diff_canvas = false;
+                                pre_captured_auto = None;
+                            }
+                        } else if (tool_win_trace.focus_requested && tc.name != "screenshot")
+                            || partial_input_mutated
+                            || (!is_err
+                                && !is_closing_window_action
+                                && matches!(
+                                    tc.name.as_str(),
+                                    "paste_text"
+                                        | "send_keys"
+                                        | "act_control"
+                                        | "click_point"
+                                        | "drag_point"
+                                        | "draw_path"
+                                        | "scroll"
+                                        | "window_action"
+                                ))
+                        {
+                            if let Some(ref tw) = tool_win_trace.target_win {
+                                if !tw.id.is_empty()
+                                    && window_identity_changed(
+                                        last_active_win.as_ref(),
+                                        &last_active_win_id,
+                                        Some(tw),
+                                        &tw.id,
+                                    )
+                                {
+                                    if is_err {
+                                        // OS focus moved away from the prior window, but final
+                                        // foreground could not be observed; drop identity so the
+                                        // next step rebuilds fresh state from live OS queries.
+                                        last_active_win = None;
+                                        last_active_win_id.clear();
+                                    } else {
+                                        last_active_win_id = tw.id.clone();
+                                        last_active_win = Some(tw.clone());
+                                    }
+                                    last_ctrl_map.clear();
+                                    ctrl_map_fresh = false;
+                                    last_visual = None;
+                                    last_visual_win = None;
+                                    last_region = None;
+                                    last_pointer = None;
+                                    just_zoomed_win = None;
+                                    last_som_candidates.clear();
+                                    last_som_win_id.clear();
+                                    last_som_win = None;
+                                    visual_only_window = false;
+                                    skip_uia_diff_canvas = false;
+                                    pre_captured_auto = None;
+                                }
+                            }
+                        } else if tc.name == "screenshot" && tool_win_trace.focus_requested {
+                            // `screenshot` requested focus on another window, but foreground query
+                            // was unavailable: drop cached window state instead of promoting B blindly.
+                            last_active_win = None;
+                            last_active_win_id.clear();
+                            last_ctrl_map.clear();
+                            ctrl_map_fresh = false;
+                            last_visual = None;
+                            last_visual_win = None;
+                            last_region = None;
+                            last_pointer = None;
+                            just_zoomed_win = None;
+                            last_som_candidates.clear();
+                            last_som_win_id.clear();
+                            last_som_win = None;
+                            visual_only_window = false;
+                            skip_uia_diff_canvas = false;
+                            pre_captured_auto = None;
+                        }
+                    }
+                    // Always drop stale visual/crop/SoM state after `paste_text` causes a window
+                    // switch or same-window navigation (including mid-batch `paste_text(submit=true)`
+                    // where UI diff did not run).
+                    if tc.name == "paste_text" {
+                        if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
+                            let switched = v
+                                .get("active_window_changed")
+                                .and_then(|x| x.as_bool())
+                                == Some(true);
+                            let navigated =
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true);
+                            if switched || navigated {
+                                if !ui_diff_queried_active {
+                                    last_ctrl_map.clear();
+                                    ctrl_map_fresh = false;
+                                }
+                                last_visual = None;
+                                last_visual_win = None;
+                                last_region = None;
+                                last_pointer = None;
+                                just_zoomed_win = None;
+                                last_som_candidates.clear();
+                                last_som_win_id.clear();
+                                last_som_win = None;
+                                if switched {
+                                    visual_only_window = false;
+                                    skip_uia_diff_canvas = false;
+                                }
+                                pre_captured_auto = None;
+                            }
                         }
                     }
                     let mut img_opt = img_opt;
@@ -3179,11 +3481,24 @@ impl AgentSession {
                     let mut img_caption =
                         "Here is the captured screenshot from the tool call above.".to_string();
                     if tc.name == "screenshot" && !is_err {
-                        took_screenshot_this_turn = true;
-                        last_missing_crop_pt = None;
+                        let shot_focus_failed = serde_json::from_str::<Value>(&out_text)
+                            .ok()
+                            .and_then(|v| v.get("focus_activated").and_then(|x| x.as_bool()))
+                            == Some(false);
+                        if !shot_focus_failed {
+                            took_screenshot_this_turn = true;
+                            last_missing_crop_pt = None;
+                        }
                         screenshot_seq += 1;
                         if let Some(raw_img) = img_opt.take() {
-                            if let Ok(mut parsed) = serde_json::from_str::<Value>(&out_text) {
+                            if shot_focus_failed {
+                                // Target window failed to activate before capture; do NOT
+                                // populate `last_visual`/`last_region`/SoM/`full_window_meta`
+                                // from potentially overlapping foreground window pixels.
+                                img_caption = "[SCREENSHOT WARNING: target window failed to activate before capture; image may show another overlapping window — verify active window before clicking]".to_string();
+                                img_opt = Some(raw_img);
+                            } else if let Ok(mut parsed) = serde_json::from_str::<Value>(&out_text)
+                            {
                                 let region_opt = parsed
                                     .get("region")
                                     .and_then(|r| r.as_array())
@@ -3203,10 +3518,14 @@ impl AgentSession {
                                         .filter(|s| !s.is_empty())
                                         .unwrap_or("")
                                         .to_string();
+                                    last_region = Some((
+                                        tool_win_trace.target_win.clone(),
+                                        reg_wid.clone(),
+                                        reg,
+                                    ));
                                     if !reg_wid.is_empty() {
-                                        just_zoomed_win = Some((reg_wid.clone(), Instant::now()));
+                                        just_zoomed_win = Some((reg_wid, Instant::now()));
                                     }
-                                    last_region = Some((reg_wid, reg));
                                     let decorated = annotate_region_ruler_0_to_1000(&raw_img, reg);
                                     img_caption = format!(
                                         "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
@@ -3261,6 +3580,7 @@ impl AgentSession {
                                             gray,
                                             captured_at: Instant::now(),
                                         });
+                                        last_visual_win = tool_win_trace.target_win.clone();
                                     }
                                     let mut parsed_dirty = false;
                                     if ptr_marked {
@@ -3280,6 +3600,8 @@ impl AgentSession {
                                         out_text = parsed.to_string();
                                     }
                                     last_som_candidates = som_cands;
+                                    last_som_win_id = wid.clone();
+                                    last_som_win = tool_win_trace.target_win.clone();
                                     last_region = None;
                                     let som_line = format_som_table(&last_som_candidates);
                                     img_caption = if som_line.is_empty() {
@@ -3355,6 +3677,7 @@ impl AgentSession {
                             let switched_away = active_wid_changed;
                             if switched_away {
                                 last_visual = None;
+                                last_visual_win = None;
                                 prior_shot = None;
                                 latest_turn_shot = None;
                                 latest_state_digest = None;
@@ -3362,6 +3685,8 @@ impl AgentSession {
                                 last_region = None;
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
+                                last_som_win_id.clear();
+                                last_som_win = None;
                                 visual_only_window = false;
                                 skip_uia_diff_canvas = false;
                             } else if in_window_nav {
@@ -3377,11 +3702,18 @@ impl AgentSession {
                                     visual_only_window = false;
                                     skip_uia_diff_canvas = false;
                                 }
+                                if !ui_diff_queried_active {
+                                    last_ctrl_map.clear();
+                                    ctrl_map_fresh = false;
+                                }
                                 last_visual = None;
+                                last_visual_win = None;
                                 last_pointer = None;
                                 last_region = None;
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
+                                last_som_win_id.clear();
+                                last_som_win = None;
                             } else if let (Some(wid), Some(arr)) = (
                                 v.get("window_id").and_then(|x| x.as_str()),
                                 v.get("clicked").and_then(|x| x.as_array()),
@@ -3602,8 +3934,12 @@ impl AgentSession {
                                             };
                                             if auto_som {
                                                 last_som_candidates = som_cands;
+                                                last_som_win_id = aw.id.clone();
+                                                last_som_win = Some(aw.clone());
                                             } else {
                                                 last_som_candidates.clear();
+                                                last_som_win_id.clear();
+                                                last_som_win = None;
                                             }
                                             if let Some((w, h, gray)) = gray_opt {
                                                 if tc.name == "send_keys"
@@ -3735,6 +4071,7 @@ impl AgentSession {
                                                     gray,
                                                     captured_at: Instant::now(),
                                                 });
+                                                last_visual_win = Some(aw.clone());
                                             }
                                             v["auto_screenshot"] = json!(true);
                                             if let Some(cb) = canvas_box {
@@ -3878,6 +4215,7 @@ impl AgentSession {
                                                         gray,
                                                         captured_at: Instant::now(),
                                                     });
+                                                    last_visual_win = Some(aw.clone());
                                                 }
                                                 v["auto_screenshot"] = json!(true);
                                                 if let Some(cb) = canvas_box {
@@ -3920,6 +4258,17 @@ impl AgentSession {
                     let parsed_receipt = launch_parsed_receipt
                         .take()
                         .or_else(|| serde_json::from_str::<Value>(&out_text).ok());
+                    if tc.name == "paste_text" {
+                        if let Ok(a) = serde_json::from_str::<Value>(&tc.arguments) {
+                            let resolved_wid = parsed_receipt
+                                .as_ref()
+                                .and_then(|v| v.get("window_id"))
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&last_active_win_id);
+                            sig = canonical_paste_sig(&a, resolved_wid);
+                        }
+                    }
                     let focused_now = parsed_receipt
                         .as_ref()
                         .and_then(|v| v.get("focused_control"))
@@ -3963,6 +4312,10 @@ impl AgentSession {
                                 && v.get("active_window_changed").and_then(|x| x.as_bool())
                                     != Some(true)
                         });
+                    let paste_explicitly_unverified = tc.name == "paste_text"
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("effect_verified").and_then(|x| x.as_bool()) == Some(false)
+                        });
                     let non_focus_change = if explicit_visual_unchanged {
                         false
                     } else {
@@ -3972,16 +4325,19 @@ impl AgentSession {
                                     == Some(true)
                                 || v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true)
                                 || v.get("screen_changed").and_then(|x| x.as_bool()) == Some(true)
-                                || v.get("ui_added")
-                                    .and_then(|x| x.as_array())
-                                    .is_some_and(|a| !a.is_empty())
-                                || v.get("ui_changed")
-                                    .and_then(|x| x.as_array())
-                                    .is_some_and(|a| !a.is_empty())
+                                || (!paste_explicitly_unverified
+                                    && (v
+                                        .get("ui_added")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                                        || v
+                                            .get("ui_changed")
+                                            .and_then(|x| x.as_array())
+                                            .is_some_and(|a| !a.is_empty())))
                         })
                     };
-                    let had_change = if is_mutating_gui {
-                        if explicit_visual_unchanged {
+                    let had_change = if is_mutating_gui && !is_err {
+                        if explicit_visual_unchanged || paste_explicitly_unverified {
                             false
                         } else {
                             focused_changed || non_focus_change
@@ -3989,6 +4345,27 @@ impl AgentSession {
                     } else {
                         false
                     };
+                    // Distinguish genuinely unmeasured successful `paste_text` dispatches
+                    // (`visual_changed: null`) from confirmed no-change so filling multiple
+                    // distinct fields doesn't trip `same_out_streak` / `total_no_change_streak`,
+                    // while still catching identical repeated pastes (`sig == last_sig`) and
+                    // confirmed `visual_changed: false` no-ops.
+                    let is_same_sig_as_prev = sig == last_sig;
+                    let unmeasured_distinct_paste = tc.name == "paste_text"
+                        && !is_err
+                        && !is_same_sig_as_prev
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("input_dispatched").and_then(|x| x.as_bool()) == Some(true)
+                                && v.get("visual_changed").is_some_and(Value::is_null)
+                                && v.get("effect_verified").and_then(|x| x.as_bool()) != Some(true)
+                        });
+                    let unmeasured_intermediate_click = tc.name == "click_point"
+                        && !is_err
+                        && !is_same_sig_as_prev
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("visual_changed").is_some_and(Value::is_null)
+                                && v.get("screen_changed").and_then(|x| x.as_bool()) != Some(true)
+                        });
                     // Detect repeated Tab/focus-cycling loops where the exact same `send_keys`
                     // wraps `focused_control` back onto an already-visited control with zero
                     // content/visual progress.
@@ -4011,11 +4388,11 @@ impl AgentSession {
                         focus_cycle_nudged = false;
                     }
                     if is_mutating_gui {
-                        if had_change {
+                        if had_change || unmeasured_distinct_paste {
                             no_change_streak = 0;
                             total_no_change_streak = 0;
                             total_no_change_nudged = false;
-                        } else if !draw_verify_uncertain {
+                        } else if !draw_verify_uncertain && !unmeasured_intermediate_click {
                             no_change_streak += 1;
                             total_no_change_streak += 1;
                         }
@@ -4027,7 +4404,10 @@ impl AgentSession {
                         matches!(tc.name.as_str(), "click_point" | "drag_point" | "draw_path")
                             && !is_err
                             && !had_change
-                            && !draw_verify_uncertain;
+                            && !draw_verify_uncertain
+                            && parsed_receipt.as_ref().is_none_or(|v| {
+                                !v.get("visual_changed").is_some_and(Value::is_null)
+                            });
                     if parsed_visual_noop {
                         if sig == last_visual_action_sig {
                             visual_noop_streak += 1;
@@ -4195,6 +4575,7 @@ impl AgentSession {
                         && out_text == last_out
                         && !out_text.is_empty()
                         && !(is_mutating_gui && had_change)
+                        && !unmeasured_distinct_paste
                     {
                         same_out_streak += 1;
                     } else {
@@ -4351,7 +4732,7 @@ impl AgentSession {
                     {
                         stopped_by_repeat = true;
                     }
-                    if active_win_changed || title_changed {
+                    if !is_err && (active_win_changed || title_changed) {
                         prior_shot = None;
                         latest_turn_shot = None;
                         failure_guard.reset();
@@ -4434,7 +4815,10 @@ impl AgentSession {
                     {
                         adaptive_think_reason = Some("stuck_recovery");
                     }
-                    if !is_err && !cancelled_gate && is_visual_mutating_tool(&tc.name) {
+                    if ((!is_err && !cancelled_gate && !receipt_cancelled_or_not_ok)
+                        || partial_input_mutated)
+                        && is_visual_mutating_tool(&tc.name)
+                    {
                         self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
                         turn_mutated_since_shot = true;
                         latest_turn_shot = None;
@@ -4487,6 +4871,7 @@ impl AgentSession {
                         "content": out_text,
                     }));
                     let ui_or_title_changed = !is_err
+                        && !paste_explicitly_unverified
                         && (active_win_changed
                             || title_changed
                             || inspect_obs_changed
@@ -4498,6 +4883,13 @@ impl AgentSession {
                                         .and_then(|x| x.as_array())
                                         .is_some_and(|a| !a.is_empty())
                             }));
+                    let cycle_had_change = if tc.name == "paste_text" {
+                        parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("effect_verified").and_then(|x| x.as_bool()) == Some(true)
+                        })
+                    } else {
+                        had_change
+                    };
                     let rec_wid = inspect_out_wid.unwrap_or_else(|| {
                         resolve_cycle_window_id(
                             parsed_args.as_ref(),
@@ -4517,7 +4909,7 @@ impl AgentSession {
                         tool: tc.name.clone(),
                         semantic_sig: cycle_sig,
                         window_id: rec_wid,
-                        had_change,
+                        had_change: cycle_had_change,
                         ui_or_title_changed,
                         succeeded: !is_err && !cancelled_gate,
                         state_digest: latest_state_digest.clone(),
@@ -4543,6 +4935,26 @@ impl AgentSession {
                             failure_guard.streak(),
                             error_reason
                         );
+                        // Answer remaining batched tool_call_ids before repairing history so
+                        // earlier receipts in this batch (e.g. `input_dispatched: true` followed
+                        // by failed Enter) are preserved rather than truncated.
+                        if tc_idx + 1 < batch_len {
+                            for rem in &res.tool_calls[tc_idx + 1..] {
+                                self.history.push(json!({
+                                    "role": "tool",
+                                    "tool_call_id": rem.id,
+                                    "content": json!({
+                                        "ok": false,
+                                        "skipped": true,
+                                        "error": format!(
+                                            "skipped batched tool '{}' because consecutive-failure circuit breaker stopped after '{}'",
+                                            rem.name, tool_name
+                                        )
+                                    })
+                                    .to_string(),
+                                }));
+                            }
+                        }
                         self.repair_interrupted_history();
                         let reply = format_failure_guard_reply(&tool_name, &error_reason);
                         self.history
@@ -4561,6 +4973,143 @@ impl AgentSession {
                             calls,
                             steps,
                         };
+                    }
+                    // Abort remaining calls in a sequential batch after any tool error,
+                    // unsuccessful/cancelled/ignored receipt, or repeat-limit trigger so a
+                    // dependent call (e.g. implicit-target `paste_text(..., submit=true)`) never
+                    // executes against stale focus/window state or duplicates repeated pastes.
+                    let batch_step_failed = is_err
+                        || parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+                                || v.get("cancelled_by_user").and_then(|x| x.as_bool())
+                                    == Some(true)
+                                || v.get("clear_ignored_by_canvas").and_then(|x| x.as_bool())
+                                    == Some(true)
+                                || v.get("typed_ok").and_then(|x| x.as_bool()) == Some(false)
+                        });
+                    let any_remaining_implicit_action = res
+                        .tool_calls
+                        .get(tc_idx + 1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|ntc| {
+                            let next_is_act = matches!(
+                                ntc.name.as_str(),
+                                "act_control"
+                                    | "send_keys"
+                                    | "paste_text"
+                                    | "scroll"
+                                    | "click_point"
+                                    | "drag_point"
+                                    | "draw_path"
+                                    | "window_action"
+                            );
+                            let has_explicit_wid = serde_json::from_str::<Value>(&ntc.arguments)
+                                .ok()
+                                .and_then(|a| {
+                                    a.get("window_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| !s.is_empty())
+                                })
+                                .unwrap_or(false);
+                            next_is_act && !has_explicit_wid
+                        });
+                    let screenshot_focus_failed = tc.name == "screenshot"
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("focus_activated").and_then(|x| x.as_bool()) == Some(false)
+                        });
+                    let launch_focus_failed = tc.name == "launch_app"
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("focused_after").and_then(|x| x.as_bool()) == Some(false)
+                        });
+                    let paste_focus_uncertain = tc.name == "paste_text"
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("input_dispatched").and_then(|x| x.as_bool()) == Some(true)
+                                && v.get("active_window_id").is_some_and(Value::is_null)
+                        });
+                    let unexpected_focus_loss = (active_win_changed
+                        || screenshot_focus_failed
+                        || launch_focus_failed
+                        || paste_focus_uncertain)
+                        && any_remaining_implicit_action;
+                    let remaining_has_mutating = res
+                        .tool_calls
+                        .get(tc_idx + 1..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|ntc| {
+                            matches!(
+                                ntc.name.as_str(),
+                                "act_control"
+                                    | "send_keys"
+                                    | "paste_text"
+                                    | "scroll"
+                                    | "click_point"
+                                    | "drag_point"
+                                    | "draw_path"
+                                    | "window_action"
+                                    | "launch_app"
+                                    | "open_file"
+                                    | "write_file"
+                                    | "run_command"
+                                    | "desktop_overlay"
+                                    | "delegate_worker"
+                            )
+                        });
+                    let mid_batch_cycle_hit = tc_idx + 1 < batch_len
+                        && (is_mutating_gui || remaining_has_mutating)
+                        && matches!(
+                            detect_stuck_cycle(
+                                &cycle_records,
+                                total_no_change_streak,
+                                cycle_warning.as_ref(),
+                            ),
+                            CycleDecision::Nudge { .. } | CycleDecision::Stop { .. }
+                        );
+                    if (batch_step_failed
+                        || stopped_by_repeat
+                        || unexpected_focus_loss
+                        || mid_batch_cycle_hit)
+                        && tc_idx + 1 < batch_len
+                    {
+                        let abort_reason = if unexpected_focus_loss && !batch_step_failed {
+                            format!(
+                                "skipped batched implicit-target tool '{{}}' because active foreground window changed during '{}'; inspect the new active window before retrying",
+                                tc.name
+                            )
+                        } else if (stopped_by_repeat || mid_batch_cycle_hit) && !batch_step_failed {
+                            format!(
+                                "skipped batched tool '{{}}' because repeat/cycle protection stopped after '{}'",
+                                tc.name
+                            )
+                        } else {
+                            format!(
+                                "skipped batched tool '{{}}' because earlier batched tool '{}' did not succeed; inspect state and fix before retrying",
+                                tc.name
+                            )
+                        };
+                        tracing::info!(
+                            "agent skipping {} remaining batched tool call(s) after '{}' (failed={}, repeat={}, focus_loss={}, cycle={})",
+                            batch_len - tc_idx - 1,
+                            tc.name,
+                            batch_step_failed,
+                            stopped_by_repeat,
+                            unexpected_focus_loss,
+                            mid_batch_cycle_hit
+                        );
+                        for rem in &res.tool_calls[tc_idx + 1..] {
+                            self.history.push(json!({
+                                "role": "tool",
+                                "tool_call_id": rem.id,
+                                "content": json!({
+                                    "ok": false,
+                                    "skipped": true,
+                                    "error": abort_reason.replacen("{}", &rem.name, 1),
+                                })
+                                .to_string(),
+                            }));
+                        }
+                        break;
                     }
                 }
             }
@@ -5665,6 +6214,10 @@ fn tool_step_sig(tool_name: &str, raw_args: &str, fallback_wid: &str) -> String 
         if let Ok(parsed) = serde_json::from_str::<Value>(raw_args) {
             return inspect_window_semantic_sig(Some(&parsed), fallback_wid);
         }
+    } else if tool_name == "paste_text" {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_args) {
+            return canonical_paste_sig(&parsed, fallback_wid);
+        }
     }
     format!("{}:{}", tool_name, raw_args)
 }
@@ -5862,6 +6415,20 @@ fn non_launch_action_tool_succeeded(
     }
 }
 
+fn canonical_paste_sig(args: &Value, fallback_wid: &str) -> String {
+    let wid = args
+        .get("window_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_wid);
+    let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let submit = args
+        .get("submit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    format!("paste_text:wid={wid}:submit={submit}:text={text}")
+}
+
 fn is_visual_mutating_tool(name: &str) -> bool {
     matches!(
         name,
@@ -5901,6 +6468,140 @@ fn history_has_image(history: &[Value]) -> bool {
         }),
         _ => false,
     })
+}
+
+fn classify_visual_canvas_snap(
+    snap: &UiaTreeSnapshot,
+    win: Option<&WindowInfo>,
+) -> (bool, bool) {
+    let has_ctrls = has_substantive_controls_in_snap(snap);
+    let has_doc_container = snap
+        .elements
+        .iter()
+        .any(|e| e.kind == "Document" || e.inside_doc);
+    let has_editable_doc = snap
+        .elements
+        .iter()
+        .any(crate::grounding::surface::is_fillable_document);
+    let doc_interactive_cnt = snap
+        .elements
+        .iter()
+        .filter(|e| {
+            if !e.enabled || e.password || !e.inside_doc {
+                return false;
+            }
+            if e.kind == "Document" {
+                return crate::grounding::surface::is_fillable_document(e);
+            }
+            e.invoke_pattern
+                || e.select_pattern
+                || e.value_writable
+                || matches!(
+                    e.kind.as_str(),
+                    "Button"
+                        | "Hyperlink"
+                        | "Edit"
+                        | "Slider"
+                        | "MenuItem"
+                        | "CheckBox"
+                        | "RadioButton"
+                )
+        })
+        .count();
+    let win_rect: Option<[i32; 4]> = snap
+        .bounds
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1])
+        .or_else(|| {
+            win.and_then(|f| f.bounds.as_deref()).and_then(|b| {
+                b.split(',')
+                    .filter_map(|p| p.trim().parse::<i32>().ok())
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .ok()
+                    .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1])
+            })
+        });
+    let (win_w, win_h, top_chrome_cutoff_y) = match win_rect {
+        Some([wl, wt, wr, wb]) => {
+            let w = wr - wl;
+            let h = wb - wt;
+            (w, h, wt + (h * 18) / 100)
+        }
+        None => (0, 0, 0),
+    };
+    let viewport_interactive_cnt = snap
+        .elements
+        .iter()
+        .filter(|e| {
+            if !e.enabled || e.password {
+                return false;
+            }
+            let is_ctrl = if e.kind == "Document" {
+                crate::grounding::surface::is_fillable_document(e)
+            } else {
+                e.invoke_pattern
+                    || e.select_pattern
+                    || e.value_writable
+                    || matches!(
+                        e.kind.as_str(),
+                        "Button"
+                            | "Hyperlink"
+                            | "Edit"
+                            | "Slider"
+                            | "MenuItem"
+                            | "CheckBox"
+                            | "RadioButton"
+                            | "ListItem"
+                            | "TreeItem"
+                            | "DataItem"
+                    )
+            };
+            let in_viewport = e
+                .bounds
+                .map(|b| (b[1] + b[3]) / 2 >= top_chrome_cutoff_y)
+                .unwrap_or(true);
+            is_ctrl && in_viewport
+        })
+        .count();
+    let has_tabbed_toolbar = snap
+        .elements
+        .iter()
+        .any(|e| matches!(e.kind.as_str(), "TabItem" | "ComboBox"));
+    let tab_count = snap
+        .elements
+        .iter()
+        .filter(|e| e.kind == "TabItem")
+        .count();
+    let is_doc_canvas_viewport =
+        has_doc_container && doc_interactive_cnt == 0 && !has_editable_doc;
+    let is_lazy_chrome_only_viewport = !has_doc_container
+        && has_tabbed_toolbar
+        && tab_count <= 1
+        && win_w >= 400
+        && win_h >= 360
+        && viewport_interactive_cnt == 0;
+    let is_visual_canvas_viewport = is_doc_canvas_viewport || is_lazy_chrome_only_viewport;
+    (
+        is_visual_canvas_viewport || !has_ctrls,
+        is_visual_canvas_viewport,
+    )
+}
+
+fn window_identity_changed(
+    prev_win: Option<&WindowInfo>,
+    prev_id: &str,
+    cur_win: Option<&WindowInfo>,
+    cur_id: &str,
+) -> bool {
+    match (prev_win, cur_win) {
+        (Some(p), Some(c)) => !p.same_identity(c),
+        _ => !prev_id.is_empty() && !cur_id.is_empty() && prev_id != cur_id,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6232,6 +6933,9 @@ fn build_cycle_semantic_sig(
             format!("screenshot|w={}|fs={}|reg={}|som={}", eff_wid, fs, reg, som)
         }
         "inspect_window" => inspect_window_semantic_sig_with_wid(args, wid),
+        "paste_text" => args
+            .map(|a| canonical_paste_sig(a, wid))
+            .unwrap_or_else(|| format!("paste_text:wid={wid}")),
         _ => format!(
             "{}|w={}|{}",
             tool,
@@ -6386,6 +7090,32 @@ fn assess_cycle_candidate(
         && all_mutating_changed
         && !has_state_revisit
     {
+        return None;
+    }
+
+    // Legitimate repeated verified `paste_text` form fills (e.g. `paste_text("x") -> Tab`
+    // across distinct fields where each paste produced verified progress — note an unmeasured
+    // intermediate `Tab` may bump `total_no_change_streak` up to `k - 1`) MUST NOT trigger,
+    // while undo/erase loops (`paste_text("x") -> Ctrl+Z/Backspace/Delete`) are NOT exempted.
+    let paste_cycle_has_undo = latest.iter().any(|op| {
+        op.tool == "send_keys" && {
+            let low = op.key.to_ascii_lowercase();
+            (low.contains("\"z\"") && low.contains("ctrl"))
+                || low.contains("ctrl+z")
+                || low.contains("\"backspace\"")
+                || low.contains("\"delete\"")
+                || low.contains("\"del\"")
+        }
+    });
+    let paste_cycle_verified = latest.iter().any(|op| op.tool == "paste_text")
+        && latest
+            .iter()
+            .filter(|op| op.tool == "paste_text")
+            .all(|op| op.had_change)
+        && !paste_cycle_has_undo
+        && !has_state_revisit
+        && total_no_change_streak < k;
+    if paste_cycle_verified {
         return None;
     }
 
@@ -7061,43 +7791,32 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
             (ActivityKind::Action, desc)
         }
         "send_keys" => {
-            if let Some(t) = args
+            let text = args
                 .get("text")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                (
+                .filter(|s| !s.is_empty());
+            let chord_summary = args
+                .get("chords")
+                .and_then(|v| v.as_array())
+                .map(|arr| format_send_keys_chords_summary(arr, 4))
+                .filter(|s| !s.is_empty());
+            match (chord_summary, text) {
+                (Some(cs), Some(t)) => (
+                    ActivityKind::Action,
+                    format!("快捷键 · {} + 「{}」", cs, clip(t, 14)),
+                ),
+                (Some(cs), None) => (ActivityKind::Action, format!("快捷键 · {}", cs)),
+                (None, Some(t)) => (
                     ActivityKind::Action,
                     format!("输入按键 · 「{}」", clip(t, 18)),
-                )
-            } else if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
-                let parts: Vec<String> = arr
-                    .iter()
-                    .take(3)
-                    .filter_map(|c| {
-                        let k = c.get("key")?.as_str()?;
-                        let mods: Vec<&str> = c
-                            .get("mods")
-                            .and_then(|m| m.as_array())
-                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                            .unwrap_or_default();
-                        if mods.is_empty() {
-                            Some(k.to_string())
-                        } else {
-                            Some(format!("{}+{}", mods.join("+"), k))
-                        }
-                    })
-                    .collect();
-                (
-                    ActivityKind::Action,
-                    if parts.is_empty() {
-                        "发送快捷键".into()
+                ),
+                (None, None) => {
+                    if args.get("chords").is_some() {
+                        (ActivityKind::Action, "发送快捷键".into())
                     } else {
-                        format!("快捷键 · {}", parts.join(" "))
-                    },
-                )
-            } else {
-                (ActivityKind::Action, "发送按键".into())
+                        (ActivityKind::Action, "发送按键".into())
+                    }
+                }
             }
         }
         "paste_text" => {
@@ -7218,6 +7937,32 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
 /// Detect browser refresh shortcuts (`F5`, `Ctrl+R`, `Ctrl+Shift+R`, `Cmd+R`) inside `send_keys` args
 /// so the agent cannot spam reloads indefinitely on a network/proxy-stalled page.
 fn is_browser_reload_send_keys(args: &Value) -> bool {
+    if let Ok(parsed) = parse_and_validate_send_keys_chords(args.get("chords")) {
+        let raw_has_cmd_r = args
+            .get("chords")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|c| {
+                    let s = c.to_string().to_ascii_lowercase();
+                    (s.contains("cmd") || s.contains("command"))
+                        && (s.contains("\"r\"") || s.contains("+r"))
+                })
+            });
+        return parsed.iter().any(|(k, mods)| {
+            let is_f5 = k.eq_ignore_ascii_case("f5")
+                && (mods.is_empty()
+                    || (mods.len() == 1
+                        && matches!(mods[0].as_str(), "ctrl" | "shift")));
+            let is_ctrl_r = k.eq_ignore_ascii_case("r")
+                && ((mods.len() == 1 && mods[0] == "ctrl")
+                    || (mods.len() == 2 && mods[0] == "ctrl" && mods[1] == "shift"));
+            let is_cmd_r = raw_has_cmd_r
+                && k.eq_ignore_ascii_case("r")
+                && ((mods.len() == 1 && mods[0] == "win")
+                    || (mods.len() == 2 && mods[0] == "shift" && mods[1] == "win"));
+            is_f5 || is_ctrl_r || is_cmd_r
+        });
+    }
     let Some(chords) = args.get("chords").and_then(|v| v.as_array()) else {
         return false;
     };
@@ -9626,6 +10371,210 @@ mod tests {
             false,
             r#"{"async":true,"accepted":true}"#,
             Some(&json!({"async": true, "accepted": true}))
+        ));
+    }
+
+    #[test]
+    fn describe_agent_tool_step_formats_send_keys_chords_clearly() {
+        let (_, bare_a) = describe_agent_tool_step(
+            "send_keys",
+            &json!({
+                "chords": [
+                    {"key": "l", "mods": ["ctrl"]},
+                    {"key": "a"},
+                    {"key": "delete"}
+                ]
+            }),
+        );
+        assert_eq!(bare_a, "快捷键 · Ctrl+L → A → Delete");
+
+        let (_, ctrl_a) = describe_agent_tool_step(
+            "send_keys",
+            &json!({
+                "chords": [
+                    {"key": "l", "mods": ["ctrl"]},
+                    {"key": "a", "mods": ["ctrl"]},
+                    {"key": "delete"}
+                ]
+            }),
+        );
+        assert_eq!(ctrl_a, "快捷键 · Ctrl+L → Ctrl+A → Delete");
+
+        let (_, repeated) = describe_agent_tool_step(
+            "send_keys",
+            &json!({
+                "chords": [{"key": "backspace", "repeat": 8}]
+            }),
+        );
+        assert_eq!(repeated, "快捷键 · Backspace×8");
+
+        let (_, folded_repeat) = describe_agent_tool_step(
+            "send_keys",
+            &json!({
+                "chords": ["ctrl", {"key": "a", "repeat": 2}]
+            }),
+        );
+        assert_eq!(folded_repeat, "快捷键 · Ctrl+A → A");
+
+        let (_, truncated) = describe_agent_tool_step(
+            "send_keys",
+            &json!({
+                "chords": [
+                    {"key": "l", "mods": ["ctrl"]},
+                    {"key": "a", "mods": ["ctrl"]},
+                    {"key": "delete"},
+                    {"key": "tab"},
+                    {"key": "enter"}
+                ]
+            }),
+        );
+        assert_eq!(truncated, "快捷键 · Ctrl+L → Ctrl+A → Delete → Tab … (+1)");
+
+        let (_, text_only) =
+            describe_agent_tool_step("send_keys", &json!({"text": "https://example.com"}));
+        assert_eq!(text_only, "输入按键 · 「https://example.co…」");
+    }
+
+    #[test]
+    fn cycle_guard_catches_unverified_paste_oscillation_and_allows_verified_paste_tab() {
+        // Alternating unverified `paste_text("A") / paste_text("B")` x3 -> Nudge at step 6
+        let mut unverified_alt: Vec<CycleStepRecord> = Vec::new();
+        for _ in 0..3 {
+            unverified_alt.push(make_cycle_rec(
+                "paste_text",
+                json!({"text": "A", "submit": false}),
+                "100",
+                false,
+                false,
+                true,
+                None,
+            ));
+            unverified_alt.push(make_cycle_rec(
+                "paste_text",
+                json!({"text": "B", "submit": false}),
+                "100",
+                false,
+                false,
+                true,
+                None,
+            ));
+        }
+        assert!(matches!(
+            detect_stuck_cycle(&unverified_alt, 0, None),
+            CycleDecision::Nudge { period: 2, .. }
+        ));
+
+        // 6 distinct unverified pastes must NOT trip cycle detection
+        let distinct: Vec<CycleStepRecord> = (1..=6)
+            .map(|i| {
+                make_cycle_rec(
+                    "paste_text",
+                    json!({"text": format!("row-{i}"), "submit": false}),
+                    "100",
+                    false,
+                    false,
+                    true,
+                    None,
+                )
+            })
+            .collect();
+        assert_eq!(detect_stuck_cycle(&distinct, 0, None), CycleDecision::Continue);
+
+        // Verified `paste_text("x") -> Tab` x3 must remain Continue (no premature stop)
+        let mut verified_pt: Vec<CycleStepRecord> = Vec::new();
+        for _ in 0..3 {
+            verified_pt.push(make_cycle_rec(
+                "paste_text",
+                json!({"text": "x", "submit": false}),
+                "100",
+                true,
+                false,
+                true,
+                None,
+            ));
+            verified_pt.push(make_cycle_rec(
+                "send_keys",
+                json!({"chords": [{"key": "tab"}]}),
+                "100",
+                false,
+                false,
+                true,
+                None,
+            ));
+        }
+        // Verified `paste_text("x") -> Tab` x3 must remain Continue even when Tab bumps
+        // `total_no_change_streak` to 1 (no premature stop)
+        assert_eq!(
+            detect_stuck_cycle(&verified_pt, 1, None),
+            CycleDecision::Continue
+        );
+
+        // Unverified `paste_text("x") -> Tab` x3 triggers Nudge -> Stop
+        let mut unverified_pt: Vec<CycleStepRecord> = Vec::new();
+        for _ in 0..3 {
+            unverified_pt.push(make_cycle_rec(
+                "paste_text",
+                json!({"text": "x", "submit": false}),
+                "100",
+                false,
+                false,
+                true,
+                None,
+            ));
+            unverified_pt.push(make_cycle_rec(
+                "send_keys",
+                json!({"chords": [{"key": "tab"}]}),
+                "100",
+                false,
+                false,
+                true,
+                None,
+            ));
+        }
+        assert!(matches!(
+            detect_stuck_cycle(&unverified_pt, 6, None),
+            CycleDecision::Nudge { period: 2, .. }
+        ));
+
+        // Normalized inline `{"key":"Ctrl+R"}` must still be caught by reload spam guard,
+        // while `Win+R` (Windows Run dialog) and `Ctrl+Alt+R` must NOT be misclassified.
+        assert!(is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "Ctrl+R"}]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "Win+R"}]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "r", "mods": ["ctrl", "alt"]}]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "Cmd+C"}, {"key": "Win+R"}]})
+        ));
+        // Verified `paste_text("x") -> Ctrl+Z` undo loop must NOT be exempted from cycle guard
+        let mut paste_undo: Vec<CycleStepRecord> = Vec::new();
+        for _ in 0..3 {
+            paste_undo.push(make_cycle_rec(
+                "paste_text",
+                json!({"text": "x", "submit": false}),
+                "100",
+                true,
+                false,
+                true,
+                None,
+            ));
+            paste_undo.push(make_cycle_rec(
+                "send_keys",
+                json!({"chords": [{"key": "z", "mods": ["ctrl"]}]}),
+                "100",
+                false,
+                false,
+                true,
+                None,
+            ));
+        }
+        assert!(matches!(
+            detect_stuck_cycle(&paste_undo, 1, None),
+            CycleDecision::Nudge { period: 2, .. }
         ));
     }
 }
