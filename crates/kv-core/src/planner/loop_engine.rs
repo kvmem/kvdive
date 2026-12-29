@@ -1645,7 +1645,52 @@ async fn try_window_visual(
         }
     ));
     telemetry.record_action();
-    if let Some(wb) = win_bounds {
+    let confirm_lbl = if cfg.confirm_destructive {
+        crate::planner::agent::visual_click_confirm_label(
+            &label,
+            &label,
+            None,
+            spoken,
+            crate::types::MouseButton::Left,
+            false,
+        )
+    } else {
+        None
+    };
+    if let Some(lbl) = confirm_lbl {
+        let risky = win_bounds.map(|wb| {
+            let (hx, hy) = map_point(final_pt, wb);
+            HaloTarget {
+                x: hx,
+                y: hy,
+                width: Some(180),
+                height: Some(36),
+                label: format!("待确认 · {}", lbl.chars().take(16).collect::<String>()),
+                style: HaloStyle::Risky,
+            }
+        });
+        if let Some(ref rh) = risky {
+            backend.emit_halo(rh);
+        }
+        let dec = backend
+            .request_confirmation(&ConfirmRequest {
+                action_label: format!("点击「{}」", lbl),
+                detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
+                timeout_secs: 10,
+                target: risky,
+            })
+            .await;
+        backend.clear_halo();
+        if dec != ConfirmDecision::Confirmed {
+            if dec == ConfirmDecision::Stopped {
+                cancel.cancel();
+            }
+            return (
+                Some(format!("已在本地确认门禁取消高危操作「{}」。", lbl)),
+                None,
+            );
+        }
+    } else if let Some(wb) = win_bounds {
         let (hx, hy) = map_point(final_pt, wb);
         let preview = HaloTarget {
             x: hx,
@@ -1659,34 +1704,7 @@ async fn try_window_visual(
             },
             style: HaloStyle::Preview,
         };
-        if cfg.confirm_destructive && crate::planner::agent::is_destructive_gui_target(&label) {
-            let risky = HaloTarget {
-                style: HaloStyle::Risky,
-                label: format!("待确认 · {}", label.chars().take(16).collect::<String>()),
-                ..preview.clone()
-            };
-            backend.emit_halo(&risky);
-            let dec = backend
-                .request_confirmation(&ConfirmRequest {
-                    action_label: format!("点击「{}」", label),
-                    detail: "此操作将发送内容或执行不可逆修改，请确认是否继续".into(),
-                    timeout_secs: 10,
-                    target: Some(risky),
-                })
-                .await;
-            backend.clear_halo();
-            if dec != ConfirmDecision::Confirmed {
-                if dec == ConfirmDecision::Stopped {
-                    cancel.cancel();
-                }
-                return (
-                    Some(format!("已在本地确认门禁取消高危操作「{}」。", label)),
-                    None,
-                );
-            }
-        } else {
-            backend.emit_halo(&preview);
-        }
+        backend.emit_halo(&preview);
     }
     if !backend
         .click_window_relative(&before, final_pt[0], final_pt[1])

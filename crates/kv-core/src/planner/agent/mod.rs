@@ -11,10 +11,15 @@ mod visual_som;
 
 pub use visual_som::{format_som_table, propose_som_candidates, SomCandidate};
 
-pub use guardrails::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
+pub use guardrails::{
+    has_gui_lock_file, is_destructive_gui_target, is_file_write_locked,
+    spoken_requests_destructive_or_outbound,
+};
 pub(crate) use draw::compile_draw_strokes;
 pub(crate) use exec::parse_completed_strokes_from_err;
-pub(crate) use guardrails::{assemble_send_keys_chords, parse_window_bounds};
+pub(crate) use guardrails::{
+    assemble_send_keys_chords, parse_window_bounds, visual_click_confirm_label,
+};
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
@@ -697,7 +702,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Always pass the exact `workdir` if the user mentions a directory path, combine ALL file/office requirements of the turn into ONE single `delegate_worker` call (never split a single deliverable across multiple duplicate calls), and include every input path, exact URL, exact output filename, formula/format rule, and negative constraint verbatim inside `task`."
+                "- Always pass the exact `workdir` if the user mentions a directory path, and include every input path, exact URL, exact output filename, formula/format rule, and negative constraint verbatim inside `task`. Avoid splitting identical file work across duplicate calls, EXCEPT in two-stage cross-app workflows where you first read local input file(s), then perform live browser/GUI form submission, and then call `delegate_worker` a second time to write a local output file containing post-submission results (e.g. a confirmation code or submitted summary). NEVER launch a GUI text editor just to create or save local `.txt`/`.md`/`.csv`/`.json` output files — always write them cleanly via `delegate_worker`."
                     .into(),
             );
             lines.push(
@@ -705,7 +710,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Once `delegate_worker` returns `accepted: true` (background started/queued) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Whenever the user corrects, clarifies, or supersedes a running/queued background job (e.g. fixing a misheard name or topic), ALWAYS pass `replace_job_id=\"bg-X\"` in `delegate_worker` so the obsolete job is cancelled immediately instead of wasting GPU. Use `worker_jobs(action=\"status\"|\"cancel\")` at most ONCE per turn when asked — NEVER poll `worker_jobs(status)` in a loop. On stalled/unloading webpages, NEVER spam `F5`/`Ctrl+Shift+R` more than once or twice; stop and report/diagnose proxy or network connectivity instead. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
+                "- Cross-app hybrid tasks: when a request references local input file(s) (e.g. `.md`, `.txt`, `.csv`, `.json`) AND also asks to fill forms or click buttons on a live browser/GUI window, call `delegate_worker` FIRST to read/extract the exact data (and write any requested local output file(s) that do not depend on post-submit UI responses) — NEVER invent or hallucinate form entries from memory before reading the local file! Once `delegate_worker` returns `accepted: true` (background started/queued), or `ok: true` when NO remaining live browser/GUI steps or post-submit output files were requested, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open generated files. Conversely, if live browser/GUI form entries or button clicks are still needed after `delegate_worker` returns the extracted data, complete those live GUI steps immediately (and if a local output file must record a post-submit confirmation code or final reply, call `delegate_worker` once more to write that file cleanly) before replying. Whenever the user corrects, clarifies, or supersedes a running/queued background job (e.g. fixing a misheard name or topic), ALWAYS pass `replace_job_id=\"bg-X\"` in `delegate_worker` so the obsolete job is cancelled immediately instead of wasting GPU. Use `worker_jobs(action=\"status\"|\"cancel\")` at most ONCE per turn when asked — NEVER poll `worker_jobs(status)` in a loop. On stalled/unloading webpages, NEVER spam `F5`/`Ctrl+Shift+R` more than once or twice; stop and report/diagnose proxy or network connectivity instead. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
                     .into(),
             );
         } else if cfg.shell_actions {
@@ -1147,12 +1152,64 @@ impl AgentSession {
             task_parts.push(h.to_string());
         }
         task_parts.push(prompt.to_string());
+        let default_cwd = focused.and_then(|w| w.folder.clone());
+        let mut open_doc_paths: Vec<String> = Vec::new();
+        if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
+            open_doc_paths.push(fp);
+        }
+        if let Some(f) = focused {
+            for sp in &f.selected_files {
+                if !open_doc_paths.iter().any(|x| x == sp) {
+                    open_doc_paths.push(sp.clone());
+                }
+            }
+        }
+        for w in others {
+            if let Some(fp) = &w.doc_path {
+                if !open_doc_paths.iter().any(|x| x == fp) {
+                    open_doc_paths.push(fp.clone());
+                }
+            }
+        }
+
+        let mut unread_input_files = if cfg.shell_actions || cfg.worker.is_some() {
+            final_verify::extract_requested_input_files(
+                prompt,
+                default_cwd.as_deref(),
+                &open_doc_paths,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut input_file_grounding_nudged = false;
+
         if dirty_state_notice {
             task_parts.push(VISUAL_DIRTY_STATE_NOTICE.to_string());
+        }
+        if !unread_input_files.is_empty() {
+            let paths_preview = unread_input_files
+                .iter()
+                .take(3)
+                .map(|p| format!("\"{}\"", p.display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if cfg.worker.is_some() {
+                task_parts.push(format!(
+                    "[LOCAL FILE GROUNDING: The request references existing local input file(s) ({}) not visible in the current window. Call `delegate_worker` FIRST to read/extract their exact contents (and write any requested output file that does not depend on a post-submit UI response) before filling any form or typing entries — NEVER invent or guess values from memory, and ALWAYS use `delegate_worker` (never launch a GUI text editor) to write/save any requested local output file.]",
+                    paths_preview
+                ));
+            } else {
+                task_parts.push(format!(
+                    "[LOCAL FILE GROUNDING: The request references existing local input file(s) ({}) not visible in the current window. Read them FIRST via `read_file` before filling any form, typing entries, or clicking submit — NEVER invent or guess values from memory, and write any requested local output file via `write_file` before replying.]",
+                    paths_preview
+                ));
+            }
         }
         if turn1_visual.is_some() {
             if dirty_fresh_captured && !visual_only_window {
                 task_parts.push("[LIVE SCREENSHOT #1 — refreshed live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders. Use this fresh image as your current visual reference; you may still use inspect_window/act_control for named UI controls or click_point/drag_point/scroll/send_keys for visual elements.]".to_string());
+            } else if !unread_input_files.is_empty() {
+                task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; after reading the referenced local input file(s) first, interact directly with the window via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first.]".to_string());
             } else {
                 task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
             }
@@ -1223,26 +1280,6 @@ impl AgentSession {
                 .push(json!({"role": "user", "content": user_msg}));
         }
 
-        let default_cwd = focused.and_then(|w| w.folder.clone());
-        let mut open_doc_paths: Vec<String> = Vec::new();
-        if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
-            open_doc_paths.push(fp);
-        }
-        if let Some(f) = focused {
-            for sp in &f.selected_files {
-                if !open_doc_paths.iter().any(|x| x == sp) {
-                    open_doc_paths.push(sp.clone());
-                }
-            }
-        }
-        for w in others {
-            if let Some(fp) = &w.doc_path {
-                if !open_doc_paths.iter().any(|x| x == fp) {
-                    open_doc_paths.push(fp.clone());
-                }
-            }
-        }
-
         let mut calls = 0usize;
         let mut steps = Vec::new();
         let mut step_sigs = Vec::new();
@@ -1296,7 +1333,8 @@ impl AgentSession {
         let mut worker_already_opened = false;
         let mut worker_timed_out = false;
         let mut worker_attempts = 0usize;
-        let mut post_worker_steps = 0usize;
+        let mut post_worker_churn_steps = 0usize;
+        let mut post_worker_total_steps = 0usize;
         let mut worker_status_polls = 0usize;
         let mut reload_key_attempts = 0usize;
         let mut adaptive_think_reason: Option<&'static str> = None;
@@ -1880,6 +1918,14 @@ impl AgentSession {
                     if !is_err && is_visual_mutating_tool(&tc.name) {
                         self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
                     }
+                    if !is_err
+                        && matches!(
+                            tc.name.as_str(),
+                            "read_file" | "run_command" | "open_file" | "delegate_worker"
+                        )
+                    {
+                        unread_input_files.clear();
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -2020,7 +2066,8 @@ impl AgentSession {
                     step_sigs.push(sig.clone());
                     let tool_t0 = Instant::now();
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
-                        && (worker_deliverables_done || worker_attempts >= 2)
+                        && ((worker_deliverables_done && !final_verify_nudged)
+                            || worker_attempts >= if final_verify_nudged { 3 } else { 2 })
                     {
                         (
                             "error: delegate_worker limit reached for this turn (deliverables already produced or max 2 worker invocations reached); reply concisely with the verified status now.".into(),
@@ -2112,7 +2159,31 @@ impl AgentSession {
                                     && is_browser_reload_send_keys(&args);
                                 let blocked_reload_spam =
                                     is_reload_keys && reload_key_attempts >= 2;
-                                if blocked_worker_poll {
+                                let blocked_unread_file_typing = !unread_input_files.is_empty()
+                                    && !input_file_grounding_nudged
+                                    && is_non_url_gui_typing_call(&tc.name, &args);
+                                if blocked_unread_file_typing {
+                                    input_file_grounding_nudged = true;
+                                    let paths_preview = unread_input_files
+                                        .iter()
+                                        .take(3)
+                                        .map(|p| format!("\"{}\"", p.display()))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let read_hint = if cfg.worker.is_some() {
+                                        "Call `delegate_worker(...)` FIRST to read the referenced local input file(s) and write any requested local output file(s), then complete the live browser/GUI form using those verified values."
+                                    } else {
+                                        "Call `read_file(...)` FIRST to read the exact contents of the referenced local input file(s) before typing or submitting anything in the window."
+                                    };
+                                    (
+                                        format!(
+                                            "error: BLOCKED premature GUI text entry before reading referenced local input file(s) [{}]. {} NEVER invent or guess form values from memory.",
+                                            paths_preview, read_hint
+                                        ),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_worker_poll {
                                     worker_status_polls += 1;
                                     stopped_by_repeat = true;
                                     (
@@ -2294,6 +2365,14 @@ impl AgentSession {
                     } else if is_action_tool && tc.name != "screenshot" {
                         reload_key_attempts = 0;
                     }
+                    if !is_err
+                        && matches!(
+                            tc.name.as_str(),
+                            "read_file" | "run_command" | "open_file" | "delegate_worker"
+                        )
+                    {
+                        unread_input_files.clear();
+                    }
                     if tc.name == "delegate_worker" {
                         // Only count actual worker executions (not fast path-typo validation errors).
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
@@ -2326,7 +2405,32 @@ impl AgentSession {
                             }
                         }
                     } else if worker_deliverables_done {
-                        post_worker_steps += 1;
+                        post_worker_total_steps += 1;
+                        let is_redundant_inspect_or_reopen = matches!(
+                            tc.name.as_str(),
+                            "launch_app"
+                                | "list_windows"
+                                | "open_file"
+                                | "preview_doc"
+                                | "inspect_window"
+                                | "screenshot"
+                        );
+                        if is_redundant_inspect_or_reopen {
+                            post_worker_churn_steps += 1;
+                        } else if !is_err
+                            && matches!(
+                                tc.name.as_str(),
+                                "click_point"
+                                    | "drag_point"
+                                    | "draw_path"
+                                    | "act_control"
+                                    | "send_keys"
+                                    | "paste_text"
+                                    | "scroll"
+                            )
+                        {
+                            post_worker_churn_steps = 0;
+                        }
                     }
                     if tc.name == "drag_point"
                         && is_err
@@ -3705,6 +3809,14 @@ impl AgentSession {
                     {
                         self.visual_dirty = None;
                     }
+                    if !is_err
+                        && matches!(
+                            tc.name.as_str(),
+                            "read_file" | "run_command" | "open_file" | "delegate_worker"
+                        )
+                    {
+                        unread_input_files.clear();
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -3851,14 +3963,16 @@ impl AgentSession {
             if worker_async_started
                 || worker_already_opened
                 || worker_timed_out
-                || post_worker_steps >= 3
+                || post_worker_churn_steps >= 3
+                || post_worker_total_steps >= 20
             {
                 tracing::info!(
-                    "agent concluding turn after worker delegation (async={}, already_opened={}, timed_out={}, post_steps={})",
+                    "agent concluding turn after worker delegation (async={}, already_opened={}, timed_out={}, post_churn={}, post_total={})",
                     worker_async_started,
                     worker_already_opened,
                     worker_timed_out,
-                    post_worker_steps
+                    post_worker_churn_steps,
+                    post_worker_total_steps
                 );
                 break;
             }
@@ -5404,6 +5518,35 @@ pub(crate) fn resolve_adaptive_followup_edge(
     ceiling.min(896)
 }
 
+fn looks_like_url_text(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://") || t.starts_with("file://")
+}
+
+/// Returns true when a GUI tool call attempts to type non-URL content into a form/editor
+/// (used by the one-shot local input-file grounding guard so agents read referenced input
+/// files before fabricating form entries).
+fn is_non_url_gui_typing_call(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "paste_text" => args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && !looks_like_url_text(t)),
+        "click_point" => args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && !looks_like_url_text(t)),
+        "send_keys" => args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| t.chars().count() >= 2 && !looks_like_url_text(t)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::guardrails::is_transient_nav_title;
@@ -6814,5 +6957,33 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    fn non_url_gui_typing_call_allows_navigation_and_blocks_form_fabrication() {
+        assert!(!is_non_url_gui_typing_call(
+            "paste_text",
+            &json!({"text": "http://127.0.0.1:8080/", "submit": true})
+        ));
+        assert!(!is_non_url_gui_typing_call(
+            "click_point",
+            &json!({"x": 300, "y": 400, "refine": false})
+        ));
+        assert!(!is_non_url_gui_typing_call(
+            "send_keys",
+            &json!({"chords": [{"key": "t", "mods": ["ctrl"]}]})
+        ));
+        assert!(is_non_url_gui_typing_call(
+            "paste_text",
+            &json!({"text": "Alice"})
+        ));
+        assert!(is_non_url_gui_typing_call(
+            "click_point",
+            &json!({"x": 300, "y": 400, "refine": false, "text": "Task A"})
+        ));
+        assert!(is_non_url_gui_typing_call(
+            "send_keys",
+            &json!({"text": "Benchmark GPU-42"})
+        ));
     }
 }
