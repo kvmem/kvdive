@@ -1534,6 +1534,14 @@ impl AgentSession {
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
         let mut same_out_nudges_total = 0usize;
+        let mut inspect_zero_match_wid = String::new();
+        let mut inspect_zero_match_explicit_wid: Option<String> = None;
+        let mut inspect_zero_match_filters: HashSet<String> = HashSet::new();
+        let mut inspect_zero_match_nudged = false;
+        let mut last_inspect_obs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut recent_inspect_calls: std::collections::VecDeque<(String, String)> =
+            std::collections::VecDeque::with_capacity(6);
         let mut search_files_streak = 0usize;
         let mut retried_ctx_compact = false;
         let mut vision_compact_retries = 0usize;
@@ -1967,6 +1975,20 @@ impl AgentSession {
                 exact_sig_streak = 0;
                 exact_sig_last_label.clear();
                 recent_idempotent_sigs.clear();
+                if last_tool_name == "inspect_window" {
+                    last_sig.clear();
+                    last_out.clear();
+                    last_tool_name.clear();
+                    repeat_count = 0;
+                    repeat_nudged = false;
+                    same_out_streak = 0;
+                    same_out_nudged = false;
+                }
+                inspect_zero_match_wid.clear();
+                inspect_zero_match_explicit_wid = None;
+                inspect_zero_match_filters.clear();
+                inspect_zero_match_nudged = false;
+                recent_inspect_calls.clear();
                 let batch_n = res.tool_calls.len();
                 telemetry.observe(format!("并行读取 {} 项信息…", batch_n));
                 let futs = res.tool_calls.iter().map(|tc| {
@@ -2007,6 +2029,7 @@ impl AgentSession {
                                     false,
                                     false,
                                     visual_only_window,
+                                    include_vision,
                                     false,
                                     None,
                                     workers,
@@ -2279,14 +2302,29 @@ impl AgentSession {
                         parsed_receipt.as_ref(),
                         &last_active_win_id,
                     );
-                    cycle_records.push(CycleStepRecord {
-                        tool: tc.name.clone(),
-                        semantic_sig: build_cycle_semantic_sig(
+                    let parallel_sig = if tc.name == "inspect_window" && !is_err {
+                        let out_wid = inspect_window_output_wid(&out_text);
+                        let eff_wid = if !out_wid.is_empty() {
+                            out_wid
+                        } else {
+                            rec_wid.as_str()
+                        };
+                        format!(
+                            "{}|out={:016x}",
+                            inspect_window_semantic_sig_with_wid(parsed_args.as_ref(), eff_wid),
+                            fnv1a_64_str(&out_text)
+                        )
+                    } else {
+                        build_cycle_semantic_sig(
                             &tc.name,
                             parsed_args.as_ref(),
                             parsed_receipt.as_ref(),
                             &rec_wid,
-                        ),
+                        )
+                    };
+                    cycle_records.push(CycleStepRecord {
+                        tool: tc.name.clone(),
+                        semantic_sig: parallel_sig,
                         window_id: rec_wid,
                         had_change: false,
                         ui_or_title_changed: false,
@@ -2350,7 +2388,7 @@ impl AgentSession {
                     if is_action_tool && !telemetry.gate_action(&cancel).await {
                         return self.abort_interrupted_turn(calls, steps);
                     }
-                    let sig = format!("{}:{}", tc.name, tc.arguments);
+                    let mut sig = tool_step_sig(&tc.name, &tc.arguments, &last_active_win_id);
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
                     let mut launched_window_info: Option<WindowInfo> = None;
@@ -2625,6 +2663,7 @@ impl AgentSession {
                                         just_zoomed_now,
                                         escalate_refine_now,
                                         visual_only_window || last_visual.is_some(),
+                                        include_vision,
                                         tc_idx + 1 < batch_len,
                                         Some(&mut captured_window),
                                         workers,
@@ -4057,6 +4096,83 @@ impl AgentSession {
                         nearby_noop_streak = 0;
                         nearby_noop_nudged = false;
                     }
+                    let parsed_args = serde_json::from_str::<Value>(&tc.arguments).ok();
+                    let mut inspect_cycle_sig_override: Option<String> = None;
+                    let mut inspect_out_wid: Option<String> = None;
+                    let mut inspect_obs_changed = false;
+                    if tc.name == "inspect_window" && !is_err {
+                        let out_wid = inspect_window_output_wid(&out_text);
+                        if !out_wid.is_empty() {
+                            inspect_out_wid = Some(out_wid.to_string());
+                            if let Some(ref a) = parsed_args {
+                                sig = inspect_window_semantic_sig_with_wid(Some(a), out_wid);
+                            }
+                        }
+                        // Include deterministic output hash in `cycle_records` semantic_sig so
+                        // variable-length cycle detection (e.g. PageDown -> inspect_window x3)
+                        // never falsely hard-stops when observed page content is actually changing.
+                        inspect_cycle_sig_override =
+                            Some(format!("{}|out={:016x}", sig, fnv1a_64_str(&out_text)));
+                        if last_inspect_obs
+                            .insert(sig.clone(), out_text.clone())
+                            .is_some_and(|prev_out| prev_out != out_text)
+                        {
+                            inspect_obs_changed = true;
+                            no_change_streak = 0;
+                            total_no_change_streak = 0;
+                            total_no_change_nudged = false;
+                        }
+                        if recent_inspect_calls.len() >= 32 {
+                            recent_inspect_calls.pop_front();
+                        }
+                        recent_inspect_calls.push_back((
+                            sig.clone(),
+                            format!("{}:{:016x}", out_text.len(), fnv1a_64_str(&out_text)),
+                        ));
+                        if is_filtered_inspect_zero_matches(&out_text) {
+                            let explicit_wid = parsed_args
+                                .as_ref()
+                                .and_then(|a| a.get("window_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let norm_filter = parsed_args
+                                .as_ref()
+                                .and_then(|a| a.get("filter"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_lowercase())
+                                .unwrap_or_default();
+                            if !norm_filter.is_empty() {
+                                let bucket_wid = if !out_wid.is_empty() {
+                                    out_wid
+                                } else {
+                                    explicit_wid.unwrap_or(last_active_win_id.as_str())
+                                };
+                                if bucket_wid != inspect_zero_match_wid {
+                                    inspect_zero_match_wid = bucket_wid.to_string();
+                                    inspect_zero_match_filters.clear();
+                                    inspect_zero_match_nudged = false;
+                                }
+                                // Preserve the live background target emitted by `exec.rs`
+                                // (derived from live `!w.active`) rather than cached foreground ID.
+                                inspect_zero_match_explicit_wid =
+                                    inspect_window_zero_match_target_wid(&out_text)
+                                        .map(str::to_string);
+                                inspect_zero_match_filters.insert(norm_filter);
+                            }
+                        } else {
+                            inspect_zero_match_wid.clear();
+                            inspect_zero_match_explicit_wid = None;
+                            inspect_zero_match_filters.clear();
+                            inspect_zero_match_nudged = false;
+                        }
+                    } else {
+                        inspect_zero_match_wid.clear();
+                        inspect_zero_match_explicit_wid = None;
+                        inspect_zero_match_filters.clear();
+                        inspect_zero_match_nudged = false;
+                        recent_inspect_calls.clear();
+                    }
                     let same_or_noop = if is_mutating_gui {
                         !had_change
                     } else {
@@ -4069,7 +4185,13 @@ impl AgentSession {
                         repeat_count = 0;
                         repeat_nudged = false;
                     }
-                    if tc.name == last_tool_name
+                    // Successful `inspect_window` queries are governed by normalized semantic
+                    // repeat detection (`repeat_count`) and the dedicated zero-match filter nudge
+                    // rather than raw identical-output counting, so distinct keywords are never
+                    // falsely hard-stopped or given unrelated `open_file` nudges.
+                    let track_same_out = !(tc.name == "inspect_window" && !is_err);
+                    if track_same_out
+                        && tc.name == last_tool_name
                         && out_text == last_out
                         && !out_text.is_empty()
                         && !(is_mutating_gui && had_change)
@@ -4102,7 +4224,6 @@ impl AgentSession {
                         .and_then(|x| x.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let parsed_args = serde_json::from_str::<Value>(&tc.arguments).ok();
                     let idempotent_sig = if !is_err && !cancelled_gate {
                         normalize_idempotent_action_sig(
                             &tc.name,
@@ -4218,7 +4339,7 @@ impl AgentSession {
                         .and_then(|v| v.get("overlay_popup_detected"))
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
-                    if repeat_count >= 2
+                    if (repeat_count >= 2 && !(tc.name == "inspect_window" && !is_err))
                         || exact_sig_streak >= 4
                         || two_cycle_detected_cycles >= 3
                         || visual_noop_streak >= 4
@@ -4368,6 +4489,7 @@ impl AgentSession {
                     let ui_or_title_changed = !is_err
                         && (active_win_changed
                             || title_changed
+                            || inspect_obs_changed
                             || parsed_receipt.as_ref().is_some_and(|v| {
                                 v.get("ui_added")
                                     .and_then(|x| x.as_array())
@@ -4376,19 +4498,24 @@ impl AgentSession {
                                         .and_then(|x| x.as_array())
                                         .is_some_and(|a| !a.is_empty())
                             }));
-                    let rec_wid = resolve_cycle_window_id(
-                        parsed_args.as_ref(),
-                        parsed_receipt.as_ref(),
-                        &last_active_win_id,
-                    );
-                    cycle_records.push(CycleStepRecord {
-                        tool: tc.name.clone(),
-                        semantic_sig: build_cycle_semantic_sig(
+                    let rec_wid = inspect_out_wid.unwrap_or_else(|| {
+                        resolve_cycle_window_id(
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &last_active_win_id,
+                        )
+                    });
+                    let cycle_sig = inspect_cycle_sig_override.unwrap_or_else(|| {
+                        build_cycle_semantic_sig(
                             &tc.name,
                             parsed_args.as_ref(),
                             parsed_receipt.as_ref(),
                             &rec_wid,
-                        ),
+                        )
+                    });
+                    cycle_records.push(CycleStepRecord {
+                        tool: tc.name.clone(),
+                        semantic_sig: cycle_sig,
                         window_id: rec_wid,
                         had_change,
                         ui_or_title_changed,
@@ -4599,6 +4726,13 @@ impl AgentSession {
                 break;
             }
 
+            if (last_tool_name == "inspect_window" && repeat_count >= 2)
+                || detect_inspect_window_oscillation(&recent_inspect_calls)
+                || detect_stuck_scroll_inspect_cycle(&cycle_records)
+            {
+                stopped_by_repeat = true;
+            }
+
             if stopped_by_repeat {
                 let pending_verify_nudge = if !final_verify_nudged && !hard_block_repeat {
                     final_verify::check_uncommitted_ui_action(
@@ -4634,6 +4768,7 @@ impl AgentSession {
                     total_no_change_streak = 0;
                     no_change_streak = 0;
                     recent_idempotent_sigs.clear();
+                    recent_inspect_calls.clear();
                     adaptive_think_reason = Some("stuck_recovery");
                     retry_temperature = Some(0.2);
                     self.history.push(json!({
@@ -4668,6 +4803,7 @@ impl AgentSession {
                 }
             }
 
+            let mut pushed_exact_sig_nudge = false;
             if repeat_count == 1 && !repeat_nudged && !pushed_failure_guard_nudge {
                 repeat_nudged = true;
                 let nudge = if last_tool_name == "click_point" {
@@ -4683,6 +4819,7 @@ impl AgentSession {
                     "content": nudge
                 }));
             } else if let Some((streak_n, label, ctrl_opt)) = exact_sig_nudge_now.take() {
+                pushed_exact_sig_nudge = true;
                 let ctrl_note = match ctrl_opt {
                     Some(ref c) => format!(" (control at point is `{}`)", c),
                     None => String::new(),
@@ -4706,6 +4843,23 @@ impl AgentSession {
                 self.history.push(json!({
                     "role": "user",
                     "content": nudge
+                }));
+            }
+
+            if inspect_zero_match_filters.len() >= 2
+                && !inspect_zero_match_nudged
+                && repeat_count == 0
+                && !stopped_by_repeat
+                && !pushed_failure_guard_nudge
+                && !pushed_exact_sig_nudge
+            {
+                inspect_zero_match_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": format_repeated_empty_inspect_nudge(
+                        include_vision,
+                        inspect_zero_match_explicit_wid.as_deref()
+                    )
                 }));
             }
 
@@ -5206,13 +5360,15 @@ fn resolve_tool_error_window_id(
     receipt
         .and_then(|r| r.get("window_id").or_else(|| r.get("active_window_id")))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
             args.and_then(|a| a.get("window_id"))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or(fallback_wid)
+        .unwrap_or(fallback_wid.trim())
         .to_string()
 }
 
@@ -5471,6 +5627,136 @@ fn normalize_idempotent_action_sig(
             Some((sig, label))
         }
         _ => None,
+    }
+}
+
+fn inspect_window_semantic_sig_with_wid(args: Option<&Value>, wid: &str) -> String {
+    let filter = args
+        .and_then(|a| a.get("filter"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let include_text = args
+        .and_then(|a| a.get("include_text"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    format!(
+        "inspect_window|w={}|f={}|text={}",
+        wid.trim(),
+        filter,
+        include_text
+    )
+}
+
+/// Build a canonical semantic signature for `inspect_window` normalizing `window_id`,
+/// `filter` (trimmed lowercase), and `include_text` (default `true`).
+pub(crate) fn inspect_window_semantic_sig(args: Option<&Value>, fallback_wid: &str) -> String {
+    let wid = args
+        .and_then(|a| a.get("window_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_wid);
+    inspect_window_semantic_sig_with_wid(args, wid)
+}
+
+fn tool_step_sig(tool_name: &str, raw_args: &str, fallback_wid: &str) -> String {
+    if tool_name == "inspect_window" {
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_args) {
+            return inspect_window_semantic_sig(Some(&parsed), fallback_wid);
+        }
+    }
+    format!("{}:{}", tool_name, raw_args)
+}
+
+fn is_filtered_inspect_zero_matches(out_text: &str) -> bool {
+    let Some(meta_line) = out_text.lines().nth(1) else {
+        return false;
+    };
+    if !meta_line.starts_with("elements=") {
+        return false;
+    }
+    let mut has_zero_matches = false;
+    let mut is_filtered = false;
+    for tok in meta_line.split_whitespace() {
+        if tok == "matches=0" {
+            has_zero_matches = true;
+        } else if tok == "filter_mode=element_substring" {
+            is_filtered = true;
+        }
+    }
+    has_zero_matches && is_filtered
+}
+
+fn inspect_window_output_wid(out_text: &str) -> &str {
+    out_text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("window_id="))
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or("")
+}
+
+fn fnv1a_64_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn inspect_window_zero_match_target_wid(out_text: &str) -> Option<&str> {
+    const PREFIX: &str =
+        "No matching elements in the captured accessibility snapshot. Try inspect_window(window_id=\"";
+    out_text.lines().skip(2).find_map(|line| {
+        let rest = line.strip_prefix(PREFIX)?;
+        let (wid, _) = rest.split_once("\", include_text=true)")?;
+        (!wid.is_empty()).then_some(wid)
+    })
+}
+
+/// Detect consecutive unchanged `inspect_window` repeat/oscillation loops (period-2 `A,B,A,B,A,B`,
+/// period-3+ `A,B,C,D,A,B,C`, or shuffled unchanged revisits): once at least 6 consecutive
+/// `inspect_window` calls have run, stop if each of the last 3 calls produced the exact same
+/// output as the MOST RECENT prior call with the same semantic signature in this streak.
+/// Genuinely distinct filters and changed/recovered outputs remain exempt.
+fn detect_inspect_window_oscillation(
+    recent: &std::collections::VecDeque<(String, String)>,
+) -> bool {
+    let m = recent.len();
+    m >= 6
+        && (m - 3..m).all(|i| {
+            (0..i)
+                .rev()
+                .find(|&j| recent[j].0 == recent[i].0)
+                .is_some_and(|j| recent[j].1 == recent[i].1)
+        })
+}
+
+fn format_repeated_empty_inspect_nudge(
+    include_vision: bool,
+    explicit_window_id: Option<&str>,
+) -> String {
+    let target_wid = explicit_window_id.map(str::trim).filter(|s| !s.is_empty());
+    let inspect_call = match target_wid {
+        Some(wid) => format!("inspect_window(window_id=\"{}\", include_text=true)", wid),
+        None => "inspect_window(include_text=true)".to_string(),
+    };
+    if include_vision {
+        let shot_call = match target_wid {
+            Some(wid) => format!("screenshot(window_id=\"{}\", full_screen=false)", wid),
+            None => "screenshot(full_screen=false)".to_string(),
+        };
+        format!(
+            "SYSTEM CHECK: Multiple filtered `inspect_window` queries returned `matches=0` on this window. Changing `filter` only checks individual elements exposed in the accessibility tree. Call `{}` without `filter` to read the captured controls and text, or call `{}` to inspect the window visually.",
+            inspect_call, shot_call
+        )
+    } else {
+        format!(
+            "SYSTEM CHECK: Multiple filtered `inspect_window` queries returned `matches=0` on this window. Changing `filter` only checks individual elements exposed in the accessibility tree. Call `{}` without `filter` to read the captured controls and text, or scroll if the target content is offscreen.",
+            inspect_call
+        )
     }
 }
 
@@ -5945,13 +6231,7 @@ fn build_cycle_semantic_sig(
             let eff_wid = if fs { "*" } else { wid };
             format!("screenshot|w={}|fs={}|reg={}|som={}", eff_wid, fs, reg, som)
         }
-        "inspect_window" => {
-            let full = args
-                .and_then(|a| a.get("full"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            format!("inspect_window|w={}|full={}", wid, full)
-        }
+        "inspect_window" => inspect_window_semantic_sig_with_wid(args, wid),
         _ => format!(
             "{}|w={}|{}",
             tool,
@@ -6287,6 +6567,66 @@ fn find_layer2_candidate(
         }
     }
     None
+}
+
+/// Detect unchanged trailing alternating `scroll <-> inspect_window` loops (constant,
+/// alternating, 3+-filter periodic such as A,B,C,A,B,C, or shuffled unchanged revisits)
+/// while keeping changing/recovered inspection outputs exempt.
+fn detect_stuck_scroll_inspect_cycle(records: &[CycleStepRecord]) -> bool {
+    let ops: Vec<&CycleStepRecord> = records.iter().filter(|r| r.succeeded).collect();
+    let n = ops.len();
+    if n < 10 {
+        return false;
+    }
+    let is_scroll_inspect_pair = (ops[n - 1].tool == "scroll"
+        && ops[n - 2].tool == "inspect_window")
+        || (ops[n - 1].tool == "inspect_window" && ops[n - 2].tool == "scroll");
+    if !is_scroll_inspect_pair {
+        return false;
+    }
+    let scroll_name_cycle = ops[n - 10].tool == ops[n - 8].tool
+        && ops[n - 8].tool == ops[n - 6].tool
+        && ops[n - 6].tool == ops[n - 4].tool
+        && ops[n - 4].tool == ops[n - 2].tool
+        && ops[n - 9].tool == ops[n - 7].tool
+        && ops[n - 7].tool == ops[n - 5].tool
+        && ops[n - 5].tool == ops[n - 3].tool
+        && ops[n - 3].tool == ops[n - 1].tool;
+    if !scroll_name_cycle {
+        return false;
+    }
+    let mut start = n - 10;
+    while start >= 2
+        && ops[start - 2].tool == ops[start].tool
+        && ops[start - 1].tool == ops[start + 1].tool
+    {
+        start -= 2;
+    }
+    if start >= 1 && ops[start - 1].tool == ops[start + 1].tool {
+        start -= 1;
+    }
+    let inspect_pairs: Vec<(&str, &str)> = (start..n)
+        .filter(|&i| ops[i].tool == "inspect_window")
+        .map(|i| {
+            ops[i]
+                .semantic_sig
+                .rsplit_once("|out=")
+                .filter(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or((ops[i].semantic_sig.as_str(), ""))
+        })
+        .collect();
+    let m = inspect_pairs.len();
+    let same_unchanged = m >= 3
+        && inspect_pairs[m - 1] == inspect_pairs[m - 2]
+        && inspect_pairs[m - 2] == inspect_pairs[m - 3];
+    let repeated_unchanged = m >= 5
+        && (m - 3..m).all(|i| {
+            (0..i)
+                .rev()
+                .find(|&j| inspect_pairs[j].0 == inspect_pairs[i].0)
+                .is_some_and(|j| inspect_pairs[j].1 == inspect_pairs[i].1)
+        });
+    same_unchanged || repeated_unchanged
 }
 
 fn find_cycle_candidate(
@@ -8880,6 +9220,307 @@ mod tests {
             "send_keys",
             &json!({"text": "Benchmark GPU-42"})
         ));
+    }
+
+    #[test]
+    fn inspect_window_semantic_sig_normalizes_window_filter_and_include_text() {
+        let s1 = inspect_window_semantic_sig(
+            Some(&json!({"filter": "  HyperLink  ", "full": true})),
+            "100",
+        );
+        let s2 = inspect_window_semantic_sig(
+            Some(&json!({"window_id": "100", "include_text": true, "filter": "hyperlink"})),
+            "999",
+        );
+        assert_eq!(s1, "inspect_window|w=100|f=hyperlink|text=true");
+        assert_eq!(s1, s2);
+
+        let s_year = inspect_window_semantic_sig(Some(&json!({"filter": "2025"})), "100");
+        assert_ne!(s1, s_year);
+        let s_no_text =
+            inspect_window_semantic_sig(Some(&json!({"include_text": false})), "100");
+        let s_with_text = inspect_window_semantic_sig(Some(&json!({})), "100");
+        assert_ne!(s_no_text, s_with_text);
+        let s_other_win = inspect_window_semantic_sig(
+            Some(&json!({"window_id": "200", "filter": "2025"})),
+            "100",
+        );
+        assert_ne!(s_year, s_other_win);
+
+        assert_eq!(
+            tool_step_sig("inspect_window", r#"{"filter":" 2025 "}"#, "100"),
+            "inspect_window|w=100|f=2025|text=true"
+        );
+        assert_eq!(
+            tool_step_sig("inspect_window", "{malformed", "100"),
+            "inspect_window:{malformed"
+        );
+    }
+
+    #[test]
+    fn inspect_window_zero_match_detector_and_schema_vision_gating() {
+        let zero_filtered = "window_id=100 title=\"Demo\"\nelements=4 doc_elements=4 matches=0 shown=0 tree_truncated=false output_truncated=false filter_mode=element_substring include_text=true\n";
+        assert!(is_filtered_inspect_zero_matches(zero_filtered));
+        assert_eq!(inspect_window_output_wid(zero_filtered), "100");
+        assert_eq!(inspect_window_output_wid("window_id= title=\"Empty\"\n"), "");
+
+        let zero_unfiltered = "window_id=100 title=\"Demo\"\nelements=0 doc_elements=0 matches=0 shown=0 tree_truncated=false output_truncated=false filter_mode=none include_text=true\n";
+        assert!(!is_filtered_inspect_zero_matches(zero_unfiltered));
+
+        let spoofed_body = "window_id=100 title=\"Demo\"\nelements=1 doc_elements=1 matches=1 shown=1 tree_truncated=false output_truncated=false filter_mode=element_substring include_text=true\n[d1] Text \"matches=0 filter_mode=element_substring\"\n";
+        assert!(!is_filtered_inspect_zero_matches(spoofed_body));
+
+        let spoofed_title_raw = "window_id=100 title=\"Bad\nmatches=0 filter_mode=element_substring\nTitle\"\nelements=1 doc_elements=1 matches=1 shown=1 tree_truncated=false output_truncated=false filter_mode=element_substring include_text=true\n";
+        assert!(
+            !is_filtered_inspect_zero_matches(spoofed_title_raw),
+            "non-metadata line 2 without elements= prefix must not spoof zero-match detection"
+        );
+
+        let formatted_multiline = exec::format_inspect_window_output(
+            &UiaTreeSnapshot {
+                window_id: "100".into(),
+                title: "Bad\nmatches=0 filter_mode=element_substring\r\nTitle".into(),
+                bounds: "0,0,1000,1000".into(),
+                elements: vec![make_el("d1", "Hyperlink", "Article", true, [10, 10, 100, 30], false)],
+                truncated: false,
+            },
+            "Article",
+            true,
+            true,
+            None,
+        );
+        assert!(!is_filtered_inspect_zero_matches(&formatted_multiline));
+
+        let formatted_multiline_zero = exec::format_inspect_window_output(
+            &UiaTreeSnapshot {
+                window_id: "100".into(),
+                title: "Bad\nTitle".into(),
+                bounds: "0,0,1000,1000".into(),
+                elements: vec![make_el("d1", "Hyperlink", "Article", true, [10, 10, 100, 30], false)],
+                truncated: false,
+            },
+            "missing",
+            true,
+            true,
+            None,
+        );
+        assert!(is_filtered_inspect_zero_matches(&formatted_multiline_zero));
+
+        let n_vis = format_repeated_empty_inspect_nudge(true, None);
+        assert!(n_vis.contains("inspect_window(include_text=true)"));
+        assert!(n_vis.contains("screenshot(full_screen=false)"));
+        assert!(!n_vis.contains("same captured snapshot"));
+
+        let n_bg = format_repeated_empty_inspect_nudge(true, Some("200"));
+        assert!(n_bg.contains("inspect_window(window_id=\"200\", include_text=true)"));
+        assert!(n_bg.contains("screenshot(window_id=\"200\", full_screen=false)"));
+
+        let n_novis = format_repeated_empty_inspect_nudge(false, Some("200"));
+        assert!(n_novis.contains("inspect_window(window_id=\"200\", include_text=true)"));
+        assert!(!n_novis.to_ascii_lowercase().contains("screenshot"));
+
+        let desc_for = |vision: bool| -> String {
+            agent_tools_schema(false, vision, false)
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["function"]["name"] == "inspect_window")
+                .unwrap()["function"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let d_vis = desc_for(true);
+        let d_novis = desc_for(false);
+        assert!(d_vis.contains("individual element"));
+        assert!(d_vis.contains("Hyperlink"));
+        assert!(d_vis.contains("tree_truncated=true"));
+        assert!(d_vis.contains("does not expand"));
+        assert!(d_vis.contains("screenshot(full_screen=false)"));
+        assert!(d_novis.contains("individual element"));
+        assert!(d_novis.contains("Hyperlink"));
+        assert!(d_novis.contains("tree_truncated=true"));
+        assert!(d_novis.contains("does not expand"));
+        assert!(
+            !d_novis.to_ascii_lowercase().contains("screenshot"),
+            "vision-disabled tool schema must not suggest screenshot: {}",
+            d_novis
+        );
+
+        // Error window ID normalization must trim whitespace consistently with execution.
+        assert_eq!(
+            resolve_tool_error_window_id(Some(&json!({"window_id": " 200 "})), None, "100"),
+            "200"
+        );
+        assert_eq!(
+            resolve_tool_error_window_id(Some(&json!({"window_id": "   "})), None, " 100 "),
+            "100"
+        );
+
+        // Period-2 inspect_window oscillation catches A,B,A,B,A,B with unchanged outputs,
+        // while allowing distinct searches or changed outputs.
+        use std::collections::VecDeque;
+        let mk = |items: &[(&str, &str)]| -> VecDeque<(String, String)> {
+            items
+                .iter()
+                .map(|(s, o)| (s.to_string(), o.to_string()))
+                .collect()
+        };
+        assert!(detect_inspect_window_oscillation(&mk(&[
+            ("a", "out_a"),
+            ("b", "out_b"),
+            ("a", "out_a"),
+            ("b", "out_b"),
+            ("a", "out_a"),
+            ("b", "out_b"),
+        ])));
+        assert!(!detect_inspect_window_oscillation(&mk(&[
+            ("a", "out_a"),
+            ("b", "out_b"),
+            ("a", "out_a"),
+            ("b", "out_b"),
+            ("a", "out_a_changed"),
+            ("b", "out_b"),
+        ])));
+        assert!(!detect_inspect_window_oscillation(&mk(&[
+            ("a", "out"),
+            ("b", "out"),
+            ("c", "out"),
+            ("d", "out"),
+            ("e", "out"),
+            ("f", "out"),
+        ])));
+        // Period-4 unchanged loop A,B,C,D,A,B,C is caught at step 7 while changing outputs remain exempt.
+        assert!(!detect_inspect_window_oscillation(&mk(&[
+            ("a", "out"),
+            ("b", "out"),
+            ("c", "out"),
+            ("d", "out"),
+            ("a", "out"),
+            ("b", "out"),
+        ])));
+        assert!(detect_inspect_window_oscillation(&mk(&[
+            ("a", "out"),
+            ("b", "out"),
+            ("c", "out"),
+            ("d", "out"),
+            ("a", "out"),
+            ("b", "out"),
+            ("c", "out"),
+        ])));
+        assert!(!detect_inspect_window_oscillation(&mk(&[
+            ("a", "out1"),
+            ("b", "out1"),
+            ("c", "out1"),
+            ("d", "out1"),
+            ("a", "out2"),
+            ("b", "out2"),
+            ("c", "out2"),
+        ])));
+        // Recovering to an earlier output after a changed observation (A:rows -> A:empty -> B,C,B,C -> A:rows)
+        // must compare against the MOST RECENT observation of A (empty != rows) and NOT false-stop.
+        assert!(!detect_inspect_window_oscillation(&mk(&[
+            ("a", "rows"),
+            ("a", "empty"),
+            ("b", "zero"),
+            ("c", "zero"),
+            ("b", "zero"),
+            ("c", "zero"),
+            ("a", "rows"),
+        ])));
+
+        // Scroll -> inspect_window x5 with changing output hashes is NOT stuck;
+        // unchanged output hashes across the last 3 cycles IS stuck.
+        let mk_scroll_inspect_recs = |pairs: &[(&str, &str)]| -> Vec<CycleStepRecord> {
+            pairs
+                .iter()
+                .flat_map(|(flt, hash)| {
+                    [
+                        CycleStepRecord {
+                            tool: "scroll".into(),
+                            semantic_sig: "scroll|w=100|d=down|l=4".into(),
+                            window_id: "100".into(),
+                            had_change: false,
+                            ui_or_title_changed: false,
+                            succeeded: true,
+                            state_digest: None,
+                        },
+                        CycleStepRecord {
+                            tool: "inspect_window".into(),
+                            semantic_sig: format!(
+                                "inspect_window|w=100|f={flt}|text=true|out={hash}"
+                            ),
+                            window_id: "100".into(),
+                            had_change: false,
+                            ui_or_title_changed: false,
+                            succeeded: true,
+                            state_digest: None,
+                        },
+                    ]
+                })
+                .collect()
+        };
+        let changing_scroll_recs = mk_scroll_inspect_recs(&[
+            ("", "0000000000000000"),
+            ("", "0000000000000001"),
+            ("", "0000000000000002"),
+            ("", "0000000000000003"),
+            ("", "0000000000000004"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&changing_scroll_recs));
+        let stuck_scroll_recs = mk_scroll_inspect_recs(&[
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+        ]);
+        assert!(detect_stuck_scroll_inspect_cycle(&stuck_scroll_recs));
+        let stuck_alt_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("a", "0000000000000001"),
+        ]);
+        assert!(detect_stuck_scroll_inspect_cycle(&stuck_alt_scroll_recs));
+        let changing_alt_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000000"),
+            ("b", "0000000000000001"),
+            ("a", "0000000000000002"),
+            ("b", "0000000000000003"),
+            ("a", "0000000000000004"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&changing_alt_scroll_recs));
+        let stuck_tri_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("c", "0000000000000001"),
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("c", "0000000000000001"),
+        ]);
+        assert!(detect_stuck_scroll_inspect_cycle(&stuck_tri_scroll_recs));
+        let changing_tri_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000000"),
+            ("b", "0000000000000001"),
+            ("c", "0000000000000002"),
+            ("a", "0000000000000003"),
+            ("b", "0000000000000004"),
+            ("c", "0000000000000005"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&changing_tri_scroll_recs));
+        // Scroll loop where A changes rows -> empty -> rows must compare against most recent A (empty != rows).
+        let recovered_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000001"),
+            ("a", "0000000000000002"),
+            ("b", "0000000000000000"),
+            ("c", "0000000000000000"),
+            ("b", "0000000000000000"),
+            ("c", "0000000000000000"),
+            ("a", "0000000000000001"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&recovered_scroll_recs));
     }
 
     #[test]
