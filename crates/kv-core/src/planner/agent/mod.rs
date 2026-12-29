@@ -904,26 +904,33 @@ impl AgentSession {
                             .elements
                             .iter()
                             .any(|e| e.kind == "Document" || e.inside_doc);
+                        let has_editable_doc = snap
+                            .elements
+                            .iter()
+                            .any(crate::grounding::surface::is_fillable_document);
                         let doc_interactive_cnt = snap
                             .elements
                             .iter()
                             .filter(|e| {
-                                e.enabled
-                                    && !e.password
-                                    && e.inside_doc
-                                    && (e.invoke_pattern
-                                        || e.select_pattern
-                                        || e.value_writable
-                                        || matches!(
-                                            e.kind.as_str(),
-                                            "Button"
-                                                | "Hyperlink"
-                                                | "Edit"
-                                                | "Slider"
-                                                | "MenuItem"
-                                                | "CheckBox"
-                                                | "RadioButton"
-                                        ))
+                                if !e.enabled || e.password || !e.inside_doc {
+                                    return false;
+                                }
+                                if e.kind == "Document" {
+                                    return crate::grounding::surface::is_fillable_document(e);
+                                }
+                                e.invoke_pattern
+                                    || e.select_pattern
+                                    || e.value_writable
+                                    || matches!(
+                                        e.kind.as_str(),
+                                        "Button"
+                                            | "Hyperlink"
+                                            | "Edit"
+                                            | "Slider"
+                                            | "MenuItem"
+                                            | "CheckBox"
+                                            | "RadioButton"
+                                    )
                             })
                             .count();
                         let win_rect: Option<[i32; 4]> = snap
@@ -959,22 +966,26 @@ impl AgentSession {
                                 if !e.enabled || e.password {
                                     return false;
                                 }
-                                let is_ctrl = e.invoke_pattern
-                                    || e.select_pattern
-                                    || e.value_writable
-                                    || matches!(
-                                        e.kind.as_str(),
-                                        "Button"
-                                            | "Hyperlink"
-                                            | "Edit"
-                                            | "Slider"
-                                            | "MenuItem"
-                                            | "CheckBox"
-                                            | "RadioButton"
-                                            | "ListItem"
-                                            | "TreeItem"
-                                            | "DataItem"
-                                    );
+                                let is_ctrl = if e.kind == "Document" {
+                                    crate::grounding::surface::is_fillable_document(e)
+                                } else {
+                                    e.invoke_pattern
+                                        || e.select_pattern
+                                        || e.value_writable
+                                        || matches!(
+                                            e.kind.as_str(),
+                                            "Button"
+                                                | "Hyperlink"
+                                                | "Edit"
+                                                | "Slider"
+                                                | "MenuItem"
+                                                | "CheckBox"
+                                                | "RadioButton"
+                                                | "ListItem"
+                                                | "TreeItem"
+                                                | "DataItem"
+                                        )
+                                };
                                 let in_viewport = e
                                     .bounds
                                     .map(|b| (b[1] + b[3]) / 2 >= top_chrome_cutoff_y)
@@ -996,7 +1007,8 @@ impl AgentSession {
                         // single-tab viewports exposing only the top toolbar strip (0 interactive
                         // controls in the lower 82% viewport), or when compact planner is disabled
                         // and the window has no substantive controls.
-                        let is_doc_canvas_viewport = has_doc_container && doc_interactive_cnt == 0;
+                        let is_doc_canvas_viewport =
+                            has_doc_container && doc_interactive_cnt == 0 && !has_editable_doc;
                         let is_lazy_chrome_only_viewport = !has_doc_container
                             && has_tabbed_toolbar
                             && tab_count <= 1
@@ -5647,6 +5659,7 @@ mod tests {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: kind == "TabItem",
             selected,

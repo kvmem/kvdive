@@ -644,6 +644,46 @@ impl McpServer {
                     },
                     "fill" => {
                         let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        match self.backend.read_uia(&w, 900, 46, false).await {
+                            Ok(snap) => {
+                                let Some(target_el) = snap.elements.iter().find(|e| e.key == key)
+                                else {
+                                    return mcp_tool_json(
+                                        json!({
+                                            "ok": false,
+                                            "error": format!(
+                                                "target control '{}' not found in window '{}' — call inspect_window first",
+                                                key, w.title
+                                            )
+                                        }),
+                                        true,
+                                    );
+                                };
+                                if let Err(reason) =
+                                    crate::grounding::surface::validate_fillable_control(target_el)
+                                {
+                                    return mcp_tool_json(
+                                        json!({
+                                            "ok": false,
+                                            "error": format!("{} ('{}')", reason, key)
+                                        }),
+                                        true,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                return mcp_tool_json(
+                                    json!({
+                                        "ok": false,
+                                        "error": format!(
+                                            "failed to verify target control '{}' before filling: {}",
+                                            key, e
+                                        )
+                                    }),
+                                    true,
+                                );
+                            }
+                        }
                         match self.backend.set_value_uia(&w, key, text).await {
                             Ok(true) => true,
                             r1 => {

@@ -1,15 +1,18 @@
 #![cfg(windows)]
 
 use crate::input_win::click_point_raw;
+use crate::uia_tree::{
+    compute_uia_write_capabilities, is_inspectable_kind, walk_uia_tree, UiaTreeSource,
+};
 use crate::windows_win::{id_to_hwnd, window_rect_dpi, window_title};
 use anyhow::{anyhow, Result};
 use kv_core::types::{HaloStyle, HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::BSTR;
+use windows::core::{BSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -18,21 +21,25 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
+use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTextEditPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, ToggleState_Indeterminate,
+    ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsReadOnlyAttributeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId,
     UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
     UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_TextEditPatternId, UIA_TextPatternId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -388,30 +395,30 @@ fn focused_control_sync(auto: &IUIAutomation) -> Option<(u32, String)> {
     }
 }
 
+unsafe fn variant_strict_bool(v: &VARIANT) -> Option<bool> {
+    if v.as_raw().Anonymous.Anonymous.vt == VT_BOOL.0 {
+        bool::try_from(v).ok()
+    } else {
+        None
+    }
+}
+
 fn inspect_element(
     el: &IUIAutomationElement,
+    ct: UIA_CONTROLTYPE_ID,
     inside_doc: bool,
     shallow: bool,
     include_text: bool,
 ) -> Option<UiaElement> {
     unsafe {
+        let (kind, _) = control_type_name(ct);
+        if !is_inspectable_kind(kind, include_text) {
+            return None;
+        }
         if el
             .CurrentIsOffscreen()
             .map(|b| b.as_bool())
             .unwrap_or(false)
-        {
-            return None;
-        }
-        let ct = el.CurrentControlType().ok()?;
-        let (kind, _) = control_type_name(ct);
-        if kind == "Other" {
-            return None;
-        }
-        if !include_text
-            && matches!(
-                kind,
-                "Text" | "ListItem" | "TreeItem" | "DataItem" | "HeaderItem"
-            )
         {
             return None;
         }
@@ -425,12 +432,12 @@ fn inspect_element(
             .unwrap_or(false);
 
         let mut value = None;
-        let mut value_writable = false;
+        let mut value_pattern_ro: Option<bool> = None;
         if matches!(kind, "Edit" | "Document" | "ComboBox" | "Text") {
             if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             {
                 let ro = vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true);
-                value_writable = !ro;
+                value_pattern_ro = Some(ro);
                 if !password {
                     if let Ok(v) = vp.CurrentValue() {
                         let s = v.to_string();
@@ -439,11 +446,38 @@ fn inspect_element(
                         }
                     }
                 }
-            } else if kind == "Document" {
-                // Rich editors like Notepad/Word expose Document without ValuePattern; still writable via paste!
-                value_writable = enabled;
             }
         }
+        let mut range_value_pattern_ro: Option<bool> = None;
+        if kind == "Edit" && enabled && !matches!(value_pattern_ro, Some(true)) {
+            if let Ok(rvp) =
+                el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            {
+                let ro = rvp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true);
+                range_value_pattern_ro = Some(ro);
+            }
+        }
+        let mut has_text_edit = false;
+        let mut text_pattern_ro: Option<bool> = None;
+        if kind == "Document" && enabled && !matches!(value_pattern_ro, Some(true)) {
+            has_text_edit = el
+                .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+                .is_ok();
+            text_pattern_ro = el
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()
+                .and_then(|tp| tp.DocumentRange().ok())
+                .and_then(|range| range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok())
+                .and_then(|v| variant_strict_bool(&v));
+        }
+        let (value_writable, text_editable) = compute_uia_write_capabilities(
+            kind,
+            enabled,
+            value_pattern_ro,
+            range_value_pattern_ro,
+            has_text_edit,
+            text_pattern_ro,
+        );
 
         let mut invoke_pattern = matches!(
             kind,
@@ -487,6 +521,7 @@ fn inspect_element(
             focused,
             enabled,
             value_writable,
+            text_editable,
             invoke_pattern,
             select_pattern,
             selected,
@@ -495,6 +530,70 @@ fn inspect_element(
             shallow,
             bounds,
         })
+    }
+}
+
+struct UiaComTreeSource<'a> {
+    walker: &'a IUIAutomationTreeWalker,
+    cache: &'a mut HashMap<String, IUIAutomationElement>,
+    deadline: Instant,
+}
+
+impl UiaTreeSource for UiaComTreeSource<'_> {
+    type Node = IUIAutomationElement;
+    type ControlType = UIA_CONTROLTYPE_ID;
+
+    fn control_type(&mut self, node: &Self::Node) -> Self::ControlType {
+        unsafe { node.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)) }
+    }
+
+    fn kind_for(&self, ct: Self::ControlType) -> &'static str {
+        control_type_name(ct).0
+    }
+
+    fn is_document(&self, ct: Self::ControlType) -> bool {
+        ct == UIA_DocumentControlTypeId
+    }
+
+    fn has_children(&mut self, node: &Self::Node) -> bool {
+        unsafe { self.walker.GetFirstChildElement(node).is_ok() }
+    }
+
+    fn children(&mut self, node: &Self::Node) -> (Vec<Self::Node>, bool) {
+        let mut out = Vec::new();
+        if let Ok(mut cur) = unsafe { self.walker.GetFirstChildElement(node) } {
+            loop {
+                out.push(cur.clone());
+                #[allow(clippy::manual_is_multiple_of)]
+                if out.len() % 8 == 0 && self.is_expired() {
+                    return (out, true);
+                }
+                match unsafe { self.walker.GetNextSiblingElement(&cur) } {
+                    Ok(next) => cur = next,
+                    Err(_) => break,
+                }
+            }
+        }
+        (out, false)
+    }
+
+    fn inspect(
+        &mut self,
+        node: &Self::Node,
+        ct: Self::ControlType,
+        inside_doc: bool,
+        shallow: bool,
+        include_text: bool,
+    ) -> Option<UiaElement> {
+        inspect_element(node, ct, inside_doc, shallow, include_text)
+    }
+
+    fn on_keep(&mut self, key: &str, node: &Self::Node) {
+        self.cache.insert(key.to_string(), node.clone());
+    }
+
+    fn is_expired(&mut self) -> bool {
+        Instant::now() >= self.deadline
     }
 }
 
@@ -514,90 +613,12 @@ fn read_tree_sync(
     *cache_hwnd = hwnd.0 as isize;
     cache.clear();
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut elements: Vec<UiaElement> = Vec::new();
-    let mut doc_roots: Vec<(IUIAutomationElement, usize)> = Vec::new();
-    let mut truncated = false;
-
-    // Pass 1: Shallow window frame (depth <= 20 to cover nested Electron/WinUI/Ribbon rails,
-    // deferring inside Document nodes; still strictly bounded by visited <= 1600 and deadline).
-    let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
-    let mut visited = 0usize;
-    while let Some((node, depth)) = stack.pop() {
-        visited += 1;
-        #[allow(clippy::manual_is_multiple_of)]
-        if visited > 1600 || (visited % 8 == 0 && Instant::now() >= deadline) {
-            truncated = true;
-            break;
-        }
-        let ct = unsafe { node.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)) };
-        let is_doc = ct == UIA_DocumentControlTypeId;
-        if let Some(info) = inspect_element(&node, false, true, include_text) {
-            if seen.insert(info.key.clone()) {
-                cache.insert(info.key.clone(), node.clone());
-                elements.push(info);
-            }
-        }
-        if is_doc {
-            doc_roots.push((node, depth));
-            continue;
-        }
-        if depth >= 20 {
-            continue;
-        }
-        let mut children = Vec::new();
-        if let Ok(mut cur) = unsafe { walker.GetFirstChildElement(&node) } {
-            loop {
-                children.push(cur.clone());
-                match unsafe { walker.GetNextSiblingElement(&cur) } {
-                    Ok(next) => cur = next,
-                    Err(_) => break,
-                }
-            }
-        }
-        for ch in children.into_iter().rev() {
-            stack.push((ch, depth + 1));
-        }
-    }
-
-    // Pass 2: Deep walk inside Document nodes
-    let mut doc_stack: Vec<(IUIAutomationElement, usize)> = doc_roots;
-    let mut doc_visited = 0usize;
-    while let Some((node, depth)) = doc_stack.pop() {
-        doc_visited += 1;
-        #[allow(clippy::manual_is_multiple_of)]
-        if elements.len() >= max_elements
-            || doc_visited > 2800
-            || (doc_visited % 8 == 0 && Instant::now() >= deadline)
-        {
-            truncated = true;
-            break;
-        }
-        if depth > max_depth {
-            continue;
-        }
-        let mut children = Vec::new();
-        if let Ok(mut cur) = unsafe { walker.GetFirstChildElement(&node) } {
-            loop {
-                children.push(cur.clone());
-                match unsafe { walker.GetNextSiblingElement(&cur) } {
-                    Ok(next) => cur = next,
-                    Err(_) => break,
-                }
-            }
-        }
-        for ch in children.into_iter().rev() {
-            if let Some(info) = inspect_element(&ch, true, false, include_text) {
-                if seen.insert(info.key.clone()) {
-                    cache.insert(info.key.clone(), ch.clone());
-                    elements.push(info);
-                }
-            }
-            if depth < max_depth {
-                doc_stack.push((ch, depth + 1));
-            }
-        }
-    }
+    let mut source = UiaComTreeSource {
+        walker: &walker,
+        cache,
+        deadline,
+    };
+    let out = walk_uia_tree(&mut source, root, max_elements, max_depth, include_text);
 
     let bounds = window_rect_dpi(hwnd)
         .map(|r| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom))
@@ -607,8 +628,8 @@ fn read_tree_sync(
         window_id: (hwnd.0 as isize).to_string(),
         title: window_title(hwnd),
         bounds,
-        elements,
-        truncated,
+        elements: out.elements,
+        truncated: out.truncated,
     })
 }
 
