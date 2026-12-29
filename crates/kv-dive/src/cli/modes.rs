@@ -1065,6 +1065,9 @@ pub async fn run_chat_mode(
                         let _ = input_tx.send(ChatEvent::HudPrompt(text));
                     }
                     HudSignal::ToggleVoiceSession | HudSignal::PttState(_) => {}
+                    HudSignal::HudInteracting(active) => {
+                        hud.set_hud_paused(active);
+                    }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
                         if let Err(e) = platform_set_autostart_enabled(next) {
@@ -1408,6 +1411,7 @@ pub async fn run_mic_mode(
                     if settings_ctx.voice_mode == "session"
                         && v.is_session_active()
                         && !v.is_muted()
+                        && !v.is_hud_paused()
                         && settings_ctx.voice_idle_sec > 0
                         && !in_speech_ui
                         && !is_busy
@@ -1616,7 +1620,12 @@ pub async fn run_mic_mode(
                                 v.is_session_active(),
                                 v.is_media_paused(),
                             );
-                            if active && !v.is_muted() && !is_busy && ptt_owns_ui {
+                            if active
+                                && !v.is_muted()
+                                && !v.is_hud_paused()
+                                && !is_busy
+                                && ptt_owns_ui
+                            {
                                 in_speech_ui = true;
                                 last_voice_activity = std::time::Instant::now();
                                 let _ = engine.on_speech_start().await;
@@ -1625,6 +1634,15 @@ pub async fn run_mic_mode(
                                 hud_state(&hud, "listening", "按住说话中…", &hint);
                             }
                         }
+                    }
+                    HudSignal::HudInteracting(active) => {
+                        if let Some(ref v) = voice {
+                            v.set_hud_paused(active);
+                        }
+                        if !active {
+                            last_voice_activity = std::time::Instant::now();
+                        }
+                        hud.set_hud_paused(active);
                     }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
@@ -2006,6 +2024,9 @@ pub async fn run_mcp_mode(
                 }
                 HudSignal::OpenFile(path) => {
                     let _ = kv_core::planner::worker::open_workspace_file(None, &path);
+                }
+                HudSignal::HudInteracting(active) => {
+                    hud_sig.set_hud_paused(active);
                 }
                 HudSignal::SubmitPrompt(_)
                 | HudSignal::ToggleVoiceSession

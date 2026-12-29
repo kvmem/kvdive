@@ -1829,6 +1829,12 @@ Gtk.main()
             }
         }
 
+        pub fn set_hud_paused(&self, paused: bool) {
+            if let Some(ref hub) = self.hub {
+                hub.set_hud_paused(paused);
+            }
+        }
+
         pub fn set_settings(&self, settings: kv_core::hud_hub::HudSettingsState) {
             if let Some(ref hub) = self.hub {
                 hub.set_settings(settings);
@@ -2010,6 +2016,7 @@ mod stub_hud {
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
+        pub fn set_hud_paused(&self, _paused: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}

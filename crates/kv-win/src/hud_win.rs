@@ -4723,6 +4723,13 @@ impl HudHandle {
         }
     }
 
+    /// Sync soft voice-pause state during HUD interaction to the HUD UI.
+    pub fn set_hud_paused(&self, paused: bool) {
+        if let Some(ref hub) = self.hub {
+            hub.set_hud_paused(paused);
+        }
+    }
+
     /// Push live runtime settings & health state to the HUD Settings drawer.
     pub fn set_settings(&self, settings: kv_core::hud_hub::HudSettingsState) {
         if let Some(ref hub) = self.hub {
