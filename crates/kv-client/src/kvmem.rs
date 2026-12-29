@@ -526,6 +526,7 @@ struct CacheState {
     screen_anchor: Option<ScreenAnchorInfo>,
     agent_anchor: Option<AgentAnchorInfo>,
     bg_compact_cancel: Option<BgCompactControl>,
+    thinking_flip_busts_prefix: bool,
 }
 
 #[derive(Clone)]
@@ -719,6 +720,7 @@ impl KvMemClient {
         st.needs_reseed.clear();
         st.screen_anchor = None;
         st.agent_anchor = None;
+        st.thinking_flip_busts_prefix = false;
     }
 
     /// Force the next `probe_capabilities()` call to re-query the server live.
@@ -904,6 +906,17 @@ impl KvMemClient {
 
     pub async fn capabilities(&self) -> ServerCapabilities {
         self.state.lock().await.caps.clone()
+    }
+
+    /// True once this endpoint has empirically shown that toggling `enable_thinking`
+    /// mid-session invalidates the cached system prefix (e.g. templates that rewrite a
+    /// reasoning-effort token near the start of the system message).
+    pub async fn thinking_flip_busts_prefix(&self) -> bool {
+        self.state.lock().await.thinking_flip_busts_prefix
+    }
+
+    pub async fn mark_thinking_flip_busts_prefix(&self) {
+        self.state.lock().await.thinking_flip_busts_prefix = true;
     }
 
     pub async fn begin_turn_stats(&self) {

@@ -19,7 +19,9 @@ pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{attach_ui_diff, project_control_rows, resolve_window_arg};
-pub(crate) use visual_annotate::process_window_screenshot_once;
+pub(crate) use visual_annotate::{
+    capture_and_process_window_with_som, process_window_screenshot_once,
+};
 
 use crate::grounding::overlay::annotate_region_ruler_0_to_1000;
 use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
@@ -1006,18 +1008,29 @@ impl AgentSession {
                             && include_vision
                         {
                             telemetry.observe("截取窗口画面用于视觉识别…");
-                            if let Ok(img) = backend.capture_window(f, cfg.visual_max_edge).await {
-                                if !img.is_empty() {
-                                    let (ruled_url, gray_opt, _) = process_window_screenshot_once(
-                                        &img,
-                                        None,
-                                        REANCHOR_WORK_WIDTH,
-                                    );
-                                    turn1_visual = Some(PrewarmedVisual {
-                                        data_url: ruled_url,
-                                        gray: gray_opt,
+                            if let Some((ruled_url, gray_opt, _, _, _)) =
+                                capture_and_process_window_with_som(
+                                    backend,
+                                    f,
+                                    cfg.visual_max_edge,
+                                    None,
+                                    REANCHOR_WORK_WIDTH,
+                                    false,
+                                )
+                                .await
+                            {
+                                if caps.vision_preencode && !cancel.is_cancelled() {
+                                    let kv_bg = kv.clone();
+                                    let img_bg = ruled_url.clone();
+                                    let cancel_bg = cancel.clone();
+                                    tokio::spawn(async move {
+                                        let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
                                     });
                                 }
+                                turn1_visual = Some(PrewarmedVisual {
+                                    data_url: ruled_url,
+                                    gray: gray_opt,
+                                });
                             }
                         }
                         initial_snap = Some(snap);
@@ -1076,16 +1089,30 @@ impl AgentSession {
                         caps.tight_vram_moe,
                         estimate_history_budget_chars(&self.history),
                     );
-                    if let Ok(img) = backend.capture_window(win, refresh_edge).await {
-                        if !img.is_empty() {
-                            let (ruled_url, gray_opt, _) =
-                                process_window_screenshot_once(&img, None, REANCHOR_WORK_WIDTH);
-                            turn1_visual = Some(PrewarmedVisual {
-                                data_url: ruled_url,
-                                gray: gray_opt,
+                    if let Some((ruled_url, gray_opt, _, _, _)) =
+                        capture_and_process_window_with_som(
+                            backend,
+                            win,
+                            refresh_edge,
+                            None,
+                            REANCHOR_WORK_WIDTH,
+                            false,
+                        )
+                        .await
+                    {
+                        if caps.vision_preencode && !cancel.is_cancelled() {
+                            let kv_bg = kv.clone();
+                            let img_bg = ruled_url.clone();
+                            let cancel_bg = cancel.clone();
+                            tokio::spawn(async move {
+                                let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
                             });
-                            dirty_fresh_captured = true;
                         }
+                        turn1_visual = Some(PrewarmedVisual {
+                            data_url: ruled_url,
+                            gray: gray_opt,
+                        });
+                        dirty_fresh_captured = true;
                     }
                 }
             }
@@ -1248,6 +1275,10 @@ impl AgentSession {
         let mut exact_sig_last = String::new();
         let mut exact_sig_streak = 0usize;
         let mut exact_sig_last_label = String::new();
+        let mut recent_idempotent_sigs: std::collections::VecDeque<(String, String)> =
+            std::collections::VecDeque::with_capacity(6);
+        let mut two_cycle_nudged = false;
+        let mut prev_call_had_prefix_hit = false;
         let mut last_clicked_control: Option<String> = None;
         let mut stopped_by_repeat = false;
         let mut same_out_streak = 0usize;
@@ -1298,10 +1329,12 @@ impl AgentSession {
             // threshold dynamically with KVMem's advertised logical context (e.g. 64K sparse
             // paging keeps 50+ multi-image steps append-only without breaking prefix reuse).
             let est_chars = estimate_history_budget_chars(&self.history);
+            let mut compacted_this_iter = false;
             if est_chars > compact_budget_chars && self.history.len() >= self.compacted_up_to + 6 {
                 let cutoff = self.history.len().saturating_sub(6);
                 compact_older_turn_payloads(&mut self.history, 6);
                 self.compacted_up_to = cutoff;
+                compacted_this_iter = true;
             }
             let messages = kv
                 .anchored_messages("agent", &sys, self.history.clone())
@@ -1318,10 +1351,18 @@ impl AgentSession {
             } else {
                 4096
             };
+            let flip_busts_prefix = kv.thinking_flip_busts_prefix().await;
+            let effective_think_reason = think_reason_now.filter(|reason| {
+                allow_mid_session_thinking_flip(
+                    flip_busts_prefix,
+                    Some(reason),
+                    env_adaptive_think_allow_prefix_bust(),
+                )
+            });
             let think_plan = resolve_step_thinking(
                 &thinking_now,
                 base_max_toks,
-                think_reason_now,
+                effective_think_reason,
                 think_steps_used,
                 calls,
                 last_think_call,
@@ -1481,6 +1522,27 @@ impl AgentSession {
             if !(use_live_agent_anchor && calls == 0) {
                 kv.observe_usage("agent", &res.usage).await;
             }
+            if cfg.kvcache_enabled
+                && detect_thinking_flip_prefix_bust(
+                    think_plan.consumed_adaptive_slot,
+                    calls,
+                    compacted_this_iter,
+                    prev_call_had_prefix_hit,
+                    res.usage.prompt_tokens,
+                    res.usage.cached_tokens,
+                )
+            {
+                tracing::warn!(
+                    "agent detected mid-session enable_thinking prefix bust (prompt_tokens={}, cached_tokens={}); latching suppression for this endpoint",
+                    res.usage.prompt_tokens,
+                    res.usage.cached_tokens
+                );
+                kv.mark_thinking_flip_busts_prefix().await;
+            }
+            if !think_plan.thinking_active {
+                prev_call_had_prefix_hit = res.usage.prompt_tokens >= 4_000
+                    && res.usage.cached_tokens.saturating_mul(2) >= res.usage.prompt_tokens;
+            }
             calls += 1;
             telemetry.record_llm_call(cache_lane, calls, &res);
 
@@ -1576,7 +1638,6 @@ impl AgentSession {
                             nudge.chars().take(120).collect::<String>()
                         );
                         final_verify_nudged = true;
-                        adaptive_think_reason = Some("final_verify");
                         self.history
                             .push(json!({"role": "assistant", "content": candidate}));
                         self.history.push(json!({
@@ -1611,6 +1672,7 @@ impl AgentSession {
 
             let mut pending_images: Vec<(String, String)> = Vec::new();
             let mut exact_sig_nudge_now: Option<(usize, String, Option<String>)> = None;
+            let mut two_cycle_nudge_now: Option<(String, String)> = None;
             let mut failure_guard_nudge_now: Option<(String, String)> = None;
             let mut failure_guard_break_now: Option<(String, String)> = None;
             let batch_parallel = res.tool_calls.len() >= 2
@@ -1623,6 +1685,7 @@ impl AgentSession {
                 exact_sig_last.clear();
                 exact_sig_streak = 0;
                 exact_sig_last_label.clear();
+                recent_idempotent_sigs.clear();
                 let batch_n = res.tool_calls.len();
                 telemetry.observe(format!("并行读取 {} 项信息…", batch_n));
                 let futs = res.tool_calls.iter().map(|tc| {
@@ -2539,17 +2602,16 @@ impl AgentSession {
                             let cap_fut = async {
                                 let aw =
                                     resolve_window_arg(backend, Some(wid_hint.as_str())).await?;
-                                let raw = backend.capture_window(&aw, followup_edge).await.ok()?;
-                                if raw.is_empty() {
-                                    return None;
-                                }
                                 let (decorated, gray_opt, ptr_marked, som_cands, canvas_box) =
-                                    process_window_screenshot_with_som(
-                                        &raw,
+                                    capture_and_process_window_with_som(
+                                        backend,
+                                        &aw,
+                                        followup_edge,
                                         overlap_ptr_xy,
                                         REANCHOR_WORK_WIDTH,
                                         auto_som_overlap,
-                                    );
+                                    )
+                                    .await?;
                                 if want_preencode && !decorated.is_empty() {
                                     let kv_bg = kv.clone();
                                     let img_bg = decorated.clone();
@@ -2678,7 +2740,7 @@ impl AgentSession {
                                             screenshot_seq, som_line
                                         )
                                     };
-                                    if !is_last_in_batch && !cancel.is_cancelled() {
+                                    if caps.vision_preencode && !cancel.is_cancelled() {
                                         let kv_bg = kv.clone();
                                         let img_bg = decorated.clone();
                                         let cancel_bg = cancel.clone();
@@ -2874,29 +2936,39 @@ impl AgentSession {
                                     } else {
                                         None
                                     };
-                                    backend
-                                        .capture_window(&aw, followup_edge)
-                                        .await
-                                        .ok()
-                                        .filter(|raw| !raw.is_empty())
-                                        .map(|raw| {
-                                            let (
-                                                decorated,
-                                                gray_opt,
-                                                ptr_marked,
-                                                som_cands,
-                                                canvas_box,
-                                            ) = process_window_screenshot_with_som(
-                                                &raw,
-                                                ptr_xy_now,
-                                                REANCHOR_WORK_WIDTH,
-                                                auto_som,
-                                            );
+                                    capture_and_process_window_with_som(
+                                        backend,
+                                        &aw,
+                                        followup_edge,
+                                        ptr_xy_now,
+                                        REANCHOR_WORK_WIDTH,
+                                        auto_som,
+                                    )
+                                    .await
+                                    .map(
+                                        |(
+                                            decorated,
+                                            gray_opt,
+                                            ptr_marked,
+                                            som_cands,
+                                            canvas_box,
+                                        )| {
+                                            if caps.vision_preencode && !cancel.is_cancelled() {
+                                                let kv_bg = kv.clone();
+                                                let img_bg = decorated.clone();
+                                                let cancel_bg = cancel.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = kv_bg
+                                                        .preencode_vision(&img_bg, cancel_bg)
+                                                        .await;
+                                                });
+                                            }
                                             (
                                                 aw, decorated, gray_opt, ptr_marked, som_cands,
                                                 canvas_box,
                                             )
-                                        })
+                                        },
+                                    )
                                 } else {
                                     None
                                 };
@@ -3148,17 +3220,18 @@ impl AgentSession {
                                         caps.tight_vram_moe,
                                         est_chars,
                                     );
-                                    if let Ok(raw) =
-                                        backend.capture_window(&aw, followup_edge).await
+                                    if let Some((decorated, gray_opt, _, _, canvas_box)) =
+                                        capture_and_process_window_with_som(
+                                            backend,
+                                            &aw,
+                                            followup_edge,
+                                            None,
+                                            REANCHOR_WORK_WIDTH,
+                                            false,
+                                        )
+                                        .await
                                     {
-                                        if !raw.is_empty() {
-                                            let (decorated, gray_opt, _, _, canvas_box) =
-                                                process_window_screenshot_with_som(
-                                                    &raw,
-                                                    None,
-                                                    REANCHOR_WORK_WIDTH,
-                                                    false,
-                                                );
+                                        {
                                             if !decorated.is_empty() {
                                                 screenshot_seq += 1;
                                                 last_region = None;
@@ -3449,18 +3522,41 @@ impl AgentSession {
                     } else {
                         false
                     };
+                    let mut two_cycle_detected_cycles = 0usize;
                     if let Some((norm_sig, label)) = idempotent_sig {
                         if active_win_changed || title_changed {
                             exact_sig_last.clear();
                             exact_sig_streak = 0;
                             exact_sig_last_label.clear();
+                            recent_idempotent_sigs.clear();
+                            two_cycle_nudged = false;
                         } else if norm_sig == exact_sig_last && !acted_ctrl_changed {
                             exact_sig_streak += 1;
-                            exact_sig_last_label = label;
+                            exact_sig_last_label = label.clone();
                         } else {
-                            exact_sig_last = norm_sig;
+                            exact_sig_last = norm_sig.clone();
                             exact_sig_streak = 1;
-                            exact_sig_last_label = label;
+                            exact_sig_last_label = label.clone();
+                        }
+                        if !active_win_changed && !title_changed {
+                            if acted_ctrl_changed {
+                                recent_idempotent_sigs.clear();
+                                two_cycle_nudged = false;
+                            } else {
+                                if recent_idempotent_sigs.len() >= 6 {
+                                    recent_idempotent_sigs.pop_front();
+                                }
+                                recent_idempotent_sigs.push_back((norm_sig, label));
+                                if let Some((cycles, la, lb)) =
+                                    detect_two_cycle_oscillation(&recent_idempotent_sigs)
+                                {
+                                    two_cycle_detected_cycles = cycles;
+                                    if cycles == 2 && !two_cycle_nudged {
+                                        two_cycle_nudged = true;
+                                        two_cycle_nudge_now = Some((la, lb));
+                                    }
+                                }
+                            }
                         }
                         if exact_sig_streak == 2 || exact_sig_streak == 3 {
                             exact_sig_nudge_now = Some((
@@ -3473,6 +3569,8 @@ impl AgentSession {
                         exact_sig_last.clear();
                         exact_sig_streak = 0;
                         exact_sig_last_label.clear();
+                        recent_idempotent_sigs.clear();
+                        two_cycle_nudged = false;
                     }
                     if active_win_changed || title_changed {
                         last_clicked_control = None;
@@ -3504,6 +3602,7 @@ impl AgentSession {
                         .unwrap_or(false);
                     if repeat_count >= 2
                         || exact_sig_streak >= 4
+                        || two_cycle_detected_cycles >= 3
                         || visual_noop_streak >= 4
                         || nearby_noop_streak >= 4
                         || total_no_change_streak >= 6
@@ -3580,7 +3679,10 @@ impl AgentSession {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
                         adaptive_think_reason = Some("zoom_inspect");
-                    } else if exact_sig_streak == 2 || exact_sig_streak == 3 {
+                    } else if exact_sig_streak == 2
+                        || exact_sig_streak == 3
+                        || two_cycle_nudge_now.is_some()
+                    {
                         adaptive_think_reason = Some("stuck_recovery");
                         retry_temperature = Some(0.2);
                     } else if repeat_count == 1
@@ -3767,6 +3869,22 @@ impl AgentSession {
                     last_tool_name
                 );
                 break 'agent_loop;
+            }
+
+            if let Some((la, lb)) = two_cycle_nudge_now.take() {
+                if !stopped_by_repeat
+                    && !pushed_failure_guard_nudge
+                    && repeat_count == 0
+                    && exact_sig_nudge_now.is_none()
+                {
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "SYSTEM CHECK: You have alternated between the same two GUI actions (`{}` <-> `{}`) twice in a row without breaking the pattern. A prerequisite tool, card, or mode may need to be re-selected before each action, or those two targets may not be responding as expected. Inspect the latest screenshot carefully and change your sequence instead of alternating between those two spots again.",
+                            la, lb
+                        )
+                    }));
+                }
             }
 
             if repeat_count == 1 && !repeat_nudged && !pushed_failure_guard_nudge {
@@ -5179,6 +5297,81 @@ fn is_browser_reload_send_keys(args: &Value) -> bool {
     })
 }
 
+fn env_adaptive_think_allow_prefix_bust() -> bool {
+    std::env::var("DIVE_ADAPTIVE_THINK_ALLOW_PREFIX_BUST")
+        .ok()
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Decide whether an adaptive short-thinking step may flip `enable_thinking` mid-session.
+///
+/// Some chat templates rewrite a token near the start of the system prompt when
+/// `enable_thinking` toggles (busting 100% of the live KV prefix), while others only toggle at
+/// the generation suffix and preserve >95% prefix reuse. Rather than guessing statically, we
+/// allow mid-session short thinking until the runtime observes an actual prefix bust on this
+/// endpoint (`thinking_flip_busts_prefix == true`), while always keeping step-0
+/// `false_refusal_retry` and the explicit `DIVE_ADAPTIVE_THINK_ALLOW_PREFIX_BUST=1` override.
+fn allow_mid_session_thinking_flip(
+    thinking_flip_busts_prefix: bool,
+    reason: Option<&str>,
+    allow_prefix_bust: bool,
+) -> bool {
+    if allow_prefix_bust || !thinking_flip_busts_prefix {
+        return true;
+    }
+    matches!(reason, Some("false_refusal_retry"))
+}
+
+/// Detect whether a mid-session `enable_thinking: true` flip actually busted the cached prefix
+/// on the current backend template. Requires a proven >=50% prefix hit on the immediately
+/// preceding thinking-free call (and no history compaction on this iteration) before latching
+/// on a <25% hit collapse across >=4,000 prompt tokens.
+fn detect_thinking_flip_prefix_bust(
+    use_short_think: bool,
+    calls_before: usize,
+    compacted_this_iter: bool,
+    prev_call_had_prefix_hit: bool,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+) -> bool {
+    use_short_think
+        && calls_before > 0
+        && !compacted_this_iter
+        && prev_call_had_prefix_hit
+        && prompt_tokens >= 4_000
+        && cached_tokens.saturating_mul(4) < prompt_tokens
+}
+
+/// Detect a repeating 2-action oscillation `[A, B, A, B]` (`A != B`) over normalized idempotent
+/// GUI actions, returning `(cycles, label_a, label_b)` (`2` for ABAB, `3` for ABABAB).
+fn detect_two_cycle_oscillation(
+    recent: &std::collections::VecDeque<(String, String)>,
+) -> Option<(usize, String, String)> {
+    let n = recent.len();
+    if n < 4 {
+        return None;
+    }
+    let (sa1, la) = &recent[n - 4];
+    let (sb1, lb) = &recent[n - 3];
+    let (sa2, _) = &recent[n - 2];
+    let (sb2, _) = &recent[n - 1];
+    if sa1 == sb1 || sa1 != sa2 || sb1 != sb2 {
+        return None;
+    }
+    let cycles = if n >= 6 && recent[n - 6].0 == *sa1 && recent[n - 5].0 == *sb1 {
+        3
+    } else {
+        2
+    };
+    Some((cycles, la.clone(), lb.clone()))
+}
+
 fn env_followup_edge_override() -> Option<u32> {
     std::env::var("DIVE_VISUAL_FOLLOWUP_EDGE")
         .ok()
@@ -6511,5 +6704,115 @@ mod tests {
             json!({"role": "assistant", "content": "Checked."}),
         ];
         assert!(history_has_image(&with_compacted_image));
+    }
+
+    #[test]
+    fn mid_session_thinking_flip_adapts_via_runtime_prefix_bust_latch() {
+        assert!(allow_mid_session_thinking_flip(
+            false,
+            Some("stuck_recovery"),
+            false
+        ));
+        assert!(allow_mid_session_thinking_flip(
+            false,
+            Some("zoom_inspect"),
+            false
+        ));
+        assert!(!allow_mid_session_thinking_flip(
+            true,
+            Some("stuck_recovery"),
+            false
+        ));
+        assert!(!allow_mid_session_thinking_flip(
+            true,
+            Some("zoom_inspect"),
+            false
+        ));
+        assert!(!allow_mid_session_thinking_flip(
+            true,
+            Some("tool_error"),
+            false
+        ));
+        assert!(allow_mid_session_thinking_flip(
+            true,
+            Some("false_refusal_retry"),
+            false
+        ));
+        assert!(allow_mid_session_thinking_flip(
+            true,
+            Some("stuck_recovery"),
+            true
+        ));
+
+        assert!(detect_thinking_flip_prefix_bust(
+            true, 2, false, true, 14_000, 0
+        ));
+        assert!(!detect_thinking_flip_prefix_bust(
+            true, 2, false, true, 14_270, 13_786
+        ));
+        assert!(!detect_thinking_flip_prefix_bust(
+            true, 2, true, true, 14_000, 0
+        ));
+        assert!(!detect_thinking_flip_prefix_bust(
+            true, 0, false, true, 14_000, 0
+        ));
+        assert!(!detect_thinking_flip_prefix_bust(
+            true, 2, false, false, 14_000, 0
+        ));
+        assert!(!detect_thinking_flip_prefix_bust(
+            true, 2, false, true, 2_500, 0
+        ));
+        assert!(!detect_thinking_flip_prefix_bust(
+            false, 2, false, true, 14_000, 0
+        ));
+    }
+
+    #[test]
+    fn two_cycle_oscillation_detector_catches_abab_and_ignores_normal_sequences() {
+        use std::collections::VecDeque;
+        let mk = |items: &[(&str, &str)]| -> VecDeque<(String, String)> {
+            items
+                .iter()
+                .map(|(s, l)| (s.to_string(), l.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            detect_two_cycle_oscillation(&mk(&[
+                ("a", "Row 1"),
+                ("b", "Row 3"),
+                ("a", "Row 1"),
+                ("b", "Row 3"),
+            ])),
+            Some((2, "Row 1".into(), "Row 3".into()))
+        );
+        assert_eq!(
+            detect_two_cycle_oscillation(&mk(&[
+                ("a", "Row 1"),
+                ("b", "Row 3"),
+                ("a", "Row 1"),
+                ("b", "Row 3"),
+                ("a", "Row 1"),
+                ("b", "Row 3"),
+            ])),
+            Some((3, "Row 1".into(), "Row 3".into()))
+        );
+        assert_eq!(
+            detect_two_cycle_oscillation(&mk(&[
+                ("a", "Btn"),
+                ("a", "Btn"),
+                ("a", "Btn"),
+                ("a", "Btn"),
+            ])),
+            None
+        );
+        assert_eq!(
+            detect_two_cycle_oscillation(&mk(&[
+                ("card", "Peashooter"),
+                ("r1", "Row 1"),
+                ("card", "Peashooter"),
+                ("r2", "Row 2"),
+            ])),
+            None
+        );
     }
 }

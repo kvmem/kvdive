@@ -587,7 +587,7 @@ pub fn click_abs_x11_button(
         0,
     )?
     .check()?;
-    std::thread::sleep(Duration::from_millis(18));
+    std::thread::sleep(Duration::from_millis(10));
     let press_release = |btn: u8| -> Result<()> {
         mark_button_held(btn);
         conn.xtest_fake_input(
@@ -600,7 +600,7 @@ pub fn click_abs_x11_button(
             0,
         )?
         .check()?;
-        std::thread::sleep(Duration::from_millis(22));
+        std::thread::sleep(Duration::from_millis(14));
         let rel = conn.xtest_fake_input(
             BUTTON_RELEASE_EVENT,
             btn,
@@ -803,7 +803,7 @@ pub fn drag_window_relative_sync(
             0,
         )?
         .check()?;
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(12));
         mark_button_held(1);
         conn.xtest_fake_input(
             BUTTON_PRESS_EVENT,
@@ -815,8 +815,8 @@ pub fn drag_window_relative_sync(
             0,
         )?
         .check()?;
-        std::thread::sleep(Duration::from_millis(45));
-        let steps = 16i32;
+        std::thread::sleep(Duration::from_millis(25));
+        let steps = 10i32;
         for i in 1..=steps {
             if is_input_cancelled() {
                 let _ = release_all_inputs_on_conn(conn, root, Instant::now());
@@ -835,9 +835,9 @@ pub fn drag_window_relative_sync(
                 0,
             );
             let _ = conn.flush();
-            std::thread::sleep(Duration::from_millis(14));
+            std::thread::sleep(Duration::from_millis(8));
         }
-        std::thread::sleep(Duration::from_millis(45));
+        std::thread::sleep(Duration::from_millis(20));
         record_synthetic_pointer(ex, ey, 350);
         let rel = conn.xtest_fake_input(
             BUTTON_RELEASE_EVENT,

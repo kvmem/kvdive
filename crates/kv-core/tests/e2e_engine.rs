@@ -270,6 +270,7 @@ struct BackendState {
     title_sequence_on_poll: VecDeque<String>,
     capture_frames: VecDeque<String>,
     capture_gray_frames: VecDeque<(u32, u32, Vec<u8>)>,
+    capture_rgb_frames: VecDeque<(u32, u32, Vec<u8>)>,
     control_at_point_seq: VecDeque<Option<String>>,
     control_at_point_queries: Vec<(i32, i32)>,
     spawn_modal_on_save: Option<WindowInfo>,
@@ -597,6 +598,19 @@ impl DesktopBackend for StatefulMockBackend {
     ) -> Result<Option<(u32, u32, Vec<u8>)>> {
         let mut st = self.st.lock().unwrap();
         Ok(st.capture_gray_frames.pop_front())
+    }
+
+    async fn capture_window_rgb(
+        &self,
+        target: &WindowInfo,
+        _max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        let mut st = self.st.lock().unwrap();
+        if let Some(frame) = st.capture_rgb_frames.pop_front() {
+            st.actions.push(format!("cap_win_rgb:{}", target.id));
+            return Ok(Some(frame));
+        }
+        Ok(None)
     }
 
     async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
@@ -8852,5 +8866,257 @@ async fn visual_dirty_reuses_provided_handoff_image_without_double_capture() {
     assert!(
         txt.contains("[STATE NOTICE:") && txt.contains("STALE"),
         "reused handoff_image turn must still include stale-history notice: {txt}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_codesign_preserves_kv_prefix_uses_rgb_fast_path_and_preencodes_visual_steps() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_bg = calls.clone();
+
+    tokio::spawn(async move {
+        let mut agent_step = 0usize;
+        for _ in 0..40 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut head_end = 0usize;
+            while let Ok(n) = sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if head_end == 0 {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = pos + 4;
+                        let head = String::from_utf8_lossy(&raw[..head_end]);
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if head_end > 0 && raw.len() >= head_end + content_len {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&raw[..head_end]);
+            let path = head
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let body_json: Value =
+                serde_json::from_slice(&raw[head_end..]).unwrap_or_else(|_| json!({}));
+            calls_bg
+                .lock()
+                .unwrap()
+                .push((path.clone(), body_json.clone()));
+
+            let (ct, body_str) = if path == "/v1/kv/capabilities" {
+                (
+                    "application/json",
+                    json!({
+                        "codesign_version": 2,
+                        "features": ["priority_preempt", "prefill_only", "server_interrupt", "pin_registry", "vision_preencode"]
+                    })
+                    .to_string(),
+                )
+            } else if path == "/health" {
+                (
+                    "application/json",
+                    json!({"status": "ok", "images": true, "loaded": true}).to_string(),
+                )
+            } else if path == "/v1/vision/preencode" {
+                (
+                    "application/json",
+                    json!({"ok": true, "preempted": false, "tokens": 64, "elapsed_ms": 20.0, "on_cpu": true})
+                        .to_string(),
+                )
+            } else if body_json["stream"].as_bool() == Some(false) {
+                (
+                    "application/json",
+                    json!({
+                        "choices": [{"message": {"content": "ready"}}],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 2}
+                    })
+                    .to_string(),
+                )
+            } else if body_json.get("tools").is_none() {
+                // Fast lane delegates to agent
+                let c1 = json!({"choices": [{"delta": {"content": r#"{"op":"delegate"}"#}}]});
+                let c2 = json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 200, "completion_tokens": 6}});
+                (
+                    "text/event-stream",
+                    format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", c1, c2),
+                )
+            } else {
+                let s = agent_step;
+                agent_step += 1;
+                let (c1, c2) = if s == 0 {
+                    // Step 0: 3 visual click_points -> healthy prefix hit (90% on 5000 tok)
+                    (
+                        json!({"choices": [{"delta": {"tool_calls": [
+                            {"index": 0, "id": "tc1", "type": "function", "function": {"name": "click_point", "arguments": "{\"x\":350,\"y\":300,\"target\":\"Node\",\"refine\":false}"}},
+                            {"index": 1, "id": "tc2", "type": "function", "function": {"name": "click_point", "arguments": "{\"x\":500,\"y\":400,\"target\":\"Align Row\",\"refine\":false}"}},
+                            {"index": 2, "id": "tc3", "type": "function", "function": {"name": "click_point", "arguments": "{\"x\":700,\"y\":400,\"target\":\"Export\",\"refine\":false}"}}
+                        ]}}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 5000, "completion_tokens": 36, "prompt_tokens_details": {"cached_tokens": 4500}}}),
+                    )
+                } else if s == 1 {
+                    // Step 1: zoom_region #1 -> triggers first zoom_inspect short-thinking probe
+                    (
+                        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc4", "type": "function", "function": {"name": "zoom_region", "arguments": "{\"x\":400,\"y\":300,\"size\":300}"}}]}}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 5600, "completion_tokens": 16, "prompt_tokens_details": {"cached_tokens": 5000}}}),
+                    )
+                } else if s == 2 {
+                    // Step 2: responds to enable_thinking=true with cached_tokens=0 (simulating token-#6 prefix bust!)
+                    // -> triggers runtime latch, and calls zoom_region #2 to verify subsequent flip is suppressed!
+                    (
+                        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc5", "type": "function", "function": {"name": "zoom_region", "arguments": "{\"x\":450,\"y\":350,\"size\":300}"}}]}}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 6200, "completion_tokens": 16, "prompt_tokens_details": {"cached_tokens": 0}}}),
+                    )
+                } else if s == 3 {
+                    // Step 3: prematurely claim done -> triggers final_verify nudge (must stay thinking-free!)
+                    (
+                        json!({"choices": [{"delta": {"content": "Done. All nodes, arrows, and export are complete."}}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 6800, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 6100}}}),
+                    )
+                } else {
+                    // Step 4: final confirmed reply
+                    (
+                        json!({"choices": [{"delta": {"content": "Verified all items done."}}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 7100, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 6700}}}),
+                    )
+                };
+                (
+                    "text/event-stream",
+                    format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", c1, c2),
+                )
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ct,
+                body_str.len(),
+                body_str
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let rgb_frame = || -> (u32, u32, Vec<u8>) {
+        let mut buf = vec![235u8; 320 * 240 * 3];
+        // Slight contrast patch so frame is non-empty
+        buf[..300].fill(40);
+        (320, 240, buf)
+    };
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas Studio".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let gray_frame = || -> (u32, u32, Vec<u8>) { (320, 240, vec![235u8; 320 * 240]) };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Studio")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_gray_frames: VecDeque::from(vec![
+            gray_frame(),
+            gray_frame(),
+            gray_frame(),
+            gray_frame(),
+            gray_frame(),
+            gray_frame(),
+        ]),
+        capture_rgb_frames: VecDeque::from(vec![rgb_frame(), rgb_frame(), rgb_frame()]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let backend_ref = backend.clone();
+
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = format!("http://{}", addr);
+    cfg.kvcache_enabled = true;
+    cfg.compact_enabled = false;
+    cfg.thinking_budget = 256;
+    let engine = DesktopEngine::new(backend, cfg);
+    let _ = engine.warm().await;
+
+    let out = engine
+        .run("First recolor Node green, then connect arrow, finally click Export")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(out.reply.contains("Verified"), "unexpected reply: {}", out.reply);
+
+    // Allow background tokio::spawn preencode tasks to hit the mock server.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let actions = backend_ref.st.lock().unwrap().actions.clone();
+    assert!(
+        actions.iter().any(|a| a == "cap_win_rgb:100"),
+        "expected raw-RGB capture_window_rgb fast path, got actions={:?}",
+        actions
+    );
+    assert!(
+        !actions.iter().any(|a| a == "cap_win:100"),
+        "expected zero JPEG capture_window fallback calls when RGB fast path succeeds, got actions={:?}",
+        actions
+    );
+
+    let recorded = calls.lock().unwrap();
+    let agent_reqs: Vec<&Value> = recorded
+        .iter()
+        .filter(|(p, b)| p == "/v1/chat/completions" && b.get("tools").is_some() && b["stream"] == json!(true))
+        .map(|(_, b)| b)
+        .collect();
+    assert!(agent_reqs.len() >= 5, "expected >=5 agent LLM calls, got {}", agent_reqs.len());
+    // Step 0 & Step 1: thinking-free normal steps
+    assert_eq!(agent_reqs[0]["chat_template_kwargs"]["enable_thinking"], json!(false));
+    assert_eq!(agent_reqs[1]["chat_template_kwargs"]["enable_thinking"], json!(false));
+    // Step 2 (after zoom #1): probes enable_thinking=true once, server returns cached_tokens=0 -> LATCHES!
+    assert_eq!(
+        agent_reqs[2]["chat_template_kwargs"]["enable_thinking"],
+        json!(true),
+        "first mid-session zoom_inspect probes short thinking before prefix-bust latch triggers"
+    );
+    // Step 3 (after zoom #2) & Step 4 (after final_verify): latch suppresses mid-session thinking flips!
+    for idx in [3usize, 4usize] {
+        assert_eq!(
+            agent_reqs[idx]["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "after observed prefix bust, step {} must keep enable_thinking=false",
+            idx
+        );
+        assert!(
+            agent_reqs[idx].get("reasoning_budget_tokens").is_none(),
+            "after observed prefix bust, step {} must not send reasoning_budget_tokens",
+            idx
+        );
+    }
+
+    let preencode_hits = recorded
+        .iter()
+        .filter(|(p, _)| p == "/v1/vision/preencode")
+        .count();
+    assert!(
+        preencode_hits >= 2,
+        "expected Turn-1 + post-click auto_screenshot to fire /v1/vision/preencode (>=2), got {}",
+        preencode_hits
     );
 }
