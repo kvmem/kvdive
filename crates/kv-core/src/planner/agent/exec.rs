@@ -3697,6 +3697,49 @@ mod tests {
             parse_send_keys_chord_value(&json!("ctrl+s")),
             vec![("s".into(), vec!["ctrl".into()])]
         );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!({"key": "a", "modifiers": ["ctrl"]})),
+            vec![("a".into(), vec!["ctrl".into()])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!({"key": "s", "mods": "ctrl"})),
+            vec![("s".into(), vec!["ctrl".into()])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!({"key": "Ctrl+Shift+S"})),
+            vec![("S".into(), vec!["ctrl".into(), "shift".into()])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!("ctrl++")),
+            vec![("+".into(), vec!["ctrl".into()])]
+        );
+        assert_eq!(
+            assemble_send_keys_chords(
+                Some("User"),
+                vec![("enter".into(), vec![]), ("escape".into(), vec![])],
+            ),
+            vec![
+                ("enter".into(), vec![]),
+                ("\0lit:User".into(), vec![]),
+                ("escape".into(), vec![]),
+            ]
+        );
+        assert_eq!(
+            assemble_send_keys_chords(
+                Some("1800"),
+                vec![
+                    ("f2".into(), vec![]),
+                    ("a".into(), vec!["ctrl".into()]),
+                    ("enter".into(), vec![]),
+                ],
+            ),
+            vec![
+                ("f2".into(), vec![]),
+                ("a".into(), vec!["ctrl".into()]),
+                ("\0lit:1800".into(), vec![]),
+                ("enter".into(), vec![]),
+            ]
+        );
     }
 
     #[test]
