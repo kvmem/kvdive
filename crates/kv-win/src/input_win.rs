@@ -6,7 +6,9 @@ use crate::capture_win::{
 use crate::display_geom::{
     crop_rect_in_bounds, map_window_thousandths, point_in_bounds, to_abs_virtual_coords,
 };
-use crate::windows_win::{id_to_hwnd, is_protected_overlay_title, window_rect_dpi, window_title};
+use crate::windows_win::{
+    hwnd_to_id, id_to_hwnd, is_protected_overlay_title, window_rect_dpi, window_title,
+};
 use anyhow::Result;
 use kv_core::types::{MouseButton, OverlayClickResult, WindowInfo};
 use std::time::Duration;
@@ -25,7 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F1,
     VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
     VK_LEFT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_OEM_MINUS, VK_OEM_PERIOD,
     VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
@@ -63,8 +66,234 @@ fn is_protected_at(x: i32, y: i32) -> bool {
     is_protected_overlay_title(&window_title(h))
 }
 
+const SENDINPUT_BLOCKED_ERR: &str =
+    "SendInput blocked by OS/UIPI (target window may be elevated or input desktop locked)";
+
 fn to_abs_virtual(x: i32, y: i32) -> (i32, i32) {
     to_abs_virtual_coords(x, y, virtual_screen_rect())
+}
+
+/// Build an absolute virtual-desktop mouse `INPUT` packet always tagged with
+/// `KVDIVE_INPUT_EXTRA_INFO` so KV-Dive's own low-level mouse hook never mistakes
+/// synthetic clicks, drags, scrolls, or freehand strokes for physical user takeover.
+pub(crate) fn build_mouse_abs_input(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    let (ax, ay) = to_abs_virtual(x, y);
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: ax,
+                dy: ay,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags,
+                time: 0,
+                dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
+            },
+        },
+    }
+}
+
+pub(crate) fn send_mouse_abs_input(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> bool {
+    let inp = build_mouse_abs_input(x, y, flags);
+    unsafe { SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
+fn build_mouse_wheel_input(delta_lines: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: (delta_lines * 120) as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
+            },
+        },
+    }
+}
+
+/// RAII guard guaranteeing that any synthetic `MOUSEEVENTF_LEFTDOWN` is paired with a
+/// tagged `MOUSEEVENTF_LEFTUP` even on early return, user takeover cancellation, or panic.
+struct LeftButtonGuard<F: FnMut(i32, i32) -> bool> {
+    held: bool,
+    last_x: i32,
+    last_y: i32,
+    release_fn: F,
+}
+
+impl<F: FnMut(i32, i32) -> bool> LeftButtonGuard<F> {
+    fn new_held(x: i32, y: i32, release_fn: F) -> Self {
+        Self {
+            held: true,
+            last_x: x,
+            last_y: y,
+            release_fn,
+        }
+    }
+
+    fn update_pos(&mut self, x: i32, y: i32) {
+        self.last_x = x;
+        self.last_y = y;
+    }
+
+    fn release(mut self, x: i32, y: i32) -> std::result::Result<(), String> {
+        self.last_x = x;
+        self.last_y = y;
+        self.held = false;
+        if !(self.release_fn)(x, y) {
+            return Err(SENDINPUT_BLOCKED_ERR.into());
+        }
+        Ok(())
+    }
+}
+
+impl<F: FnMut(i32, i32) -> bool> Drop for LeftButtonGuard<F> {
+    fn drop(&mut self) {
+        if self.held {
+            self.held = false;
+            let _ = (self.release_fn)(self.last_x, self.last_y);
+        }
+    }
+}
+
+fn press_left_button_guard(
+    x: i32,
+    y: i32,
+) -> std::result::Result<LeftButtonGuard<impl FnMut(i32, i32) -> bool>, String> {
+    if !send_mouse_abs_input(x, y, MOUSEEVENTF_LEFTDOWN) {
+        return Err(SENDINPUT_BLOCKED_ERR.into());
+    }
+    Ok(LeftButtonGuard::new_held(x, y, |rx, ry| {
+        send_mouse_abs_input(rx, ry, MOUSEEVENTF_LEFTUP)
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InputCancelSnapshot {
+    start_epoch: u64,
+    started_with_agent_active: bool,
+}
+
+impl InputCancelSnapshot {
+    fn capture() -> Self {
+        Self {
+            start_epoch: crate::hud_win::user_interrupt_epoch(),
+            started_with_agent_active: crate::hud_win::is_agent_active(),
+        }
+    }
+
+    fn is_interrupted(&self) -> bool {
+        is_input_interrupted(
+            self.start_epoch,
+            crate::hud_win::user_interrupt_epoch(),
+            self.started_with_agent_active,
+            crate::hud_win::is_agent_active(),
+        )
+    }
+}
+
+fn is_input_interrupted(
+    start_epoch: u64,
+    current_epoch: u64,
+    started_with_agent_active: bool,
+    current_agent_active: bool,
+) -> bool {
+    current_epoch != start_epoch || (started_with_agent_active && !current_agent_active)
+}
+
+fn format_not_foreground_error(
+    target_id: &str,
+    target_title: &str,
+    active_id: Option<&str>,
+    active_title: &str,
+) -> String {
+    let tgt = if target_title.trim().is_empty() {
+        format!("window_id={}", target_id)
+    } else {
+        format!("'{}' (window_id={})", target_title.trim(), target_id)
+    };
+    let active = match (active_id, active_title.trim()) {
+        (Some(aid), t) if !t.is_empty() => format!("'{}' (window_id={})", t, aid),
+        (Some(aid), _) => format!("window_id={}", aid),
+        (None, _) => "none".into(),
+    };
+    format!(
+        "target window {} is not in foreground (active foreground window: {}); focus the target window before sending input",
+        tgt, active
+    )
+}
+
+fn format_protected_point_error(
+    px: i32,
+    py: i32,
+    norm: [i32; 2],
+    overlay_title: &str,
+) -> String {
+    let overlay = overlay_title.trim();
+    if overlay.is_empty() {
+        format!(
+            "blocked by protected HUD/overlay area at norm [{}, {}] (screen {}, {})",
+            norm[0], norm[1], px, py
+        )
+    } else {
+        format!(
+            "blocked by protected HUD/overlay area '{}' at norm [{}, {}] (screen {}, {})",
+            overlay, norm[0], norm[1], px, py
+        )
+    }
+}
+
+fn resolve_foreground_hwnd(target: &WindowInfo) -> std::result::Result<HWND, String> {
+    let hwnd = id_to_hwnd(&target.id)
+        .ok_or_else(|| format!("invalid target window handle '{}'", target.id))?;
+    let fg = unsafe { GetForegroundWindow() };
+    if fg != hwnd {
+        let active_id = if fg.0.is_null() {
+            None
+        } else {
+            Some(hwnd_to_id(fg))
+        };
+        let active_title = if fg.0.is_null() {
+            String::new()
+        } else {
+            window_title(fg)
+        };
+        return Err(format_not_foreground_error(
+            &target.id,
+            &target.title,
+            active_id.as_deref(),
+            &active_title,
+        ));
+    }
+    Ok(hwnd)
+}
+
+fn resolve_window_rect(hwnd: HWND, target: &WindowInfo) -> std::result::Result<[i32; 4], String> {
+    clamped_window_rect(hwnd)
+        .or_else(|| window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom]))
+        .ok_or_else(|| {
+            format!(
+                "target window '{}' bounds unavailable (window may be minimized or closed)",
+                target.title
+            )
+        })
+}
+
+fn ensure_point_unprotected(
+    px: i32,
+    py: i32,
+    norm: [i32; 2],
+) -> std::result::Result<(), String> {
+    let h = root_window_at(px, py);
+    if !h.0.is_null() {
+        let title = window_title(h);
+        if is_protected_overlay_title(&title) {
+            return Err(format_protected_point_error(px, py, norm, &title));
+        }
+    }
+    Ok(())
 }
 
 pub fn click_point_raw(x: i32, y: i32) -> bool {
@@ -72,59 +301,44 @@ pub fn click_point_raw(x: i32, y: i32) -> bool {
 }
 
 pub fn click_point_raw_button(x: i32, y: i32, button: MouseButton) -> bool {
-    let (ax, ay) = to_abs_virtual(x, y);
-    let send = |flags| unsafe {
-        let inp = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ax,
-                    dy: ay,
-                    mouseData: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
-                },
-            },
-        };
-        SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1
-    };
-    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    if !send(abs | MOUSEEVENTF_MOVE) {
-        return false;
+    click_point_raw_button_detailed(x, y, button).is_ok()
+}
+
+fn click_point_raw_button_detailed(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+) -> std::result::Result<(), String> {
+    if !send_mouse_abs_input(x, y, MOUSEEVENTF_MOVE) {
+        return Err(SENDINPUT_BLOCKED_ERR.into());
     }
     std::thread::sleep(Duration::from_millis(45));
     match button {
         MouseButton::Left => {
-            if !send(abs | MOUSEEVENTF_LEFTDOWN) {
-                return false;
-            }
+            let lmb = press_left_button_guard(x, y)?;
             std::thread::sleep(Duration::from_millis(35));
-            send(abs | MOUSEEVENTF_LEFTUP)
+            lmb.release(x, y)
         }
         MouseButton::Right => {
-            if !send(abs | MOUSEEVENTF_RIGHTDOWN) {
-                return false;
+            if !send_mouse_abs_input(x, y, MOUSEEVENTF_RIGHTDOWN) {
+                return Err(SENDINPUT_BLOCKED_ERR.into());
             }
             std::thread::sleep(Duration::from_millis(35));
-            send(abs | MOUSEEVENTF_RIGHTUP)
+            if !send_mouse_abs_input(x, y, MOUSEEVENTF_RIGHTUP) {
+                return Err(SENDINPUT_BLOCKED_ERR.into());
+            }
+            Ok(())
         }
         MouseButton::Double => {
-            if !send(abs | MOUSEEVENTF_LEFTDOWN) {
-                return false;
-            }
+            let lmb1 = press_left_button_guard(x, y)?;
             std::thread::sleep(Duration::from_millis(30));
-            if !send(abs | MOUSEEVENTF_LEFTUP) {
-                return false;
-            }
+            lmb1.release(x, y)?;
             std::thread::sleep(Duration::from_millis(60));
-            if !send(abs | MOUSEEVENTF_LEFTDOWN) {
-                return false;
-            }
+            let lmb2 = press_left_button_guard(x, y)?;
             std::thread::sleep(Duration::from_millis(30));
-            send(abs | MOUSEEVENTF_LEFTUP)
+            lmb2.release(x, y)
         }
-        MouseButton::Hover => true,
+        MouseButton::Hover => Ok(()),
     }
 }
 
@@ -198,32 +412,17 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
     }
 }
 
-pub fn click_window_relative_sync(target: &WindowInfo, x_thou: i32, y_thou: i32) -> bool {
-    click_window_relative_button_sync(target, x_thou, y_thou, MouseButton::Left)
-}
-
 pub fn click_window_relative_button_sync(
     target: &WindowInfo,
     x_thou: i32,
     y_thou: i32,
     button: MouseButton,
-) -> bool {
-    let Some(hwnd) = id_to_hwnd(&target.id) else {
-        return false;
-    };
-    if unsafe { GetForegroundWindow() != hwnd } {
-        return false;
-    }
-    let Some(rect) = clamped_window_rect(hwnd).or_else(|| {
-        window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom])
-    }) else {
-        return false;
-    };
+) -> std::result::Result<(), String> {
+    let hwnd = resolve_foreground_hwnd(target)?;
+    let rect = resolve_window_rect(hwnd, target)?;
     let (x, y) = map_window_thousandths(rect, x_thou, y_thou);
-    if is_protected_at(x, y) {
-        return false;
-    }
-    click_point_raw_button(x, y, button)
+    ensure_point_unprotected(x, y, [x_thou, y_thou])?;
+    click_point_raw_button_detailed(x, y, button)
 }
 
 pub fn drag_window_relative_sync(
@@ -232,60 +431,39 @@ pub fn drag_window_relative_sync(
     from_y_thou: i32,
     to_x_thou: i32,
     to_y_thou: i32,
-) -> bool {
-    let Some(hwnd) = id_to_hwnd(&target.id) else {
-        return false;
-    };
-    if unsafe { GetForegroundWindow() != hwnd } {
-        return false;
-    }
-    let Some(rect) = clamped_window_rect(hwnd).or_else(|| {
-        window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom])
-    }) else {
-        return false;
-    };
+) -> std::result::Result<(), String> {
+    let hwnd = resolve_foreground_hwnd(target)?;
+    let rect = resolve_window_rect(hwnd, target)?;
     let (sx, sy) = map_window_thousandths(rect, from_x_thou, from_y_thou);
     let (ex, ey) = map_window_thousandths(rect, to_x_thou, to_y_thou);
-    if is_protected_at(sx, sy) || is_protected_at(ex, ey) {
-        return false;
-    }
-    let send_at = |x: i32, y: i32, flags| -> bool {
-        let (ax, ay) = to_abs_virtual(x, y);
-        unsafe {
-            let inp = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ax,
-                        dy: ay,
-                        mouseData: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
-                    },
-                },
-            };
-            SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1
-        }
-    };
-    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    if !send_at(sx, sy, abs | MOUSEEVENTF_MOVE) {
-        return false;
+    ensure_point_unprotected(sx, sy, [from_x_thou, from_y_thou])?;
+    ensure_point_unprotected(ex, ey, [to_x_thou, to_y_thou])?;
+
+    let cancel_snap = InputCancelSnapshot::capture();
+    if !send_mouse_abs_input(sx, sy, MOUSEEVENTF_MOVE) {
+        return Err(SENDINPUT_BLOCKED_ERR.into());
     }
     std::thread::sleep(Duration::from_millis(40));
-    if !send_at(sx, sy, abs | MOUSEEVENTF_LEFTDOWN) {
-        return false;
+    if cancel_snap.is_interrupted() {
+        return Err("interrupted by user takeover/stop before drag".into());
     }
+    let mut lmb = press_left_button_guard(sx, sy)?;
     std::thread::sleep(Duration::from_millis(40));
     let steps = 16i32;
     for i in 1..=steps {
+        if cancel_snap.is_interrupted() {
+            return Err("interrupted by user takeover/stop during drag".into());
+        }
         let ix = sx + ((ex - sx) * i) / steps;
         let iy = sy + ((ey - sy) * i) / steps;
-        let _ = send_at(ix, iy, abs | MOUSEEVENTF_MOVE);
+        lmb.update_pos(ix, iy);
+        if !send_mouse_abs_input(ix, iy, MOUSEEVENTF_MOVE) {
+            return Err(SENDINPUT_BLOCKED_ERR.into());
+        }
         std::thread::sleep(Duration::from_millis(14));
     }
     std::thread::sleep(Duration::from_millis(40));
-    send_at(ex, ey, abs | MOUSEEVENTF_LEFTUP)
+    lmb.release(ex, ey)
 }
 
 /// Trace one or more continuous freehand mouse strokes (`0..1000` window-relative points)
@@ -294,21 +472,12 @@ pub fn drag_window_relative_sync(
 pub fn stroke_paths_window_relative_sync(
     target: &WindowInfo,
     strokes: &[Vec<[i32; 2]>],
-) -> bool {
+) -> std::result::Result<(), String> {
     if strokes.is_empty() {
-        return false;
+        return Err("stroke_paths received empty strokes list".into());
     }
-    let Some(hwnd) = id_to_hwnd(&target.id) else {
-        return false;
-    };
-    if unsafe { GetForegroundWindow() != hwnd } {
-        return false;
-    }
-    let Some(rect) = clamped_window_rect(hwnd)
-        .or_else(|| window_rect_dpi(hwnd).map(|r| [r.left, r.top, r.right, r.bottom]))
-    else {
-        return false;
-    };
+    let hwnd = resolve_foreground_hwnd(target)?;
+    let rect = resolve_window_rect(hwnd, target)?;
 
     // Map all strokes to screen pixels and reject the batch if any point hits a protected area.
     let mut pixel_strokes: Vec<Vec<(i32, i32)>> = Vec::with_capacity(strokes.len());
@@ -319,52 +488,61 @@ pub fn stroke_paths_window_relative_sync(
         let mut pts = Vec::with_capacity(stroke.len());
         for pt in stroke {
             let (px, py) = map_window_thousandths(rect, pt[0], pt[1]);
-            if is_protected_at(px, py) {
-                return false;
-            }
+            ensure_point_unprotected(px, py, *pt)?;
             pts.push((px, py));
         }
         pixel_strokes.push(pts);
     }
     if pixel_strokes.is_empty() {
-        return false;
+        return Err(
+            "stroke_paths received no valid strokes (each stroke needs at least 2 points)".into(),
+        );
     }
 
-    let send_at = |x: i32, y: i32, flags| -> bool {
-        let (ax, ay) = to_abs_virtual(x, y);
-        unsafe {
-            let inp = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ax,
-                        dy: ay,
-                        mouseData: 0,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1
-        }
-    };
-    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    let total_strokes = pixel_strokes.len();
+    let cancel_snap = InputCancelSnapshot::capture();
 
     for (s_idx, pts) in pixel_strokes.iter().enumerate() {
+        if cancel_snap.is_interrupted() {
+            return Err(format!(
+                "interrupted by user takeover/stop after {}/{} strokes",
+                s_idx, total_strokes
+            ));
+        }
+        if s_idx > 0 && unsafe { GetForegroundWindow() != hwnd } {
+            return Err(format!(
+                "target window '{}' lost foreground focus after {}/{} strokes",
+                target.title, s_idx, total_strokes
+            ));
+        }
         let (sx, sy) = pts[0];
-        if !send_at(sx, sy, abs | MOUSEEVENTF_MOVE) {
-            return false;
+        if !send_mouse_abs_input(sx, sy, MOUSEEVENTF_MOVE) {
+            return Err(format!(
+                "{} after {}/{} strokes",
+                SENDINPUT_BLOCKED_ERR, s_idx, total_strokes
+            ));
         }
         std::thread::sleep(Duration::from_millis(22));
-        if !send_at(sx, sy, abs | MOUSEEVENTF_LEFTDOWN) {
-            return false;
+        if cancel_snap.is_interrupted() {
+            return Err(format!(
+                "interrupted by user takeover/stop after {}/{} strokes",
+                s_idx, total_strokes
+            ));
         }
+        let mut lmb = press_left_button_guard(sx, sy).map_err(|e| {
+            format!("{} after {}/{} strokes", e, s_idx, total_strokes)
+        })?;
         std::thread::sleep(Duration::from_millis(22));
 
         let mut last = (sx, sy);
         let mut since_sleep_px = 0.0f64;
         for idx in 1..pts.len() {
+            if cancel_snap.is_interrupted() {
+                return Err(format!(
+                    "interrupted by user takeover/stop after {}/{} strokes",
+                    s_idx, total_strokes
+                ));
+            }
             let (nx, ny) = pts[idx];
             let dx = nx - last.0;
             let dy = ny - last.1;
@@ -392,14 +570,32 @@ pub fn stroke_paths_window_relative_sync(
             if dist_px > 14.0 {
                 let substeps = ((dist_px / 12.0).ceil() as i32).clamp(2, 32);
                 for k in 1..=substeps {
+                    if cancel_snap.is_interrupted() {
+                        return Err(format!(
+                            "interrupted by user takeover/stop after {}/{} strokes",
+                            s_idx, total_strokes
+                        ));
+                    }
                     let ix = last.0 + (dx * k) / substeps;
                     let iy = last.1 + (dy * k) / substeps;
-                    let _ = send_at(ix, iy, abs | MOUSEEVENTF_MOVE);
+                    lmb.update_pos(ix, iy);
+                    if !send_mouse_abs_input(ix, iy, MOUSEEVENTF_MOVE) {
+                        return Err(format!(
+                            "{} after {}/{} strokes",
+                            SENDINPUT_BLOCKED_ERR, s_idx, total_strokes
+                        ));
+                    }
                     std::thread::sleep(Duration::from_millis(4));
                 }
                 since_sleep_px = 0.0;
             } else {
-                let _ = send_at(nx, ny, abs | MOUSEEVENTF_MOVE);
+                lmb.update_pos(nx, ny);
+                if !send_mouse_abs_input(nx, ny, MOUSEEVENTF_MOVE) {
+                    return Err(format!(
+                        "{} after {}/{} strokes",
+                        SENDINPUT_BLOCKED_ERR, s_idx, total_strokes
+                    ));
+                }
                 since_sleep_px += dist_px;
                 if since_sleep_px >= 12.0 || is_corner {
                     std::thread::sleep(Duration::from_millis(4));
@@ -410,58 +606,31 @@ pub fn stroke_paths_window_relative_sync(
         }
 
         std::thread::sleep(Duration::from_millis(22));
-        if !send_at(last.0, last.1, abs | MOUSEEVENTF_LEFTUP) {
-            return false;
-        }
+        lmb.release(last.0, last.1).map_err(|e| {
+            format!("{} after {}/{} strokes", e, s_idx, total_strokes)
+        })?;
         if s_idx + 1 < pixel_strokes.len() {
             std::thread::sleep(Duration::from_millis(24));
         }
     }
-    true
+    Ok(())
 }
 
-pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
-    let Some(hwnd) = id_to_hwnd(&target.id) else {
-        return false;
-    };
-    if unsafe { GetForegroundWindow() != hwnd } {
-        return false;
+pub fn scroll_window_sync(
+    target: &WindowInfo,
+    delta_lines: i32,
+) -> std::result::Result<(), String> {
+    let hwnd = resolve_foreground_hwnd(target)?;
+    let rect = resolve_window_rect(hwnd, target)?;
+    let cx = rect[0] + (rect[2] - rect[0]) / 2;
+    let cy = rect[1] + (rect[3] - rect[1]) / 2;
+    let mv = build_mouse_abs_input(cx, cy, MOUSEEVENTF_MOVE);
+    let wheel = build_mouse_wheel_input(delta_lines);
+    let sent = unsafe { SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 2 {
+        return Err(SENDINPUT_BLOCKED_ERR.into());
     }
-    let Some(r) = window_rect_dpi(hwnd) else {
-        return false;
-    };
-    let cx = r.left + (r.right - r.left) / 2;
-    let cy = r.top + (r.bottom - r.top) / 2;
-    let (ax, ay) = to_abs_virtual(cx, cy);
-    unsafe {
-        let mv = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ax,
-                    dy: ay,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
-                },
-            },
-        };
-        let wheel = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: (delta_lines * 120) as u32,
-                    dwFlags: MOUSEEVENTF_WHEEL,
-                    time: 0,
-                    dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
-                },
-            },
-        };
-        SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) == 2
-    }
+    Ok(())
 }
 
 fn map_vk(key: &str) -> Option<VIRTUAL_KEY> {
@@ -547,7 +716,7 @@ fn send_vk_event(vk: VIRTUAL_KEY, key_up: bool) -> bool {
     unsafe { SendInput(&[inp], std::mem::size_of::<INPUT>() as i32) == 1 }
 }
 
-fn send_unicode_scalar(ch: char) {
+fn send_unicode_scalar(ch: char) -> bool {
     let mut buf = [0u16; 2];
     let units = ch.encode_utf16(&mut buf);
     unsafe {
@@ -579,7 +748,7 @@ fn send_unicode_scalar(ch: char) {
                     },
                 },
             ];
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len()
         } else {
             // Standard Windows WM_CHAR surrogate-pair order: high down/up then low down/up.
             let inputs = [
@@ -632,7 +801,7 @@ fn send_unicode_scalar(ch: char) {
                     },
                 },
             ];
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len()
         }
     }
 }
@@ -729,7 +898,7 @@ fn try_paste_preserving_clipboard(target: &WindowInfo, text: &str) -> bool {
         return false;
     }
     std::thread::sleep(Duration::from_millis(24));
-    let pasted = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]);
+    let pasted = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]).is_ok();
     std::thread::sleep(Duration::from_millis(160));
     match snap {
         ClipboardSnapshot::Text(prev) => {
@@ -768,13 +937,11 @@ fn parse_chord<'a>(key: &'a str, mods: &'a [String]) -> (String, Vec<String>) {
     (key.to_string(), mods.to_vec())
 }
 
-pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
-    let Some(hwnd) = id_to_hwnd(&target.id) else {
-        return false;
-    };
-    if unsafe { GetForegroundWindow() != hwnd } {
-        return false;
-    }
+pub fn send_keys_sync(
+    target: &WindowInfo,
+    chords: &[(String, Vec<String>)],
+) -> std::result::Result<(), String> {
+    let _hwnd = resolve_foreground_hwnd(target)?;
     for (raw_key, raw_mods) in chords {
         // Explicit IME-bypassing literal text sequence from agent `send_keys(text=...)`
         if raw_mods.is_empty() {
@@ -786,15 +953,23 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                 }
                 for ch in lit.chars() {
                     if ch == '\n' || ch == '\r' {
-                        send_vk_event(VK_RETURN, false);
+                        if !send_vk_event(VK_RETURN, false) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
                         std::thread::sleep(Duration::from_millis(16));
-                        send_vk_event(VK_RETURN, true);
+                        if !send_vk_event(VK_RETURN, true) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
                     } else if ch == '\t' {
-                        send_vk_event(VK_TAB, false);
+                        if !send_vk_event(VK_TAB, false) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
                         std::thread::sleep(Duration::from_millis(16));
-                        send_vk_event(VK_TAB, true);
-                    } else {
-                        send_unicode_scalar(ch);
+                        if !send_vk_event(VK_TAB, true) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
+                    } else if !send_unicode_scalar(ch) {
+                        return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
                     // >= 1 frame (18ms) prevents Win11 WinUI 3 TextInputHost from overwriting
                     // pending VK_PACKET slots before TranslateMessage drains the previous char.
@@ -812,7 +987,9 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
             let mut chars = trimmed.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
                 if !ch.is_ascii_alphanumeric() {
-                    send_unicode_scalar(ch);
+                    if !send_unicode_scalar(ch) {
+                        return Err(SENDINPUT_BLOCKED_ERR.into());
+                    }
                     std::thread::sleep(Duration::from_millis(24));
                     continue;
                 }
@@ -827,11 +1004,15 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                 }
                 for ch in key.chars() {
                     if ch == '\n' {
-                        send_vk_event(VK_RETURN, false);
+                        if !send_vk_event(VK_RETURN, false) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
                         std::thread::sleep(Duration::from_millis(16));
-                        send_vk_event(VK_RETURN, true);
-                    } else {
-                        send_unicode_scalar(ch);
+                        if !send_vk_event(VK_RETURN, true) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
+                    } else if !send_unicode_scalar(ch) {
+                        return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
                     // >= 1 frame (18ms) prevents Win11 WinUI 3 TextInputHost from overwriting
                     // pending VK_PACKET slots before TranslateMessage drains the previous char.
@@ -840,32 +1021,44 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
                 std::thread::sleep(Duration::from_millis(28));
                 continue;
             }
-            return false;
+            return Err(format!(
+                "unsupported key '{}' with modifiers {:?}",
+                key, mods
+            ));
         };
+        let mut pressed_mods: Vec<VIRTUAL_KEY> = Vec::with_capacity(mod_vks.len());
         for &m in &mod_vks {
             if !send_vk_event(m, false) {
-                return false;
+                for &pm in pressed_mods.iter().rev() {
+                    let _ = send_vk_event(pm, true);
+                }
+                return Err(SENDINPUT_BLOCKED_ERR.into());
             }
+            pressed_mods.push(m);
         }
-        if !mod_vks.is_empty() {
+        if !pressed_mods.is_empty() {
             std::thread::sleep(Duration::from_millis(25));
         }
         if !send_vk_event(main_vk, false) {
-            return false;
+            for &pm in pressed_mods.iter().rev() {
+                let _ = send_vk_event(pm, true);
+            }
+            return Err(SENDINPUT_BLOCKED_ERR.into());
         }
         std::thread::sleep(Duration::from_millis(25));
-        if !send_vk_event(main_vk, true) {
-            return false;
-        }
-        if !mod_vks.is_empty() {
+        let up_ok = send_vk_event(main_vk, true);
+        if !pressed_mods.is_empty() {
             std::thread::sleep(Duration::from_millis(25));
-            for &m in mod_vks.iter().rev() {
+            for &m in pressed_mods.iter().rev() {
                 let _ = send_vk_event(m, true);
             }
         }
+        if !up_ok {
+            return Err(SENDINPUT_BLOCKED_ERR.into());
+        }
         std::thread::sleep(Duration::from_millis(45));
     }
-    true
+    Ok(())
 }
 
 pub fn set_clipboard_unicode(text: &str) -> Result<()> {
@@ -900,16 +1093,9 @@ pub fn set_clipboard_unicode(text: &str) -> Result<()> {
     }
 }
 
-pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
-    let Some(hwnd) = id_to_hwnd(&target.id) else {
-        return false;
-    };
-    if unsafe { GetForegroundWindow() != hwnd } {
-        return false;
-    }
-    if set_clipboard_unicode(text).is_err() {
-        return false;
-    }
+pub fn paste_text_sync(target: &WindowInfo, text: &str) -> std::result::Result<(), String> {
+    let _hwnd = resolve_foreground_hwnd(target)?;
+    set_clipboard_unicode(text).map_err(|e| format!("failed to write clipboard: {}", e))?;
     std::thread::sleep(Duration::from_millis(25));
     send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])])
 }
@@ -926,5 +1112,104 @@ mod tests {
         assert!(should_use_clipboard_paste_for_literal("进度同步 🚀"));
         let long_cjk = "明天下午三点在会议室同步本周的实验结果与下一阶段的产品迭代计划，请大家提前把核心数据和截图整理好并放到共享目录里。";
         assert!(should_use_clipboard_paste_for_literal(long_cjk));
+    }
+
+    #[test]
+    fn build_mouse_abs_input_always_tags_kvdive_extra_info_and_abs_flags() {
+        for flag in [MOUSEEVENTF_MOVE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+            let inp = build_mouse_abs_input(100, 200, flag);
+            assert_eq!(inp.r#type, INPUT_MOUSE);
+            let mi = unsafe { inp.Anonymous.mi };
+            assert_eq!(mi.dwExtraInfo, crate::KVDIVE_INPUT_EXTRA_INFO);
+            assert_ne!(mi.dwFlags.0 & MOUSEEVENTF_ABSOLUTE.0, 0);
+            assert_ne!(mi.dwFlags.0 & MOUSEEVENTF_VIRTUALDESK.0, 0);
+            assert_ne!(mi.dwFlags.0 & flag.0, 0);
+        }
+
+        let wheel = build_mouse_wheel_input(-3);
+        assert_eq!(wheel.r#type, INPUT_MOUSE);
+        let wmi = unsafe { wheel.Anonymous.mi };
+        assert_eq!(wmi.dwExtraInfo, crate::KVDIVE_INPUT_EXTRA_INFO);
+        assert_eq!(wmi.dwFlags, MOUSEEVENTF_WHEEL);
+    }
+
+    #[test]
+    fn left_button_guard_releases_on_early_drop_and_avoids_double_release() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // 1. Early drop (cancellation/error) releases at the latest tracked position exactly once.
+        let calls: Rc<RefCell<Vec<(i32, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let log = calls.clone();
+            let mut guard = LeftButtonGuard::new_held(10, 20, move |x, y| {
+                log.borrow_mut().push((x, y));
+                true
+            });
+            guard.update_pos(55, 77);
+        }
+        assert_eq!(*calls.borrow(), vec![(55, 77)]);
+
+        // 2. Explicit release invokes callback once and subsequent Drop is a no-op.
+        let calls2: Rc<RefCell<Vec<(i32, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let log = calls2.clone();
+            let guard = LeftButtonGuard::new_held(10, 20, move |x, y| {
+                log.borrow_mut().push((x, y));
+                true
+            });
+            guard.release(99, 88).expect("release ok");
+        }
+        assert_eq!(*calls2.borrow(), vec![(99, 88)]);
+
+        // 3. Explicit release error propagates cleanly without double release.
+        let calls3: Rc<RefCell<Vec<(i32, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let log = calls3.clone();
+            let guard = LeftButtonGuard::new_held(1, 2, move |x, y| {
+                log.borrow_mut().push((x, y));
+                false
+            });
+            let err = guard.release(3, 4).unwrap_err();
+            assert!(err.contains("SendInput blocked"));
+        }
+        assert_eq!(*calls3.borrow(), vec![(3, 4)]);
+    }
+
+    #[test]
+    fn input_interruption_detects_takeover_epoch_or_deactivation_without_false_trips() {
+        // Headless / no-HUD run (agent_active=false throughout) never trips unless epoch bumps.
+        assert!(!is_input_interrupted(0, 0, false, false));
+        assert!(is_input_interrupted(0, 1, false, false));
+
+        // Active HUD turn continues while active and epoch unchanged.
+        assert!(!is_input_interrupted(5, 5, true, true));
+        // Real user takeover/stop either bumps epoch or flips agent_active -> false.
+        assert!(is_input_interrupted(5, 6, true, true));
+        assert!(is_input_interrupted(5, 5, true, false));
+    }
+
+    #[test]
+    fn validation_helpers_return_actionable_errors() {
+        let bad_target = WindowInfo {
+            id: "not-a-handle".into(),
+            title: "Paint".into(),
+            ..Default::default()
+        };
+        let err = resolve_foreground_hwnd(&bad_target).unwrap_err();
+        assert!(err.contains("invalid target window handle"), "err={err}");
+
+        let empty_err = stroke_paths_window_relative_sync(&bad_target, &[]).unwrap_err();
+        assert!(empty_err.contains("empty strokes"), "err={empty_err}");
+
+        let fg_err =
+            format_not_foreground_error("100", "Paint", Some("200"), "File Explorer");
+        assert!(fg_err.contains("is not in foreground"), "err={fg_err}");
+        assert!(fg_err.contains("File Explorer"), "err={fg_err}");
+
+        let prot_err = format_protected_point_error(1600, 40, [850, 35], "KV-Dive HUD");
+        assert!(prot_err.contains("protected HUD/overlay area"), "err={prot_err}");
+        assert!(prot_err.contains("[850, 35]"), "err={prot_err}");
+        assert!(prot_err.contains("1600, 40"), "err={prot_err}");
     }
 }
