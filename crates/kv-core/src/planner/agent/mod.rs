@@ -1,7 +1,7 @@
 mod draw;
 mod exec;
 mod final_verify;
-mod guardrails;
+pub(crate) mod guardrails;
 mod reanchor;
 mod schema;
 mod tools_io;

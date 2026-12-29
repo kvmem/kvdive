@@ -133,9 +133,9 @@ static ARROW_MAPPING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:→|
 static VISUAL_SUBGOAL_CATS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     [
         Regex::new(r"(?i)(?:\bcolor\b|\brecolor\b|\bswatch\b|颜色|改色|配色|变绿|变蓝|变红|红色|绿色|蓝色|黄色|橙色)").unwrap(),
-        Regex::new(r"(?i)(?:\badd\b|\bcreate\b|\bnew\s+(?:box|node)\b|\btype\b|\benter\b|\bwrite\b|新增|添加|新建|输入|打字|命名)").unwrap(),
+        Regex::new(r"(?i)(?:\badd\b|\bcreate\b|\bdraw\b|\bdiagram\b|\brectangle\b|\bnew\s+(?:box|node)\b|\btype\b|\benter\b|\bwrite\b|画图|画一个|矩形|流程图|架构图|新增|添加|新建|输入|打字|命名)").unwrap(),
         Regex::new(r"(?i)(?:\bconnect\b|\barrow\b|\bedge\b|\blink\b|连线|连接|箭头)").unwrap(),
-        Regex::new(r"(?i)(?:\balign\b|\bdrag\b|\bmove\b|对齐|拖动|拖拽|移动|摆正)").unwrap(),
+        Regex::new(r"(?i)(?:\balign(?:ed|ment)?\b|\bdrag(?:ged)?\b|\bmove\b|对齐|拖动|拖拽|移动|摆正)").unwrap(),
         Regex::new(r"(?i)(?:\bslider\b|\badjust\b|\bbrightness\b|\bcontrast\b|\bvolume\b|\brate\b|滑块|调到|调节|调整|设为)").unwrap(),
         Regex::new(r"(?i)(?:\btoggle\b|\bswitch\b|\bcheckbox\b|\bturn\b[^,.，。]{0,24}\b(?:on|off)\b|\bcheck\b|\buncheck\b|\bhide\b|开关|勾选|取消勾选|打开|关闭|隐藏)").unwrap(),
         Regex::new(r"(?i)(?:\bexport\b|\bsave\b|\bapply\b|\bsubmit\b|\bdeploy\b|导出|保存|应用|提交|发布|部署)").unwrap(),
@@ -930,6 +930,19 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multi_subgoal_visual_audit_recognizes_canvas_diagram_drawing_prompts() {
+        let prompt = "Draw a two-box diagram aligned horizontally on the canvas: draw a rectangle labeled User, draw a second rectangle KV-Dive, and connect them with an arrow.";
+        assert!(super::prompt_requires_multi_subgoal_visual_audit(prompt));
+        assert!(super::check_multi_subgoal_visual_checklist(
+            prompt,
+            "The diagram has been drawn with two rectangles connected by an arrow.",
+            true,
+            4,
+        )
+        .is_some());
+    }
+
     use super::*;
 
     #[test]
