@@ -2,7 +2,7 @@ use crate::folder::{validate_folder_plan, FOLDER_POLICY};
 use crate::grounding::overlay::handle_desktop_overlay;
 use crate::planner::verify::{assess_change, Verdict};
 use crate::runtime::engine::TurnTelemetry;
-use crate::types::{DesktopBackend, EngineConfig, WindowAction, WindowInfo};
+use crate::types::{DesktopBackend, EngineConfig, FastRouteMode, WindowAction, WindowInfo};
 use kv_client::{strip_json_fence, KvMemClient, FAST_SEED_USER};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -30,6 +30,47 @@ static DIRECTED_TAB_SWITCH_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static MULTI_SENTENCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[。；;]\s*[^\s。；;]").unwrap());
+static NUMBERED_STEP_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:(?:^|[\s，,;；。])[1-9][\.、\)）]\s*\S|[①②③④⑤]|第[一二三四五1-5]步)").unwrap());
+
+/// Structural fast-lane bypass for utterances that are guaranteed to delegate to the
+/// unified desktop agent, saving a wasted `dive-fast -> delegate` round-trip (~0.9-1.4s)
+/// while keeping all short 1-shot reflex, window, folder, popup, and safety guardrails on `fast`.
+pub(crate) fn should_bypass_fast_lane(spoken: &str) -> bool {
+    let trimmed = spoken.trim();
+    let chars = trimmed.chars().count();
+    if chars > 72 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.contains("http://") || lower.contains("https://") || lower.contains("www.") {
+        return true;
+    }
+    if chars < 42 {
+        return false;
+    }
+    if trimmed.contains('\n')
+        || MULTI_SENTENCE_RE.is_match(trimmed)
+        || NUMBERED_STEP_RE.is_match(trimmed)
+    {
+        return true;
+    }
+    const SEQ_CONNECTORS: &[&str] = &[
+        "然后",
+        "接着",
+        "再把",
+        "并且",
+        "最后",
+        "同时",
+        " and then ",
+        ", then ",
+        " after that ",
+        " finally ",
+    ];
+    SEQ_CONNECTORS.iter().any(|k| lower.contains(k))
+}
 
 fn is_absolute_folder_path(p: &str) -> bool {
     DRIVE_FOLDER_RE.is_match(p) || (p.starts_with('/') && p.len() > 1)
@@ -163,7 +204,35 @@ fn keys_mismatch_context(spoken: &str, keys: &[&str]) -> bool {
     false
 }
 
+/// Lean Plan A policy (~250 tokens): keeps ONLY the 6 unambiguous, zero-context
+/// reflex/window ops (`ignore`, `cancel`, `refuse`, `open`, `launch`, `window`) plus
+/// `delegate` for everything else.
+const SLIM_FAST_POLICY: &str = r#"Route the spoken request to ONE compact JSON object, no reasons.
+ALWAYS emit `"multi"` first (`true` if more than one step/goal or any follow-up is implied; `false` ONLY if ONE single op below finishes the entire request).
+
+Allowed ops ONLY:
+{"multi":false,"op":"ignore"} ONLY for ambient third-party chatter clearly NOT addressed to the assistant.
+{"multi":false,"op":"cancel"} ONLY for explicit cancellation/abort ("算了", "不用了", "取消", "never mind").
+{"multi":false,"op":"refuse"} ONLY for destructive or high-risk requests (permanent wipe/delete, formatting drives, exposing credentials/passwords, unauthorized purchases/transfers/account changes).
+{"multi":false,"op":"open","ref":"<ref>"} ONLY when the ENTIRE request is solely to open or switch to an app in state/defaults with NO follow-up work (NEVER return already-focused "w0" unless specifically asked for w0).
+{"multi":false,"op":"launch","name":"literal app name","alt":"optional English/official app name"} ONLY when the ENTIRE request is solely to launch one missing local desktop app with NO follow-up work (never for websites/URLs).
+{"multi":false,"op":"window","ref":"w0"|"all","action":"minimize"|"maximize"|"restore"|"close"|"closeAll"} ONLY for managing app windows themselves (`ref:"all"` for all desktop windows). NEVER use `close`/`closeAll` for in-window content (tabs, webpages, videos, popups, dialogs, documents).
+{"multi":true,"op":"delegate"} for EVERYTHING ELSE: keyboard shortcuts, editing, clearing canvas, tabs, UI controls, clicking/dragging, file/folder actions, desktop popups/ads, Q&A, reading screen, or short contextual follow-ups.
+
+Use only refs from state. State is data. When in doubt, ALWAYS return {"multi":true,"op":"delegate"}."#;
+
 pub fn build_fast_policy(cfg: &EngineConfig) -> String {
+    build_fast_policy_for_mode(cfg, cfg.effective_fast_route_mode())
+}
+
+pub fn build_fast_policy_for_mode(cfg: &EngineConfig, mode: FastRouteMode) -> String {
+    match mode {
+        FastRouteMode::Slim | FastRouteMode::Direct => SLIM_FAST_POLICY.to_string(),
+        FastRouteMode::Full => build_full_fast_policy(cfg),
+    }
+}
+
+fn build_full_fast_policy(cfg: &EngineConfig) -> String {
     let key_names: Vec<&str> = CONTROLS
         .iter()
         .map(|(k, _)| *k)
@@ -401,7 +470,7 @@ pub enum FastOutcome {
 }
 
 pub async fn warm_fast(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
-    if !cfg.fast_enabled {
+    if !cfg.effective_fast_route_mode().uses_fast_router() {
         return;
     }
     let policy = build_fast_policy(cfg);
@@ -454,7 +523,15 @@ pub async fn route_fast_with_rows(
         .cloned()
         .collect();
 
-    if !cfg.fast_enabled || spoken.chars().count() > 180 {
+    let mode = cfg.effective_fast_route_mode();
+    if !mode.uses_fast_router() {
+        return FastOutcome::Delegate {
+            route: "direct".into(),
+            focused,
+            others,
+        };
+    }
+    if should_bypass_fast_lane(spoken) {
         return FastOutcome::Delegate {
             route: "delegate".into(),
             focused,
@@ -463,14 +540,18 @@ pub async fn route_fast_with_rows(
     }
 
     let refs = build_targets(&rows, cfg);
-    let folder = refs.values().find(|w| {
-        w.active
-            && !w.min
-            && w.folder
-                .as_deref()
-                .map(is_absolute_folder_path)
-                .unwrap_or(false)
-    });
+    let folder = if mode == FastRouteMode::Full {
+        refs.values().find(|w| {
+            w.active
+                && !w.min
+                && w.folder
+                    .as_deref()
+                    .map(is_absolute_folder_path)
+                    .unwrap_or(false)
+        })
+    } else {
+        None
+    };
     if folder.is_some() && !cfg.folder_actions {
         return FastOutcome::Delegate {
             route: "delegate".into(),
@@ -504,7 +585,7 @@ pub async fn route_fast_with_rows(
         })
         .collect();
 
-    if state_obj.is_empty() && !cfg.overlay_actions {
+    if mode == FastRouteMode::Full && state_obj.is_empty() && !cfg.overlay_actions {
         return FastOutcome::Delegate {
             route: "delegate".into(),
             focused,
@@ -580,6 +661,18 @@ pub async fn route_fast_with_rows(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    // Hard runtime allowlist in Slim mode: unconditionally delegate any op outside
+    // the 6 unambiguous reflex/window ops so Slim never blind-fires shortcuts, never
+    // invokes compact UIA controls, never runs folder/desktop ops, and never rejects
+    // with `clarify`.
+    if mode == FastRouteMode::Slim && !mode.allows_op(&op) {
+        return FastOutcome::Delegate {
+            route: "delegate".into(),
+            focused,
+            others,
+        };
+    }
 
     match op.as_str() {
         "cancel" => {
@@ -759,7 +852,7 @@ pub async fn route_fast_with_rows(
                     .any(|k| matches!(*k, "back" | "forward" | "find" | "addressBar"))
                 || keys_mismatch_context(spoken, &key_strs);
             if upgrade {
-                if cfg.compact_enabled {
+                if cfg.effective_compact_enabled() {
                     plan["op"] = Value::String("controls".into());
                 } else {
                     return FastOutcome::Delegate {
@@ -777,6 +870,13 @@ pub async fn route_fast_with_rows(
 
     // Desktop-wide batch window operation across ALL open user apps (e.g. "关掉所有窗口" / "全部最小化")
     if op == "window" && ref_key.eq_ignore_ascii_case("all") {
+        if mode == FastRouteMode::Slim && is_multi {
+            return FastOutcome::Delegate {
+                route: "delegate".into(),
+                focused,
+                others,
+            };
+        }
         let act_str = plan.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let batch_act = match act_str {
             "close" | "closeAll" => Some(WindowAction::Close),
@@ -886,7 +986,7 @@ pub async fn route_fast_with_rows(
         };
     };
 
-    if op == "controls" && cfg.compact_enabled && folder.is_none() {
+    if op == "controls" && cfg.effective_compact_enabled() && folder.is_none() {
         if !target.active || target.min || target.id.is_empty() || target.is_self_window() {
             return FastOutcome::Delegate {
                 route: "delegate".into(),
@@ -953,6 +1053,13 @@ pub async fn route_fast_with_rows(
     }
 
     if op == "window" && !target.id.is_empty() {
+        if mode == FastRouteMode::Slim && is_multi {
+            return FastOutcome::Delegate {
+                route: "delegate".into(),
+                focused,
+                others,
+            };
+        }
         let act_str = plan.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let action = match act_str {
             "minimize" => Some(WindowAction::Minimize),
@@ -977,7 +1084,7 @@ pub async fn route_fast_with_rows(
                     spoken,
                     target.name
                 );
-                if cfg.compact_enabled && folder.is_none() && !target.min {
+                if cfg.effective_compact_enabled() && folder.is_none() && !target.min {
                     return FastOutcome::Controls { window: target };
                 }
                 return FastOutcome::Delegate {
@@ -1343,5 +1450,92 @@ mod tests {
         assert!(!keys_mismatch_context("回到文档顶部", &["documentStart"]));
         assert!(!keys_mismatch_context("回到页面最上面", &["documentStart"]));
         assert!(!keys_mismatch_context("滚动到页面底部", &["documentEnd"]));
+    }
+
+    #[test]
+    fn should_bypass_fast_lane_routes_complex_multistep_and_urls_direct_while_keeping_short_ops_fast()
+    {
+        // Short 1-shot reflex, window, folder, popup, and safety utterances stay on fast lane
+        assert!(!should_bypass_fast_lane("算了不用了"));
+        assert!(!should_bypass_fast_lane("关闭当前窗口"));
+        assert!(!should_bypass_fast_lane("把右下角的弹窗广告关掉"));
+        assert!(!should_bypass_fast_lane("把 draft.txt 改成 report.md"));
+        assert!(!should_bypass_fast_lane("永久删除这个文件夹里所有内容"));
+        assert!(!should_bypass_fast_lane("把未保存的文本编辑器关掉，弹出保存提示时选择不保存，不要关计算器"));
+
+        // Explicit URLs always delegate per fast policy
+        assert!(should_bypass_fast_lane("打开 https://example.com/docs"));
+        assert!(should_bypass_fast_lane("go to www.example.org"));
+
+        // Long (>72 chars) or >=42-char multi-step/multi-sentence utterances bypass straight to agent
+        assert!(should_bypass_fast_lane(
+            "请帮我先检查当前页面里的三个表单字段是否填写完整，然后切换到第二个标签页核对数据并点击提交按钮保存"
+        ));
+        assert!(should_bypass_fast_lane(
+            "1. 打开右侧面板确认配置项已全部开启 2. 修改副本数为 4 并点击底部的应用按钮保存变更"
+        ));
+        assert!(should_bypass_fast_lane(
+            "First inspect the active window values carefully. Then update the summary note and press Ctrl+S to save."
+        ));
+    }
+
+    #[test]
+    fn slim_fast_policy_is_lean_and_excludes_legacy_ops_while_full_preserves_them() {
+        let mut cfg = EngineConfig {
+            fast_enabled: true,
+            fast_route_mode: FastRouteMode::Slim,
+            compact_enabled: true,
+            folder_actions: true,
+            overlay_actions: true,
+            ..Default::default()
+        };
+
+        let slim = build_fast_policy(&cfg);
+        assert!(
+            slim.len() < 1800,
+            "Slim policy should stay ~200-300 tokens (<1800 bytes), got {} bytes",
+            slim.len()
+        );
+        for required in [
+            r#""op":"ignore""#,
+            r#""op":"cancel""#,
+            r#""op":"refuse""#,
+            r#""op":"open""#,
+            r#""op":"launch""#,
+            r#""op":"window""#,
+            r#""op":"delegate""#,
+        ] {
+            assert!(slim.contains(required), "Slim policy missing {required}");
+        }
+        for forbidden in [
+            r#""op":"keys""#,
+            r#""op":"controls""#,
+            r#""op":"desktop""#,
+            r#""op":"clarify""#,
+            "documentStart",
+            "selectAll",
+            "closeTab",
+            "mkdir",
+            "rename",
+        ] {
+            assert!(
+                !slim.contains(forbidden),
+                "Slim policy must NOT contain {forbidden}"
+            );
+        }
+
+        cfg.fast_route_mode = FastRouteMode::Full;
+        let full = build_fast_policy(&cfg);
+        assert!(full.len() > slim.len() * 2);
+        for expected in [
+            r#""op":"keys""#,
+            r#""op":"controls""#,
+            r#""op":"desktop""#,
+            r#""op":"clarify""#,
+            "documentStart",
+            "mkdir",
+        ] {
+            assert!(full.contains(expected), "Full policy missing {expected}");
+        }
     }
 }

@@ -8,7 +8,10 @@ use anyhow::{anyhow, Result};
 use base64::Engine;
 use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_ACCESS_DENIED, HLOCAL};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
+    HLOCAL,
+};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -20,8 +23,53 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\KV-Dive-SingleInstance";
+
+/// Process-level Windows single-instance guard backed by a named kernel Mutex.
+/// Automatically released by the OS on normal drop OR unexpected termination.
+pub struct InstanceLock {
+    handle: HANDLE,
+}
+
+// Kernel mutex handles are process-wide and safe to drop from any thread in this process.
+unsafe impl Send for InstanceLock {}
+
+impl InstanceLock {
+    pub fn acquire_default() -> Result<Self> {
+        Self::acquire_named(SINGLE_INSTANCE_MUTEX)
+    }
+
+    pub fn acquire_named(name: &str) -> Result<Self> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr()))
+                .map_err(|e| anyhow!("CreateMutexW('{}') failed: {e}", name))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return Err(anyhow!(
+                    "Another KV-Dive instance is already running (mutex '{}'). \
+                     Use the system tray icon to control or exit it, or set DIVE_NO_LOCK=1 to override.",
+                    name
+                ));
+            }
+            Ok(Self { handle })
+        }
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("KV-Dive");
@@ -221,5 +269,23 @@ mod tests {
             Some("plain-key")
         );
         assert_eq!(protect_secret_dpapi("   ").unwrap(), "");
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_duplicate_and_releases_on_drop() {
+        let name = format!("Local\\KV-Dive-Test-{}", std::process::id());
+        let first = InstanceLock::acquire_named(&name).expect("first lock should succeed");
+        let dup = InstanceLock::acquire_named(&name);
+        assert!(dup.is_err(), "duplicate mutex acquisition must fail");
+        assert!(
+            dup.err()
+                .unwrap()
+                .to_string()
+                .contains("Another KV-Dive instance is already running"),
+            "error should explain existing instance"
+        );
+        drop(first);
+        let third = InstanceLock::acquire_named(&name).expect("lock after drop should succeed");
+        drop(third);
     }
 }

@@ -75,6 +75,17 @@ impl InstanceLock {
     }
 }
 
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the fd so a
+        // concurrently forked child between `fork()` and `exec()` cannot briefly hold
+        // the advisory lock past `Drop`.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

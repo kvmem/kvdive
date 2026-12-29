@@ -8,6 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Rich Per-Turn Speed/KV Telemetry & Offline `kv-dive replay` (#20, with telemetry design credit to #23)**:
+  - Extended `turns.jsonl` (`TurnTraceRecord`) with backward-compatible per-turn LLM call counts, prefill/decode/tool timings, `decode_tok_s`, `kv_evictions`, `tool_steps`, and `anomaly_flags`, plus offline `kv-dive replay` (`--last`, `--slowest`, `--anomalies`, `--json`, `--export-fixture`).
+- **Multi-Protocol LLM Support & Bilingual Docs (#6, #7)**:
+  - Added OpenAI Responses API (`/v1/responses`) and Anthropic Messages API (`/v1/messages`) protocol adapters, strict per-provider API key isolation, proxy-aware remote HTTP routing, and bilingual documentation hub (`README.zh-CN.md`, `docs/deployment*.md`, `scripts/setup-linux.sh`).
+- **Composable Dual-Brain Desktop MCP Bridge & Continuous Vector Drawing (#14, #22, #24, #25)**:
+  - Added cross-platform `draw_path` 2D vector drawing engine, pure-vision `canvas_box` detection, authenticated loopback Streamable HTTP `/mcp` desktop bridge (`:18201/mcp`) sharing live eyes/hands with slow-brain workers under `ForegroundGate`, 4-signal stall watchdog with SHA-256 loop fingerprinting, and ruler-free `screenshot(save_path)` export.
+- **KVMem Co-Design, Live Thinking Controls, 3-Tier Fast Dispatch & Visual-Dirty Refresh (#18, #26, #27, #28, #32, #33, #34)**:
+  - Added read-only `dive-agent-anchor` with strict `kv_pin` / `kv_pin_native`, append-only dual-watermark post-turn background compaction with alternating `dive-agent-a/b` CAS switching and trailing `waiting` prefill boundary, append-only `visual_dirty` screenshot refresh, HUD live thinking controls (`adaptive` / `on` / `off` / `server`), 3-tier `FastRouteMode` (`slim` / `direct` / `full`) with live HUD switching, and `kv-dive doctor` local GPU/KVMem diagnostics.
 - **Session-Based Voice Control (`session` default, plus `ptt` & `continuous`)**:
   - Launches quietly in **Standby** (mic gated to silence, zero accidental wakes); single-tap `Alt+V` (Windows & Linux) or click the HUD mic button to enter a hands-free multi-turn voice session; exit naturally via local 0 ms voice commands (`结束语音` / `退出语音` / `先不用了` / `休眠` / `待命` / `闭麦` / `stop listening`, without hijacking app-close commands or `Cancel`), another `Alt+V` tap, or configurable idle auto-standby (`DIVE_VOICE_IDLE_SEC=180`).
   - Upgraded the HUD `⚙` Settings drawer with 3-way Voice Mode (`语音会话` / `按住说话` / `始终监听`), Speaker Echo Suppression (`回声消除` / `强抑制` / `关闭`), and Idle Auto-Standby selectors.
@@ -17,6 +25,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- **Input Safety, HUD Settings Stability & Cross-Platform Audio/Focus Polish (#8, #9, #10, #11, #12, #13, #15, #19, #30, #31)**:
+  - Unified Win32 `SendInput` synthetic tagging (`dwExtraInfo`) with source-level regression checks, error propagation, and a generic consecutive-failure circuit breaker.
+  - Prevented HUD Settings dropdown collapse via SSE freeze during interaction, WebView2 popup focus handling, and soft voice pause (`hud_paused`).
+  - Added Linux/Windows single-key Push-to-Talk (`Right Ctrl`), headphone AEC auto-bypass, external media peak guard, split SSE first-byte/idle timeouts, generic `final_verify` checks, and Linux WebKitGTK HUD transparency/focus fixes.
 - **Multi-Monitor & Mixed-DPI External Display Support (`crates/kv-win/src/{display_geom,capture_win,input_win,windows_win,hud_win,hud_webview}.rs`, `crates/kv-linux/src/input_linux.rs`)**:
   - Enabled process-wide `PER_MONITOR_AWARE_V2` DPI awareness at Windows startup (`init_process_dpi_awareness`), eliminating mixed-DPI `SendInput` and hook coordinate drift on laptop + external monitor setups.
   - Replaced primary-monitor-only `SM_CXSCREEN` / `SM_CYSCREEN` clamping across window capture, grayscale diffing, `zoom_region`, 1:1 `crop_screen`, full-screen overlay capture, `topmost_overlays`, and `click_screen_guarded` with full virtual desktop bounds (`SM_X/Y/CX/CYVIRTUALSCREEN`, supporting negative left/top monitor origins and maximized `-8 px` borders) shared 1:1 between capture and relative click/drag.

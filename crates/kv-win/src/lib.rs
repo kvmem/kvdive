@@ -1,8 +1,15 @@
+pub mod audio_monitor;
 pub mod display_geom;
 pub mod folder;
 pub mod hud_render;
 #[allow(dead_code)]
 pub(crate) mod hud_state;
+
+pub use audio_monitor::{
+    is_external_playback_sounding, probe_default_render_endpoint, AudioEndpointFormFactor,
+    MediaGateTracker, MediaGuardMode, PlaybackGateEvent, RenderEndpointInfo, SessionSoundActivity,
+    SpeakerPlaybackMonitor,
+};
 
 #[cfg(windows)]
 mod apps_win;
@@ -24,13 +31,16 @@ mod win_system;
 mod windows_win;
 
 #[cfg(windows)]
+pub(crate) const KVDIVE_INPUT_EXTRA_INFO: usize = 0x4B56_4456;
+
+#[cfg(windows)]
 pub use hud_win::{HudHandle, HudSignal};
 #[cfg(windows)]
 pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
 #[cfg(windows)]
 pub use win_system::{
     is_autostart_enabled, is_current_process_elevated, protect_secret_dpapi,
-    set_autostart_enabled, unprotect_secret_dpapi,
+    set_autostart_enabled, unprotect_secret_dpapi, InstanceLock,
 };
 
 #[cfg(not(windows))]
@@ -44,6 +54,14 @@ mod stub {
     #[derive(Clone)]
     pub struct HudHandle;
 
+    pub struct InstanceLock;
+
+    impl InstanceLock {
+        pub fn acquire_default() -> Result<Self> {
+            Ok(Self)
+        }
+    }
+
     impl HudHandle {
         pub fn start(_headless: bool, _takeover: bool, _tx: UnboundedSender<HudSignal>) -> Self {
             Self
@@ -51,9 +69,14 @@ mod stub {
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
+        pub fn set_hud_paused(&self, _paused: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
+        pub fn ptt_shortcut_label(&self) -> Option<String> {
+            None
+        }
+        pub fn set_takeover_active(&self, _active: bool) {}
         pub fn begin_turn(&self, _prompt: &str) {}
         pub fn push_activity(&self, _ev: &ActivityEvent) {}
         pub fn finish_turn(&self, _state: &str, _label: &str, _reply: &str, _elapsed_ms: u64) {}
@@ -150,7 +173,7 @@ mod stub {
 }
 
 #[cfg(not(windows))]
-pub use stub::{HudHandle, HudSignal, WinDesktopBackend};
+pub use stub::{HudHandle, HudSignal, InstanceLock, WinDesktopBackend};
 
 #[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {
@@ -243,25 +266,34 @@ mod win_impl {
         ) -> Result<bool> {
             let t = target.clone();
             let c = chords.to_vec();
-            let ok = tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c)).await?;
-            if ok {
-                capture_win::invalidate_capture_cache();
-            }
-            Ok(ok)
+            let res = tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c))
+                .await?
+                .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
         }
 
         async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
             let t = target.clone();
             let s = text.to_string();
-            Ok(tokio::task::spawn_blocking(move || input_win::paste_text_sync(&t, &s)).await?)
+            let res = tokio::task::spawn_blocking(move || input_win::paste_text_sync(&t, &s))
+                .await?
+                .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
         }
 
         async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool> {
             let t = target.clone();
-            Ok(
+            let res =
                 tokio::task::spawn_blocking(move || input_win::scroll_window_sync(&t, delta_lines))
-                    .await?,
-            )
+                    .await?
+                    .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
         }
 
         async fn click_window_relative(
@@ -271,10 +303,19 @@ mod win_impl {
             y_thousandths: i32,
         ) -> Result<bool> {
             let t = target.clone();
-            Ok(tokio::task::spawn_blocking(move || {
-                input_win::click_window_relative_sync(&t, x_thousandths, y_thousandths)
+            let res = tokio::task::spawn_blocking(move || {
+                input_win::click_window_relative_button_sync(
+                    &t,
+                    x_thousandths,
+                    y_thousandths,
+                    MouseButton::Left,
+                )
             })
-            .await?)
+            .await?
+            .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
         }
 
         async fn click_window_relative_button(
@@ -285,7 +326,7 @@ mod win_impl {
             button: MouseButton,
         ) -> Result<bool> {
             let t = target.clone();
-            let ok = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 input_win::click_window_relative_button_sync(
                     &t,
                     x_thousandths,
@@ -293,11 +334,11 @@ mod win_impl {
                     button,
                 )
             })
-            .await?;
-            if ok {
-                capture_win::invalidate_capture_cache();
-            }
-            Ok(ok)
+            .await?
+            .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
         }
 
         async fn drag_window_relative(
@@ -309,7 +350,7 @@ mod win_impl {
             to_y_thousandths: i32,
         ) -> Result<bool> {
             let t = target.clone();
-            let ok = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 input_win::drag_window_relative_sync(
                     &t,
                     from_x_thousandths,
@@ -318,11 +359,28 @@ mod win_impl {
                     to_y_thousandths,
                 )
             })
-            .await?;
-            if ok {
-                capture_win::invalidate_capture_cache();
-            }
-            Ok(ok)
+            .await?
+            .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
+        }
+
+        async fn stroke_paths(
+            &self,
+            target: &WindowInfo,
+            strokes: &[Vec<[i32; 2]>],
+        ) -> Result<bool> {
+            let t = target.clone();
+            let s = strokes.to_vec();
+            let res = tokio::task::spawn_blocking(move || {
+                input_win::stroke_paths_window_relative_sync(&t, &s)
+            })
+            .await?
+            .map_err(anyhow::Error::msg);
+            capture_win::invalidate_capture_cache();
+            res?;
+            Ok(true)
         }
 
         async fn read_uia(
@@ -370,6 +428,10 @@ mod win_impl {
                 }
             }
             Ok(ok)
+        }
+
+        async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+            self.uia.element_at_point(x, y).await
         }
 
         async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String> {
@@ -468,3 +530,133 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::WinDesktopBackend;
+
+#[cfg(test)]
+mod input_tag_regression_tests {
+    /// Strip `#[cfg(test)]` tail blocks and line/block comments so the source check inspects
+    /// only production Rust code (and runs identically on both Windows and Linux CI).
+    fn strip_comments_and_tests(src: &str) -> String {
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let bytes = prod.as_bytes();
+        let mut out = String::with_capacity(prod.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                // Preserve string literals verbatim so `"https://..."` or `"/*"` never gets stripped.
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        let ch = prod[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        if i < bytes.len() {
+                            let esc = prod[i..].chars().next().unwrap();
+                            out.push(esc);
+                            i += esc.len_utf8();
+                        }
+                    } else if bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = prod[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i + 1 < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        let ch = prod[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
+                    }
+                }
+                if depth > 0 {
+                    break;
+                }
+            } else {
+                let ch = prod[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn has_untagged_dw_extra_info_zero(prod_code: &str) -> bool {
+        let compact: String = prod_code
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let mut rest = compact.as_str();
+        while let Some(pos) = rest.find("dwExtraInfo:0") {
+            let after = &rest[pos + "dwExtraInfo:0".len()..];
+            // Read the full numeric literal token (e.g. `0`, `0usize`, `0_usize`, `0x0`, `0x4B56`).
+            let tok_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let tail = &after[..tok_len];
+            let is_zero_literal = tail.is_empty()
+                || tail.starts_with("usize")
+                || tail.starts_with("_usize")
+                || tail
+                    .strip_prefix('x')
+                    .or_else(|| tail.strip_prefix('X'))
+                    .is_some_and(|hex| {
+                        let digits = hex
+                            .trim_end_matches("usize")
+                            .trim_matches('_');
+                        !digits.is_empty() && digits.chars().all(|c| c == '0' || c == '_')
+                    })
+                || tail.chars().all(|c| c == '0' || c == '_');
+            if is_zero_literal {
+                return true;
+            }
+            rest = &after[tok_len..];
+        }
+        false
+    }
+
+    #[test]
+    fn windows_sendinput_sources_have_zero_untagged_dw_extra_info_zero() {
+        for (name, src) in [
+            ("input_win.rs", include_str!("input_win.rs")),
+            ("windows_win.rs", include_str!("windows_win.rs")),
+        ] {
+            let prod = strip_comments_and_tests(src);
+            assert!(
+                prod.contains("KVDIVE_INPUT_EXTRA_INFO"),
+                "{name} must tag SendInput events with KVDIVE_INPUT_EXTRA_INFO"
+            );
+            assert!(
+                !has_untagged_dw_extra_info_zero(&prod),
+                "{name} contains forbidden untagged `dwExtraInfo: 0` in production SendInput code"
+            );
+        }
+        // Self-check the detector catches untagged zero variants while allowing non-zero hex tags.
+        assert!(has_untagged_dw_extra_info_zero("mi: MOUSEINPUT { dwExtraInfo: 0, }"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo : 0\n}"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo: 0usize,"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo: 0_usize,"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo: 0x0,"));
+        assert!(!has_untagged_dw_extra_info_zero("dwExtraInfo: 0x4B56_4456,"));
+        assert!(!has_untagged_dw_extra_info_zero("dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,"));
+        // URL strings must not be stripped as line comments.
+        let kept = strip_comments_and_tests("let u = \"https://example.com\";\ndwExtraInfo: 0,");
+        assert!(has_untagged_dw_extra_info_zero(&kept));
+    }
+}

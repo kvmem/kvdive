@@ -8,15 +8,16 @@ use kv_core::types::{
     WorkerHudStatus,
 };
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    BOOL, COLORREF, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject,
@@ -32,11 +33,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
+    MOD_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -45,18 +48,19 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowsHookExW, ShowWindow,
-    SystemParametersInfoW, TrackPopupMenuEx, TranslateMessage, UnhookWindowsHookEx,
-    UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON, HTCLIENT, HTTRANSPARENT, ICONINFO,
-    KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    MSLLHOOKSTRUCT, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindow,
+    KillTimer, PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    SendMessageTimeoutW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx, TranslateMessage,
+    UnhookWindowsHookEx, UpdateLayeredWindow, GWL_EXSTYLE, HHOOK, HICON, HTCLIENT, HTTRANSPARENT,
+    ICONINFO, KBDLLHOOKSTRUCT, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSCREEN, SM_CYSCREEN,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -73,6 +77,8 @@ const WM_HUD_WHEEL: u32 = WM_APP + 10;
 pub(crate) const WM_HUD_SHOW_MENU: u32 = WM_APP + 11;
 const WM_HUD_PTT: u32 = WM_APP + 12;
 const WM_HUD_VOICE_TOGGLE: u32 = WM_APP + 13;
+const WM_HUD_CAPTURE_HIDE: u32 = WM_APP + 14;
+const WM_HOOK_SYNC_MOUSE: u32 = WM_APP + 101;
 
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
@@ -88,9 +94,12 @@ const MENU_QUIT: u32 = 1006;
 const MENU_TOGGLE_DRAWER: u32 = 1007;
 const MENU_SPOTLIGHT: u32 = 1008;
 const MENU_AUTOSTART: u32 = 1009;
+const MENU_CAPTURE_VISIBLE: u32 = 1010;
 
 const TIMER_ANIM: usize = 101;
+const TIMER_PTT_WATCHDOG: usize = 102;
 const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
+const PTT_WATCHDOG_INTERVAL_MS: u32 = 180;
 const HALO_DURATION_MS: f32 = 940.0;
 const PREVIEW_DURATION_MS: f32 = 760.0;
 const DOUBLE_ESC_WINDOW_MS: u64 = 450;
@@ -99,8 +108,97 @@ const MAX_STEP_ROWS: usize = 32;
 const MAX_HISTORY_ENTRIES: usize = 6;
 const MAX_DRAWER_BODY_CONTENT_DP: f32 = 2400.0;
 
+const VK_MENU_CODE: u32 = 0x12;
 const VK_ESCAPE_CODE: u32 = 0x1B;
 const VK_SPACE_CODE: u32 = 0x20;
+const VK_RCONTROL_CODE: u32 = 0xA3;
+const VK_LMENU_CODE: u32 = 0xA4;
+const VK_RMENU_CODE: u32 = 0xA5;
+
+/// Parse `DIVE_PTT_KEY` into `(Option<vk_code>, display_label)`.
+/// Defaults to Right Ctrl (`0xA3`), which has zero menu-bar focus side effects on Windows.
+pub(crate) fn resolve_ptt_key_from_str(raw: &str) -> (Option<u32>, String) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "0" | "disabled" => (None, "未启用".into()),
+        "ralt" | "rightalt" | "right_alt" | "right-alt" => (Some(VK_RMENU_CODE), "右Alt".into()),
+        "f2" => (Some(0x71), "F2".into()),
+        "f8" => (Some(0x77), "F8".into()),
+        "f9" => (Some(0x78), "F9".into()),
+        "pause" => (Some(0x13), "Pause".into()),
+        "scrolllock" | "scroll" => (Some(0x91), "ScrollLock".into()),
+        "capslock" | "caps" => (Some(0x14), "CapsLock".into()),
+        _ => (Some(VK_RCONTROL_CODE), "右Ctrl".into()),
+    }
+}
+
+pub(crate) fn resolve_ptt_key_env() -> (Option<u32>, String) {
+    let raw = std::env::var("DIVE_PTT_KEY").unwrap_or_default();
+    resolve_ptt_key_from_str(&raw)
+}
+
+/// Install `WH_KEYBOARD_LL` whenever voice/HUD/takeover is active unless explicitly disabled
+/// via `DIVE_LL_HOOKS=0`.
+#[inline]
+fn should_install_keyboard_hook(
+    ll_hooks_enabled: bool,
+    takeover_enabled: bool,
+    headless: bool,
+    ptt_key_enabled: bool,
+) -> bool {
+    ll_hooks_enabled && (takeover_enabled || !headless || ptt_key_enabled)
+}
+
+/// Parse `DIVE_LL_HOOKS` escape hatch (`0`/`false`/`off`/`no`/`disabled` disables low-level hooks).
+fn parse_ll_hooks_enabled_from_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no" | "disabled"
+    )
+}
+
+fn resolve_ll_hooks_enabled_env() -> bool {
+    let raw = std::env::var("DIVE_LL_HOOKS").unwrap_or_default();
+    parse_ll_hooks_enabled_from_str(&raw)
+}
+
+/// Only filter synthetic events injected by KV-Dive itself (`KVDIVE_INPUT_EXTRA_INFO`), so
+/// remote-desktop `SendInput()` tools (e.g. UU Remote / ToDesk / RDP) still work with
+/// `Alt+V` voice controls, Double-Esc, and active-turn physical takeover.
+#[inline]
+fn is_self_injected_input(extra_info: usize) -> bool {
+    extra_info == crate::KVDIVE_INPUT_EXTRA_INFO
+}
+
+/// Emit `WM_PHYSICAL_INPUT` only while takeover is enabled, an agent turn is actively running,
+/// and no confirmation dialog is currently waiting on user pointer interaction.
+#[inline]
+fn should_emit_physical_takeover(
+    takeover_enabled: bool,
+    agent_active: bool,
+    confirm_active: bool,
+) -> bool {
+    takeover_enabled && agent_active && !confirm_active
+}
+
+/// Install `WH_MOUSE_LL` strictly on demand: only when an active turn needs takeover monitoring
+/// or when the legacy GDI pinned drawer needs mouse-wheel forwarding.
+#[inline]
+fn should_install_mouse_hook(
+    ll_hooks_enabled: bool,
+    takeover_enabled: bool,
+    agent_active: bool,
+    webview_active: bool,
+    drawer_pinned: bool,
+) -> bool {
+    if !ll_hooks_enabled {
+        return false;
+    }
+    (takeover_enabled && agent_active) || (!webview_active && drawer_pinned)
+}
 
 const HK_STOP: i32 = 1;
 const HK_MUTE: i32 = 2;
@@ -113,11 +211,11 @@ use crate::hud_state::{
 };
 
 struct HudRuntimeWindows {
-    hud: HWND,
     halo: HWND,
     edges: [HWND; 4],
     edges_visible: bool,
     halo_visible: bool,
+    legacy_hud_visible: bool,
     interactive: bool,
     anim_running: bool,
     tray_added: bool,
@@ -126,13 +224,25 @@ struct HudRuntimeWindows {
     boot_at: Instant,
 }
 
-static GLOBAL_HUD_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
+static HUD_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+static HALO_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
+static EDGE_HWNDS_ATOMIC: [AtomicIsize; 4] = [
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+];
+static HUD_SCREEN_RECT_ATOMIC: [AtomicI32; 4] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
 static GLOBAL_HUD_STATE: OnceLock<Mutex<HudVisualState>> = OnceLock::new();
 static GLOBAL_HALO_STATE: OnceLock<Mutex<Option<HaloAnimState>>> = OnceLock::new();
 static GLOBAL_CONFIRM_STATE: OnceLock<Mutex<Option<PendingConfirm>>> = OnceLock::new();
 static GLOBAL_CONFIRM_RECTS: OnceLock<Mutex<ConfirmButtonRects>> = OnceLock::new();
 static GLOBAL_ACTION_RECTS: OnceLock<Mutex<HudActionRects>> = OnceLock::new();
-static GLOBAL_HUD_SCREEN_RECT: OnceLock<Mutex<[i32; 4]>> = OnceLock::new();
 static GLOBAL_HUD_HUB: OnceLock<Mutex<Option<HudHub>>> = OnceLock::new();
 static GLOBAL_BALLOON: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 
@@ -142,6 +252,11 @@ thread_local! {
 static GLOBAL_SIGNAL_TX: OnceLock<Mutex<Option<UnboundedSender<HudSignal>>>> = OnceLock::new();
 static GLOBAL_WINDOWS: OnceLock<Mutex<Option<HudRuntimeWindows>>> = OnceLock::new();
 static HOOK_BOOT_TIME: OnceLock<Instant> = OnceLock::new();
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LL_HOOKS_ALLOWED: AtomicBool = AtomicBool::new(true);
+static AGENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static USER_INTERRUPT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
 static TAKEOVER_ENABLED: AtomicBool = AtomicBool::new(false);
 static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -151,7 +266,292 @@ static PENDING_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 /// 0 = disabled (text-only), 1 = session/continuous tap toggle (Alt+V), 2 = hold-to-talk PTT (Alt+V).
 static VOICE_HOTKEY_MODE: AtomicU8 = AtomicU8::new(0);
 static VOICE_TOGGLE_DOWN: AtomicBool = AtomicBool::new(false);
-static PTT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Single-key global hold-to-talk VK code (`DIVE_PTT_KEY`, default `VK_RCONTROL = 0xA3`; `0` = off).
+static PTT_VK_CODE: AtomicU32 = AtomicU32::new(VK_RCONTROL_CODE);
+/// True while the configured `DIVE_PTT_KEY` single-key PTT is physically held down.
+static PTT_HELD: AtomicBool = AtomicBool::new(false);
+/// True while the `Alt+V` PTT chord (in `VoiceMode::Ptt`) is held down.
+static ALT_V_PTT_HELD: AtomicBool = AtomicBool::new(false);
+static HUD_CAPTURE_VISIBLE: AtomicBool = AtomicBool::new(true);
+static TEMP_CAPTURE_HIDE_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+fn lock_windows() -> std::sync::MutexGuard<'static, Option<HudRuntimeWindows>> {
+    GLOBAL_WINDOWS
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_hwnd_atomics(hud_hwnd: HWND) {
+    if HUD_HWND_ATOMIC
+        .compare_exchange(
+            hud_hwnd.0 as isize,
+            0,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        HALO_HWND_ATOMIC.store(0, Ordering::Release);
+        for slot in &EDGE_HWNDS_ATOMIC {
+            slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn request_mouse_hook_sync() {
+    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_HOOK_SYNC_MOUSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn set_agent_active(active: bool) {
+    let prev = AGENT_ACTIVE.swap(active, Ordering::SeqCst);
+    if prev != active {
+        request_mouse_hook_sync();
+    }
+}
+
+pub(crate) fn is_agent_active() -> bool {
+    AGENT_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn user_interrupt_epoch() -> u64 {
+    USER_INTERRUPT_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_user_interrupt_epoch() {
+    USER_INTERRUPT_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+fn stop_input_hook_thread() {
+    HOOK_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn sync_mouse_hook_on_thread(hinst: HMODULE, hk_ms: &mut Option<HHOOK>) {
+    let want = should_install_mouse_hook(
+        LL_HOOKS_ALLOWED.load(Ordering::Acquire),
+        TAKEOVER_ENABLED.load(Ordering::Acquire),
+        AGENT_ACTIVE.load(Ordering::Acquire),
+        hud_webview::is_webview_active(),
+        DRAWER_PINNED.load(Ordering::Acquire),
+    );
+    if want && hk_ms.is_none() {
+        *hk_ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).ok();
+    } else if !want {
+        if let Some(m) = hk_ms.take() {
+            let _ = UnhookWindowsHookEx(m);
+        }
+    }
+}
+
+fn spawn_input_hook_thread() -> Option<std::thread::JoinHandle<()>> {
+    HOOK_SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<u32>(1);
+    let handle = std::thread::Builder::new()
+        .name("kv-input-hook".into())
+        .spawn(move || unsafe {
+            // Pure minimal Win32 message thread: NO COM, NO WebView2, NO tray/GDI/menu, NO locks.
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+            let tid = GetCurrentThreadId();
+            HOOK_THREAD_ID.store(tid, Ordering::Release);
+            let _ = ready_tx.send(tid);
+
+            if HOOK_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                let _ = HOOK_THREAD_ID.compare_exchange(
+                    tid,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                );
+                return;
+            }
+
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let hk_kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).ok();
+            let mut hk_ms: Option<HHOOK> = None;
+            sync_mouse_hook_on_thread(hinst, &mut hk_ms);
+
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                if msg.message == WM_HOOK_SYNC_MOUSE {
+                    sync_mouse_hook_on_thread(hinst, &mut hk_ms);
+                }
+            }
+
+            if let Some(m) = hk_ms.take() {
+                let _ = UnhookWindowsHookEx(m);
+            }
+            if let Some(k) = hk_kb {
+                let _ = UnhookWindowsHookEx(k);
+            }
+            let _ =
+                HOOK_THREAD_ID.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::Relaxed);
+        })
+        .ok()?;
+    let _ = ready_rx.recv_timeout(Duration::from_millis(500));
+    Some(handle)
+}
+
+/// Parse `DIVE_HUD_CAPTURE_VISIBLE` / `DIVE_CAPTURE_VISIBLE` (`0`/`false`/`off`/`no`/`disabled`
+/// keeps the HUD permanently hidden from screen capture via `WDA_EXCLUDEFROMCAPTURE`).
+fn parse_capture_visible_from_str(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    !matches!(low.as_str(), "0" | "false" | "off" | "no" | "disabled")
+}
+
+/// Resolve initial HUD capture visibility from `DIVE_HUD_CAPTURE_VISIBLE` (preferred) or
+/// `DIVE_CAPTURE_VISIBLE`, defaulting to `true` so OBS / screen recording / remote-desktop tools
+/// can see the floating HUD while KV-Dive's own GDI screenshots hide it transiently via RAII.
+fn resolve_capture_visible_from_opts(
+    hud_capture_visible: Option<&str>,
+    capture_visible: Option<&str>,
+) -> bool {
+    if let Some(v) = hud_capture_visible.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_capture_visible_from_str(v);
+    }
+    if let Some(v) = capture_visible.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_capture_visible_from_str(v);
+    }
+    true
+}
+
+fn resolve_capture_visible_env() -> bool {
+    let hud_val = std::env::var("DIVE_HUD_CAPTURE_VISIBLE").ok();
+    let short_val = std::env::var("DIVE_CAPTURE_VISIBLE").ok();
+    resolve_capture_visible_from_opts(hud_val.as_deref(), short_val.as_deref())
+}
+
+#[inline]
+fn should_exclude_hud_from_capture(capture_visible: bool, temp_hide_depth: u32) -> bool {
+    !capture_visible || temp_hide_depth > 0
+}
+
+pub(crate) fn initial_capture_excluded() -> bool {
+    !HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed)
+}
+
+unsafe fn apply_hud_display_affinity(excluded: bool) {
+    let aff = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    let hud_raw = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    if hud_raw != 0 {
+        let _ = SetWindowDisplayAffinity(HWND(hud_raw as *mut core::ffi::c_void), aff);
+    }
+    let halo_raw = HALO_HWND_ATOMIC.load(Ordering::Acquire);
+    if halo_raw != 0 {
+        let _ = SetWindowDisplayAffinity(HWND(halo_raw as *mut core::ffi::c_void), aff);
+    }
+    for slot in &EDGE_HWNDS_ATOMIC {
+        let eh_raw = slot.load(Ordering::Acquire);
+        if eh_raw != 0 {
+            let _ = SetWindowDisplayAffinity(HWND(eh_raw as *mut core::ffi::c_void), aff);
+        }
+    }
+    WV_HOST.with(|cell| {
+        if let Ok(b) = cell.try_borrow() {
+            if let Some(wv) = b.as_ref() {
+                wv.set_capture_excluded(excluded);
+            }
+        }
+    });
+}
+
+fn post_restore_capture_visibility() {
+    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(h as *mut core::ffi::c_void),
+                WM_HUD_CAPTURE_HIDE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// RAII guard that briefly applies `WDA_EXCLUDEFROMCAPTURE` to all KV-Dive HUD/overlay windows
+/// while our own GDI screen capture reads the desktop, then immediately restores remote-desktop
+/// and screen-recording visibility (`WDA_NONE`) when dropped.
+pub(crate) struct CaptureExcludeGuard {
+    engaged: bool,
+    depth: &'static AtomicU32,
+    on_restore: fn(),
+}
+
+fn begin_capture_exclusion_with(
+    capture_visible: bool,
+    has_hwnd: bool,
+    depth: &'static AtomicU32,
+    on_hide: impl FnOnce(),
+    on_restore: fn(),
+) -> CaptureExcludeGuard {
+    if !capture_visible || !has_hwnd {
+        return CaptureExcludeGuard {
+            engaged: false,
+            depth,
+            on_restore,
+        };
+    }
+    if depth.fetch_add(1, Ordering::SeqCst) == 0 {
+        on_hide();
+    }
+    CaptureExcludeGuard {
+        engaged: true,
+        depth,
+        on_restore,
+    }
+}
+
+pub(crate) fn begin_capture_exclusion() -> CaptureExcludeGuard {
+    let capture_visible = HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed);
+    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    begin_capture_exclusion_with(
+        capture_visible,
+        h != 0,
+        &TEMP_CAPTURE_HIDE_DEPTH,
+        || unsafe {
+            let mut res: usize = 0;
+            let _ = SendMessageTimeoutW(
+                HWND(h as *mut core::ffi::c_void),
+                WM_HUD_CAPTURE_HIDE,
+                WPARAM(1),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                120,
+                Some(&mut res),
+            );
+            let _ = DwmFlush();
+        },
+        post_restore_capture_visibility,
+    )
+}
+
+impl Drop for CaptureExcludeGuard {
+    fn drop(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if self.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
+            (self.on_restore)();
+        }
+    }
+}
 
 unsafe impl Send for HudRuntimeWindows {}
 
@@ -162,15 +562,19 @@ fn lock_action_rects() -> std::sync::MutexGuard<'static, HudActionRects> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn lock_hud_screen_rect() -> std::sync::MutexGuard<'static, [i32; 4]> {
-    GLOBAL_HUD_SCREEN_RECT
-        .get_or_init(|| Mutex::new([0, 0, 0, 0]))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+pub(crate) fn update_hud_screen_rect(rect: [i32; 4]) {
+    HUD_SCREEN_RECT_ATOMIC[0].store(rect[0], Ordering::Relaxed);
+    HUD_SCREEN_RECT_ATOMIC[1].store(rect[1], Ordering::Relaxed);
+    HUD_SCREEN_RECT_ATOMIC[2].store(rect[2], Ordering::Relaxed);
+    HUD_SCREEN_RECT_ATOMIC[3].store(rect[3], Ordering::Release);
 }
 
-pub(crate) fn update_hud_screen_rect(rect: [i32; 4]) {
-    *lock_hud_screen_rect() = rect;
+fn load_hud_screen_rect() -> [i32; 4] {
+    let b = HUD_SCREEN_RECT_ATOMIC[3].load(Ordering::Acquire);
+    let l = HUD_SCREEN_RECT_ATOMIC[0].load(Ordering::Relaxed);
+    let t = HUD_SCREEN_RECT_ATOMIC[1].load(Ordering::Relaxed);
+    let r = HUD_SCREEN_RECT_ATOMIC[2].load(Ordering::Relaxed);
+    [l, t, r, b]
 }
 
 pub(crate) fn set_webview_confirm_rects(
@@ -196,7 +600,7 @@ fn lock_hub() -> std::sync::MutexGuard<'static, Option<HudHub>> {
 }
 
 fn is_point_in_hud_screen(sx: i32, sy: i32) -> bool {
-    let r = *lock_hud_screen_rect();
+    let r = load_hud_screen_rect();
     r[2] > r[0] && r[3] > r[1] && point_in_rect(sx, sy, r)
 }
 
@@ -320,7 +724,7 @@ unsafe fn create_tray_hicon(accent: Rgba, worker_active: bool) -> Option<HICON> 
     hicon
 }
 
-unsafe fn sync_tray_icon(hwnd: HWND, wins: &mut HudRuntimeWindows, st: &HudVisualState) {
+unsafe fn sync_tray_icon(hwnd: HWND, st: &HudVisualState) {
     if st.headless {
         return;
     }
@@ -339,9 +743,17 @@ unsafe fn sync_tray_icon(hwnd: HWND, wins: &mut HudRuntimeWindows, st: &HudVisua
         format!("KV-Dive · {}", st.label)
     };
     let sig = format!("{}|{}|{}", st.state, worker_active, tip);
-    if wins.tray_added && wins.tray_sig == sig {
-        return;
-    }
+    let already_added = {
+        let guard = lock_windows();
+        let Some(wins) = guard.as_ref() else {
+            return;
+        };
+        if wins.tray_added && wins.tray_sig == sig {
+            return;
+        }
+        wins.tray_added
+    };
+    // Perform icon creation and cross-process Shell_NotifyIconW with ZERO mutexes held.
     let accent = state_accent(&st.state);
     let new_icon = create_tray_hicon(accent, worker_active);
     let mut nid = NOTIFYICONDATAW {
@@ -360,28 +772,36 @@ unsafe fn sync_tray_icon(hwnd: HWND, wins: &mut HudRuntimeWindows, st: &HudVisua
         ..Default::default()
     };
     write_wide_buf(&mut nid.szTip, &tip);
-    let ok = if !wins.tray_added {
+    let ok = if !already_added {
         Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
     } else {
         Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
     };
-    if ok {
-        wins.tray_added = true;
-        wins.tray_sig = sig;
-        if let Some(old) = wins.tray_icon.replace(new_icon.unwrap_or_default()) {
-            if !old.is_invalid() {
-                let _ = DestroyIcon(old);
-            }
+    let icon_to_destroy = if ok {
+        let mut guard = lock_windows();
+        if let Some(wins) = guard.as_mut() {
+            wins.tray_added = true;
+            wins.tray_sig = sig;
+            wins.tray_icon.replace(new_icon.unwrap_or_default())
+        } else {
+            new_icon
         }
-    } else if let Some(ic) = new_icon {
+    } else {
+        new_icon
+    };
+    if let Some(ic) = icon_to_destroy {
         if !ic.is_invalid() {
             let _ = DestroyIcon(ic);
         }
     }
 }
 
-unsafe fn show_tray_balloon(hwnd: HWND, wins: &HudRuntimeWindows, title: &str, body: &str) {
-    if !wins.tray_added {
+unsafe fn show_tray_balloon(hwnd: HWND, title: &str, body: &str) {
+    let tray_added = lock_windows()
+        .as_ref()
+        .map(|w| w.tray_added)
+        .unwrap_or(false);
+    if !tray_added {
         return;
     }
     let mut nid = NOTIFYICONDATAW {
@@ -512,6 +932,20 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         PCWSTR(h_hud.as_ptr()),
     );
 
+    let cap_vis = HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed);
+    let h_cap_vis = HSTRING::from("允许远程桌面 / 录屏显示浮窗");
+    let cap_vis_flags = if cap_vis {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(
+        hmenu,
+        cap_vis_flags,
+        MENU_CAPTURE_VISIBLE as usize,
+        PCWSTR(h_cap_vis.as_ptr()),
+    );
+
     let h_ws = HSTRING::from("打开慢脑工作区");
     let _ = AppendMenuW(
         hmenu,
@@ -546,6 +980,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+    let prev_fg = GetForegroundWindow();
     let _ = SetForegroundWindow(hwnd);
     let chosen = TrackPopupMenuEx(
         hmenu,
@@ -557,10 +992,19 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     );
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(hmenu);
+    if GetForegroundWindow() == hwnd
+        && prev_fg.0 as isize != 0
+        && prev_fg != hwnd
+        && IsWindow(prev_fg).as_bool()
+    {
+        let _ = SetForegroundWindow(prev_fg);
+    }
 
     match chosen.0 as u32 {
         MENU_MUTE => emit_hud_signal(HudSignal::Mute),
         MENU_STOP => {
+            bump_user_interrupt_epoch();
+            set_agent_active(false);
             let _ = resolve_active_confirm(ConfirmDecision::Stopped);
             emit_hud_signal(HudSignal::Stop);
             tick_visuals(hwnd);
@@ -598,6 +1042,15 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 g.user_hidden = !g.user_hidden;
             }
             tick_visuals(hwnd);
+        }
+        MENU_CAPTURE_VISIBLE => {
+            let next = !HUD_CAPTURE_VISIBLE.load(Ordering::SeqCst);
+            HUD_CAPTURE_VISIBLE.store(next, Ordering::SeqCst);
+            let excluded = should_exclude_hud_from_capture(
+                next,
+                TEMP_CAPTURE_HIDE_DEPTH.load(Ordering::Acquire),
+            );
+            apply_hud_display_affinity(excluded);
         }
         MENU_OPEN_WORKSPACE => emit_hud_signal(HudSignal::OpenWorkspace),
         MENU_AUTOSTART => emit_hud_signal(HudSignal::ToggleAutostart),
@@ -672,6 +1125,7 @@ fn resolve_active_confirm(decision: ConfirmDecision) -> bool {
             }
             (st.state.clone(), st.label.clone(), st.detail.clone())
         };
+        set_agent_active(decision == ConfirmDecision::Confirmed);
         if let Some(hub) = lock_hub().as_ref() {
             hub.update(&HudEvent {
                 state: st_str,
@@ -688,8 +1142,12 @@ fn resolve_active_confirm(decision: ConfirmDecision) -> bool {
     }
 }
 
-unsafe fn set_hud_interactive(hwnd: HWND, wins: &mut HudRuntimeWindows, interactive: bool) {
-    if wins.interactive == interactive {
+unsafe fn set_hud_interactive(hwnd: HWND, interactive: bool) {
+    let unchanged = lock_windows()
+        .as_ref()
+        .map(|w| w.interactive == interactive)
+        .unwrap_or(true);
+    if unchanged {
         return;
     }
     let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
@@ -701,30 +1159,58 @@ unsafe fn set_hud_interactive(hwnd: HWND, wins: &mut HudRuntimeWindows, interact
     if next != cur {
         let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
     }
-    wins.interactive = interactive;
+    if let Some(wins) = lock_windows().as_mut() {
+        wins.interactive = interactive;
+    }
 }
 
 unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let msg = wp.0 as u32;
-    if code == 0 && lp.0 != 0 {
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    if code == 0 && lp.0 != 0 && (is_down || is_up) {
         let info = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        let injected = (info.flags.0 & 0x10) != 0;
-        if !injected {
-            let hud_h = GLOBAL_HUD_HWND
-                .get()
-                .and_then(|m| m.lock().ok())
-                .map(|g| *g)
-                .unwrap_or(0);
+        if !is_self_injected_input(info.dwExtraInfo) {
+            let hud_h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
             if hud_h != 0 {
+                let hk_mode = VOICE_HOTKEY_MODE.load(Ordering::Relaxed);
+                // Global single-key hold-to-talk (`DIVE_PTT_KEY`, default Right Ctrl = 0xA3).
+                // Active in all voice modes (including default Session standby and Ptt),
+                // alongside `Alt+V`, without menu-bar focus side effects or takeover interference.
+                let ptt_vk = PTT_VK_CODE.load(Ordering::Relaxed);
+                if hk_mode != 0 && ptt_vk != 0 && info.vkCode == ptt_vk {
+                    if is_down {
+                        if !PTT_HELD.swap(true, Ordering::SeqCst)
+                            && !ALT_V_PTT_HELD.load(Ordering::Acquire)
+                        {
+                            let _ = PostMessageW(
+                                HWND(hud_h as *mut core::ffi::c_void),
+                                WM_HUD_PTT,
+                                WPARAM(1),
+                                LPARAM(0),
+                            );
+                        }
+                    } else if PTT_HELD.swap(false, Ordering::SeqCst)
+                        && !ALT_V_PTT_HELD.load(Ordering::Acquire)
+                    {
+                        let _ = PostMessageW(
+                            HWND(hud_h as *mut core::ffi::c_void),
+                            WM_HUD_PTT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                    return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                }
+
                 // Global Alt+V voice hotkey:
                 // - mode 1 (session/continuous): single tap toggles voice session (Standby <-> Active).
-                // - mode 2 (ptt): hold Alt+V to talk, release to finish.
-                let hk_mode = VOICE_HOTKEY_MODE.load(Ordering::Relaxed);
+                // - mode 2 (ptt): hold Alt+V to talk, release to finish (coexists with DIVE_PTT_KEY).
                 if hk_mode == 1 {
                     let is_v = info.vkCode == b'V' as u32;
-                    let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
+                    let is_alt = matches!(info.vkCode, VK_MENU_CODE | VK_LMENU_CODE | VK_RMENU_CODE);
                     let alt_down = (info.flags.0 & 0x20) != 0;
-                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_v && alt_down {
+                    if is_down && is_v && alt_down {
                         if !VOICE_TOGGLE_DOWN.swap(true, Ordering::SeqCst) {
                             let _ = PostMessageW(
                                 HWND(hud_h as *mut core::ffi::c_void),
@@ -735,10 +1221,7 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         }
                         return LRESULT(1);
                     }
-                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                        && VOICE_TOGGLE_DOWN.load(Ordering::Relaxed)
-                        && (is_v || is_alt)
-                    {
+                    if is_up && VOICE_TOGGLE_DOWN.load(Ordering::Relaxed) && (is_v || is_alt) {
                         VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
                         if is_v {
                             return LRESULT(1);
@@ -746,10 +1229,12 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     }
                 } else if hk_mode == 2 {
                     let is_v = info.vkCode == b'V' as u32;
-                    let is_alt = matches!(info.vkCode, 0x12 | 0xA4 | 0xA5);
+                    let is_alt = matches!(info.vkCode, VK_MENU_CODE | VK_LMENU_CODE | VK_RMENU_CODE);
                     let alt_down = (info.flags.0 & 0x20) != 0;
-                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && is_v && alt_down {
-                        if !PTT_ACTIVE.swap(true, Ordering::SeqCst) {
+                    if is_down && is_v && alt_down {
+                        if !ALT_V_PTT_HELD.swap(true, Ordering::SeqCst)
+                            && !PTT_HELD.load(Ordering::Acquire)
+                        {
                             let _ = PostMessageW(
                                 HWND(hud_h as *mut core::ffi::c_void),
                                 WM_HUD_PTT,
@@ -759,11 +1244,10 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         }
                         return LRESULT(1);
                     }
-                    if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
-                        && PTT_ACTIVE.load(Ordering::Relaxed)
-                        && (is_v || is_alt)
-                    {
-                        if PTT_ACTIVE.swap(false, Ordering::SeqCst) {
+                    if is_up && ALT_V_PTT_HELD.load(Ordering::Relaxed) && (is_v || is_alt) {
+                        if ALT_V_PTT_HELD.swap(false, Ordering::SeqCst)
+                            && !PTT_HELD.load(Ordering::Acquire)
+                        {
                             let _ = PostMessageW(
                                 HWND(hud_h as *mut core::ffi::c_void),
                                 WM_HUD_PTT,
@@ -775,34 +1259,35 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                             return LRESULT(1);
                         }
                     }
-                    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-                        && (is_alt || PTT_ACTIVE.load(Ordering::Relaxed))
-                    {
+                    if is_down && (is_alt || ALT_V_PTT_HELD.load(Ordering::Relaxed)) {
                         return CallNextHookEx(HHOOK::default(), code, wp, lp);
                     }
                 }
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if is_down {
                     // Double-Escape instant stop (Esc x2 within 450 ms)
                     if info.vkCode == VK_ESCAPE_CODE {
-                        let now = HOOK_BOOT_TIME
-                            .get_or_init(Instant::now)
-                            .elapsed()
-                            .as_millis() as u64;
-                        let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
-                        if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
-                            LAST_ESC_MS.store(0, Ordering::SeqCst);
-                            let _ = PostMessageW(
-                                HWND(hud_h as *mut core::ffi::c_void),
-                                WM_DOUBLE_ESC,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                            return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                        if let Some(boot) = HOOK_BOOT_TIME.get() {
+                            let now = boot.elapsed().as_millis() as u64;
+                            let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
+                            if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
+                                LAST_ESC_MS.store(0, Ordering::SeqCst);
+                                bump_user_interrupt_epoch();
+                                let _ = PostMessageW(
+                                    HWND(hud_h as *mut core::ffi::c_void),
+                                    WM_DOUBLE_ESC,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                                return CallNextHookEx(HHOOK::default(), code, wp, lp);
+                            }
                         }
                     }
-                    if TAKEOVER_ENABLED.load(Ordering::Relaxed)
-                        && !CONFIRM_ACTIVE.load(Ordering::Relaxed)
-                    {
+                    if should_emit_physical_takeover(
+                        TAKEOVER_ENABLED.load(Ordering::Relaxed),
+                        AGENT_ACTIVE.load(Ordering::Relaxed),
+                        CONFIRM_ACTIVE.load(Ordering::Relaxed),
+                    ) {
+                        bump_user_interrupt_epoch();
                         let _ = PostMessageW(
                             HWND(hud_h as *mut core::ffi::c_void),
                             WM_PHYSICAL_INPUT,
@@ -827,8 +1312,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         )
     {
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
-        let injected = (info.flags & 0x01) != 0;
-        if !injected {
+        if !is_self_injected_input(info.dwExtraInfo) {
             // Interactions inside the top-right HUD capsule itself (clicking to expand/copy,
             // rolling the wheel to read details) must NEVER interrupt an active task.
             if is_point_in_hud_screen(info.pt.x, info.pt.y) {
@@ -836,47 +1320,39 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     return CallNextHookEx(HHOOK::default(), code, wp, lp);
                 }
                 if m == WM_MOUSEWHEEL && DRAWER_PINNED.load(Ordering::Relaxed) {
-                    if let Some(h) = GLOBAL_HUD_HWND
-                        .get()
-                        .and_then(|lock| lock.lock().ok())
-                        .map(|g| *g)
-                    {
-                        if h != 0 {
-                            let delta = ((info.mouseData >> 16) & 0xFFFF) as i16 as i32;
-                            if delta != 0 {
-                                let prev = PENDING_WHEEL_DELTA.fetch_add(delta, Ordering::AcqRel);
-                                if prev == 0 {
-                                    let _ = PostMessageW(
-                                        HWND(h as *mut core::ffi::c_void),
-                                        WM_HUD_WHEEL,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                                return LRESULT(1);
+                    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+                    if h != 0 {
+                        let delta = ((info.mouseData >> 16) & 0xFFFF) as i16 as i32;
+                        if delta != 0 {
+                            let prev = PENDING_WHEEL_DELTA.fetch_add(delta, Ordering::AcqRel);
+                            if prev == 0 {
+                                let _ = PostMessageW(
+                                    HWND(h as *mut core::ffi::c_void),
+                                    WM_HUD_WHEEL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
                             }
+                            return LRESULT(1);
                         }
                     }
                 }
                 return CallNextHookEx(HHOOK::default(), code, wp, lp);
             }
-            if CONFIRM_ACTIVE.load(Ordering::Relaxed) {
-                return CallNextHookEx(HHOOK::default(), code, wp, lp);
-            }
-            if TAKEOVER_ENABLED.load(Ordering::Relaxed) {
-                if let Some(h) = GLOBAL_HUD_HWND
-                    .get()
-                    .and_then(|m| m.lock().ok())
-                    .map(|g| *g)
-                {
-                    if h != 0 {
-                        let _ = PostMessageW(
-                            HWND(h as *mut core::ffi::c_void),
-                            WM_PHYSICAL_INPUT,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+            if should_emit_physical_takeover(
+                TAKEOVER_ENABLED.load(Ordering::Relaxed),
+                AGENT_ACTIVE.load(Ordering::Relaxed),
+                CONFIRM_ACTIVE.load(Ordering::Relaxed),
+            ) {
+                bump_user_interrupt_epoch();
+                let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+                if h != 0 {
+                    let _ = PostMessageW(
+                        HWND(h as *mut core::ffi::c_void),
+                        WM_PHYSICAL_INPUT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
             }
         }
@@ -2206,12 +2682,12 @@ unsafe fn render_pinned_drawer_hud(
     let dst_x = (work.right - card_w - margin - pad).max(work.left);
     let dst_y = (work.top + margin - pad).max(0);
     *lock_action_rects() = ar;
-    *lock_hud_screen_rect() = [
+    update_hud_screen_rect([
         dst_x + pad,
         dst_y + pad,
         dst_x + pad + card_w,
         dst_y + pad + card_h,
-    ];
+    ]);
     present_canvas(hwnd, dst_x, dst_y, &canvas);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     (clamped_scroll, max_scroll)
@@ -2220,12 +2696,12 @@ unsafe fn render_pinned_drawer_hud(
 unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) -> (i32, i32) {
     if st.headless || hwnd.0 as isize == 0 {
         *lock_action_rects() = HudActionRects::default();
-        *lock_hud_screen_rect() = [0, 0, 0, 0];
+        update_hud_screen_rect([0, 0, 0, 0]);
         return (0, 0);
     }
     if st.user_hidden {
         *lock_action_rects() = HudActionRects::default();
-        *lock_hud_screen_rect() = [0, 0, 0, 0];
+        update_hud_screen_rect([0, 0, 0, 0]);
         let _ = ShowWindow(hwnd, SW_HIDE);
         return (0, 0);
     }
@@ -2775,12 +3251,12 @@ unsafe fn render_main_hud(hwnd: HWND, st: &HudVisualState, phase_sec: f32) -> (i
     let dst_x = (work.right - (card_w as i32) - margin - pad).max(work.left);
     let dst_y = (work.top + margin - pad).max(0);
     *lock_action_rects() = ar;
-    *lock_hud_screen_rect() = [
+    update_hud_screen_rect([
         dst_x + pad,
         dst_y + pad,
         dst_x + pad + (card_w as i32),
         dst_y + pad + (card_h as i32),
-    ];
+    ]);
     present_canvas(hwnd, dst_x, dst_y, &canvas);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     (0, 0)
@@ -3050,12 +3526,12 @@ unsafe fn render_confirm_hud(hwnd: HWND, cv: &ConfirmOverlayView, phase_sec: f32
         win_origin: [dst_x, dst_y],
         valid: true,
     };
-    *lock_hud_screen_rect() = [
+    update_hud_screen_rect([
         dst_x + pad,
         dst_y + pad,
         dst_x + pad + (card_w as i32),
         dst_y + pad + (card_h as i32),
-    ];
+    ]);
     present_canvas(hwnd, dst_x, dst_y, &canvas);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
@@ -3300,17 +3776,25 @@ unsafe fn active_monitor_work_area() -> RECT {
     primary_work_area()
 }
 
-unsafe fn render_edge_aura(wins: &mut HudRuntimeWindows, state: &str, alpha: f32, phase_sec: f32) {
+unsafe fn render_edge_aura(
+    hud_hwnd: HWND,
+    edges_visible: bool,
+    state: &str,
+    alpha: f32,
+    phase_sec: f32,
+) -> bool {
     if alpha <= 0.015 {
-        if wins.edges_visible {
-            for &eh in &wins.edges {
-                let _ = ShowWindow(eh, SW_HIDE);
+        if edges_visible {
+            for slot in &EDGE_HWNDS_ATOMIC {
+                let raw = slot.load(Ordering::Acquire);
+                if raw != 0 {
+                    let _ = ShowWindow(HWND(raw as *mut core::ffi::c_void), SW_HIDE);
+                }
             }
-            wins.edges_visible = false;
         }
-        return;
+        return false;
     }
-    let scale = hud_dpi_scale(wins.hud);
+    let scale = hud_dpi_scale(hud_hwnd);
     let work = active_monitor_work_area();
     let w = (work.right - work.left).max(64);
     let h = (work.bottom - work.top).max(64);
@@ -3338,14 +3822,19 @@ unsafe fn render_edge_aura(wins: &mut HudRuntimeWindows, state: &str, alpha: f32
         ),
     ];
     for (idx, (edge, x, y, cw, ch)) in specs.into_iter().enumerate() {
+        let raw = EDGE_HWNDS_ATOMIC[idx].load(Ordering::Acquire);
+        if raw == 0 {
+            continue;
+        }
+        let eh = HWND(raw as *mut core::ffi::c_void);
         let mut c = Canvas::new(cw, ch);
         c.draw_edge_aura(edge, accent, inten);
-        present_canvas(wins.edges[idx], x, y, &c);
-        if !wins.edges_visible {
-            let _ = ShowWindow(wins.edges[idx], SW_SHOWNOACTIVATE);
+        present_canvas(eh, x, y, &c);
+        if !edges_visible {
+            let _ = ShowWindow(eh, SW_SHOWNOACTIVATE);
         }
     }
-    wins.edges_visible = true;
+    true
 }
 
 unsafe fn tick_visuals(hwnd: HWND) {
@@ -3361,85 +3850,131 @@ unsafe fn tick_visuals(hwnd: HWND) {
 
     let confirm_snap = lock_confirm().as_ref().map(|pc| pc.view.clone());
 
-    let mut st = lock_state();
-    let headless = st.headless;
-    if headless {
-        return;
-    }
-    let want_border = confirm_snap.is_some() || is_active_work_state(&st.state);
-    let target_alpha = if want_border { 1.0 } else { 0.0 };
-    if (st.border_alpha - target_alpha).abs() < 0.08 {
-        st.border_alpha = target_alpha;
-    } else if st.border_alpha < target_alpha {
-        st.border_alpha = (st.border_alpha + 0.14).min(1.0);
-    } else {
-        st.border_alpha = (st.border_alpha - 0.14).max(0.0);
-    }
-    let st_snap = st.clone();
-    drop(st);
+    let st_snap = {
+        let mut st = lock_state();
+        if st.headless {
+            return;
+        }
+        let want_border = confirm_snap.is_some() || is_active_work_state(&st.state);
+        let target_alpha = if want_border { 1.0 } else { 0.0 };
+        if (st.border_alpha - target_alpha).abs() < 0.08 {
+            st.border_alpha = target_alpha;
+        } else if st.border_alpha < target_alpha {
+            st.border_alpha = (st.border_alpha + 0.14).min(1.0);
+        } else {
+            st.border_alpha = (st.border_alpha - 0.14).max(0.0);
+        }
+        st.clone()
+    };
 
     let halo_snap = lock_halo().clone();
 
-    let mut wins_guard = GLOBAL_WINDOWS
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(wins) = wins_guard.as_mut() else {
+    let Some((
+        phase_sec,
+        halo_hwnd,
+        mut edges_visible,
+        mut halo_visible,
+        mut legacy_hud_visible,
+        anim_running,
+    )) = lock_windows().as_ref().map(|wins| {
+        (
+            wins.boot_at.elapsed().as_secs_f32(),
+            wins.halo,
+            wins.edges_visible,
+            wins.halo_visible,
+            wins.legacy_hud_visible,
+            wins.anim_running,
+        )
+    })
+    else {
         return;
     };
-    let phase_sec = wins.boot_at.elapsed().as_secs_f32();
+    // ZERO mutexes held across outbound Win32 / Shell / WebView2 / GDI calls.
 
-    sync_tray_icon(hwnd, wins, &st_snap);
+    sync_tray_icon(hwnd, &st_snap);
     let hud_visible = confirm_snap.is_some() || !st_snap.user_hidden;
     if hud_webview::is_webview_active() {
         // WebView2 macOS glass card owns the top-right HUD; hide legacy GDI card while
         // keeping pure-Rust Halo, Edge Aura, Tray, and Hooks running at 0ms latency.
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        set_hud_interactive(hwnd, wins, false);
-        DRAWER_PINNED.store(false, Ordering::SeqCst);
+        if legacy_hud_visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            legacy_hud_visible = false;
+        }
+        set_hud_interactive(hwnd, false);
+        if DRAWER_PINNED.swap(false, Ordering::SeqCst) {
+            request_mouse_hook_sync();
+        }
         WV_HOST.with(|cell| {
-            if let Some(wv) = cell.borrow().as_ref() {
-                wv.set_visible(hud_visible);
+            if let Ok(b) = cell.try_borrow() {
+                if let Some(wv) = b.as_ref() {
+                    wv.set_visible(hud_visible);
+                }
             }
         });
         if confirm_snap.is_some() {
-            render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
+            edges_visible = render_edge_aura(
+                hwnd,
+                edges_visible,
+                "transcribing",
+                st_snap.border_alpha,
+                phase_sec,
+            );
         } else {
             lock_confirm_rects().valid = false;
-            render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+            edges_visible = render_edge_aura(
+                hwnd,
+                edges_visible,
+                &st_snap.state,
+                st_snap.border_alpha,
+                phase_sec,
+            );
         }
     } else {
-        set_hud_interactive(hwnd, wins, hud_visible);
-        DRAWER_PINNED.store(
-            confirm_snap.is_none() && !st_snap.user_hidden && st_snap.drawer_pinned,
-            Ordering::SeqCst,
-        );
+        set_hud_interactive(hwnd, hud_visible);
+        let next_pinned = confirm_snap.is_none() && !st_snap.user_hidden && st_snap.drawer_pinned;
+        if DRAWER_PINNED.swap(next_pinned, Ordering::SeqCst) != next_pinned {
+            request_mouse_hook_sync();
+        }
         if let Some(ref cv) = confirm_snap {
             *lock_action_rects() = HudActionRects::default();
             render_confirm_hud(hwnd, cv, phase_sec);
-            render_edge_aura(wins, "transcribing", st_snap.border_alpha, phase_sec);
+            legacy_hud_visible = true;
+            edges_visible = render_edge_aura(
+                hwnd,
+                edges_visible,
+                "transcribing",
+                st_snap.border_alpha,
+                phase_sec,
+            );
         } else {
             lock_confirm_rects().valid = false;
             let (clamped_scroll, max_scroll) = render_main_hud(hwnd, &st_snap, phase_sec);
+            legacy_hud_visible = !st_snap.user_hidden;
             if clamped_scroll != st_snap.scroll_y || max_scroll != st_snap.max_scroll_y {
                 let mut g = lock_state();
                 g.scroll_y = clamped_scroll;
                 g.max_scroll_y = max_scroll;
             }
-            render_edge_aura(wins, &st_snap.state, st_snap.border_alpha, phase_sec);
+            edges_visible = render_edge_aura(
+                hwnd,
+                edges_visible,
+                &st_snap.state,
+                st_snap.border_alpha,
+                phase_sec,
+            );
         }
     }
 
     let mut halo_active = false;
     if let Some(ref ha) = halo_snap {
-        halo_active = render_halo(wins.halo, ha);
-        wins.halo_visible = halo_active;
+        halo_active = render_halo(halo_hwnd, ha);
+        halo_visible = halo_active;
         if !halo_active {
             *lock_halo() = None;
         }
-    } else if wins.halo_visible {
-        let _ = ShowWindow(wins.halo, SW_HIDE);
-        wins.halo_visible = false;
+    } else if halo_visible {
+        let _ = ShowWindow(halo_hwnd, SW_HIDE);
+        halo_visible = false;
     }
 
     let waiting_collapse = !st_snap.drawer_pinned
@@ -3459,12 +3994,20 @@ unsafe fn tick_visuals(hwnd: HWND) {
         || waiting_collapse
         || copy_flashing;
 
-    if need_timer && !wins.anim_running {
+    let mut next_anim_running = anim_running;
+    if need_timer && !anim_running {
         let _ = SetTimer(hwnd, TIMER_ANIM, ANIM_INTERVAL_MS, None);
-        wins.anim_running = true;
-    } else if !need_timer && wins.anim_running {
+        next_anim_running = true;
+    } else if !need_timer && anim_running {
         let _ = KillTimer(hwnd, TIMER_ANIM);
-        wins.anim_running = false;
+        next_anim_running = false;
+    }
+
+    if let Some(wins) = lock_windows().as_mut() {
+        wins.edges_visible = edges_visible;
+        wins.halo_visible = halo_visible;
+        wins.legacy_hud_visible = legacy_hud_visible;
+        wins.anim_running = next_anim_running;
     }
 }
 
@@ -3479,11 +4022,44 @@ unsafe extern "system" fn passive_wnd_proc(
 
 unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_CONFIRM_START | WM_TIMER => {
+        WM_HUD_UPDATE | WM_HALO_TRIGGER | WM_CONFIRM_START => {
             if msg == WM_HUD_UPDATE {
                 HUD_UPDATE_QUEUED.store(false, Ordering::Release);
             }
             tick_visuals(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wp.0 == TIMER_PTT_WATCHDOG {
+                let mut released_any = false;
+                if PTT_HELD.load(Ordering::Relaxed) {
+                    let vk = PTT_VK_CODE.load(Ordering::Relaxed) as i32;
+                    if (vk == 0 || (GetAsyncKeyState(vk) as u16 & 0x8000) == 0)
+                        && PTT_HELD.swap(false, Ordering::SeqCst)
+                    {
+                        released_any = true;
+                    }
+                }
+                if ALT_V_PTT_HELD.load(Ordering::Relaxed) {
+                    let v_down = (GetAsyncKeyState(b'V' as i32) as u16 & 0x8000) != 0;
+                    let alt_down = (GetAsyncKeyState(VK_MENU_CODE as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_LMENU_CODE as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RMENU_CODE as i32) as u16 & 0x8000) != 0;
+                    if !(v_down && alt_down) && ALT_V_PTT_HELD.swap(false, Ordering::SeqCst) {
+                        released_any = true;
+                    }
+                }
+                let still_held =
+                    PTT_HELD.load(Ordering::Acquire) || ALT_V_PTT_HELD.load(Ordering::Acquire);
+                if !still_held {
+                    let _ = KillTimer(hwnd, TIMER_PTT_WATCHDOG);
+                    if released_any {
+                        emit_hud_signal(HudSignal::PttState(false));
+                    }
+                }
+            } else {
+                tick_visuals(hwnd);
+            }
             LRESULT(0)
         }
         WM_HALO_CLEAR => {
@@ -3496,23 +4072,31 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_HUD_PTT => {
-            emit_hud_signal(HudSignal::PttState(wp.0 != 0));
+            let active = wp.0 != 0;
+            if active {
+                let _ = SetTimer(hwnd, TIMER_PTT_WATCHDOG, PTT_WATCHDOG_INTERVAL_MS, None);
+            } else if !PTT_HELD.load(Ordering::Acquire) && !ALT_V_PTT_HELD.load(Ordering::Acquire) {
+                let _ = KillTimer(hwnd, TIMER_PTT_WATCHDOG);
+            }
+            emit_hud_signal(HudSignal::PttState(active));
             LRESULT(0)
         }
         WM_HUD_VOICE_TOGGLE => {
             emit_hud_signal(HudSignal::ToggleVoiceSession);
             LRESULT(0)
         }
+        WM_HUD_CAPTURE_HIDE => {
+            let temp_hide = wp.0 != 0 || TEMP_CAPTURE_HIDE_DEPTH.load(Ordering::Acquire) > 0;
+            let excluded = should_exclude_hud_from_capture(
+                HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed),
+                u32::from(temp_hide),
+            );
+            apply_hud_display_affinity(excluded);
+            LRESULT(0)
+        }
         WM_HUD_BALLOON => {
             if let Some((title, body)) = lock_balloon().take() {
-                if let Some(wins) = GLOBAL_WINDOWS
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                {
-                    show_tray_balloon(hwnd, wins, &title, &body);
-                }
+                show_tray_balloon(hwnd, &title, &body);
             }
             LRESULT(0)
         }
@@ -3613,6 +4197,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
                     tick_visuals(hwnd);
                 } else if point_in_rect(cx, cy, rects.stop) {
+                    bump_user_interrupt_epoch();
                     let _ = resolve_active_confirm(ConfirmDecision::Stopped);
                     emit_hud_signal(HudSignal::Stop);
                     tick_visuals(hwnd);
@@ -3696,6 +4281,8 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_DOUBLE_ESC => {
+            // Epoch was already bumped synchronously in kb_hook right before PostMessageW.
+            set_agent_active(false);
             let _ = resolve_active_confirm(ConfirmDecision::Stopped);
             if let Some(tx) = GLOBAL_SIGNAL_TX
                 .get()
@@ -3708,32 +4295,41 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_HUD_QUIT => {
+            bump_user_interrupt_epoch();
+            set_agent_active(false);
+            stop_input_hook_thread();
             let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
             let _ = KillTimer(hwnd, TIMER_ANIM);
-            WV_HOST.with(|cell| {
-                if let Some(mut wv) = cell.borrow_mut().take() {
-                    wv.destroy();
-                }
-            });
+            let _ = KillTimer(hwnd, TIMER_PTT_WATCHDOG);
+            PTT_HELD.store(false, Ordering::SeqCst);
+            ALT_V_PTT_HELD.store(false, Ordering::SeqCst);
+            let wv_opt = WV_HOST.with(|cell| cell.borrow_mut().take());
+            if let Some(mut wv) = wv_opt {
+                wv.destroy();
+            }
             if let Some(hub) = lock_hub().take() {
                 hub.shutdown();
             }
-            if let Some(mut wins) = GLOBAL_WINDOWS
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
+            let taken_wins = lock_windows().take();
+            clear_hwnd_atomics(hwnd);
+            update_hud_screen_rect([0, 0, 0, 0]);
+            if let Some(mut wins) = taken_wins {
                 remove_tray_icon(hwnd, &mut wins);
-                let _ = DestroyWindow(wins.halo);
+                if wins.halo.0 as isize != 0 {
+                    let _ = DestroyWindow(wins.halo);
+                }
                 for eh in wins.edges {
-                    let _ = DestroyWindow(eh);
+                    if eh.0 as isize != 0 {
+                        let _ = DestroyWindow(eh);
+                    }
                 }
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_PHYSICAL_INPUT => {
+            // Epoch was already bumped synchronously in kb_hook/mouse_hook right before PostMessageW.
+            set_agent_active(false);
             if let Some(tx) = GLOBAL_SIGNAL_TX
                 .get()
                 .and_then(|m| m.lock().ok())
@@ -3756,6 +4352,8 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     tick_visuals(hwnd);
                 }
                 HK_STOP => {
+                    bump_user_interrupt_epoch();
+                    set_agent_active(false);
                     let _ = resolve_active_confirm(ConfirmDecision::Stopped);
                     if let Some(tx) = GLOBAL_SIGNAL_TX
                         .get()
@@ -3789,14 +4387,33 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 
 #[derive(Clone)]
 pub struct HudHandle {
-    hwnd: Arc<Mutex<isize>>,
+    hwnd: Arc<AtomicIsize>,
     hub: Option<HudHub>,
+    ptt_shortcut: Option<String>,
 }
 
 impl HudHandle {
     pub fn start(headless: bool, takeover: bool, tx: UnboundedSender<HudSignal>) -> Self {
-        let hwnd_slot = Arc::new(Mutex::new(0isize));
+        let hwnd_slot = Arc::new(AtomicIsize::new(0));
         let slot_bg = hwnd_slot.clone();
+
+        let (ptt_vk_raw, ptt_label_raw) = resolve_ptt_key_env();
+        let ll_hooks_allowed = should_install_keyboard_hook(
+            resolve_ll_hooks_enabled_env(),
+            takeover,
+            headless,
+            ptt_vk_raw.is_some(),
+        );
+        let (ptt_vk, ptt_shortcut) = if ll_hooks_allowed {
+            (ptt_vk_raw, ptt_vk_raw.map(|_| ptt_label_raw))
+        } else {
+            (None, None)
+        };
+        PTT_VK_CODE.store(ptt_vk.unwrap_or(0), Ordering::SeqCst);
+        PTT_HELD.store(false, Ordering::SeqCst);
+        ALT_V_PTT_HELD.store(false, Ordering::SeqCst);
+        HUD_CAPTURE_VISIBLE.store(resolve_capture_visible_env(), Ordering::SeqCst);
+        TEMP_CAPTURE_HIDE_DEPTH.store(0, Ordering::SeqCst);
 
         {
             let mut st = lock_state();
@@ -3805,6 +4422,8 @@ impl HudHandle {
                 ..Default::default()
             };
         }
+        LL_HOOKS_ALLOWED.store(ll_hooks_allowed, Ordering::SeqCst);
+        AGENT_ACTIVE.store(false, Ordering::SeqCst);
         TAKEOVER_ENABLED.store(takeover, Ordering::SeqCst);
         CONFIRM_ACTIVE.store(false, Ordering::SeqCst);
         DRAWER_PINNED.store(false, Ordering::SeqCst);
@@ -3812,14 +4431,13 @@ impl HudHandle {
         PENDING_WHEEL_DELTA.store(0, Ordering::SeqCst);
         VOICE_HOTKEY_MODE.store(0, Ordering::SeqCst);
         VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
-        PTT_ACTIVE.store(false, Ordering::SeqCst);
         LAST_ESC_MS.store(0, Ordering::SeqCst);
         let _ = HOOK_BOOT_TIME.get_or_init(Instant::now);
         *lock_halo() = None;
         *lock_confirm() = None;
         *lock_confirm_rects() = ConfirmButtonRects::default();
         *lock_action_rects() = HudActionRects::default();
-        *lock_hud_screen_rect() = [0, 0, 0, 0];
+        update_hud_screen_rect([0, 0, 0, 0]);
         *lock_balloon() = None;
         *GLOBAL_SIGNAL_TX
             .get_or_init(|| Mutex::new(None))
@@ -3831,21 +4449,20 @@ impl HudHandle {
         let hub = if want_webview {
             tokio::runtime::Handle::try_current().ok().and_then(|rt| {
                 let resolver: kv_core::hud_hub::ConfirmResolver = Arc::new(|dec| {
+                    if matches!(dec, ConfirmDecision::Stopped | ConfirmDecision::Cancelled) {
+                        bump_user_interrupt_epoch();
+                        set_agent_active(false);
+                    }
                     let _ = resolve_active_confirm(dec);
-                    if let Some(h) = GLOBAL_HUD_HWND
-                        .get()
-                        .and_then(|m| m.lock().ok())
-                        .map(|g| *g)
-                    {
-                        if h != 0 {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    HWND(h as *mut core::ffi::c_void),
-                                    WM_HUD_UPDATE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+                    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+                    if h != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(h as *mut core::ffi::c_void),
+                                WM_HUD_UPDATE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
                     }
                 });
@@ -3908,7 +4525,12 @@ impl HudHandle {
                     }
                     return;
                 };
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let init_affinity = if initial_capture_excluded() {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
+                let _ = SetWindowDisplayAffinity(hwnd, init_affinity);
 
                 let halo_title = HSTRING::from("KV-Dive Halo");
                 let halo_hwnd = CreateWindowExW(
@@ -3927,7 +4549,7 @@ impl HudHandle {
                 )
                 .unwrap_or_default();
                 if halo_hwnd.0 as isize != 0 {
-                    let _ = SetWindowDisplayAffinity(halo_hwnd, WDA_EXCLUDEFROMCAPTURE);
+                    let _ = SetWindowDisplayAffinity(halo_hwnd, init_affinity);
                 }
 
                 let edge_title = HSTRING::from("KV-Dive Aura");
@@ -3947,20 +4569,23 @@ impl HudHandle {
                         hinst,
                         None,
                     ) {
-                        let _ = SetWindowDisplayAffinity(eh, WDA_EXCLUDEFROMCAPTURE);
+                        let _ = SetWindowDisplayAffinity(eh, init_affinity);
                         *slot = eh;
                     }
                 }
 
-                *GLOBAL_WINDOWS
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(HudRuntimeWindows {
-                    hud: hwnd,
+                HALO_HWND_ATOMIC.store(halo_hwnd.0 as isize, Ordering::Release);
+                for (i, eh) in edges.iter().enumerate() {
+                    EDGE_HWNDS_ATOMIC[i].store(eh.0 as isize, Ordering::Release);
+                }
+                HUD_HWND_ATOMIC.store(hwnd.0 as isize, Ordering::Release);
+
+                *lock_windows() = Some(HudRuntimeWindows {
                     halo: halo_hwnd,
                     edges,
                     edges_visible: false,
                     halo_visible: false,
+                    legacy_hud_visible: false,
                     interactive: false,
                     anim_running: false,
                     tray_added: false,
@@ -3969,11 +4594,7 @@ impl HudHandle {
                     boot_at: Instant::now(),
                 });
 
-                *slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
-                *GLOBAL_HUD_HWND
-                    .get_or_init(|| Mutex::new(0))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
+                slot_bg.store(hwnd.0 as isize, Ordering::Release);
 
                 if let Some(url) = wv_url {
                     let hwnd_ready = hwnd;
@@ -4006,13 +4627,10 @@ impl HudHandle {
                     hub.set_spotlight_shortcut(spotlight_sc);
                 }
 
-                let hk_kb = if takeover || !headless {
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).ok()
-                } else {
-                    None
-                };
-                let hk_ms = if takeover || !headless {
-                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).ok()
+                // Run WH_KEYBOARD_LL (and on-demand WH_MOUSE_LL) on a dedicated minimal Win32
+                // thread completely isolated from WebView2 COM STA, tray, and GDI rendering.
+                let hook_join = if ll_hooks_allowed {
+                    spawn_input_hook_thread()
                 } else {
                     None
                 };
@@ -4023,19 +4641,17 @@ impl HudHandle {
                     DispatchMessageW(&msg);
                 }
 
-                WV_HOST.with(|cell| {
-                    if let Some(mut wv) = cell.borrow_mut().take() {
-                        wv.destroy();
-                    }
-                });
+                stop_input_hook_thread();
+                let wv_opt = WV_HOST.with(|cell| cell.borrow_mut().take());
+                if let Some(mut wv) = wv_opt {
+                    wv.destroy();
+                }
                 let _ = UnregisterHotKey(hwnd, HK_STOP);
                 let _ = UnregisterHotKey(hwnd, HK_MUTE);
                 let _ = UnregisterHotKey(hwnd, HK_SPOTLIGHT);
-                if let Some(k) = hk_kb {
-                    let _ = UnhookWindowsHookEx(k);
-                }
-                if let Some(m) = hk_ms {
-                    let _ = UnhookWindowsHookEx(m);
+                clear_hwnd_atomics(hwnd);
+                if let Some(jh) = hook_join {
+                    let _ = jh.join();
                 }
                 if com_ok {
                     CoUninitialize();
@@ -4046,7 +4662,15 @@ impl HudHandle {
         Self {
             hwnd: hwnd_slot,
             hub,
+            ptt_shortcut,
         }
+    }
+
+    /// Return the configured single-key global push-to-talk display label on Windows
+    /// (e.g. `Some("右Ctrl")` for default `DIVE_PTT_KEY=rctrl`), or `None` when disabled
+    /// via `DIVE_PTT_KEY=off` or `DIVE_LL_HOOKS=0`.
+    pub fn ptt_shortcut_label(&self) -> Option<String> {
+        self.ptt_shortcut.clone()
     }
 
     pub fn hud_url(&self) -> Option<String> {
@@ -4054,7 +4678,7 @@ impl HudHandle {
     }
 
     fn notify(&self, msg: u32) {
-        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.hwnd.load(Ordering::Acquire);
         if h != 0 {
             if msg == WM_HUD_UPDATE && HUD_UPDATE_QUEUED.swap(true, Ordering::AcqRel) {
                 return;
@@ -4065,9 +4689,23 @@ impl HudHandle {
         }
     }
 
+    /// Explicitly mark whether an agent turn / MCP actuation is currently running so
+    /// physical takeover (`WH_MOUSE_LL` + `WM_PHYSICAL_INPUT`) is armed only when needed.
+    pub fn set_takeover_active(&self, active: bool) {
+        set_agent_active(active);
+    }
+
     pub fn update(&self, ev: &HudEvent) {
         if let Some(ref hub) = self.hub {
             hub.update(ev);
+        }
+        if is_active_work_state(&ev.state) {
+            set_agent_active(true);
+        } else if matches!(
+            ev.state.as_str(),
+            "ready" | "standby" | "muted" | "takeover" | "error"
+        ) {
+            set_agent_active(false);
         }
         {
             let mut st = lock_state();
@@ -4112,6 +4750,13 @@ impl HudHandle {
         }
     }
 
+    /// Sync soft voice-pause state during HUD interaction to the HUD UI.
+    pub fn set_hud_paused(&self, paused: bool) {
+        if let Some(ref hub) = self.hub {
+            hub.set_hud_paused(paused);
+        }
+    }
+
     /// Push live runtime settings & health state to the HUD Settings drawer.
     pub fn set_settings(&self, settings: kv_core::hud_hub::HudSettingsState) {
         if let Some(ref hub) = self.hub {
@@ -4119,8 +4764,9 @@ impl HudHandle {
         }
     }
 
-    /// Configure global `Alt+V` behavior in the Windows keyboard hook:
-    /// `"off"` (disabled), `"session"` / `"continuous"` (tap toggle), or `"ptt"` (hold-to-talk).
+    /// Configure global voice hotkeys in the Windows keyboard hook:
+    /// `"off"` (disabled), `"session"` / `"continuous"` (`Alt+V` tap toggle + `DIVE_PTT_KEY` hold-to-talk),
+    /// or `"ptt"` (both `DIVE_PTT_KEY` and `Alt+V` hold-to-talk).
     pub fn set_voice_hotkey_mode(&self, mode: &str) {
         let code = match mode.trim().to_ascii_lowercase().as_str() {
             "ptt" => 2,
@@ -4131,8 +4777,25 @@ impl HudHandle {
         if code != 1 {
             VOICE_TOGGLE_DOWN.store(false, Ordering::SeqCst);
         }
-        if code != 2 {
-            PTT_ACTIVE.store(false, Ordering::SeqCst);
+        let mut need_release = false;
+        if code != 2 && ALT_V_PTT_HELD.swap(false, Ordering::SeqCst) {
+            need_release = !PTT_HELD.load(Ordering::Acquire);
+        }
+        if code == 0 && PTT_HELD.swap(false, Ordering::SeqCst) {
+            need_release = true;
+        }
+        if need_release {
+            let h = self.hwnd.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(h as *mut core::ffi::c_void),
+                        WM_HUD_PTT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         }
     }
 
@@ -4143,6 +4806,7 @@ impl HudHandle {
 
     /// Start tracking a new assistant turn in the expanded live activity card.
     pub fn begin_turn(&self, prompt: &str) {
+        set_agent_active(true);
         if let Some(ref hub) = self.hub {
             hub.begin_turn(prompt);
         }
@@ -4203,6 +4867,13 @@ impl HudHandle {
                 st.steps.pop_front();
             }
         }
+        match ev.kind {
+            ActivityKind::Thinking | ActivityKind::Observe | ActivityKind::Action => {
+                set_agent_active(true);
+            }
+            ActivityKind::Done => set_agent_active(false),
+            ActivityKind::Info => {}
+        }
         self.notify(WM_HUD_UPDATE);
     }
 
@@ -4221,6 +4892,7 @@ impl HudHandle {
         elapsed_ms: u64,
         artifacts: &[String],
     ) {
+        set_agent_active(false);
         if let Some(ref hub) = self.hub {
             hub.finish_turn(state, label, reply, elapsed_ms, artifacts);
         }
@@ -4359,7 +5031,7 @@ impl HudHandle {
     /// Display a non-focus-stealing local `Confirm action?` overlay on the HUD (kept under
     /// `WDA_EXCLUDEFROMCAPTURE`) and wait for Confirm / Cancel / Stop / timeout.
     pub async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
-        let h = *self.hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        let h = self.hwnd.load(Ordering::Acquire);
         let headless = lock_state().headless;
         if h == 0 || headless {
             return ConfirmDecision::Cancelled;
@@ -4476,5 +5148,217 @@ mod tests {
         assert!(txt.contains("[0.5s] 扫描文件 — 12 个文件"));
         assert!(txt.contains("慢脑 bg-7 (18s)：汇总结论"));
         assert!(txt.contains("写入 markdown"));
+    }
+
+    #[test]
+    fn resolves_default_and_custom_ptt_keys() {
+        // Default & explicit Right Ctrl (0xA3)
+        assert_eq!(
+            resolve_ptt_key_from_str(""),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("rctrl"),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("  RCTRL "),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("unknown_fallback"),
+            (Some(VK_RCONTROL_CODE), "右Ctrl".into())
+        );
+
+        // Supported custom single-key PTT bindings
+        for ralt in ["ralt", "RightAlt", "right_alt", "right-alt"] {
+            assert_eq!(
+                resolve_ptt_key_from_str(ralt),
+                (Some(VK_RMENU_CODE), "右Alt".into())
+            );
+        }
+        assert_eq!(resolve_ptt_key_from_str("f2"), (Some(0x71), "F2".into()));
+        assert_eq!(resolve_ptt_key_from_str("F8"), (Some(0x77), "F8".into()));
+        assert_eq!(resolve_ptt_key_from_str("f9"), (Some(0x78), "F9".into()));
+        assert_eq!(
+            resolve_ptt_key_from_str("pause"),
+            (Some(0x13), "Pause".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("scrolllock"),
+            (Some(0x91), "ScrollLock".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("scroll"),
+            (Some(0x91), "ScrollLock".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("capslock"),
+            (Some(0x14), "CapsLock".into())
+        );
+        assert_eq!(
+            resolve_ptt_key_from_str("caps"),
+            (Some(0x14), "CapsLock".into())
+        );
+
+        // Explicit disable values
+        for off in ["off", "OFF", "none", "0", "disabled"] {
+            assert_eq!(resolve_ptt_key_from_str(off), (None, "未启用".into()));
+        }
+    }
+
+    #[test]
+    fn keyboard_hook_installs_for_voice_or_hud_unless_ll_hooks_disabled() {
+        // Default non-headless HUD (even in idle/standby with takeover off and PTT off) -> installed
+        assert!(should_install_keyboard_hook(true, false, false, false));
+        assert!(should_install_keyboard_hook(true, true, false, true));
+        // Headless with default Right Ctrl PTT enabled -> still installed
+        assert!(should_install_keyboard_hook(true, false, true, true));
+        // Headless with takeover on -> installed
+        assert!(should_install_keyboard_hook(true, true, true, false));
+        // Headless with both takeover and single-key PTT off -> not needed
+        assert!(!should_install_keyboard_hook(true, false, true, false));
+        // DIVE_LL_HOOKS=0 disables unconditionally
+        assert!(!should_install_keyboard_hook(false, true, false, true));
+    }
+
+    #[test]
+    fn parses_ll_hooks_escape_hatch() {
+        assert!(parse_ll_hooks_enabled_from_str(""));
+        assert!(parse_ll_hooks_enabled_from_str("1"));
+        assert!(parse_ll_hooks_enabled_from_str("true"));
+        assert!(!parse_ll_hooks_enabled_from_str("0"));
+        assert!(!parse_ll_hooks_enabled_from_str("false"));
+        assert!(!parse_ll_hooks_enabled_from_str("OFF"));
+        assert!(!parse_ll_hooks_enabled_from_str("no"));
+        assert!(!parse_ll_hooks_enabled_from_str("disabled"));
+    }
+
+    #[test]
+    fn self_injected_filter_only_blocks_kvdive_magic_tag() {
+        assert!(is_self_injected_input(crate::KVDIVE_INPUT_EXTRA_INFO));
+        assert!(!is_self_injected_input(0));
+        // Third-party SendInput (e.g. UU Remote / ToDesk / RDP) passes through cleanly
+        assert!(!is_self_injected_input(0x1234_5678));
+    }
+
+    #[test]
+    fn physical_takeover_and_mouse_hook_are_gated_on_active_turn_or_gdi_drawer() {
+        // Idle WebView2 HUD: never emit takeover, never install WH_MOUSE_LL
+        assert!(!should_emit_physical_takeover(true, false, false));
+        assert!(!should_install_mouse_hook(true, true, false, true, false));
+        assert!(!should_install_mouse_hook(true, true, false, true, true));
+
+        // Active agent turn with takeover enabled: both takeover and WH_MOUSE_LL armed
+        assert!(should_emit_physical_takeover(true, true, false));
+        assert!(should_install_mouse_hook(true, true, true, true, false));
+        // Confirm overlay active suppresses physical takeover signal
+        assert!(!should_emit_physical_takeover(true, true, true));
+        // Takeover disabled: never emit takeover, no mouse hook unless GDI drawer pinned
+        assert!(!should_emit_physical_takeover(false, true, false));
+        assert!(!should_install_mouse_hook(true, false, true, true, false));
+
+        // Legacy GDI HUD with pinned drawer installs WH_MOUSE_LL for wheel scrolling
+        assert!(should_install_mouse_hook(true, false, false, false, true));
+        assert!(!should_install_mouse_hook(true, false, false, false, false));
+
+        // DIVE_LL_HOOKS=0 disables WH_MOUSE_LL unconditionally
+        assert!(!should_install_mouse_hook(false, true, true, false, true));
+    }
+
+    #[test]
+    fn parses_capture_visible_env_with_default_true_and_both_var_names() {
+        // Default: visible to OBS / remote desktop, transiently excluded during own GDI capture
+        assert!(resolve_capture_visible_from_opts(None, None));
+        assert!(resolve_capture_visible_from_opts(Some(""), Some("")));
+        assert!(resolve_capture_visible_from_opts(Some("1"), None));
+        assert!(resolve_capture_visible_from_opts(None, Some("true")));
+
+        // Either DIVE_HUD_CAPTURE_VISIBLE=0 or DIVE_CAPTURE_VISIBLE=0 disables capture visibility
+        for off in ["0", "false", "OFF", "no", "disabled"] {
+            assert!(!resolve_capture_visible_from_opts(Some(off), None));
+            assert!(!resolve_capture_visible_from_opts(None, Some(off)));
+        }
+
+        // DIVE_HUD_CAPTURE_VISIBLE takes precedence when both are set
+        assert!(!resolve_capture_visible_from_opts(Some("0"), Some("1")));
+        assert!(resolve_capture_visible_from_opts(Some("1"), Some("0")));
+
+        // Effective affinity predicate
+        assert!(should_exclude_hud_from_capture(false, 0));
+        assert!(should_exclude_hud_from_capture(false, 1));
+        assert!(!should_exclude_hud_from_capture(true, 0));
+        assert!(should_exclude_hud_from_capture(true, 1));
+    }
+
+    #[test]
+    fn capture_exclude_guard_raii_handles_nesting_and_disabled_modes() {
+        static TEST_DEPTH: AtomicU32 = AtomicU32::new(0);
+        static RESTORE_COUNT: AtomicU32 = AtomicU32::new(0);
+        fn count_restore() {
+            RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        TEST_DEPTH.store(0, Ordering::SeqCst);
+        RESTORE_COUNT.store(0, Ordering::SeqCst);
+        let mut hide_count = 0u32;
+
+        // Permanently excluded (capture_visible=false) or headless (has_hwnd=false): no-op guard
+        {
+            let _g1 = begin_capture_exclusion_with(
+                false,
+                true,
+                &TEST_DEPTH,
+                || hide_count += 1,
+                count_restore,
+            );
+            let _g2 = begin_capture_exclusion_with(
+                true,
+                false,
+                &TEST_DEPTH,
+                || hide_count += 1,
+                count_restore,
+            );
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(hide_count, 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+
+        // Nested active capture guards hide once on 0->1 and restore once on 1->0
+        {
+            let outer = begin_capture_exclusion_with(
+                true,
+                true,
+                &TEST_DEPTH,
+                || hide_count += 1,
+                count_restore,
+            );
+            assert_eq!(hide_count, 1);
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+
+            {
+                let inner = begin_capture_exclusion_with(
+                    true,
+                    true,
+                    &TEST_DEPTH,
+                    || hide_count += 1,
+                    count_restore,
+                );
+                assert_eq!(hide_count, 1, "nested guard must not re-hide");
+                assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 2);
+                drop(inner);
+            }
+
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                RESTORE_COUNT.load(Ordering::SeqCst),
+                0,
+                "dropping inner guard must not restore while outer capture is active"
+            );
+            drop(outer);
+        }
+        assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 1);
     }
 }

@@ -98,13 +98,13 @@ fn mcp_stdio_real_binary_handshake_tools_and_safety_roundtrip() {
     );
     assert_eq!(ping["id"], 2);
 
-    // 3. tools/list returns all 16 tools
+    // 3. tools/list returns all 18 tools
     let tl = rpc(
         &mut stdin,
         &mut stdout,
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
     );
-    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(tl["result"]["tools"].as_array().unwrap().len(), 18);
 
     // 4. session_stop -> paused blocks mutating calls -> session_resume restores
     let stop = rpc(

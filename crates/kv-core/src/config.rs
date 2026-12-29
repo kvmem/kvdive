@@ -4,7 +4,7 @@
 //! so CLI subcommands (`--dump-config`, `doctor`, `init`) and runtime modules share a single
 //! source of truth instead of scattered ad-hoc `std::env::var` lookups.
 
-use crate::types::EngineConfig;
+use crate::types::{EngineConfig, FastRouteMode, ThinkingMode, MAX_THINKING_BUDGET};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +17,7 @@ pub struct RuntimeConfigSnapshot {
     pub allow_system_input: bool,
     pub confirm_destructive: bool,
     pub shell_actions: bool,
+    pub fast_route_mode: String,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
     pub window_visual_refine: bool,
@@ -24,6 +25,9 @@ pub struct RuntimeConfigSnapshot {
     pub visual_followup_edge: u32,
     pub overlay_max_edge: u32,
     pub vision_window_max: usize,
+    pub thinking_mode: String,
+    pub thinking_effort: Option<String>,
+    pub thinking_budget: u32,
     pub adaptive_think_budget: bool,
     pub hud_enabled: bool,
     pub hud_native: bool,
@@ -34,6 +38,7 @@ pub struct RuntimeConfigSnapshot {
     pub vad_preroll_ms: u32,
     pub voice_mode: String,
     pub echo_suppress: String,
+    pub media_guard: String,
     pub voice_idle_sec: u32,
     pub stream_asr: bool,
     pub asr_backend: String,
@@ -107,7 +112,30 @@ impl RuntimeConfigSnapshot {
             env_u32_clamped("DIVE_VISUAL_FOLLOWUP_EDGE", 896, 384, 1920, &mut warnings);
         let worker_concurrency =
             env_u32_clamped("DIVE_WORKER_CONCURRENCY", 1, 1, 8, &mut warnings) as usize;
+        let _ = env_u32_clamped(
+            "DIVE_THINK_BUDGET",
+            cfg.thinking_budget,
+            0,
+            MAX_THINKING_BUDGET,
+            &mut warnings,
+        );
+        let _ = env_u32_clamped(
+            "DIVE_ADAPTIVE_THINK_BUDGET",
+            cfg.thinking_budget,
+            0,
+            MAX_THINKING_BUDGET,
+            &mut warnings,
+        );
 
+        if let Ok(raw) = std::env::var("DIVE_FAST_MODE") {
+            if !raw.trim().is_empty() && FastRouteMode::parse_env_value(&raw).is_none() {
+                warnings.push(format!(
+                    "DIVE_FAST_MODE={:?} invalid (expected slim|direct|full); using {}",
+                    raw,
+                    cfg.effective_fast_route_mode().as_str()
+                ));
+            }
+        }
         if !cfg.kvmem_url.starts_with("http://127.0.0.1")
             && !cfg.kvmem_url.starts_with("http://localhost")
             && !cfg.kvmem_url.starts_with("https://")
@@ -118,6 +146,7 @@ impl RuntimeConfigSnapshot {
             ));
         }
 
+        let thinking = cfg.thinking_settings();
         let trace_path = crate::runtime::trace::resolve_trace_path();
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -128,14 +157,18 @@ impl RuntimeConfigSnapshot {
             allow_system_input: cfg.allow_system_input,
             confirm_destructive: cfg.confirm_destructive,
             shell_actions: cfg.shell_actions,
-            compact_enabled: cfg.compact_enabled,
+            fast_route_mode: cfg.effective_fast_route_mode().as_str().to_string(),
+            compact_enabled: cfg.effective_compact_enabled(),
             visual_enabled: cfg.visual_enabled,
             window_visual_refine: cfg.window_visual_refine,
             visual_max_edge: cfg.visual_max_edge,
             visual_followup_edge,
             overlay_max_edge: cfg.overlay_max_edge,
             vision_window_max,
-            adaptive_think_budget: env_bool("DIVE_ADAPTIVE_THINK_BUDGET", true),
+            thinking_mode: thinking.mode.as_str().to_string(),
+            thinking_effort: thinking.effort,
+            thinking_budget: thinking.budget,
+            adaptive_think_budget: thinking.mode == ThinkingMode::Adaptive && thinking.budget > 0,
             hud_enabled: env_bool("DIVE_HUD", true),
             hud_native: env_bool("DIVE_HUD_NATIVE", false),
             sound_enabled: env_bool("DIVE_SOUND", true),
@@ -151,6 +184,10 @@ impl RuntimeConfigSnapshot {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "aec".into()),
+            media_guard: std::env::var("DIVE_MEDIA_GUARD")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "auto".into()),
             voice_idle_sec: env_u32_clamped("DIVE_VOICE_IDLE_SEC", 180, 0, 3600, &mut warnings),
             stream_asr: env_bool("DIVE_STREAM_ASR", true),
             asr_backend: std::env::var("DIVE_ASR_BACKEND").unwrap_or_else(|_| "auto".into()),
@@ -172,11 +209,18 @@ mod tests {
     fn runtime_config_snapshot_serializes_cleanly() {
         let cfg = EngineConfig {
             kvmem_url: "http://127.0.0.1:18200".into(),
+            fast_enabled: true,
+            fast_route_mode: FastRouteMode::Slim,
+            compact_enabled: true,
             ..Default::default()
         };
         let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
         let json = serde_json::to_value(&snap).expect("serialize");
         assert_eq!(json["kvmem_url"], "http://127.0.0.1:18200");
+        assert_eq!(json["thinking_mode"], "adaptive");
+        assert_eq!(json["thinking_budget"], 256);
+        assert_eq!(json["fast_route_mode"], "slim");
+        assert_eq!(json["compact_enabled"], false);
         assert!(json["hud_enabled"].is_boolean());
         assert!(json["vad_silence_ms"].as_u64().unwrap() >= 250);
     }

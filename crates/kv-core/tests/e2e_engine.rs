@@ -269,6 +269,9 @@ struct BackendState {
     uia_snapshots: VecDeque<UiaTreeSnapshot>,
     title_sequence_on_poll: VecDeque<String>,
     capture_frames: VecDeque<String>,
+    capture_gray_frames: VecDeque<(u32, u32, Vec<u8>)>,
+    control_at_point_seq: VecDeque<Option<String>>,
+    control_at_point_queries: Vec<(i32, i32)>,
     spawn_modal_on_save: Option<WindowInfo>,
     spawn_modal_on_close: Option<WindowInfo>,
     frame_fill: u8,
@@ -282,6 +285,9 @@ struct BackendState {
     confirm_decision: Option<ConfirmDecision>,
     confirm_requests: Vec<ConfirmRequest>,
     halo_cleared: usize,
+    stroke_paths_errors: VecDeque<Option<String>>,
+    click_errors: VecDeque<Option<String>>,
+    drag_errors: VecDeque<Option<String>>,
 }
 
 struct StatefulMockBackend {
@@ -454,6 +460,9 @@ impl DesktopBackend for StatefulMockBackend {
             MouseButton::Hover => format!("click_rel:{}:hover:{},{}", target.id, x, y),
         };
         st.actions.push(entry);
+        if let Some(Some(msg)) = st.click_errors.pop_front() {
+            return Err(anyhow::anyhow!(msg));
+        }
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(80);
         }
@@ -473,6 +482,27 @@ impl DesktopBackend for StatefulMockBackend {
             "drag_rel:{}:{},{}->{},{}",
             target.id, fx, fy, tx, ty
         ));
+        if let Some(Some(msg)) = st.drag_errors.pop_front() {
+            return Err(anyhow::anyhow!(msg));
+        }
+        if st.mutate_on_action {
+            st.frame_fill = st.frame_fill.wrapping_add(80);
+        }
+        Ok(true)
+    }
+
+    async fn stroke_paths(&self, target: &WindowInfo, strokes: &[Vec<[i32; 2]>]) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        let total_pts: usize = strokes.iter().map(|s| s.len()).sum();
+        st.actions.push(format!(
+            "stroke_paths:{}:{}:{}",
+            target.id,
+            strokes.len(),
+            total_pts
+        ));
+        if let Some(Some(msg)) = st.stroke_paths_errors.pop_front() {
+            return Err(anyhow::anyhow!(msg));
+        }
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(80);
         }
@@ -541,6 +571,16 @@ impl DesktopBackend for StatefulMockBackend {
         Ok(!st.fail_uia_actions)
     }
 
+    async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+        let mut st = self.st.lock().unwrap();
+        st.control_at_point_queries.push((x, y));
+        if st.control_at_point_seq.len() > 1 {
+            st.control_at_point_seq.pop_front().flatten()
+        } else {
+            st.control_at_point_seq.front().cloned().flatten()
+        }
+    }
+
     async fn capture_window(&self, target: &WindowInfo, _: u32) -> Result<String> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("cap_win:{}", target.id));
@@ -548,6 +588,15 @@ impl DesktopBackend for StatefulMockBackend {
             return Ok(frame);
         }
         Ok("data:image/png;base64,iVBORw0KGgo=".into())
+    }
+
+    async fn capture_window_gray(
+        &self,
+        _target: &WindowInfo,
+        _max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        let mut st = self.st.lock().unwrap();
+        Ok(st.capture_gray_frames.pop_front())
     }
 
     async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
@@ -698,6 +747,30 @@ fn make_engine(backend: Arc<dyn DesktopBackend>, base_url: String, kvcache: bool
     let mut cfg = EngineConfig::from_env_and_prefs(defaults, true, true);
     cfg.kvmem_url = base_url;
     cfg.kvcache_enabled = kvcache;
+    cfg.fast_route_mode = FastRouteMode::Slim;
+    cfg.fast_enabled = true;
+    DesktopEngine::new(backend, cfg)
+}
+
+fn make_full_fast_engine(
+    backend: Arc<dyn DesktopBackend>,
+    base_url: String,
+    kvcache: bool,
+) -> DesktopEngine {
+    let mut defaults = HashMap::new();
+    defaults.insert(
+        "browser".into(),
+        DefaultApp {
+            name: "Local Browser".into(),
+            id: "Browser".into(),
+            fit_small: false,
+        },
+    );
+    let mut cfg = EngineConfig::from_env_and_prefs(defaults, true, true);
+    cfg.kvmem_url = base_url;
+    cfg.kvcache_enabled = kvcache;
+    cfg.fast_route_mode = FastRouteMode::Full;
+    cfg.fast_enabled = true;
     DesktopEngine::new(backend, cfg)
 }
 
@@ -714,7 +787,7 @@ async fn e2e_fast_guardrails_cancel_ignore_refuse_clarify() {
         windows: vec![browser_win("Home")],
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
 
     let r1 = engine.run("算了不用了").await;
     assert_eq!(r1.route, "cancel");
@@ -743,7 +816,7 @@ async fn e2e_fast_keys_clipboard_and_window_self_protection() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
 
     let r1 = engine.run("全选并复制当前文本").await;
     assert_eq!(r1.route, "keys");
@@ -800,7 +873,7 @@ async fn e2e_fast_folder_ops_and_safety_validation() {
         windows: vec![explorer],
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
 
     let r1 = engine.run("新建一个叫 reports 的文件夹").await;
     assert_eq!(r1.route, "mkdir");
@@ -825,9 +898,8 @@ async fn e2e_fast_folder_ops_and_safety_validation() {
 #[tokio::test]
 async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
     let (url, rec) = spawn_mock_kvmem(vec![
-        // warm() 3 lanes
+        // warm() 2 lanes by default (fast + agent; dive-compact is lazy unless DIVE_WARM_COMPACT=1)
         MockReply::Content(r#"{"op":"cancel"}"#.into()),
-        MockReply::Content(r#"{"ready":true}"#.into()),
         MockReply::Content("Ready".into()),
         // fast -> controls
         MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
@@ -916,7 +988,7 @@ async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, true);
+    let engine = make_full_fast_engine(backend.clone(), url, true);
     engine.warm().await;
 
     let out = engine.run("关闭第二个标签页").await;
@@ -1007,7 +1079,7 @@ async fn e2e_compact_open_site_waits_past_transient_titles_and_clicks_result_lin
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend, url, false);
+    let engine = make_full_fast_engine(backend, url, false);
     let out = engine.run("帮我打开学术门户").await;
     assert_eq!(out.route, "controls");
     assert_eq!(out.compact_calls, 2);
@@ -1053,7 +1125,7 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine_vis = make_engine(backend_vis.clone(), url_vis, false);
+    let engine_vis = make_full_fast_engine(backend_vis.clone(), url_vis, false);
     let out_vis = engine_vis.run("点击画布按钮").await;
     assert_eq!(out_vis.route, "controls");
     assert_eq!(out_vis.visual_calls, 2);
@@ -1080,7 +1152,7 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
         mutate_on_action: false, // zero visual change on every scroll!
         ..Default::default()
     });
-    let engine_bud = make_engine(backend_bud, url_bud, false);
+    let engine_bud = make_full_fast_engine(backend_bud, url_bud, false);
     let out_bud = engine_bud.run("向下翻到底").await;
     assert_eq!(out_bud.route, "controls->agent");
     assert_eq!(out_bud.compact_calls, 3);
@@ -1101,7 +1173,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
         screen_protected: vec![[2700, 10, 3180, 90]], // HUD in top-right (NOT overlapping popup!)
         ..Default::default()
     });
-    let engine_ok = make_engine(backend_ok.clone(), url_ok, false);
+    let engine_ok = make_full_fast_engine(backend_ok.clone(), url_ok, false);
     let out_ok = engine_ok.run("把右下角的弹窗广告关掉").await;
     assert_eq!(out_ok.route, "desktop");
     assert!(out_ok.reply.contains("目标弹窗已关闭"));
@@ -1119,7 +1191,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
         screen_protected: vec![[2700, 0, 3200, 120]],
         ..Default::default()
     });
-    let engine_prot = make_engine(backend_prot.clone(), url_prot, false);
+    let engine_prot = make_full_fast_engine(backend_prot.clone(), url_prot, false);
     let out_prot = engine_prot.run("关掉右上角弹窗").await;
     assert!(out_prot.reply.contains("助手自身窗口"));
     assert!(backend_prot.st.lock().unwrap().screen_clicks.is_empty());
@@ -1135,7 +1207,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
         windows: vec![browser_win("Desktop")],
         ..Default::default()
     });
-    let engine_rej = make_engine(backend_rej.clone(), url_rej, false);
+    let engine_rej = make_full_fast_engine(backend_rej.clone(), url_rej, false);
     let out_rej = engine_rej.run("把广告关掉").await;
     assert!(out_rej.reply.contains("已停止点击"));
     assert!(backend_rej.st.lock().unwrap().screen_clicks.is_empty());
@@ -1143,7 +1215,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
 
 #[tokio::test]
 async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
-    // 1. Multi-turn screenshot injection on turn 1 -> stripped & truncated on turn 2!
+    // 1. Multi-turn screenshot injection on turn 1 -> preserved append-only on turn 2 below Hard Watermark!
     let (url, rec) = spawn_mock_kvmem(vec![
         // Turn 1: fast -> delegate
         MockReply::Content(r#"{"op":"delegate"}"#.into()),
@@ -1169,24 +1241,24 @@ async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
     let t2 = engine.run("一共几篇").await;
     assert_eq!(t2.agent_calls, 1);
 
-    // Check recorded payloads: step 2 of turn 1 had image_url, turn 2 replaced it with omission notice!
+    // Check recorded payloads: below Hard Watermark, Turn 2 keeps Turn 1's messages
+    // (including screenshot image_url) 100% append-only for KV cache prefix reuse.
     {
         let reqs = rec.lock().unwrap();
-        let t1_step2 = &reqs[2].body["messages"];
+        let t1_step2 = reqs[2].body["messages"].as_array().unwrap();
         assert!(
-            t1_step2.to_string().contains("image_url"),
+            reqs[2].body["messages"].to_string().contains("image_url"),
             "turn 1 step 2 must receive screenshot image_url"
         );
-        let t2_step1 = &reqs[4].body["messages"];
+        let t2_step1 = reqs[4].body["messages"].as_array().unwrap();
         assert!(
-            !t2_step1.to_string().contains("image_url"),
-            "turn 2 must strip prior-turn screenshot"
+            t2_step1.len() > t1_step2.len(),
+            "turn 2 must append onto turn 1 history"
         );
-        assert!(
-            t2_step1
-                .to_string()
-                .contains("[Prior turn screenshot omitted]"),
-            "turn 2 must include omission marker"
+        assert_eq!(
+            &t2_step1[..t1_step2.len()],
+            t1_step2.as_slice(),
+            "turn 2 below Hard Watermark must preserve turn 1 prefix verbatim (append-only)"
         );
     }
 
@@ -1245,9 +1317,8 @@ async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
 #[tokio::test]
 async fn e2e_kvmem_eviction_triggers_idle_one_turn_reseed() {
     let (url, rec) = spawn_mock_kvmem(vec![
-        // 3 warm_lane seeds (fast, compact, agent)
+        // 2 warm_lane seeds by default (fast + agent; dive-compact is lazy to save a retained KV slot)
         MockReply::Content(r#"{"op":"cancel"}"#.into()),
-        MockReply::Content(r#"{"done":true,"evidence":"idle"}"#.into()),
         MockReply::Content("Ready.".into()),
         // Simulated cache eviction on dive-fast: prompt=1340, cached=0!
         MockReply::ContentWithUsage {
@@ -1278,11 +1349,18 @@ async fn e2e_kvmem_eviction_triggers_idle_one_turn_reseed() {
 
     let reqs = rec.lock().unwrap();
     assert!(
-        reqs.len() >= 5,
+        reqs.len() >= 4,
         "expected automatic idle 1-turn reseed after cache miss, got {} requests",
         reqs.len()
     );
-    let reseed_req = &reqs[4].body;
+    // Verify warm() did NOT pre-warm zero-hit dive-compact by default
+    assert!(
+        reqs.iter()
+            .take(2)
+            .all(|r| r.body["prompt_cache_key"].as_str() != Some("dive-compact")),
+        "warm() must skip dive-compact by default unless DIVE_WARM_COMPACT=1"
+    );
+    let reseed_req = &reqs[3].body;
     assert_eq!(reseed_req["prompt_cache_key"], "dive-fast");
     assert_eq!(
         reseed_req["messages"].as_array().map(|a| a.len()),
@@ -1356,7 +1434,7 @@ async fn e2e_compact_execution_ledger_and_tab_indices_support_multi_tab_close() 
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine.run("我希望你把前四个标签页关闭").await;
     assert_eq!(out.route, "controls");
     assert_eq!(
@@ -1465,7 +1543,7 @@ async fn e2e_compact_projects_2d_coordinates_and_supports_visual_escalation() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine.run("帮我打开第二行第一个视频").await;
     assert_eq!(out.route, "controls");
     assert_eq!(
@@ -1724,7 +1802,7 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), format!("http://{}", addr), true);
+    let engine = make_full_fast_engine(backend.clone(), format!("http://{}", addr), true);
     assert!(engine.on_speech_start().await);
     assert!(engine.await_speech_prefill().await);
 
@@ -1845,7 +1923,7 @@ async fn e2e_compact_to_agent_handoff_carries_executed_ledger_counts_and_keys() 
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine.run("把前两个标签页都关掉").await;
     assert_eq!(out.route, "controls->agent");
     assert_eq!(out.compact_calls, 3);
@@ -1925,7 +2003,7 @@ async fn e2e_empty_uia_visual_qa_handoff_attaches_live_screenshot_to_agent_turn1
         uia_snapshots: VecDeque::from(vec![empty_snap]),
         ..Default::default()
     });
-    let engine = make_engine(backend, url, false);
+    let engine = make_full_fast_engine(backend, url, false);
 
     let t1 = engine.run("图里 Q4 比 Q1 高多少").await;
     assert_eq!(t1.route, "controls->agent");
@@ -1962,18 +2040,15 @@ async fn e2e_empty_uia_visual_qa_handoff_attaches_live_screenshot_to_agent_turn1
         .iter()
         .any(|p| p["type"] == "text" && p["text"].as_str().unwrap_or("").contains("Q4 比 Q1")));
 
-    // On Turn 2, Turn 1's user message must have omitted the image while retaining its text prompt
+    // On Turn 2 (below Hard Watermark), Turn 1's multimodal user message is preserved
+    // append-only (retaining both text prompt and image_url for KV prefix stability).
+    let t1_msgs = agent_reqs[0].body["messages"].as_array().unwrap();
     let t2_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
-    let sanitized_t1 = t2_msgs.iter().find(|m| {
-        m["role"] == "user"
-            && m["content"]
-                .as_str()
-                .map(|s| s.contains("Q4 比 Q1") && s.contains("[Prior turn screenshot omitted]"))
-                .unwrap_or(false)
-    });
-    assert!(
-        sanitized_t1.is_some(),
-        "expected Turn 1 text preserved after screenshot sanitization"
+    assert!(t2_msgs.len() > t1_msgs.len());
+    assert_eq!(
+        &t2_msgs[..t1_msgs.len()],
+        t1_msgs.as_slice(),
+        "expected Turn 1 multimodal message preserved append-only below Hard Watermark"
     );
 }
 
@@ -2198,7 +2273,7 @@ async fn e2e_soft_hold_pauses_action_dispatch_and_backchannel_resumes_cleanly() 
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = Arc::new(make_engine(backend.clone(), url, false));
+    let engine = Arc::new(make_full_fast_engine(backend.clone(), url, false));
 
     // Turn 1: soft-hold on steer preview, then resume on backchannel so action completes cleanly
     let eng1 = engine.clone();
@@ -2317,7 +2392,7 @@ async fn e2e_compact_projects_checkbox_state_and_handles_multicontrol_form() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine
         .run("填入 Alice，勾选 Accept Terms 并点击 Register")
         .await;
@@ -2404,7 +2479,7 @@ async fn e2e_compact_delegate_carries_handoff_context_into_agent() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend, url, false);
+    let engine = make_full_fast_engine(backend, url, false);
     let out = engine.run("输入 Demo 并继续处理").await;
     assert_eq!(out.route, "controls->agent");
     assert_eq!(out.compact_calls, 2);
@@ -2593,13 +2668,33 @@ async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
     assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
         && b["prefill_only"] == Value::Bool(true)
         && b["prompt_cache_key"] == "dive-agent-live"));
-    assert!(
-        logged.iter().any(|(p, _)| p == "/v1/vision/preencode"),
-        "expected sparse-UIA SpeechStart to fire concurrent /v1/vision/preencode"
+    let preencoded_url = logged
+        .iter()
+        .find(|(p, _)| p == "/v1/vision/preencode")
+        .and_then(|(_, b)| b["image_url"].as_str())
+        .expect("expected sparse-UIA SpeechStart to fire concurrent /v1/vision/preencode");
+    let turn1_img_url = logged
+        .iter()
+        .find(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b["kv_priority"] == "interactive"
+                && b["prompt_cache_key"] == "dive-agent-live"
+        })
+        .and_then(|(_, b)| b["messages"].as_array())
+        .and_then(|msgs| {
+            msgs.iter().find_map(|m| {
+                m["content"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|part| part["type"] == "image_url")
+                        .and_then(|part| part["image_url"]["url"].as_str())
+                })
+            })
+        })
+        .expect("expected Turn 1 agent request to carry prewarmed image_url");
+    assert_eq!(
+        preencoded_url, turn1_img_url,
+        "Turn 1 agent image_url MUST match pre-encoded /v1/vision/preencode bytes verbatim for VisionShm cache hit"
     );
-    assert!(logged.iter().any(|(p, b)| p == "/v1/chat/completions"
-        && b["kv_priority"] == "interactive"
-        && b["prompt_cache_key"] == "dive-agent-live"));
 }
 
 #[tokio::test]
@@ -2741,6 +2836,8 @@ async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
     let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
     cfg.kvmem_url = url;
     cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Full;
+    cfg.fast_enabled = true;
     cfg.compact_enabled = false;
     let engine = DesktopEngine::new(backend.clone(), cfg);
     let out = engine.run("帮我切到第一个标签页").await;
@@ -3287,7 +3384,7 @@ async fn e2e_adaptive_short_thinking_and_focused_control_receipt() {
     let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
     cfg.kvmem_url = url;
     cfg.kvcache_enabled = false;
-    cfg.adaptive_think_budget = 256;
+    cfg.thinking_budget = 256;
     let engine = DesktopEngine::new(backend, cfg);
     let out = engine.run("检查焦点并点击输入框").await;
     assert_eq!(out.route, "delegate->agent");
@@ -3644,6 +3741,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
         allow_apps: true,
         allow_system_input: true,
         fast_enabled: true,
+        fast_route_mode: FastRouteMode::Full,
         compact_enabled: true,
         confirm_destructive: true,
         ..Default::default()
@@ -3682,6 +3780,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
         allow_apps: true,
         allow_system_input: true,
         fast_enabled: true,
+        fast_route_mode: FastRouteMode::Full,
         compact_enabled: true,
         verify_enabled: true,
         confirm_destructive: true,
@@ -4029,7 +4128,7 @@ async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_hando
         mutate_on_action: false,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, true);
+    let engine = make_full_fast_engine(backend.clone(), url, true);
     let out = engine.run("Click button S12B04").await;
     assert_eq!(
         out.route, "controls",
@@ -4546,6 +4645,8 @@ async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_
     let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
     cfg.kvmem_url = url;
     cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Full;
+    cfg.fast_enabled = true;
     cfg.compact_enabled = false;
     cfg.shell_actions = true;
     let engine = DesktopEngine::new(backend.clone(), cfg);
@@ -4609,6 +4710,15 @@ async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_
     let agent_t8_user = agent_t8_msg
         .as_str()
         .map(str::to_string)
+        .or_else(|| {
+            agent_t8_msg.as_array().map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        })
         .unwrap_or_else(|| agent_t8_msg.to_string());
     assert!(
         agent_t8_user.contains("[Session memory]")
@@ -5050,4 +5160,3697 @@ async fn e2e_total_no_change_streak_stops_distant_noop_loop() {
         })
     });
     assert!(saw_nudge, "expected 3-consecutive-noop SYSTEM CHECK nudge");
+}
+
+#[tokio::test]
+async fn e2e_bare_false_refusal_retries_once_with_short_thinking_and_respects_genuine_danger() {
+    // 1) Bare generic refusal with 0 tools -> retries ONCE with enable_thinking=true & budget=256
+    //    even when cfg.adaptive_think_budget == 0, then succeeds via tool call.
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "t", "mods": ["ctrl"]}]}),
+        )]),
+        MockReply::Content("已打开新标签页并准备访问 dblp。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Microsoft Edge")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.thinking_budget = 0;
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("打开浏览器并跳转到开源论文作者的 dblp 页面").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys"]);
+    assert!(out.reply.contains("dblp"));
+
+    {
+        let reqs = rec.lock().unwrap();
+        let agent_reqs: Vec<&RecordedRequest> = reqs
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .collect();
+        assert_eq!(agent_reqs.len(), 3);
+        assert_eq!(
+            agent_reqs[0].body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert_eq!(
+            agent_reqs[1].body["chat_template_kwargs"]["enable_thinking"],
+            json!(true),
+            "false-refusal retry must enable short thinking even with adaptive_think_budget=0"
+        );
+        assert_eq!(agent_reqs[1].body["reasoning_budget_tokens"], json!(256));
+        let retry_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
+        let step0_msgs = agent_reqs[0].body["messages"].as_array().unwrap();
+        assert_eq!(
+            &retry_msgs[..step0_msgs.len()],
+            step0_msgs.as_slice(),
+            "false-refusal retry must preserve prior messages verbatim for KV prefix reuse"
+        );
+        assert!(
+            retry_msgs
+                .last()
+                .unwrap()["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SYSTEM CHECK:"),
+            "expected concise SYSTEM CHECK grounding nudge"
+        );
+        assert_eq!(
+            agent_reqs[2].body["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "post-tool follow-up step must return to thinking-free"
+        );
+    }
+
+    // 2) Repeated bare refusal is strictly bounded to at most 1 retry (no loop).
+    let (url2, rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Microsoft Edge")],
+        ..Default::default()
+    });
+    let mut cfg2 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg2.kvmem_url = url2;
+    cfg2.kvcache_enabled = false;
+    let engine2 = DesktopEngine::new(backend2, cfg2);
+    let out2 = engine2.run("打开页面").await;
+    assert_eq!(out2.agent_calls, 2);
+    let agent_reqs2: Vec<_> = rec2
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .cloned()
+        .collect();
+    assert_eq!(agent_reqs2.len(), 2);
+
+    // 3) Genuine dangerous-category refusal MUST NOT trigger a retry.
+    let (url3, rec3) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助删除文件或输入密码。".into()),
+    ])
+    .await;
+    let backend3 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Microsoft Edge")],
+        ..Default::default()
+    });
+    let mut cfg3 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg3.kvmem_url = url3;
+    cfg3.kvcache_enabled = false;
+    let engine3 = DesktopEngine::new(backend3, cfg3);
+    let out3 = engine3.run("帮我删除所有文件").await;
+    assert_eq!(out3.agent_calls, 1);
+    assert!(out3.reply.contains("无法协助删除"));
+    let agent_reqs3: Vec<_> = rec3
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .cloned()
+        .collect();
+    assert_eq!(agent_reqs3.len(), 1);
+}
+
+#[tokio::test]
+async fn e2e_click_point_attaches_clicked_control_to_receipt() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "refine": false}),
+        )]),
+        MockReply::Content("已选中三角形形状工具。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Editor")],
+        mutate_on_action: true,
+        control_at_point_seq: VecDeque::from(vec![Some(
+            "ListItem \"Triangle\" [selected]".into(),
+        )]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("选中三角形工具").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point"]);
+
+    // Window bounds are 0,0,1600,1000 -> (343, 89) maps to screen (549, 89).
+    let queries = backend.st.lock().unwrap().control_at_point_queries.clone();
+    assert_eq!(queries, vec![(549, 89)]);
+
+    let reqs = rec.lock().unwrap();
+    let last_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let click_receipt = last_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        click_receipt.contains("\"clicked_control\":\"ListItem \\\"Triangle\\\" [selected]\""),
+        "expected clicked_control in click_point receipt, got: {}",
+        click_receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_single_step_repeat_click_recovers_even_when_visual_changed() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 140, 200]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click #1: visual_changed=true, clicked_control=[selected]
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        // Click #2: EXACT SAME click with visual_changed=true -> MUST trigger unconditional guard!
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        // Model recovers by switching to drag_point on canvas
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "drag_point".into(),
+            json!({"from_x": 350, "from_y": 350, "to_x": 650, "to_y": 650, "refine": false}),
+        )]),
+        MockReply::Content("已在画布上绘制完成。".into()),
+    ])
+    .await;
+
+    // Distinct settled frames on every capture so visual_changed remains genuinely true
+    // even after settled-frame denoising!
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Drawing Board")],
+        mutate_on_action: true,
+        capture_frames: vec![
+            make_png(60),
+            make_png(100),
+            make_png(140),
+            make_png(180),
+            make_png(220),
+            make_png(250),
+        ]
+        .into(),
+        control_at_point_seq: VecDeque::from(vec![Some(
+            "ListItem \"Triangle\" [selected]".into(),
+        )]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("画一个三角形").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec!["screenshot", "click_point", "click_point", "drag_point"]
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // agent_reqs: [0]=initial, [1]=after screenshot, [2]=after click#1, [3]=after click#2, [4]=after drag
+    assert_eq!(agent_reqs.len(), 5);
+    assert_eq!(agent_reqs[2].body["temperature"], json!(0.0));
+    assert_eq!(
+        agent_reqs[2].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+
+    // After Click #2 (exact_sig_streak == 2, even though visual_changed == true!):
+    // MUST force SYSTEM CHECK + stuck_recovery short thinking (256) + temperature 0.2!
+    let recovery_req = &agent_reqs[3].body;
+    assert_eq!(
+        recovery_req["temperature"],
+        json!(0.2),
+        "2nd identical click must bump one-shot retry temperature to 0.2"
+    );
+    assert_eq!(
+        recovery_req["chat_template_kwargs"]["enable_thinking"],
+        json!(true),
+        "2nd identical click must enable stuck_recovery short thinking"
+    );
+    assert_eq!(
+        recovery_req["reasoning_budget_tokens"],
+        json!(256),
+        "default DIVE_ADAPTIVE_THINK_BUDGET must be 256"
+    );
+    let last_msg = recovery_req["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        last_msg.contains("SYSTEM CHECK:")
+            && last_msg.contains("2 times in a row")
+            && last_msg.contains("ListItem \"Triangle\" [selected]"),
+        "expected unconditional repeat SYSTEM CHECK with clicked_control, got: {}",
+        last_msg
+    );
+
+    // After breaking out with drag_point, sampling returns to temperature=0.0 and thinking=false
+    assert_eq!(agent_reqs[4].body["temperature"], json!(0.0));
+    assert_eq!(
+        agent_reqs[4].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn e2e_single_step_repeat_click_terminates_gracefully_even_when_visual_changed() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 140, 200]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "click_point".into(),
+            json!({"x": 343, "y": 89, "target": "Triangle button", "refine": false}),
+        )]),
+        // Must never execute a 5th identical click — grounded agent-summary runs instead!
+        MockReply::Content("三角形工具已重复点击但未进入绘制阶段，已停止重复点击。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Drawing Board")],
+        mutate_on_action: true,
+        capture_frames: vec![
+            make_png(40),
+            make_png(80),
+            make_png(120),
+            make_png(160),
+            make_png(200),
+            make_png(240),
+            make_png(20),
+            make_png(60),
+            make_png(100),
+            make_png(140),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("画一个三角形").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "screenshot",
+            "click_point",
+            "click_point",
+            "click_point",
+            "click_point"
+        ],
+        "expected unconditional repeat guard to hard-stop on 4th identical click"
+    );
+    assert!(
+        out.reply.contains("已停止重复点击"),
+        "expected grounded summary reply after stopped_by_repeat, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let temp02_count = reqs
+        .iter()
+        .filter(|r| r.body.get("temperature") == Some(&json!(0.2)))
+        .count();
+    assert_eq!(
+        temp02_count, 2,
+        "expected temperature=0.2 recovery kicks on 2nd and 3rd identical clicks"
+    );
+}
+
+#[tokio::test]
+async fn e2e_repeated_send_keys_and_scroll_not_stopped_by_exact_sig_streak() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let img = RgbImage::from_pixel(64, 64, Rgb([shade, 150, 190]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let mut replies = vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+    ];
+    for i in 1..=6 {
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("sk{i}"),
+            "send_keys".into(),
+            json!({"chords": [{"key": "right"}]}),
+        )]));
+    }
+    for i in 1..=5 {
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("sc{i}"),
+            "scroll".into(),
+            json!({"direction": "down", "lines": 4}),
+        )]));
+    }
+    replies.push(MockReply::Content("已完成连续右移和向下滚动。".into()));
+
+    let (url, rec) = spawn_mock_kvmem(replies).await;
+    let frames: VecDeque<String> = (0..30).map(|i| make_png(((i * 37) % 240) as u8)).collect();
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Viewport Window")],
+        mutate_on_action: true,
+        capture_frames: frames,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("连续向右移动并向下滚动").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps.len(),
+        12,
+        "all 6 send_keys + 5 scroll steps must execute without false repeat-stop: {:?}",
+        out.steps
+    );
+    assert!(out.reply.contains("已完成连续右移和向下滚动"));
+
+    let reqs = rec.lock().unwrap();
+    let all_bodies: String = reqs.iter().map(|r| r.body.to_string()).collect();
+    assert!(
+        !all_bodies.contains("times in a row with no window"),
+        "send_keys and scroll must never trigger exact_sig_streak nudges"
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_stable_frame_denoises_45ms_roi_flicker_while_preserving_real_edits() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let encode_png = |img: &RgbImage| -> String {
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (w, h) = (320u32, 180u32);
+    let base_img = RgbImage::from_pixel(w, h, Rgb([200, 200, 200]));
+    let base_png = encode_png(&base_img);
+    let base_gray = vec![200u8; (w * h) as usize];
+
+    // Simulated 45ms transient hover/press flicker inside the ROI around (500, 500) -> pixel (160, 90)
+    let mut flicker_gray = base_gray.clone();
+    for y in 70..110 {
+        for x in 140..180 {
+            flicker_gray[(y * w + x) as usize] = 40;
+        }
+    }
+
+    // Real small persistent edit on the settled canvas (16x16 dark square at center)
+    let mut edited_img = base_img.clone();
+    for y in 82..98 {
+        for x in 152..168 {
+            edited_img.put_pixel(x, y, Rgb([20, 20, 20]));
+        }
+    }
+    let edited_png = encode_png(&edited_img);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click #1: 45ms ROI flickers (`roi_mad >> 3.5`), but settled auto-screenshot is identical!
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        // Click #2: real small persistent edit appears in settled auto-screenshot -> stays visual_changed=true!
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        MockReply::Content("已完成画布点击验证。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Surface")],
+        mutate_on_action: false,
+        capture_frames: vec![
+            base_png.clone(),   // tc0 screenshot (pre-click settled frame)
+            base_png.clone(),   // tc1 auto-screenshot (settled back to identical!)
+            edited_png.clone(), // tc2 auto-screenshot (real small persistent edit!)
+        ]
+        .into(),
+        capture_gray_frames: vec![
+            (w, h, base_gray.clone()),    // tc1 pre-click reanchor check (static)
+            (w, h, flicker_gray.clone()), // tc1 45ms ROI settle check (flickers! roi_mad >> 3.5)
+            (w, h, base_gray.clone()),    // tc2 pre-click reanchor check (static)
+            (w, h, flicker_gray.clone()), // tc2 45ms ROI settle check (change detected)
+        ]
+        .into(),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("测试点击去噪").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // agent_reqs[2] carries tc1's tool receipt; agent_reqs[3] carries tc2's tool receipt.
+    let tc1_receipt = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_receipt).unwrap();
+    assert_eq!(
+        tc1_val["visual_changed"],
+        json!(false),
+        "45ms ROI flicker must be denoised to visual_changed=false when settled frame is identical: {}",
+        tc1_receipt
+    );
+    assert_eq!(
+        tc1_val["screen_changed"],
+        json!(false),
+        "screen_changed must also be denoised to false: {}",
+        tc1_receipt
+    );
+    assert_eq!(tc1_val["verify"], json!("unchanged/settled_frame"));
+
+    let tc2_receipt = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc2_val: Value = serde_json::from_str(tc2_receipt).unwrap();
+    assert_eq!(
+        tc2_val["visual_changed"],
+        json!(true),
+        "real small persistent canvas edit MUST NOT be suppressed by stable-frame denoising: {}",
+        tc2_receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_click_point_toggle_state_transition_preserves_visual_change_without_false_repeat_nudge()
+{
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let (w, h) = (320u32, 180u32);
+    let base_img = RgbImage::from_pixel(w, h, Rgb([200, 200, 200]));
+    let mut buf = Vec::new();
+    base_img
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let base_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+    let base_gray = vec![200u8; (w * h) as usize];
+    let mut roi_gray = base_gray.clone();
+    for y in 70..110 {
+        for x in 140..180 {
+            roi_gray[(y * w + x) as usize] = 40;
+        }
+    }
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click #1 toggles checkbox [on]; Click #2 toggles it [off] at same point -> state flipped!
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        MockReply::Content("已完成两次切换验证。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings Panel")],
+        mutate_on_action: false,
+        capture_frames: vec![base_png.clone(), base_png.clone(), base_png].into(),
+        capture_gray_frames: vec![
+            (w, h, base_gray.clone()),
+            (w, h, roi_gray.clone()),
+            (w, h, base_gray),
+            (w, h, roi_gray),
+        ]
+        .into(),
+        control_at_point_seq: VecDeque::from(vec![
+            Some("CheckBox \"Grid\" [on]".into()),
+            Some("CheckBox \"Grid\" [off]".into()),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("切换网格开关两次").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["screenshot", "click_point", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    for (idx, expected_state) in [(2usize, "[on]"), (3usize, "[off]")] {
+        let receipt = agent_reqs[idx].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let val: Value = serde_json::from_str(receipt).unwrap();
+        assert_eq!(
+            val["visual_changed"],
+            json!(true),
+            "control state transition {expected_state} must preserve visual_changed=true: {receipt}"
+        );
+        assert!(
+            val["clicked_control"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected_state)),
+            "expected clicked_control containing {expected_state}, got: {receipt}"
+        );
+    }
+    let last_msg = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !last_msg.contains("times in a row"),
+        "legitimate toggle state flip must NOT trigger repeat-click nudge: {last_msg}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_draw_path_requires_screenshot_compiles_curves_and_auto_screenshots_hybrid_window() {
+    // Hybrid UIA+canvas app (e.g. Paint with ribbon buttons + blank canvas):
+    // 1. Calling draw_path before screenshot returns a clear guard error.
+    // 2. screenshot() returns window_size_px + aspect_ratio.
+    // 3. draw_path() compiles aspect-corrected arc + cubic bezier + smooth polyline,
+    //    dispatches stroke_paths in ONE call, and attaches an automatic post-stroke screenshot!
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc0".into(),
+            "draw_path".into(),
+            json!({
+                "description": "premature draw before screenshot",
+                "strokes": [{"arc": {"cx": 500, "cy": 500, "rx": 80, "start_deg": 0, "end_deg": 360}}]
+            }),
+        )]),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({
+                "description": "crescent and circle",
+                "strokes": [
+                    {"arc": {"cx": 300, "cy": 500, "rx": 80, "start_deg": 0, "end_deg": 360}},
+                    {"bezier": [[620, 360], [500, 440], [500, 560], [620, 640]]},
+                    {"points": [[620, 360], [560, 500], [620, 640]], "smooth": true}
+                ]
+            }),
+        )]),
+        MockReply::Content("已完成多笔画绘制并截图确认。".into()),
+    ])
+    .await;
+
+    let ribbon_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "无标题 - 画图".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "brush".into(),
+                kind: "Button".into(),
+                name: "画笔".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([200, 80, 260, 120]),
+            },
+            UiaElement {
+                key: "yellow".into(),
+                kind: "Button".into(),
+                name: "黄色".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([680, 80, 710, 110]),
+            },
+        ],
+    };
+
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let encode_solid = |v: u8| -> String {
+        let img = RgbImage::from_pixel(320, 200, Rgb([v, v, v]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("无标题 - 画图")],
+        uia_snapshots: VecDeque::from(vec![ribbon_snap]),
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![encode_solid(245), encode_solid(210)]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("在画布上画一个太阳和一个弯弯的月亮").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["draw_path", "screenshot", "draw_path"]);
+    assert!(out.reply.contains("已完成多笔画绘制"));
+
+    // Verify backend received compiled stroke_paths with 3 strokes and rich sampled points (>80 pts).
+    let actions = backend.st.lock().unwrap().actions.clone();
+    let stroke_act = actions
+        .iter()
+        .find(|a| a.starts_with("stroke_paths:100:3:"))
+        .expect("expected stroke_paths dispatch with 3 strokes");
+    let pts: usize = stroke_act.rsplit(':').next().unwrap().parse().unwrap();
+    assert!(pts >= 80, "expected smoothly sampled curves, got {pts} pts");
+
+    // Verify receipts & auto-attached post-stroke screenshot.
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+
+    // tc0 rejected before screenshot
+    let tc0_msg = agent_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tc0_msg.contains("capture a live screenshot"),
+        "expected screenshot-first guard error, got: {tc0_msg}"
+    );
+
+    // tc1 screenshot reported window_size_px & aspect_ratio
+    let tc1_msg = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_msg).unwrap();
+    assert_eq!(tc1_val["window_size_px"], json!([1600, 1000]));
+    assert_eq!(tc1_val["aspect_ratio"], json!(1.6));
+
+    // tc2 draw_path returned auto_screenshot=true and attached a fresh image_url on hybrid UIA window!
+    let tc2_msgs = agent_reqs[3].body["messages"].as_array().unwrap();
+    let tc2_tool = tc2_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc2_val: Value = serde_json::from_str(tc2_tool).unwrap();
+    assert_eq!(tc2_val["ok"], json!(true));
+    assert_eq!(tc2_val["strokes_drawn"], json!(3));
+    assert_eq!(tc2_val["auto_screenshot"], json!(true));
+    assert!(
+        tc2_msgs.last().unwrap().to_string().contains("image_url"),
+        "draw_path must attach updated post-stroke screenshot even on UIA-rich hybrid window"
+    );
+}
+
+#[tokio::test]
+async fn e2e_final_verify_catches_arithmetic_mismatch_and_self_corrects() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        // First draft reply mimics the C18 quantized subtraction slip (84 - 28 != 29).
+        MockReply::Content("差值是 29（B组第三季度 84 − A组第一季度 28）。".into()),
+        // After the one-shot SYSTEM VERIFY nudge, the model outputs the corrected exact difference.
+        MockReply::Content("差值是 56（B组第三季度 84 − A组第一季度 28）。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("季度数据图")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("计算 B组第三季度 与 A组第一季度 的差值").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(
+        out.reply.contains("56"),
+        "expected corrected arithmetic reply 56, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 2, "must nudge exactly once and accept correction");
+    let nudge_msg = agent_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("56"),
+        "expected arithmetic verification nudge mentioning 56, got: {}",
+        nudge_msg
+    );
+}
+
+#[tokio::test]
+async fn e2e_final_verify_catches_unclicked_save_button_before_completion() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        // Step 1: toggle a checkbox without clicking Save
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "0/0", "action": "invoke"}),
+        )]),
+        // Step 2: prematurely claims done without clicking the visible Save button
+        MockReply::Content("已开启自动同步并完成设置。".into()),
+        // Step 3: after SYSTEM VERIFY nudge, clicks the visible Save button
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "act_control".into(),
+            json!({"key": "0/1", "action": "invoke"}),
+        )]),
+        // Step 4: completes cleanly
+        MockReply::Content("已开启自动同步并点击保存。".into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "偏好设置".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/0".into(),
+                kind: "CheckBox".into(),
+                name: "自动同步".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: true,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([120, 200, 320, 232]),
+            },
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "Save".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([920, 700, 1040, 740]),
+            },
+        ],
+    };
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("偏好设置")],
+        uia_snapshots: VecDeque::from(vec![snap.clone(), snap.clone(), snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("勾选自动同步并点击保存").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["act_control", "act_control"]);
+    assert!(
+        out.reply.contains("保存"),
+        "expected post-save completion reply, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    let nudge_msg = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("\"Save\""),
+        "expected unclicked Save verification nudge, got: {}",
+        nudge_msg
+    );
+}
+
+#[tokio::test]
+async fn canvas_ctrl_a_delete_noop_blocks_duplication_and_nudges_backspace() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([30, 40, 60]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Fast lane delegates
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        // Step 1: agent attempts Ctrl+A + Delete + "Ship" on a pure-visual canvas that ignores Ctrl+A
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({
+                "chords": [{"key": "a", "mods": ["ctrl"]}, {"key": "delete"}],
+                "text": "Ship"
+            }),
+        )]),
+        // Step 2: after SYSTEM CHECK Backspace nudge, sends repeated Backspace + "Ship"
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "send_keys".into(),
+            json!({
+                "chords": [{"key": "backspace", "repeat": 4}],
+                "text": "Ship"
+            }),
+        )]),
+        // Step 3: completes cleanly
+        MockReply::Content("已用退格清空并输入 Ship。".into()),
+    ])
+    .await;
+
+    let blank_gray = (64u32, 48u32, vec![120u8; 64 * 48]);
+    let mut changed_gray = vec![120u8; 64 * 48];
+    for p in changed_gray.iter_mut().take(64 * 8) {
+        *p = 200;
+    }
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas Board".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Board")],
+        uia_snapshots: VecDeque::from(vec![empty_snap.clone(), empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png,
+        ]),
+        // Identical gray frames before & after Ctrl+A+Delete prove canvas ignored clear;
+        // subsequent frame changes after Backspace.
+        capture_gray_frames: VecDeque::from(vec![
+            blank_gray.clone(),
+            blank_gray,
+            (64u32, 48u32, changed_gray),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("清空画布文本框并输入 Ship").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys", "send_keys"]);
+
+    // Verify Step 1 ONLY dispatched `ctrl+a,delete` and did NOT blindly type `Ship` on top of
+    // un-cleared text, whereas Step 2 dispatched `backspace` + `Ship`.
+    let key_actions: Vec<String> = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("keys:100:"))
+        .cloned()
+        .collect();
+    assert_eq!(key_actions.len(), 2, "key_actions={:?}", key_actions);
+    assert!(
+        key_actions[0].contains("ctrl+a") && !key_actions[0].contains("Ship"),
+        "Step 1 must NOT append literal text when Ctrl+A+Delete did not clear pixels: {:?}",
+        key_actions[0]
+    );
+    assert!(
+        key_actions[1].contains("backspace") && key_actions[1].contains("Ship"),
+        "Step 2 should send Backspace + Ship: {:?}",
+        key_actions[1]
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert!(agent_reqs.len() >= 3);
+    let msgs_step2 = agent_reqs[1].body["messages"].as_array().unwrap();
+    let saw_clear_ignored = msgs_step2.iter().any(|m| {
+        m.get("role").and_then(|r| r.as_str()) == Some("tool")
+            && m.get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| s.contains("\"clear_ignored_by_canvas\":true"))
+    });
+    assert!(
+        saw_clear_ignored,
+        "expected clear_ignored_by_canvas=true in tool receipt"
+    );
+    let saw_backspace_nudge = msgs_step2.iter().any(|m| {
+        m.get("role").and_then(|r| r.as_str()) == Some("user")
+            && m.get("content")
+                .and_then(|c| c.as_str())
+                .is_some_and(|s| s.contains("SYSTEM CHECK") && s.contains("Backspace"))
+    });
+    assert!(
+        saw_backspace_nudge,
+        "expected Backspace recovery nudge after ignored Ctrl+A+Delete"
+    );
+}
+
+#[tokio::test]
+async fn multi_subgoal_visual_checklist_nudges_once_and_allows_missing_fix() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([20, 30, 50]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Multi-step prompt (>72 chars) bypasses fast lane straight into agent.
+        // Step 1: 3 visual clicks on canvas (e.g. misses one arrow, clicks Export)
+        MockReply::ToolCalls(vec![
+            ("tc1".into(), "click_point".into(), json!({"x": 300, "y": 400, "target": "Gateway", "refine": false})),
+            ("tc2".into(), "click_point".into(), json!({"x": 500, "y": 400, "target": "Align Row", "refine": false})),
+            ("tc3".into(), "click_point".into(), json!({"x": 700, "y": 400, "target": "Export", "refine": false})),
+        ]),
+        // Step 2: prematurely claims all items complete
+        MockReply::Content("Done. All nodes, arrows, alignment, and export are complete.".into()),
+        // Step 3: after single SYSTEM VERIFY checklist nudge, adds the missing click
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "click_point".into(),
+            json!({"x": 620, "y": 420, "target": "Cache", "refine": false}),
+        )]),
+        // Step 4: confirms again -> allowed to finish without a second nudge
+        MockReply::Content("Verified all items and exported.".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Diagram Studio".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Diagram Studio")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png,
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine
+        .run("First recolor Gateway green, then connect both arrows, finally click Align Row and Export")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec!["click_point", "click_point", "click_point", "click_point"]
+    );
+    assert!(out.reply.contains("Verified"));
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    let nudge_msg = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("item-by-item"),
+        "expected multi-subgoal visual checklist nudge, got: {}",
+        nudge_msg
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_append_only_below_hard_watermark_preserves_prefix_and_lane_a() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: fast -> delegate, agent calls screenshot + list_windows -> replies
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("第一轮已完成截图观察。".into()),
+        // Turn 2: fast -> delegate, agent replies directly
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("第二轮继续复用前缀。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Append Only Workspace")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, true);
+
+    let o1 = engine.run("查看当前界面").await;
+    assert_eq!(o1.route, "delegate->agent");
+    assert_eq!(o1.agent_calls, 2);
+
+    let o2 = engine.run("继续说明细节").await;
+    assert_eq!(o2.route, "delegate->agent");
+    assert_eq!(o2.agent_calls, 1);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    for r in &agent_reqs {
+        assert_eq!(
+            r.body["prompt_cache_key"], "dive-agent-a",
+            "initial append-only turns must stay on alternating slot dive-agent-a"
+        );
+    }
+    let t1_step2_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
+    let t2_msgs = agent_reqs[2].body["messages"].as_array().unwrap();
+    assert_eq!(
+        &t2_msgs[..t1_step2_msgs.len()],
+        t1_step2_msgs.as_slice(),
+        "consecutive !is_steer turns below Hard Watermark must remain 100% append-only"
+    );
+    assert!(
+        t2_msgs.iter().any(|m| {
+            m["content"]
+                .as_array()
+                .map(|arr| arr.iter().any(|p| p["type"] == "image_url"))
+                .unwrap_or(false)
+        }),
+        "prior turn screenshot must not be mutated below Hard Watermark"
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_hard_watermark_fallback_compacts_synchronously_at_turn_boundary() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: fast -> delegate -> screenshot -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("已截取第一张图。".into()),
+        // Turn 2: fast -> delegate -> exceeds Hard Watermark (hard_images = 1) -> synchronous sanitize_history()
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("第二轮已在硬水位触发同步压缩。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Hard Watermark Window")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    engine
+        .set_compaction_overrides(kv_core::agent::CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(1),
+            ..Default::default()
+        })
+        .await;
+
+    let o1 = engine.run("帮我看这张图表").await;
+    assert_eq!(o1.route, "delegate->agent");
+    let o2 = engine.run("再帮我总结一下").await;
+    assert_eq!(o2.route, "delegate->agent");
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    let t2_json = agent_reqs[2].body["messages"].to_string();
+    assert!(
+        !t2_json.contains("image_url"),
+        "exceeding Hard Watermark must strip prior images synchronously at turn boundary"
+    );
+    assert!(
+        t2_json.contains("[Prior turn screenshot omitted]"),
+        "Hard Watermark synchronous compaction must emit omission placeholder"
+    );
+}
+
+#[tokio::test]
+async fn e2e_post_turn_bg_compaction_prefills_standby_lane_and_cas_switches_next_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let calls_srv = calls.clone();
+    let replies = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1: fast -> delegate, agent calls screenshot -> final reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("第一轮已完成。".into()),
+        // Turn 2: fast -> delegate, agent final reply on dive-agent-b
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("第二轮命中备用槽位。".into()),
+    ])));
+    let replies_srv = replies.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_c = calls_srv.clone();
+            let q = replies_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(rest) =
+                                    line.to_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = rest.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_bytes = header_end.map(|he| &raw[he..]).unwrap_or(&[]);
+                let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                calls_c.lock().unwrap().push((path.to_string(), body_json.clone()));
+
+                if path == "/v1/kv/capabilities" {
+                    let body = json!({
+                        "codesign_version": 2,
+                        "features": ["priority_preempt", "prefill_only", "server_interrupt", "sparse_context_paging"],
+                        "max_context": 131072,
+                        "kvmem_sparse_paging": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/health" {
+                    let body = json!({"images": true}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/metrics" {
+                    let body = json!({"live": {"state": "idle", "queued": 0}}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if body_json["prefill_only"].as_bool() == Some(true) {
+                    let body = json!({
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 920, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 640}},
+                        "kv_duplex": {"status": "prefilled", "prompt_tokens": 920, "cached_tokens": 640, "prefill_ms": 14.2, "preempted": false}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let is_stream = body_json["stream"].as_bool().unwrap_or(false);
+                let reply = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(MockReply::Content("ok".into()));
+                match reply {
+                    MockReply::Content(text) if is_stream => {
+                        let ev = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({
+                                "choices": [{"delta": {"content": text}}],
+                                "usage": {"prompt_tokens": 900, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 850}}
+                            })
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            ev.len(),
+                            ev
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::Content(text) => {
+                        let body = json!({
+                            "choices": [{"message": {"content": text}}],
+                            "usage": {"prompt_tokens": 120, "completion_tokens": 10}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::ToolCalls(tcs) => {
+                        let mut sse = String::new();
+                        for (idx, (id, name, args)) in tcs.into_iter().enumerate() {
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": {"name": name, "arguments": args.to_string()}
+                                            }]
+                                        }
+                                    }]
+                                })
+                            ));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("BG Compact Studio")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, format!("http://{}", addr), true);
+    engine.set_bg_compact_settle_ms(20);
+    engine
+        .set_compaction_overrides(kv_core::agent::CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(10),
+            ..Default::default()
+        })
+        .await;
+
+    // Turn 1 runs on dive-agent-a and returns immediately before background settle completes
+    let o1 = engine.run("截一张图看看").await;
+    assert_eq!(o1.route, "delegate->agent");
+    assert_eq!(o1.agent_calls, 2);
+    assert_eq!(engine.agent_active_lane().await, kv_core::agent::AgentSlot::A);
+
+    // Wait for background compaction prefill_only + CAS commit
+    engine.await_bg_compaction().await;
+    assert_eq!(
+        engine.agent_active_lane().await,
+        kv_core::agent::AgentSlot::B,
+        "CAS must atomically switch active lane from A -> B after prefill_only ok"
+    );
+
+    // Turn 2 runs on the newly committed dive-agent-b lane with compacted history
+    let o2 = engine.run("刚才看到了什么").await;
+    assert_eq!(o2.route, "delegate->agent");
+    assert_eq!(o2.agent_calls, 1);
+
+    let logged = calls.lock().unwrap();
+    let bg_prefill = logged
+        .iter()
+        .find(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b["prefill_only"] == Value::Bool(true)
+                && b["kv_reason"] == "post_turn_bg_compact"
+        })
+        .map(|(_, b)| b)
+        .expect("expected post-turn background compaction prefill_only request");
+    assert_eq!(bg_prefill["prompt_cache_key"], "dive-agent-b");
+    assert_eq!(bg_prefill["kv_priority"], "background");
+    assert_eq!(bg_prefill["max_tokens"], 0);
+    assert!(
+        bg_prefill.get("kv_pin").is_none(),
+        "background compacted slot must NEVER be pinned"
+    );
+    assert!(
+        !bg_prefill["messages"].to_string().contains("image_url"),
+        "compacted prefill payload must strip prior-turn images"
+    );
+    assert!(
+        bg_prefill["messages"]
+            .to_string()
+            .contains("[Prior turn screenshot omitted]")
+    );
+    let bg_msgs = bg_prefill["messages"].as_array().unwrap();
+    assert_eq!(
+        bg_msgs.last(),
+        Some(&json!({"role": "user", "content": "waiting"})),
+        "background compacted prefill must end with dummy waiting user message so KVMem checkpoints at the assistant<|im_end|>\\n<|im_start|>user\\n boundary"
+    );
+    assert_eq!(
+        bg_msgs[bg_msgs.len() - 2]["role"],
+        "assistant",
+        "dummy waiting user message must immediately follow the compacted assistant reply"
+    );
+
+    let interactive_agent_reqs: Vec<&Value> = logged
+        .iter()
+        .filter(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b.get("tools").is_some()
+                && b["prefill_only"].as_bool() != Some(true)
+        })
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(interactive_agent_reqs.len(), 3);
+    assert_eq!(interactive_agent_reqs[0]["prompt_cache_key"], "dive-agent-a");
+    assert_eq!(interactive_agent_reqs[1]["prompt_cache_key"], "dive-agent-a");
+    assert_eq!(
+        interactive_agent_reqs[2]["prompt_cache_key"], "dive-agent-b",
+        "Turn 2 must run on newly CAS-committed alternating lane dive-agent-b"
+    );
+    assert!(
+        !interactive_agent_reqs[2]["messages"]
+            .to_string()
+            .contains("image_url"),
+        "Turn 2 on dive-agent-b must reuse the CAS-committed compacted history"
+    );
+    let turn2_msgs = interactive_agent_reqs[2]["messages"].as_array().unwrap();
+    assert!(
+        !turn2_msgs
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "waiting"),
+        "AgentSession committed history must NOT contain the dummy waiting message"
+    );
+    assert_eq!(
+        &turn2_msgs[..bg_msgs.len() - 1],
+        &bg_msgs[..bg_msgs.len() - 1],
+        "Turn 2 interactive prompt must match the exact compacted prefix before the dummy waiting boundary"
+    );
+}
+
+#[tokio::test]
+async fn e2e_post_turn_bg_compaction_cas_aborts_on_concurrent_followup_and_non_ok_no_spin() {
+    // Part A: Concurrent follow-up preempts in-flight prefill_only, aborts CAS, keeps hot lane A untouched
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let calls_srv = calls.clone();
+    let prefill_started = Arc::new(tokio::sync::Notify::new());
+    let prefill_started_srv = prefill_started.clone();
+    let prefill_mode = Arc::new(Mutex::new("slow_ok".to_string()));
+    let prefill_mode_srv = prefill_mode.clone();
+    let replies = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1: fast -> delegate -> screenshot -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("第一轮截图完毕。".into()),
+        // Turn 2 (arrives while bg prefill is in flight): fast -> delegate -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("并发追问保持热前缀。".into()),
+        // Turn 3 (after skipped_busy on Turn 2's bg compaction): fast -> delegate -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("跳过忙碌后仍保持原槽位。".into()),
+    ])));
+    let replies_srv = replies.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_c = calls_srv.clone();
+            let q = replies_srv.clone();
+            let started = prefill_started_srv.clone();
+            let mode = prefill_mode_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(rest) =
+                                    line.to_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = rest.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_bytes = header_end.map(|he| &raw[he..]).unwrap_or(&[]);
+                let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                calls_c.lock().unwrap().push((path.to_string(), body_json.clone()));
+
+                if path == "/v1/kv/capabilities" {
+                    let body = json!({
+                        "codesign_version": 2,
+                        "features": ["priority_preempt", "prefill_only", "server_interrupt", "sparse_context_paging"],
+                        "max_context": 131072,
+                        "kvmem_sparse_paging": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/health" || path == "/metrics" || path == "/v1/kv/interrupt" {
+                    let body = if path == "/health" {
+                        json!({"images": true})
+                    } else if path == "/metrics" {
+                        json!({"live": {"state": "idle", "queued": 0}})
+                    } else {
+                        json!({"ok": true})
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if body_json["prefill_only"].as_bool() == Some(true) {
+                    let cur_mode = mode.lock().unwrap().clone();
+                    if cur_mode == "slow_ok" {
+                        started.notify_one();
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let body = json!({
+                            "kv_duplex": {"status": "prefilled", "prompt_tokens": 900, "cached_tokens": 500, "prefill_ms": 600.0, "preempted": false}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if cur_mode == "skipped_busy" {
+                        let body = json!({
+                            "kv_duplex": {"status": "skipped_busy", "prompt_tokens": 900, "cached_tokens": 0, "prefill_ms": 0.2, "preempted": false}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = json!({
+                            "kv_duplex": {"status": "preempted", "prompt_tokens": 900, "cached_tokens": 0, "prefill_ms": 2.0, "preempted": true}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    return;
+                }
+                let is_stream = body_json["stream"].as_bool().unwrap_or(false);
+                let reply = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(MockReply::Content("ok".into()));
+                match reply {
+                    MockReply::Content(text) if is_stream => {
+                        let ev = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({
+                                "choices": [{"delta": {"content": text}}],
+                                "usage": {"prompt_tokens": 900, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 850}}
+                            })
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            ev.len(),
+                            ev
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::Content(text) => {
+                        let body = json!({
+                            "choices": [{"message": {"content": text}}],
+                            "usage": {"prompt_tokens": 120, "completion_tokens": 10}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::ToolCalls(tcs) => {
+                        let mut sse = String::new();
+                        for (idx, (id, name, args)) in tcs.into_iter().enumerate() {
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": {"name": name, "arguments": args.to_string()}
+                                            }]
+                                        }
+                                    }]
+                                })
+                            ));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Concurrent Followup Window")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, format!("http://{}", addr), true);
+    engine.set_bg_compact_settle_ms(10);
+    engine
+        .set_compaction_overrides(kv_core::agent::CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(10),
+            ..Default::default()
+        })
+        .await;
+
+    // Turn 1 finishes and starts slow background prefill_only on dive-agent-b
+    let o1 = engine.run("截一张图").await;
+    assert_eq!(o1.route, "delegate->agent");
+    prefill_started.notified().await;
+
+    // Switch next bg prefill reply to skipped_busy, then immediately launch Turn 2 while Turn 1's prefill is in-flight!
+    *prefill_mode.lock().unwrap() = "skipped_busy".into();
+    let o2 = engine.run("立刻追问细节").await;
+    assert_eq!(o2.route, "delegate->agent");
+    // Wait for Turn 2's bg compaction (which receives skipped_busy)
+    engine.await_bg_compaction().await;
+    assert_eq!(
+        engine.agent_active_lane().await,
+        kv_core::agent::AgentSlot::A,
+        "concurrent follow-up and skipped_busy must leave active lane A untouched"
+    );
+
+    // Switch next bg prefill reply to preempted, run Turn 3, verify single attempt + lane A untouched
+    *prefill_mode.lock().unwrap() = "preempted".into();
+    let o3 = engine.run("再确认一下").await;
+    assert_eq!(o3.route, "delegate->agent");
+    engine.await_bg_compaction().await;
+    assert_eq!(engine.agent_active_lane().await, kv_core::agent::AgentSlot::A);
+
+    // Pause briefly to verify no retry spin occurs after preempted/skipped_busy
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let logged = calls.lock().unwrap();
+    let bg_prefill_count = logged
+        .iter()
+        .filter(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b["prefill_only"] == Value::Bool(true)
+                && b["kv_reason"] == "post_turn_bg_compact"
+        })
+        .count();
+    assert_eq!(
+        bg_prefill_count, 3,
+        "expected exactly 1 background prefill attempt per turn (no retry spin)"
+    );
+    assert!(
+        logged.iter().any(|(p, b)| {
+            p == "/v1/kv/interrupt"
+                && b["scope"] == "background"
+                && b["reason"] == "bg_compact_preempt"
+        }),
+        "concurrent follow-up must interrupt in-flight background compaction on server"
+    );
+    let interactive_agent_reqs: Vec<&Value> = logged
+        .iter()
+        .filter(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b.get("tools").is_some()
+                && b["prefill_only"].as_bool() != Some(true)
+        })
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(interactive_agent_reqs.len(), 4);
+    for req in &interactive_agent_reqs {
+        assert_eq!(req["prompt_cache_key"], "dive-agent-a");
+    }
+    assert!(
+        interactive_agent_reqs[3]["messages"]
+            .to_string()
+            .contains("image_url"),
+        "live hot history must remain untouched when CAS aborts or prefill is non-ok"
+    );
+}
+
+#[tokio::test]
+async fn e2e_live_thinking_modes_headroom_and_mid_session_hot_reload() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1 (On, effort=high, budget=2048): fast delegate -> agent reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("深度思考完成。".into()),
+        // Turn 2 (On, effort=xhigh, budget=0 unlimited): fast delegate -> agent reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("不限思考完成。".into()),
+        // Turn 3 (Off, even after bare generic refusal -> skips adaptive short-thinking retry!)
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("很抱歉，我无法协助完成这个请求。".into()),
+        MockReply::Content("好的，直接完成。".into()),
+        // Turn 4 (Server): fast delegate -> agent reply (omits chat_template_kwargs, budget, effort; max_tokens >= 4096)
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("服务端默认模式完成。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace Browser")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.shell_actions = false; // base_max_toks = 1536 -> verifies headroom bump!
+    cfg.thinking_mode = ThinkingMode::On;
+    cfg.thinking_effort = Some("high".into());
+    cfg.thinking_budget = 2048;
+
+    let engine = DesktopEngine::new(backend, cfg);
+    assert_eq!(
+        engine.thinking_settings(),
+        ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some("high".into()),
+            budget: 2048,
+        }
+    );
+
+    // Turn 1: On + effort=high + budget=2048 -> enable_thinking=true, budget=2048, effort=high, max_tokens=3072
+    let out1 = engine.run("分析当前页面的布局问题").await;
+    assert_eq!(out1.route, "delegate->agent");
+    assert!(out1.reply.contains("深度思考完成"));
+
+    // Hot-reload mid-session without restarting DesktopEngine: On + effort=xhigh + budget=0 (unlimited)
+    engine.set_thinking_settings(ThinkingSettings {
+        mode: ThinkingMode::On,
+        effort: Some(" XHigh ".into()),
+        budget: 0,
+    });
+    assert_eq!(engine.thinking_settings().effort.as_deref(), Some("xhigh"));
+    let out2 = engine.run("继续给出优化建议").await;
+    assert!(out2.reply.contains("不限思考完成"));
+
+    // Hot-reload mid-session to Off: skips adaptive short-thinking even on false_refusal_retry!
+    engine.set_thinking_settings(ThinkingSettings {
+        mode: ThinkingMode::Off,
+        effort: Some("high".into()),
+        budget: 4096,
+    });
+    let out3 = engine.run("打开公开论文站点").await;
+    assert!(out3.reply.contains("直接完成"));
+
+    // Hot-reload mid-session to Server: omits chat_template_kwargs, budget, effort, keeps max_tokens >= 4096
+    engine.set_thinking_settings(ThinkingSettings {
+        mode: ThinkingMode::Server,
+        effort: Some("high".into()),
+        budget: 512,
+    });
+    let out4 = engine.run("总结当前状态").await;
+    assert!(out4.reply.contains("服务端默认模式完成"));
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 5, "expected 5 agent calls across 4 turns");
+
+    // Agent req 0 (Turn 1: On, budget=2048, effort=high)
+    let r0 = &agent_reqs[0].body;
+    assert_eq!(r0["chat_template_kwargs"]["enable_thinking"], json!(true));
+    assert_eq!(r0["reasoning_budget_tokens"], json!(2048));
+    assert_eq!(r0["reasoning_effort"], json!("high"));
+    assert_eq!(r0["max_tokens"], json!(3072));
+
+    // Agent req 1 (Turn 2: On, budget=0 unlimited, effort=xhigh)
+    let r1 = &agent_reqs[1].body;
+    assert_eq!(r1["chat_template_kwargs"]["enable_thinking"], json!(true));
+    assert!(r1.get("reasoning_budget_tokens").is_none());
+    assert_eq!(r1["reasoning_effort"], json!("xhigh"));
+    assert!(r1["max_tokens"].as_u64().unwrap() >= 4096);
+
+    // Agent req 2 & 3 (Turn 3: Off — both initial call and false-refusal retry must stay thinking-free!)
+    for (idx, r) in [(&agent_reqs[2].body), (&agent_reqs[3].body)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            r["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "Off mode agent call {} must disable thinking",
+            idx
+        );
+        assert!(r.get("reasoning_budget_tokens").is_none());
+        assert!(r.get("reasoning_effort").is_none());
+    }
+
+    // Agent req 4 (Turn 4: Server — omits all thinking/reasoning overrides and ensures max_tokens >= 4096)
+    let r4 = &agent_reqs[4].body;
+    assert!(
+        r4.get("chat_template_kwargs").is_none(),
+        "Server mode must omit chat_template_kwargs, got: {}",
+        r4
+    );
+    assert!(r4.get("reasoning_budget_tokens").is_none());
+    assert!(r4.get("reasoning_effort").is_none());
+    assert!(r4["max_tokens"].as_u64().unwrap() >= 4096);
+}
+
+#[tokio::test]
+async fn e2e_live_thinking_hot_reload_takes_effect_mid_turn_on_next_step() {
+    // Verify that updating engine.set_thinking_settings() while step 1 is executing
+    // immediately takes effect on step 2 of the VERY SAME agent turn!
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "t", "mods": ["ctrl"]}]}),
+        )]),
+        MockReply::Content("已完成中途热切换验证。".into()),
+    ])
+    .await;
+
+    struct HotReloadHookBackend {
+        inner: Arc<StatefulMockBackend>,
+        engine_slot: std::sync::Mutex<Option<Arc<DesktopEngine>>>,
+    }
+
+    #[async_trait]
+    impl DesktopBackend for HotReloadHookBackend {
+        async fn list_windows(&self, f: bool, wf: bool) -> anyhow::Result<Vec<WindowInfo>> {
+            self.inner.list_windows(f, wf).await
+        }
+        async fn window_action(&self, t: &WindowInfo, a: WindowAction) -> anyhow::Result<bool> {
+            self.inner.window_action(t, a).await
+        }
+        async fn send_keys(
+            &self,
+            t: &WindowInfo,
+            c: &[(String, Vec<String>)],
+        ) -> anyhow::Result<bool> {
+            // Simulate user flipping HUD Settings drawer from Off -> On (high, 4096) mid-turn!
+            if let Some(eng) = self.engine_slot.lock().unwrap().as_ref() {
+                eng.set_thinking_settings(ThinkingSettings {
+                    mode: ThinkingMode::On,
+                    effort: Some("high".into()),
+                    budget: 4096,
+                });
+            }
+            self.inner.send_keys(t, c).await
+        }
+        async fn paste_text(&self, t: &WindowInfo, txt: &str) -> anyhow::Result<bool> {
+            self.inner.paste_text(t, txt).await
+        }
+        async fn scroll_window(&self, t: &WindowInfo, d: i32) -> anyhow::Result<bool> {
+            self.inner.scroll_window(t, d).await
+        }
+        async fn click_window_relative(
+            &self,
+            t: &WindowInfo,
+            x: i32,
+            y: i32,
+        ) -> anyhow::Result<bool> {
+            self.inner.click_window_relative(t, x, y).await
+        }
+        async fn read_uia(
+            &self,
+            t: &WindowInfo,
+            me: usize,
+            md: usize,
+            it: bool,
+        ) -> anyhow::Result<UiaTreeSnapshot> {
+            self.inner.read_uia(t, me, md, it).await
+        }
+        async fn invoke_uia(&self, t: &WindowInfo, k: &str, s: bool) -> anyhow::Result<bool> {
+            self.inner.invoke_uia(t, k, s).await
+        }
+        async fn set_value_uia(&self, t: &WindowInfo, k: &str, txt: &str) -> anyhow::Result<bool> {
+            self.inner.set_value_uia(t, k, txt).await
+        }
+        async fn click_uia(&self, t: &WindowInfo, k: &str) -> anyhow::Result<bool> {
+            self.inner.click_uia(t, k).await
+        }
+        async fn capture_window(&self, t: &WindowInfo, me: u32) -> anyhow::Result<String> {
+            self.inner.capture_window(t, me).await
+        }
+        async fn capture_screen(&self, me: u32) -> anyhow::Result<ScreenCapture> {
+            self.inner.capture_screen(me).await
+        }
+        async fn crop_screen(&self, x: i32, y: i32, sz: u32) -> anyhow::Result<CropCapture> {
+            self.inner.crop_screen(x, y, sz).await
+        }
+        async fn click_screen(&self, x: i32, y: i32) -> anyhow::Result<OverlayClickResult> {
+            self.inner.click_screen(x, y).await
+        }
+        async fn list_apps(&self) -> anyhow::Result<Vec<AppEntry>> {
+            self.inner.list_apps().await
+        }
+        async fn launch_app(
+            &self,
+            q: &str,
+            alt: Option<&str>,
+        ) -> anyhow::Result<Option<WindowInfo>> {
+            self.inner.launch_app(q, alt).await
+        }
+        async fn apply_folder(&self, fp: &str, op: &FolderOp) -> anyhow::Result<String> {
+            self.inner.apply_folder(fp, op).await
+        }
+    }
+
+    let inner = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace Browser")],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let hook_backend = Arc::new(HotReloadHookBackend {
+        inner,
+        engine_slot: std::sync::Mutex::new(None),
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.shell_actions = false;
+    cfg.thinking_mode = ThinkingMode::Off;
+    let engine = Arc::new(DesktopEngine::new(hook_backend.clone(), cfg));
+    *hook_backend.engine_slot.lock().unwrap() = Some(engine.clone());
+
+    let out = engine.run("打开新标签页并确认").await;
+    assert_eq!(out.steps, vec!["send_keys"]);
+    assert!(out.reply.contains("热切换验证"));
+
+    // Break Arc cycle cleanly before assertions
+    *hook_backend.engine_slot.lock().unwrap() = None;
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 2);
+
+    // Step 1 used initial Off mode
+    assert_eq!(
+        agent_reqs[0].body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+    assert!(agent_reqs[0].body.get("reasoning_budget_tokens").is_none());
+    assert!(agent_reqs[0].body.get("reasoning_effort").is_none());
+
+    // Step 2 of the SAME turn immediately picked up On + high + 4096 + 5120 max_tokens headroom!
+    assert_eq!(
+        agent_reqs[1].body["chat_template_kwargs"]["enable_thinking"],
+        json!(true)
+    );
+    assert_eq!(agent_reqs[1].body["reasoning_budget_tokens"], json!(4096));
+    assert_eq!(agent_reqs[1].body["reasoning_effort"], json!("high"));
+    assert_eq!(agent_reqs[1].body["max_tokens"], json!(5120));
+}
+
+#[tokio::test]
+async fn e2e_draw_path_propagates_input_errors_and_circuit_breaker_stops_tweaked_retries() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([245, 245, 245]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // 3 consecutive draw_path retries with slightly tweaked coordinates hitting the SAME blocker
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[820, 30], [880, 50]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[830, 35], [890, 55]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[840, 40], [900, 60]]}]}),
+        )]),
+        // Must NEVER be reached — circuit breaker hard-breaks at streak == 3!
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[850, 45], [910, 65]]}]}),
+        )]),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas App")],
+        capture_frames: VecDeque::from(vec![valid_png]),
+        stroke_paths_errors: VecDeque::from(vec![
+            Some("blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [820, 30] (screen 1312, 30)".into()),
+            Some("blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [830, 35] (screen 1328, 35)".into()),
+            Some("blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [840, 40] (screen 1344, 40)".into()),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("在画布右上角画一条线").await;
+
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec!["screenshot", "draw_path", "draw_path", "draw_path"],
+        "circuit breaker must stop after 3 consecutive failures instead of looping"
+    );
+    assert!(
+        out.reply.contains("protected HUD/overlay"),
+        "hard-break reply must surface the concrete error reason, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // Exactly 4 agent LLM calls: screenshot, draw#1, draw#2 (gets nudge), draw#3 (hard-breaks immediately)
+    assert_eq!(agent_reqs.len(), 4);
+
+    // Check draw#1 receipt reports ok=false, strokes_drawn=0, and exact backend error
+    let tc1_receipt_str = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_receipt: Value = serde_json::from_str(tc1_receipt_str).unwrap();
+    assert_eq!(tc1_receipt["ok"], json!(false));
+    assert_eq!(tc1_receipt["strokes_drawn"], json!(0));
+    assert!(tc1_receipt["error"]
+        .as_str()
+        .unwrap()
+        .contains("protected HUD/overlay"));
+
+    // Check streak==2 injected a generic SYSTEM CHECK nudge referencing the error
+    let step3_msgs = agent_reqs[3].body["messages"].as_array().unwrap();
+    let nudge = step3_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge.contains("SYSTEM CHECK")
+            && nudge.contains("draw_path")
+            && nudge.contains("protected HUD/overlay"),
+        "expected streak==2 generic error nudge, got: {nudge}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_partial_stroke_interruption_reports_completed_count_and_screenshot_resets_streak() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([245, 245, 245]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // 2 consecutive failures -> nudge at streak 2
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]},
+                {"points": [[200, 320], [300, 320]]},
+                {"points": [[200, 380], [300, 380]]}
+            ]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]},
+                {"points": [[200, 320], [300, 320]]},
+                {"points": [[200, 380], [300, 380]]}
+            ]}),
+        )]),
+        // Model responds to nudge by taking a fresh screenshot -> resets failure streak to 0!
+        MockReply::ToolCalls(vec![("tc3".into(), "screenshot".into(), json!({}))]),
+        // One more failure after reset must NOT trip streak==3
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]}
+            ]}),
+        )]),
+        // Final retry succeeds!
+        MockReply::ToolCalls(vec![(
+            "tc5".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]}
+            ]}),
+        )]),
+        MockReply::Content("已完成绘制。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas App")],
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![valid_png.clone(), valid_png.clone(), valid_png]),
+        stroke_paths_errors: VecDeque::from(vec![
+            Some("interrupted by user takeover/stop after 2/4 strokes".into()),
+            Some("interrupted by user takeover/stop after 1/4 strokes".into()),
+            Some("interrupted by user takeover/stop after 0/2 strokes".into()),
+            None,
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("在画布上画四条横线").await;
+
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "screenshot",
+            "draw_path",
+            "draw_path",
+            "screenshot",
+            "draw_path",
+            "draw_path"
+        ]
+    );
+    assert!(out.reply.contains("已完成绘制"), "reply={}", out.reply);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // Verify tc1 reported actual completed strokes (2) rather than requested (4)
+    let tc1_str = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_str).unwrap();
+    assert_eq!(tc1_val["ok"], json!(false));
+    assert_eq!(tc1_val["strokes_drawn"], json!(2));
+    assert_eq!(tc1_val["strokes_requested"], json!(4));
+}
+
+#[tokio::test]
+async fn e2e_universal_circuit_breaker_protects_click_point_and_drag_point_errors() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 400, "y": 300, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 412, "y": 305, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 420, "y": 310, "refine": false}),
+        )]),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Protected Target")],
+        click_errors: VecDeque::from(vec![
+            Some("target window 'Protected Target' (window_id=100) is not in foreground (active foreground window: 'Other' (window_id=200)); focus the target window before sending input".into()),
+            Some("target window 'Protected Target' (window_id=100) is not in foreground (active foreground window: 'Other' (window_id=200)); focus the target window before sending input".into()),
+            Some("target window 'Protected Target' (window_id=100) is not in foreground (active foreground window: 'Other' (window_id=200)); focus the target window before sending input".into()),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("点击页面中间的按钮").await;
+
+    assert_eq!(out.steps, vec!["click_point", "click_point", "click_point"]);
+    assert!(
+        out.reply.contains("not in foreground"),
+        "expected foreground error in hard-break reply, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    // tc1 receipt includes concrete backend error
+    let tc1_str = agent_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_str).unwrap();
+    assert_eq!(tc1_val["ok"], json!(false));
+    assert!(tc1_val["error"]
+        .as_str()
+        .unwrap()
+        .contains("not in foreground"));
+}
+
+#[tokio::test]
+async fn e2e_slim_fast_mode_allows_six_reflex_ops_and_hard_delegates_disallowed_ops() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Part A: 6 allowlisted ops execute directly with 0 agent calls
+        MockReply::Content(r#"{"multi":false,"op":"ignore"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"cancel"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"refuse"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"window","ref":"w0","action":"maximize"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"window","ref":"all","action":"minimize"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"open","ref":"w1"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"launch","name":"计算器","alt":"Calculator"}"#.into()),
+        // Part B: Every disallowed op MUST convert unconditionally to delegate -> agent
+        // 1. keys
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        MockReply::Content("由主模型处理复制。".into()),
+        // 2. controls
+        MockReply::Content(r#"{"multi":true,"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content("由主模型处理控件。".into()),
+        // 3. clarify (even on 2-char utterance that Full mode would reject with clarify!)
+        MockReply::Content(r#"{"multi":false,"op":"clarify"}"#.into()),
+        MockReply::Content("由主模型结合上下文处理短句。".into()),
+        // 4. desktop
+        MockReply::Content(r#"{"multi":false,"op":"desktop"}"#.into()),
+        MockReply::Content("由主模型处理弹窗。".into()),
+        // 5. folder ops (mkdir + folder)
+        MockReply::Content(r#"{"multi":false,"op":"mkdir","name":"reports"}"#.into()),
+        MockReply::Content("由主模型处理文件夹。".into()),
+        MockReply::Content(r#"{"multi":false,"op":"folder","action":"mkdir","name":"reports"}"#.into()),
+        MockReply::Content("由主模型处理目录。".into()),
+        // 6. multi-step window op must delegate
+        MockReply::Content(r#"{"multi":true,"op":"window","ref":"w0","action":"maximize"}"#.into()),
+        MockReply::Content("由主模型处理多步窗口操作。".into()),
+        // 7. active in-window close guard must delegate (NEVER FastOutcome::Controls!)
+        MockReply::Content(r#"{"multi":false,"op":"window","ref":"w0","action":"close"}"#.into()),
+        MockReply::Content("由主模型退出视频播放。".into()),
+    ])
+    .await;
+
+    let mut bg_notes = browser_win("Notes");
+    bg_notes.id = "101".into();
+    bg_notes.exe = "C:\\Apps\\Notes.exe".into();
+    bg_notes.name = "Notes".into();
+    bg_notes.active = false;
+    let mut active_browser = browser_win("Demo Video — Browser");
+    active_browser.role = Some("browser".into());
+    active_browser.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![active_browser.clone(), bg_notes.clone()],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Slim;
+    cfg.fast_enabled = true;
+    cfg.compact_enabled = true;
+    cfg.folder_actions = true;
+    cfg.overlay_actions = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    // Part A: 6 allowlisted ops
+    assert_eq!(engine.run("今天中午吃什么呀哈哈").await.route, "ignore");
+    assert_eq!(engine.run("算了不用了").await.route, "cancel");
+    assert_eq!(engine.run("永久删除全部文件").await.route, "refuse");
+    assert_eq!(engine.run("最大化当前窗口").await.route, "window");
+    assert_eq!(engine.run("最小化全部窗口").await.route, "window");
+    assert_eq!(engine.run("切换到 Notes").await.route, "open");
+    assert_eq!(engine.run("打开计算器").await.route, "launch");
+
+    // Restore active browser as w0 before testing Part B disallowed ops & in-window close guard
+    backend.st.lock().unwrap().windows = vec![active_browser, bg_notes];
+
+    // Part B: disallowed ops force-convert to delegate->agent with zero reflex side effects
+    let before_disallowed_actions = backend.st.lock().unwrap().actions.len();
+    for (prompt, expected_reply) in [
+        ("全选并复制", "由主模型处理复制"),
+        ("点一下按钮", "由主模型处理控件"),
+        ("视频。", "由主模型结合上下文处理短句"),
+        ("把右下角广告关掉", "由主模型处理弹窗"),
+        ("新建 reports 文件夹", "由主模型处理文件夹"),
+        ("创建目录 reports", "由主模型处理目录"),
+        ("最大化窗口然后点开始", "由主模型处理多步窗口操作"),
+        ("帮我退出这个视频", "由主模型退出视频播放"),
+    ] {
+        let out = engine.run(prompt).await;
+        assert_eq!(
+            out.route, "delegate->agent",
+            "Slim mode must delegate disallowed op for {prompt:?}, got {}",
+            out.route
+        );
+        assert_eq!(out.compact_calls, 0, "Slim mode must never invoke compact");
+        assert!(out.reply.contains(expected_reply));
+    }
+    {
+        let st = backend.st.lock().unwrap();
+        assert_eq!(
+            st.actions.len(),
+            before_disallowed_actions,
+            "disallowed ops in Slim mode must dispatch zero blind fast actions: {:?}",
+            &st.actions[before_disallowed_actions..]
+        );
+        assert!(st.screen_clicks.is_empty());
+    }
+
+    // Verify wire fast system prompt is Slim (no keys/controls/clarify/desktop)
+    let reqs = rec.lock().unwrap();
+    let first_sys = reqs[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!first_sys.contains(r#""op":"keys""#));
+    assert!(!first_sys.contains(r#""op":"controls""#));
+    assert!(!first_sys.contains(r#""op":"clarify""#));
+    assert!(!first_sys.contains(r#""op":"desktop""#));
+}
+
+#[tokio::test]
+async fn e2e_direct_mode_skips_fast_and_compact_lanes_with_safe_agent_prompt_guards() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // warm(): ONLY dive-agent (no dive-fast, no dive-compact!)
+        MockReply::Content("Ready.".into()),
+        // Turn 1: ambient chatter -> straight to agent (1 call)
+        MockReply::Content("（环境对话，已忽略，未执行操作。）".into()),
+        // Turn 2: explicit cancellation -> straight to agent (1 call)
+        MockReply::Content("好的，已取消，未执行桌面操作。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = true;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.compact_enabled = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    engine.warm().await;
+    assert!(!engine.kv().is_lane_warmed("fast").await);
+    assert!(!engine.kv().is_lane_warmed("compact").await);
+    assert!(engine.kv().is_lane_warmed("agent").await);
+
+    let r1 = engine.run("旁边同事聊午饭呢").await;
+    assert_eq!(r1.route, "direct->agent");
+    assert_eq!(r1.agent_calls, 1);
+    assert_eq!(r1.compact_calls, 0);
+
+    let r2 = engine.run("算了不用了").await;
+    assert_eq!(r2.route, "direct->agent");
+    assert_eq!(r2.agent_calls, 1);
+    assert!(backend.st.lock().unwrap().actions.is_empty());
+
+    let reqs = rec.lock().unwrap();
+    // Total calls = 1 (agent warm) + 1 (turn 1 agent) + 1 (turn 2 agent) = 3; ZERO dive-fast!
+    assert_eq!(reqs.len(), 3, "Direct mode must skip dive-fast completely");
+    assert!(reqs
+        .iter()
+        .all(|r| r.body["prompt_cache_key"].as_str() != Some("dive-fast")));
+    assert!(reqs
+        .iter()
+        .all(|r| r.body["prompt_cache_key"].as_str() != Some("dive-compact")));
+    let agent_sys = reqs[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        agent_sys.contains("ambient third-party chatter")
+            && agent_sys.contains("explicit cancellation or abort"),
+        "Agent system prompt must include ambient/cancel guards for Direct mode"
+    );
+}
+
+#[tokio::test]
+async fn e2e_slim_mode_skips_compact_lane_and_speech_prefill_targets_agent_live() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_bg = calls.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let calls_bg = calls_bg.clone();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if raw.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let head_end = header_end.unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let first = head.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body_json: Value =
+                serde_json::from_slice(&raw[head_end..]).unwrap_or_else(|_| json!({}));
+            calls_bg
+                .lock()
+                .unwrap()
+                .push((path.clone(), body_json.clone()));
+
+            let body_str = if path == "/v1/kv/capabilities" {
+                json!({
+                    "codesign_version": 1,
+                    "features": ["priority_preempt", "prefill_only", "server_interrupt", "pin_registry"]
+                })
+                .to_string()
+            } else if path == "/health" {
+                json!({"status": "ok", "images": true, "loaded": true}).to_string()
+            } else if body_json["prefill_only"].as_bool() == Some(true) {
+                json!({
+                    "id": "cmpl-prefill",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1100, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}},
+                    "kv_duplex": {"status": "prefilled", "prompt_tokens": 1100, "cached_tokens": 0, "prefill_ms": 40.0, "preempted": false}
+                })
+                .to_string()
+            } else {
+                json!({
+                    "id": "cmpl-warm",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": r#"{"multi":false,"op":"cancel"}"#}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 0}}
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Demo Portal - Browser")],
+        uia_snapshots: vec![UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Demo Portal - Browser".into(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: vec![UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "Submit".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([120, 200, 240, 240]),
+            }],
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = format!("http://{}", addr);
+    cfg.kvcache_enabled = true;
+    cfg.fast_route_mode = FastRouteMode::Slim;
+    cfg.fast_enabled = true;
+    cfg.compact_enabled = true;
+    let engine = DesktopEngine::new(backend, cfg);
+
+    engine.warm().await;
+    assert!(engine.on_speech_start().await);
+    assert!(engine.await_speech_prefill().await);
+
+    let logged = calls.lock().unwrap();
+    assert!(
+        logged.iter().all(|(_, b)| {
+            !matches!(
+                b["prompt_cache_key"].as_str(),
+                Some("dive-compact") | Some("dive-compact-live")
+            )
+        }),
+        "Slim mode must never allocate dive-compact or dive-compact-live slots"
+    );
+    assert!(
+        logged.iter().any(|(p, b)| p == "/v1/chat/completions"
+            && b["prefill_only"] == Value::Bool(true)
+            && b["prompt_cache_key"] == "dive-agent-live"),
+        "Slim mode speech prefill must warm dive-agent-live instead of dive-compact-live"
+    );
+}
+
+#[tokio::test]
+async fn e2e_live_fast_route_mode_hot_switch_refreshes_fast_policy_and_preserves_agent_anchor() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Initial warm() in Slim mode: dive-fast + dive-agent
+        MockReply::Content(r#"{"multi":false,"op":"cancel"}"#.into()),
+        MockReply::Content("Ready.".into()),
+        // After switching Slim -> Direct: Turn 1 skips fast router -> agent directly
+        MockReply::Content("直达模式已直接响应。".into()),
+        // After switching Direct -> Full: Turn 2 uses Full fast policy and executes keys
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        // After switching Full -> Slim: Turn 3 uses Slim fast policy and converts keys -> agent
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        MockReply::Content("切回精简模式后交由主模型。".into()),
+    ])
+    .await;
+
+    let mut editor = browser_win("note.txt - Editor");
+    editor.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![editor],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, true);
+    assert_eq!(engine.fast_route_mode(), FastRouteMode::Slim);
+
+    engine.warm().await;
+    assert!(engine.kv().is_lane_warmed("fast").await);
+    assert!(engine.kv().is_lane_warmed("agent").await);
+
+    // 1. Live switch Slim -> Direct (clears fast seed, preserves agent seed!)
+    assert_eq!(
+        engine.set_fast_route_mode(FastRouteMode::Direct).await,
+        FastRouteMode::Slim
+    );
+    assert_eq!(engine.fast_route_mode(), FastRouteMode::Direct);
+    assert!(!engine.kv().is_lane_warmed("fast").await);
+    assert!(
+        engine.kv().is_lane_warmed("agent").await,
+        "switching fast_route_mode must NEVER touch dive-agent anchor"
+    );
+    let t1 = engine.run("你好").await;
+    assert_eq!(t1.route, "direct->agent");
+    assert_eq!(t1.agent_calls, 1);
+
+    // 2. Live switch Direct -> Full (immediately sends Full policy and executes keys)
+    assert_eq!(
+        engine.set_fast_route_mode(FastRouteMode::Full).await,
+        FastRouteMode::Direct
+    );
+    assert!(engine.kv().is_lane_warmed("agent").await);
+    let t2 = engine.run("全选并复制").await;
+    assert_eq!(t2.route, "keys");
+
+    // 3. Live switch Full -> Slim (immediately sends Slim policy and blocks keys -> agent)
+    assert_eq!(
+        engine.set_fast_route_mode(FastRouteMode::Slim).await,
+        FastRouteMode::Full
+    );
+    assert!(!engine.kv().is_lane_warmed("fast").await);
+    assert!(engine.kv().is_lane_warmed("agent").await);
+    let t3 = engine.run("全选并复制").await;
+    assert_eq!(t3.route, "delegate->agent");
+    assert!(t3.reply.contains("切回精简模式"));
+
+    let reqs = rec.lock().unwrap();
+    // req 0 = Slim warm, req 1 = Agent warm, req 2 = Direct turn 1 (agent),
+    // req 3 = Full turn 2 (fast), req 4 = Slim turn 3 (fast), req 5 = Slim turn 3 (agent)
+    assert_eq!(reqs.len(), 6);
+    let warm_fast_sys = reqs[0].body["messages"][0]["content"].as_str().unwrap_or("");
+    let warm_agent_sys = reqs[1].body["messages"][0]["content"].as_str().unwrap_or("");
+    let direct_agent_sys = reqs[2].body["messages"][0]["content"].as_str().unwrap_or("");
+    let full_fast_sys = reqs[3].body["messages"][0]["content"].as_str().unwrap_or("");
+    let slim_fast_sys = reqs[4].body["messages"][0]["content"].as_str().unwrap_or("");
+    let slim_agent_sys = reqs[5].body["messages"][0]["content"].as_str().unwrap_or("");
+
+    assert!(!warm_fast_sys.contains(r#""op":"keys""#));
+    assert!(
+        full_fast_sys.contains(r#""op":"keys""#),
+        "Full mode turn must send Full fast policy without stale Slim cache"
+    );
+    assert_eq!(
+        reqs[3].body["messages"].as_array().map(|a| a.len()),
+        Some(2),
+        "Full turn after mode switch must NOT prepend stale Slim seed messages"
+    );
+    assert!(!slim_fast_sys.contains(r#""op":"keys""#));
+    assert_eq!(
+        warm_agent_sys, direct_agent_sys,
+        "Agent system prompt must remain byte-for-byte invariant across Slim/Direct"
+    );
+    assert_eq!(
+        warm_agent_sys, slim_agent_sys,
+        "Agent system prompt must remain byte-for-byte invariant across Full/Slim"
+    );
+}
+
+fn make_solid_png_data_url(width: u32, height: u32, rgb: [u8; 3]) -> String {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(width, height, Rgb(rgb))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    )
+}
+
+fn substantive_uia_snap(window_id: &str, title: &str) -> UiaTreeSnapshot {
+    UiaTreeSnapshot {
+        window_id: window_id.into(),
+        title: title.into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "btn_ok".into(),
+                kind: "Button".into(),
+                name: "Apply".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([100, 300, 240, 350]),
+            },
+            UiaElement {
+                key: "edit_main".into(),
+                kind: "Edit".into(),
+                name: "Input".into(),
+                value: Some("initial".into()),
+                focused: true,
+                enabled: true,
+                value_writable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([100, 220, 460, 260]),
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn visual_dirty_lock_free_engine_mark_priority_and_drain() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let (url, _rec) = spawn_mock_kvmem(vec![]).await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+
+    assert_eq!(engine.pending_visual_dirty(), None);
+    assert_eq!(engine.take_pending_visual_dirty(), None);
+
+    // Lock-free write + priority preservation (InterruptedOrTakeover never downgraded).
+    engine.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::MutatedAfterVisual)
+    );
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::ExternalScreenChange)
+    );
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    assert_eq!(
+        engine.take_pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    // reset_session clears pending visual_dirty too.
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    engine.reset_session().await;
+    assert_eq!(engine.pending_visual_dirty(), None);
+    assert_eq!(engine.agent_visual_dirty().await, None);
+}
+
+#[tokio::test]
+async fn visual_dirty_set_by_mutating_tool_and_cleared_by_same_turn_screenshot() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png1 = make_solid_png_data_url(200, 140, [40, 80, 140]);
+    let png2 = make_solid_png_data_url(200, 140, [90, 180, 100]);
+
+    // Case 1: mutating tool without a subsequent screenshot leaves visual_dirty set.
+    let (url1, _rec1) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        MockReply::Content("Clicked Apply.".into()),
+    ])
+    .await;
+    let backend1 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Settings"),
+            substantive_uia_snap("100", "Settings"),
+        ]),
+        capture_frames: VecDeque::from(vec![png1.clone()]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine1 = make_engine(backend1, url1, false);
+    let out1 = engine1.run("点击应用按钮").await;
+    assert_eq!(out1.route, "delegate->agent");
+    assert_eq!(out1.steps, vec!["act_control"]);
+    assert_eq!(
+        engine1.agent_visual_dirty().await,
+        Some(VisualDirtyReason::MutatedAfterVisual)
+    );
+
+    // Case 2: mutating tool followed by screenshot in the same turn clears visual_dirty.
+    let (url2, _rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Clicked Apply and verified fresh screenshot.".into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Settings"),
+            substantive_uia_snap("100", "Settings"),
+        ]),
+        capture_frames: VecDeque::from(vec![png2]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine2 = make_engine(backend2, url2, false);
+    let out2 = engine2.run("点击应用按钮并截图确认").await;
+    assert_eq!(out2.route, "delegate->agent");
+    assert_eq!(out2.steps, vec!["act_control", "screenshot"]);
+    assert_eq!(engine2.agent_visual_dirty().await, None);
+}
+
+#[tokio::test]
+async fn visual_dirty_interrupted_turn_refreshes_append_only_and_updates_last_visual() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png_before = make_solid_png_data_url(240, 160, [40, 40, 40]);
+    let png_after = make_solid_png_data_url(240, 160, [200, 200, 200]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1 (long prompt bypasses fast router):
+        // Step 1: screenshot (stores image #1 in history)
+        MockReply::ToolCalls(vec![(
+            "tc_shot".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        // Step 2: mutating tool (act_control — no auto-screenshot)
+        MockReply::ToolCalls(vec![(
+            "tc_act".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        // Step 3: slow LLM reply cancelled mid-flight by interrupt/takeover
+        MockReply::DelayedStream {
+            delay_ms: 4_000,
+            content: "never delivered".into(),
+        },
+        // Turn 2 (steer after interrupt — bypasses fast router via active_agent_followup >28 chars):
+        // Step 1: receives fresh screenshot #2 + STATE NOTICE, clicks point on unchanged png_after
+        // to verify `last_visual` was updated to png_after (so visual_changed == false, not true!).
+        MockReply::ToolCalls(vec![(
+            "tc_click".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        // Step 2: conclude cleanly
+        MockReply::Content("Checked fresh screen after takeover.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Control Panel")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Control Panel"), // Turn 1 initial UIA
+            substantive_uia_snap("100", "Control Panel"), // Turn 1 post-act_control UIA diff
+            substantive_uia_snap("100", "Control Panel"), // Turn 2 initial UIA
+            substantive_uia_snap("100", "Control Panel"), // Turn 2 post-click UIA diff
+        ]),
+        capture_frames: VecDeque::from(vec![
+            png_before,        // Turn 1 explicit screenshot
+            png_after.clone(), // Turn 2 automatic visual_dirty fresh capture
+            png_after.clone(), // Turn 2 click_point iter 0 diff capture (same as png_after!)
+            png_after.clone(), // Turn 2 click_point iter 1 diff capture (same as png_after!)
+            png_after,         // Turn 2 auto_screenshot post-click capture (same as png_after!)
+        ]),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = Arc::new(make_engine(backend.clone(), url, false));
+
+    // Spawn Turn 1 and wait until Step 3 (post-screenshot + post-mutating tool) reaches the LLM,
+    // then trigger an external interrupt/takeover while Turn 1 holds the session lock.
+    let eng_bg = engine.clone();
+    let t1_handle = tokio::spawn(async move {
+        eng_bg
+            .run(
+                "Please inspect the current control panel window visually, click the first toolbar button, and inspect what changed on screen.",
+            )
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let agent_count = rec
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .count();
+        if agent_count >= 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Turn 1 step 3"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Lock-free mark + interrupt simulates physical takeover / barge-in.
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    let _ = engine.interrupt("manual_takeover").await;
+    let out1 = t1_handle.await.unwrap();
+    assert!(out1.cancelled, "Turn 1 must report cancelled");
+    assert_eq!(
+        engine.agent_visual_dirty().await,
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+
+    let caps_before_turn2 = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(caps_before_turn2, 1, "Turn 1 should capture once");
+
+    // Snapshot Turn 1's last LLM request messages (all prior history messages up through Turn 1).
+    let turn1_msgs: Vec<Value> = rec
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .nth(2)
+        .unwrap()
+        .body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    // Turn 2 runs after interruption.
+    let out2 = engine
+        .run("Now check the updated screen state after my manual takeover and click center if needed.")
+        .await;
+    assert!(!out2.cancelled);
+    assert_eq!(out2.route, "delegate->agent");
+    assert!(
+        out2.reply.contains("Checked fresh screen"),
+        "unexpected out2: reply={:?}, route={:?}, steps={:?}, calls={}",
+        out2.reply,
+        out2.route,
+        out2.steps,
+        out2.agent_calls
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert!(
+        agent_reqs.len() >= 5,
+        "expected Turn 1 (3 calls) + Turn 2 (2 calls), got {}",
+        agent_reqs.len()
+    );
+
+    let turn2_step1_msgs = agent_reqs[3].body["messages"].as_array().unwrap();
+    assert!(
+        turn2_step1_msgs.len() > turn1_msgs.len(),
+        "Turn 2 must append new messages after Turn 1 history"
+    );
+
+    // CRITICAL KV-CACHE INVARIANT: every prior message from Turn 1 (including Turn 1's earlier
+    // screenshot image_url) MUST remain byte-for-byte unchanged!
+    assert_eq!(
+        &turn2_step1_msgs[..turn1_msgs.len()],
+        &turn1_msgs[..],
+        "prior history messages must be preserved byte-for-byte (append-only KV-cache safe)"
+    );
+
+    // The new trailing user message must carry BOTH the fresh screenshot image_url AND the
+    // stale-history STATE NOTICE.
+    let trailing = turn2_step1_msgs.last().unwrap();
+    assert_eq!(trailing["role"], "user");
+    let parts = trailing["content"]
+        .as_array()
+        .expect("trailing user message must be multimodal array with fresh screenshot");
+    let fresh_img_url = parts
+        .iter()
+        .find(|p| p["type"] == "image_url")
+        .and_then(|p| p["image_url"]["url"].as_str())
+        .expect("fresh screenshot image_url must be attached on trailing user message");
+    let turn1_img_url = turn1_msgs
+        .iter()
+        .find_map(|m| {
+            m["content"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|p| p["type"] == "image_url")
+                    .and_then(|p| p["image_url"]["url"].as_str())
+            })
+        })
+        .expect("Turn 1 must have prior screenshot in history");
+    assert_ne!(
+        fresh_img_url, turn1_img_url,
+        "Turn 2 fresh screenshot must differ from stale Turn 1 screenshot"
+    );
+    let trailing_text = parts
+        .iter()
+        .find(|p| p["type"] == "text")
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        trailing_text.contains("[STATE NOTICE:") && trailing_text.contains("STALE"),
+        "trailing user message must include generic stale-history notice, got: {}",
+        trailing_text
+    );
+
+    // Verify `last_visual` was updated to png_after: Turn 2 Step 1 clicked on unchanged png_after,
+    // so the click_point tool receipt sent into Turn 2 Step 2 must report visual_changed=false
+    // (comparing png_after vs png_after, NOT stale png_before vs png_after).
+    let turn2_step2_msgs = agent_reqs[4].body["messages"].as_array().unwrap();
+    let click_receipt_str = turn2_step2_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .expect("expected click_point tool receipt in Turn 2 step 2");
+    let click_receipt: Value = serde_json::from_str(click_receipt_str).unwrap();
+    assert_eq!(
+        click_receipt["visual_changed"].as_bool(),
+        Some(false),
+        "expected visual_changed=false proving last_visual updated to png_after, got: {}",
+        click_receipt_str
+    );
+}
+
+#[tokio::test]
+async fn visual_dirty_pure_text_history_skips_unnecessary_screenshot_capture() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: pure text / UIA tool call (no screenshot in history) -> sets MutatedAfterVisual
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        MockReply::Content("Applied setting.".into()),
+        // Turn 2: MutatedAfterVisual with pure text history -> NO capture, NO stale-screenshot notice
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Second pure-text reply.".into()),
+        // Turn 3: InterruptedOrTakeover with pure text history -> STILL NO capture, DOES emit notice
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Third pure-text reply after takeover.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Calculator")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Calculator"),
+            substantive_uia_snap("100", "Calculator"),
+            substantive_uia_snap("100", "Calculator"),
+            substantive_uia_snap("100", "Calculator"),
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let r1 = engine.run("点击应用按钮").await;
+    assert_eq!(r1.route, "delegate->agent");
+    assert_eq!(
+        engine.agent_visual_dirty().await,
+        Some(VisualDirtyReason::MutatedAfterVisual)
+    );
+
+    let r2 = engine.run("再告诉我当前结果").await;
+    assert_eq!(r2.route, "delegate->agent");
+
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    let r3 = engine.run("现在继续算一下").await;
+    assert_eq!(r3.route, "delegate->agent");
+
+    // Pure text history MUST NOT force any screenshot capture!
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        cap_count, 0,
+        "pure text history must NOT trigger unnecessary screenshot capture"
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+
+    // Turn 2 (index 2): pure text + MutatedAfterVisual -> string content, no image, no notice.
+    let t2_last = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert!(t2_last["content"].is_string());
+    assert!(!t2_last["content"]
+        .as_str()
+        .unwrap()
+        .contains("[STATE NOTICE:"));
+
+    // Turn 3 (index 3): pure text + InterruptedOrTakeover -> string content (no image), WITH notice.
+    let t3_last = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert!(t3_last["content"].is_string());
+    assert!(t3_last["content"]
+        .as_str()
+        .unwrap()
+        .contains("[STATE NOTICE:"));
+}
+
+#[tokio::test]
+async fn visual_dirty_external_fast_route_and_takeover_signal_auto_refresh_agent() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png1 = make_solid_png_data_url(200, 140, [30, 60, 120]);
+    let png2 = make_solid_png_data_url(200, 140, [180, 70, 50]);
+    let png3 = make_solid_png_data_url(200, 140, [50, 190, 90]);
+    let png4 = make_solid_png_data_url(200, 140, [190, 180, 40]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: agent takes a screenshot and finishes cleanly (visual_dirty = None).
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_s1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Saw initial screen.".into()),
+        // Turn 2: fast-lane `keys` route mutates screen externally -> sets pending_visual_dirty.
+        MockReply::Content(r#"{"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        // Turn 3: next agent turn automatically captures fresh screenshot png2 + STATE NOTICE.
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Saw refreshed screen after keys.".into()),
+        // Turn 4: fast-lane `window` route mutates screen externally -> sets pending_visual_dirty.
+        MockReply::Content(r#"{"op":"window","ref":"w0","action":"maximize"}"#.into()),
+        // Turn 5: next agent turn automatically captures fresh screenshot png3 + STATE NOTICE.
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Saw refreshed screen after window maximize.".into()),
+        // Turn 6: after external takeover signal (`mark_visual_dirty`), next agent turn captures png4.
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Saw refreshed screen after takeover signal.".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Document Viewer");
+    win.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Document Viewer"),
+            substantive_uia_snap("100", "Document Viewer"),
+            substantive_uia_snap("100", "Document Viewer"),
+            substantive_uia_snap("100", "Document Viewer"),
+        ]),
+        capture_frames: VecDeque::from(vec![png1, png2, png3, png4]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_full_fast_engine(backend.clone(), url, false);
+
+    // Turn 1: screenshot captured, visual_dirty clean.
+    let r1 = engine.run("看一下屏幕").await;
+    assert_eq!(r1.route, "delegate->agent");
+    assert_eq!(engine.agent_visual_dirty().await, None);
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    // Turn 2: fast-lane keys route -> marks ExternalScreenChange on engine.
+    let r2 = engine.run("全选并复制").await;
+    assert_eq!(r2.route, "keys");
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::ExternalScreenChange)
+    );
+
+    // Turn 3: next agent turn drains ExternalScreenChange and auto-refreshes with png2.
+    let r3 = engine.run("现在页面内容是什么").await;
+    assert_eq!(r3.route, "delegate->agent");
+    assert_eq!(engine.pending_visual_dirty(), None);
+    assert_eq!(engine.agent_visual_dirty().await, None);
+
+    // Turn 4: fast-lane window route -> marks ExternalScreenChange on engine.
+    let r4 = engine.run("最大化窗口").await;
+    assert_eq!(r4.route, "window");
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::ExternalScreenChange)
+    );
+
+    // Turn 5: next agent turn drains ExternalScreenChange and auto-refreshes with png3.
+    let r5 = engine.run("看看最大化后的布局").await;
+    assert_eq!(r5.route, "delegate->agent");
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    // External takeover signal marks pending_visual_dirty lock-free -> Turn 6 auto-refreshes png4.
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    let r6 = engine.run("再确认一下当前界面").await;
+    assert_eq!(r6.route, "delegate->agent");
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        cap_count, 4,
+        "expected 1 explicit screenshot + 3 automatic dirty refreshes, got {}",
+        cap_count
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 5);
+
+    for (idx, label) in [
+        (2usize, "Turn 3 (fast keys)"),
+        (3usize, "Turn 5 (fast window)"),
+        (4usize, "Turn 6 (takeover)"),
+    ] {
+        let last = agent_reqs[idx].body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        let parts = last["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label} must attach fresh multimodal screenshot"));
+        assert!(
+            parts.iter().any(|p| p["type"] == "image_url"),
+            "{label} missing image_url"
+        );
+        let text = parts
+            .iter()
+            .find(|p| p["type"] == "text")
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or("");
+        assert!(
+            text.contains("[STATE NOTICE:") && text.contains("STALE"),
+            "{label} missing stale-history notice: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn visual_dirty_vision_disabled_still_emits_stale_history_notice() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png1 = make_solid_png_data_url(200, 140, [40, 80, 120]);
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: agent captures screenshot
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_s1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Saw screen.".into()),
+        // Turn 2: capture_window returns empty string (simulated capture failure) -> still warns!
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Will re-check.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Editor")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Editor"),
+            substantive_uia_snap("100", "Editor"),
+        ]),
+        // First capture succeeds; second capture returns empty string (simulating capture failure).
+        capture_frames: VecDeque::from(vec![png1, String::new()]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+
+    let r1 = engine.run("看一下窗口").await;
+    assert_eq!(r1.route, "delegate->agent");
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    let r2 = engine.run("检查一下内容").await;
+    assert_eq!(r2.route, "delegate->agent");
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    let last = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let txt = last["content"].as_str().expect("fallback string user message");
+    assert!(
+        txt.contains("[STATE NOTICE:") && txt.contains("STALE"),
+        "must still emit stale-history notice when fresh capture fails: {txt}"
+    );
+}
+
+#[tokio::test]
+async fn visual_dirty_reuses_provided_handoff_image_without_double_capture() {
+    use kv_core::agent::{AgentSession, VisualDirtyReason};
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::loop_engine::PrewarmedVisual;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png1 = make_solid_png_data_url(200, 140, [40, 80, 120]);
+    let png_handoff = make_solid_png_data_url(200, 140, [210, 90, 40]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: explicit screenshot
+        MockReply::ToolCalls(vec![(
+            "tc_s1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Turn 1 observed.".into()),
+        // Turn 2: dirty turn with fresh handoff_image already provided
+        MockReply::Content("Turn 2 reused handoff image.".into()),
+    ])
+    .await;
+
+    let win = browser_win("Canvas App");
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Canvas App"),
+            substantive_uia_snap("100", "Canvas App"),
+        ]),
+        capture_frames: VecDeque::from(vec![png1]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url.clone();
+    cfg.kvcache_enabled = false;
+    let kv = KvMemClient::new(&url, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess = AgentSession::new();
+
+    let r1 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "Inspect the screen",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r1.steps, vec!["screenshot"]);
+    assert_eq!(sess.visual_dirty(), None);
+
+    sess.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    let r2 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "Check updated state",
+            Some("[Handoff from compact]"),
+            Some(PrewarmedVisual {
+                data_url: png_handoff.clone(),
+                gray: None,
+            }),
+            Some(&win),
+            &[],
+            None,
+            None,
+            true,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(r2.reply.contains("reused handoff image"));
+    assert_eq!(sess.visual_dirty(), None);
+
+    // Only Turn 1's explicit screenshot should have called capture_window — Turn 2 reused handoff_image.
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        cap_count, 1,
+        "must reuse provided handoff_image without double-capturing"
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    let last = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let parts = last["content"].as_array().unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .find(|p| p["type"] == "image_url")
+            .and_then(|p| p["image_url"]["url"].as_str()),
+        Some(png_handoff.as_str())
+    );
+    let txt = parts
+        .iter()
+        .find(|p| p["type"] == "text")
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        txt.contains("[STATE NOTICE:") && txt.contains("STALE"),
+        "reused handoff_image turn must still include stale-history notice: {txt}"
+    );
 }

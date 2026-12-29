@@ -1,4 +1,6 @@
-use crate::types::{DefaultApp, WorkerConfig};
+use crate::types::{
+    clamp_thinking_budget, normalize_thinking_effort, DefaultApp, ThinkingMode, WorkerConfig,
+};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -12,6 +14,7 @@ pub struct Preferences {
     pub input_device: Option<String>,
     pub worker: Option<WorkerConfig>,
     pub confirm_destructive: Option<bool>,
+    pub fast_route_mode: Option<String>,
     pub sound_enabled: Option<bool>,
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
@@ -20,8 +23,13 @@ pub struct Preferences {
     pub api_mode: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub thinking_mode: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
+    /// Populated when a settings file exists on disk but failed JSON deserialization.
+    pub parse_error: Option<(PathBuf, String)>,
 }
 
 /// Partial update written atomically to `KV-Dive.settings.json` while preserving all
@@ -30,6 +38,7 @@ pub struct Preferences {
 pub struct PreferencesPatch {
     pub input_device: Option<Option<String>>,
     pub confirm_destructive: Option<bool>,
+    pub fast_route_mode: Option<String>,
     pub sound_enabled: Option<bool>,
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
@@ -38,6 +47,9 @@ pub struct PreferencesPatch {
     pub api_mode: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<Option<String>>,
+    pub thinking_mode: Option<String>,
+    pub thinking_effort: Option<Option<String>>,
+    pub thinking_budget: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +66,8 @@ struct RawSettings {
     worker: Option<WorkerConfig>,
     #[serde(default, rename = "confirmDestructive")]
     confirm_destructive: Option<bool>,
+    #[serde(default, rename = "fastRouteMode", alias = "fast_route_mode")]
+    fast_route_mode: Option<String>,
     #[serde(default, rename = "soundEnabled")]
     sound_enabled: Option<bool>,
     #[serde(default, rename = "voiceMode")]
@@ -70,6 +84,12 @@ struct RawSettings {
     model: Option<String>,
     #[serde(default, rename = "apiKey")]
     api_key: Option<String>,
+    #[serde(default, rename = "thinkingMode", alias = "thinking_mode")]
+    thinking_mode: Option<String>,
+    #[serde(default, rename = "thinkingEffort", alias = "thinking_effort")]
+    thinking_effort: Option<String>,
+    #[serde(default, rename = "thinkingBudget", alias = "thinking_budget")]
+    thinking_budget: Option<u32>,
 }
 
 fn default_settings_dirs() -> Vec<PathBuf> {
@@ -190,6 +210,15 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     if let Some(confirm) = patch.confirm_destructive {
         obj.insert("confirmDestructive".into(), serde_json::Value::Bool(confirm));
     }
+    if let Some(ref fm) = patch.fast_route_mode {
+        if let Some(parsed) = crate::types::FastRouteMode::parse_strict(fm) {
+            obj.remove("fast_route_mode");
+            obj.insert(
+                "fastRouteMode".into(),
+                serde_json::Value::String(parsed.as_str().into()),
+            );
+        }
+    }
     if let Some(sound) = patch.sound_enabled {
         obj.insert("soundEnabled".into(), serde_json::Value::Bool(sound));
     }
@@ -255,6 +284,35 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
             }
         }
     }
+    if let Some(ref mode) = patch.thinking_mode {
+        let norm = ThinkingMode::from_str_lossy(mode).as_str();
+        obj.remove("thinking_mode");
+        obj.insert(
+            "thinkingMode".into(),
+            serde_json::Value::String(norm.into()),
+        );
+    }
+    if let Some(ref effort_opt) = patch.thinking_effort {
+        obj.remove("thinking_effort");
+        match normalize_thinking_effort(effort_opt.as_deref()) {
+            Some(effort) => {
+                obj.insert(
+                    "thinkingEffort".into(),
+                    serde_json::Value::String(effort),
+                );
+            }
+            None => {
+                obj.remove("thinkingEffort");
+            }
+        }
+    }
+    if let Some(budget) = patch.thinking_budget {
+        obj.remove("thinking_budget");
+        obj.insert(
+            "thinkingBudget".into(),
+            serde_json::Value::Number(clamp_thinking_budget(budget).into()),
+        );
+    }
 
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -290,72 +348,106 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
         candidates.push(dir.join("KV-Dive.settings.json"));
         candidates.push(dir.join("settings.json"));
     }
+    let mut first_parse_error: Option<(PathBuf, String)> = None;
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<RawSettings>(&raw) {
-                // Strictly require boolean true (never string "true")
-                let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
-                let allow_system_input = parsed.allow_system_input.as_bool().unwrap_or(false);
-                let input_device = parsed
-                    .input_device
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let voice_mode = parsed
-                    .voice_mode
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s == "session" || s == "continuous" || s == "ptt");
-                let echo_suppress = parsed
-                    .echo_suppress
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s == "aec" || s == "gate" || s == "off");
-                let voice_idle_sec = parsed.voice_idle_sec;
-                let kvmem_url = parsed
-                    .kvmem_url
-                    .map(|s| s.trim().trim_end_matches('/').to_string())
-                    .filter(|s| !s.is_empty());
-                let api_mode = parsed
-                    .api_mode
-                    .as_deref()
-                    .and_then(kv_client::LlmApiMode::parse_strict)
-                    .map(|m| m.as_str().to_string());
-                let model = parsed
-                    .model
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let api_key = parsed
-                    .api_key
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let mut hints = Vec::new();
-                for (role, app) in &parsed.default_apps {
-                    hints.push(format!(
-                        "Default {} application: {} (id: {}).",
-                        role, app.name, app.id
-                    ));
+            match serde_json::from_str::<RawSettings>(&raw) {
+                Ok(parsed) => {
+                    // Strictly require boolean true (never string "true")
+                    let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
+                    let allow_system_input = parsed.allow_system_input.as_bool().unwrap_or(false);
+                    let input_device = parsed
+                        .input_device
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let voice_mode = parsed
+                        .voice_mode
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "session" || s == "continuous" || s == "ptt");
+                    let echo_suppress = parsed
+                        .echo_suppress
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| s == "aec" || s == "gate" || s == "off");
+                    let voice_idle_sec = parsed.voice_idle_sec;
+                    let kvmem_url = parsed
+                        .kvmem_url
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty());
+                    let api_mode = parsed
+                        .api_mode
+                        .as_deref()
+                        .and_then(kv_client::LlmApiMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
+                    let model = parsed
+                        .model
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let api_key = parsed
+                        .api_key
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let thinking_mode = parsed
+                        .thinking_mode
+                        .as_deref()
+                        .and_then(ThinkingMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
+                    let thinking_effort =
+                        normalize_thinking_effort(parsed.thinking_effort.as_deref());
+                    let thinking_budget = parsed.thinking_budget.map(clamp_thinking_budget);
+                    let fast_route_mode = parsed
+                        .fast_route_mode
+                        .as_deref()
+                        .and_then(crate::types::FastRouteMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
+                    let mut hints = Vec::new();
+                    for (role, app) in &parsed.default_apps {
+                        hints.push(format!(
+                            "Default {} application: {} (id: {}).",
+                            role, app.name, app.id
+                        ));
+                    }
+                    let worker = parsed.worker.filter(|w| !w.cmd.trim().is_empty());
+                    return Preferences {
+                        allow_apps,
+                        allow_system_input,
+                        defaults: parsed.default_apps,
+                        input_device,
+                        worker,
+                        confirm_destructive: parsed.confirm_destructive,
+                        fast_route_mode,
+                        sound_enabled: parsed.sound_enabled,
+                        voice_mode,
+                        echo_suppress,
+                        voice_idle_sec,
+                        kvmem_url,
+                        api_mode,
+                        model,
+                        api_key,
+                        thinking_mode,
+                        thinking_effort,
+                        thinking_budget,
+                        prompt_hint: hints.join(" "),
+                        source_path: Some(path),
+                        parse_error: None,
+                    };
                 }
-                let worker = parsed.worker.filter(|w| !w.cmd.trim().is_empty());
-                return Preferences {
-                    allow_apps,
-                    allow_system_input,
-                    defaults: parsed.default_apps,
-                    input_device,
-                    worker,
-                    confirm_destructive: parsed.confirm_destructive,
-                    sound_enabled: parsed.sound_enabled,
-                    voice_mode,
-                    echo_suppress,
-                    voice_idle_sec,
-                    kvmem_url,
-                    api_mode,
-                    model,
-                    api_key,
-                    prompt_hint: hints.join(" "),
-                    source_path: Some(path),
-                };
+                Err(e) => {
+                    tracing::warn!(
+                        "failed to parse settings file {}: {}",
+                        path.display(),
+                        e
+                    );
+                    if first_parse_error.is_none() {
+                        first_parse_error = Some((path, e.to_string()));
+                    }
+                }
             }
         }
     }
-    Preferences::default()
+    Preferences {
+        parse_error: first_parse_error,
+        ..Preferences::default()
+    }
 }
 
 #[cfg(test)]
@@ -415,6 +507,7 @@ mod tests {
             &PreferencesPatch {
                 input_device: Some(Some("USB Mic".into())),
                 confirm_destructive: Some(false),
+                fast_route_mode: Some("direct".into()),
                 sound_enabled: Some(true),
                 voice_mode: Some("session".into()),
                 echo_suppress: Some("gate".into()),
@@ -423,6 +516,9 @@ mod tests {
                 api_mode: Some("anthropic_messages".into()),
                 model: Some("demo-vl".into()),
                 api_key: Some(Some("dpapi:abc".into())),
+                thinking_mode: Some("on".into()),
+                thinking_effort: Some(Some("HIGH".into())),
+                thinking_budget: Some(4096),
             },
         )
         .expect("save patch");
@@ -431,12 +527,14 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(raw["customFlag"], 42);
         assert_eq!(raw["worker"]["cmd"], "my-agent");
+        assert_eq!(raw["fastRouteMode"], "direct");
 
         let loaded = load_preferences(Some(&dir));
         assert!(loaded.allow_apps);
         assert!(loaded.allow_system_input);
         assert_eq!(loaded.input_device.as_deref(), Some("USB Mic"));
         assert_eq!(loaded.confirm_destructive, Some(false));
+        assert_eq!(loaded.fast_route_mode.as_deref(), Some("direct"));
         assert_eq!(loaded.sound_enabled, Some(true));
         assert_eq!(loaded.voice_mode.as_deref(), Some("session"));
         assert_eq!(loaded.echo_suppress.as_deref(), Some("gate"));
@@ -445,13 +543,20 @@ mod tests {
         assert_eq!(loaded.api_mode.as_deref(), Some("anthropic_messages"));
         assert_eq!(loaded.model.as_deref(), Some("demo-vl"));
         assert_eq!(loaded.api_key.as_deref(), Some("dpapi:abc"));
+        assert_eq!(loaded.thinking_mode.as_deref(), Some("on"));
+        assert_eq!(loaded.thinking_effort.as_deref(), Some("high"));
+        assert_eq!(loaded.thinking_budget, Some(4096));
 
-        // Clearing input_device and api_key removes them cleanly
+        // Clearing input_device, api_key, and thinking_effort removes them cleanly;
+        // explicit budget 0 roundtrips cleanly.
         save_preferences_patch(
             &path,
             &PreferencesPatch {
                 input_device: Some(None),
                 api_key: Some(None),
+                thinking_mode: Some("server".into()),
+                thinking_effort: Some(None),
+                thinking_budget: Some(0),
                 ..Default::default()
             },
         )
@@ -460,6 +565,59 @@ mod tests {
         assert!(loaded2.input_device.is_none());
         assert!(loaded2.api_key.is_none());
         assert_eq!(loaded2.voice_mode.as_deref(), Some("session"));
+        assert_eq!(loaded2.thinking_mode.as_deref(), Some("server"));
+        assert!(loaded2.thinking_effort.is_none());
+        assert_eq!(loaded2.thinking_budget, Some(0));
+
+        // Over-range budget clamps cleanly to 32768
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                thinking_budget: Some(99_999),
+                ..Default::default()
+            },
+        )
+        .expect("clamp patch");
+        let loaded3 = load_preferences(Some(&dir));
+        assert_eq!(loaded3.thinking_budget, Some(32_768));
+
+        // Legacy snake_case fast_route_mode alias loads and is normalized on save
+        fs::write(
+            &path,
+            r#"{"allowDesktopApps":true,"allowSystemInput":true,"fast_route_mode":"full"}"#,
+        )
+        .unwrap();
+        let loaded_snake = load_preferences(Some(&dir));
+        assert_eq!(loaded_snake.fast_route_mode.as_deref(), Some("full"));
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                fast_route_mode: Some("slim".into()),
+                ..Default::default()
+            },
+        )
+        .expect("normalize fast_route_mode");
+        let raw_norm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw_norm["fastRouteMode"], "slim");
+        assert!(raw_norm.get("fast_route_mode").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_fails_closed_and_surfaces_parse_error() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-bad-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("KV-Dive.settings.json");
+        fs::write(&bad_path, r#"{"allowDesktopApps": true, "bad": true,}"#).unwrap();
+
+        let p = load_preferences(Some(&dir));
+        assert!(!p.allow_apps);
+        assert!(!p.allow_system_input);
+        assert!(p.source_path.is_none());
+        let (epath, emsg) = p.parse_error.expect("expected parse_error diagnostic");
+        assert_eq!(epath, bad_path);
+        assert!(!emsg.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

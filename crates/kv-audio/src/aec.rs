@@ -51,11 +51,30 @@ impl EchoSuppressMode {
         }
     }
 
+    /// Parse a raw `DIVE_ECHO_SUPPRESS` string into `(mode, is_explicit_override)`.
+    ///
+    /// Empty/`None`/`"auto"` returns `(Self::Aec, false)`, allowing platforms with
+    /// render-endpoint form-factor detection (such as Windows WASAPI) to automatically
+    /// bypass loopback capture and AEC when headphones or a headset are active.
+    /// Explicit non-auto values (`"aec"`, `"gate"`, `"strict"`, `"duck"`, `"off"`, etc.)
+    /// return `is_explicit_override = true`.
+    pub fn parse_env_value(raw: Option<&str>) -> (Self, bool) {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (Self::Aec, false);
+        };
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return (Self::Aec, false);
+        }
+        (Self::from_str_lossy(trimmed), true)
+    }
+
+    pub fn from_env_with_explicit() -> (Self, bool) {
+        let raw = std::env::var("DIVE_ECHO_SUPPRESS").ok();
+        Self::parse_env_value(raw.as_deref())
+    }
+
     pub fn from_env() -> Self {
-        std::env::var("DIVE_ECHO_SUPPRESS")
-            .ok()
-            .map(|v| Self::from_str_lossy(&v))
-            .unwrap_or(Self::Aec)
+        Self::from_env_with_explicit().0
     }
 
     pub fn to_u8(self) -> u8 {
@@ -72,6 +91,111 @@ impl EchoSuppressMode {
             2 => Self::Off,
             _ => Self::Aec,
         }
+    }
+}
+
+/// Optional speaker playback peak-guard policy (`DIVE_MEDIA_GUARD=auto|on|off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioGuardMode {
+    /// Automatic policy: bypass headphones/headsets; gate speakers when explicitly requested
+    /// or as a fallback when OS loopback capture is unavailable.
+    Auto,
+    /// Force speaker peak gating on all endpoints (including headphones) and disable
+    /// headphone AEC auto-bypass.
+    AlwaysOn,
+    /// Disable speaker peak gating completely.
+    Off,
+}
+
+impl AudioGuardMode {
+    pub fn parse_env_value(raw: Option<&str>) -> (Self, bool) {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (Self::Auto, false);
+        };
+        let mode = match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "disabled" => Self::Off,
+            "1" | "on" | "always" | "force" => Self::AlwaysOn,
+            _ => Self::Auto,
+        };
+        (mode, true)
+    }
+
+    pub fn from_env_with_explicit() -> (Self, bool) {
+        let raw = std::env::var("DIVE_MEDIA_GUARD").ok();
+        Self::parse_env_value(raw.as_deref())
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::AlwaysOn => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioGuardInput {
+    pub requested_echo: EchoSuppressMode,
+    pub echo_env_forced: bool,
+    pub media_guard_mode: AudioGuardMode,
+    pub media_guard_explicit: bool,
+    pub is_headphones: bool,
+    pub loopback_active: bool,
+    pub speaker_playing: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedAudioGuard {
+    /// True when a `Headphones` / `Headset` render endpoint automatically bypassed loopback & AEC.
+    pub headphone_aec_bypass: bool,
+    /// Whether loopback capture & NLMS AEC should run.
+    pub run_loopback: bool,
+    /// Effective `EchoSuppressMode` applied to the pipeline.
+    pub effective_echo: EchoSuppressMode,
+    /// Whether WASAPI speaker peak polling should stay armed.
+    pub monitor_speaker_peaks: bool,
+    /// Whether hands-free VAD should currently be paused due to active external speaker playback.
+    pub media_paused: bool,
+}
+
+/// Resolve headphone AEC auto-bypass and optional speaker peak-gating policy cleanly
+/// without breaking `DIVE_ECHO_SUPPRESS=aec|gate|off` CLI or HUD settings drawer controls.
+pub fn resolve_audio_guard_policy(input: AudioGuardInput) -> ResolvedAudioGuard {
+    let headphone_aec_bypass = input.is_headphones
+        && input.requested_echo != EchoSuppressMode::Off
+        && !input.echo_env_forced
+        && input.media_guard_mode != AudioGuardMode::AlwaysOn;
+
+    let run_loopback = input.requested_echo != EchoSuppressMode::Off && !headphone_aec_bypass;
+    let effective_echo = if run_loopback {
+        input.requested_echo
+    } else {
+        EchoSuppressMode::Off
+    };
+
+    let peak_gate_armed = match input.media_guard_mode {
+        AudioGuardMode::Off => false,
+        AudioGuardMode::AlwaysOn => true,
+        AudioGuardMode::Auto => {
+            if input.is_headphones {
+                false
+            } else if input.media_guard_explicit {
+                true
+            } else {
+                // Default safety-net fallback: only peak-gate on speakers when the user wants
+                // echo suppression (`run_loopback`) but OS loopback capture is not active yet.
+                run_loopback && !input.loopback_active
+            }
+        }
+    };
+
+    ResolvedAudioGuard {
+        headphone_aec_bypass,
+        run_loopback,
+        effective_echo,
+        monitor_speaker_peaks: peak_gate_armed,
+        media_paused: peak_gate_armed && input.speaker_playing,
     }
 }
 
@@ -890,5 +1014,223 @@ mod tests {
             suppressed,
             checked
         );
+    }
+
+    #[test]
+    fn echo_suppress_env_parser_distinguishes_auto_from_explicit_overrides() {
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(None),
+            (EchoSuppressMode::Aec, false)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("")),
+            (EchoSuppressMode::Aec, false)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("  auto ")),
+            (EchoSuppressMode::Aec, false)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("AUTO")),
+            (EchoSuppressMode::Aec, false)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("aec")),
+            (EchoSuppressMode::Aec, true)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("gate")),
+            (EchoSuppressMode::Gate, true)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("strict")),
+            (EchoSuppressMode::Gate, true)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("off")),
+            (EchoSuppressMode::Off, true)
+        );
+        assert_eq!(
+            EchoSuppressMode::parse_env_value(Some("0")),
+            (EchoSuppressMode::Off, true)
+        );
+    }
+
+    #[test]
+    fn media_guard_env_parser_handles_defaults_and_aliases() {
+        assert_eq!(
+            AudioGuardMode::parse_env_value(None),
+            (AudioGuardMode::Auto, false)
+        );
+        assert_eq!(
+            AudioGuardMode::parse_env_value(Some("  ")),
+            (AudioGuardMode::Auto, false)
+        );
+        assert_eq!(
+            AudioGuardMode::parse_env_value(Some("auto")),
+            (AudioGuardMode::Auto, true)
+        );
+        for raw in ["1", "on", "ON", "always", "force"] {
+            assert_eq!(
+                AudioGuardMode::parse_env_value(Some(raw)),
+                (AudioGuardMode::AlwaysOn, true)
+            );
+        }
+        for raw in ["0", "off", "OFF", "false", "disabled"] {
+            assert_eq!(
+                AudioGuardMode::parse_env_value(Some(raw)),
+                (AudioGuardMode::Off, true)
+            );
+        }
+    }
+
+    #[test]
+    fn headphones_auto_bypass_loopback_and_aec_under_default_mode() {
+        let p = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Auto,
+            media_guard_explicit: false,
+            is_headphones: true,
+            loopback_active: false,
+            speaker_playing: true,
+        });
+        assert!(p.headphone_aec_bypass);
+        assert!(!p.run_loopback);
+        assert_eq!(p.effective_echo, EchoSuppressMode::Off);
+        assert!(!p.monitor_speaker_peaks);
+        assert!(!p.media_paused);
+    }
+
+    #[test]
+    fn explicit_echo_override_disables_headphone_auto_bypass() {
+        for mode in [EchoSuppressMode::Aec, EchoSuppressMode::Gate] {
+            let p = resolve_audio_guard_policy(AudioGuardInput {
+                requested_echo: mode,
+                echo_env_forced: true,
+                media_guard_mode: AudioGuardMode::Auto,
+                media_guard_explicit: false,
+                is_headphones: true,
+                loopback_active: true,
+                speaker_playing: false,
+            });
+            assert!(!p.headphone_aec_bypass);
+            assert!(p.run_loopback);
+            assert_eq!(p.effective_echo, mode);
+            assert!(!p.media_paused);
+        }
+    }
+
+    #[test]
+    fn speakers_preserve_nlms_aec_and_use_peak_guard_as_loopback_fallback() {
+        let with_lb = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Auto,
+            media_guard_explicit: false,
+            is_headphones: false,
+            loopback_active: true,
+            speaker_playing: true,
+        });
+        assert!(!with_lb.headphone_aec_bypass);
+        assert!(with_lb.run_loopback);
+        assert_eq!(with_lb.effective_echo, EchoSuppressMode::Aec);
+        assert!(!with_lb.monitor_speaker_peaks);
+        assert!(!with_lb.media_paused);
+
+        let no_lb = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Auto,
+            media_guard_explicit: false,
+            is_headphones: false,
+            loopback_active: false,
+            speaker_playing: true,
+        });
+        assert!(!no_lb.headphone_aec_bypass);
+        assert!(no_lb.run_loopback);
+        assert!(no_lb.monitor_speaker_peaks);
+        assert!(no_lb.media_paused);
+    }
+
+    #[test]
+    fn explicit_media_guard_modes_and_echo_off_behave_consistently() {
+        let echo_off_default = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Off,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Auto,
+            media_guard_explicit: false,
+            is_headphones: false,
+            loopback_active: false,
+            speaker_playing: true,
+        });
+        assert!(!echo_off_default.headphone_aec_bypass);
+        assert!(!echo_off_default.run_loopback);
+        assert_eq!(echo_off_default.effective_echo, EchoSuppressMode::Off);
+        assert!(!echo_off_default.monitor_speaker_peaks);
+        assert!(!echo_off_default.media_paused);
+
+        let mg_auto_spk = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Auto,
+            media_guard_explicit: true,
+            is_headphones: false,
+            loopback_active: true,
+            speaker_playing: true,
+        });
+        assert!(mg_auto_spk.monitor_speaker_peaks);
+        assert!(mg_auto_spk.media_paused);
+
+        let mg_auto_hp = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Auto,
+            media_guard_explicit: true,
+            is_headphones: true,
+            loopback_active: false,
+            speaker_playing: true,
+        });
+        assert!(mg_auto_hp.headphone_aec_bypass);
+        assert!(!mg_auto_hp.monitor_speaker_peaks);
+        assert!(!mg_auto_hp.media_paused);
+
+        let mg_on_hp = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::AlwaysOn,
+            media_guard_explicit: true,
+            is_headphones: true,
+            loopback_active: false,
+            speaker_playing: true,
+        });
+        assert!(!mg_on_hp.headphone_aec_bypass);
+        assert!(mg_on_hp.run_loopback);
+        assert!(mg_on_hp.monitor_speaker_peaks);
+        assert!(mg_on_hp.media_paused);
+
+        let mg_off_spk = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Off,
+            media_guard_explicit: true,
+            is_headphones: false,
+            loopback_active: false,
+            speaker_playing: true,
+        });
+        assert!(!mg_off_spk.monitor_speaker_peaks);
+        assert!(!mg_off_spk.media_paused);
+
+        let mg_off_hp = resolve_audio_guard_policy(AudioGuardInput {
+            requested_echo: EchoSuppressMode::Aec,
+            echo_env_forced: false,
+            media_guard_mode: AudioGuardMode::Off,
+            media_guard_explicit: true,
+            is_headphones: true,
+            loopback_active: false,
+            speaker_playing: false,
+        });
+        assert!(mg_off_hp.headphone_aec_bypass);
+        assert!(!mg_off_hp.run_loopback);
     }
 }

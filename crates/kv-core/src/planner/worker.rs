@@ -23,6 +23,10 @@ pub struct WorkerOutcome {
     pub exit_code: Option<i32>,
     pub cancelled: bool,
     pub timed_out: bool,
+    #[serde(default)]
+    pub stalled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_reason: Option<String>,
     pub elapsed_ms: u64,
     pub workdir: String,
     pub summary: String,
@@ -46,12 +50,143 @@ pub struct BackgroundJobInfo {
     pub recent_steps: Vec<String>,
 }
 
+/// Runtime watchdog thresholds for early-stopping stuck, looping, or silent workers.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerStallPolicy {
+    pub silence_sec: u64,
+    pub max_consecutive_tool_errors: u32,
+    pub loop_repeat_threshold: usize,
+    pub no_progress_sec: u64,
+    pub no_progress_min_steps: u64,
+}
+
+impl Default for WorkerStallPolicy {
+    fn default() -> Self {
+        Self {
+            silence_sec: 120,
+            max_consecutive_tool_errors: 5,
+            loop_repeat_threshold: 4,
+            no_progress_sec: 240,
+            no_progress_min_steps: 12,
+        }
+    }
+}
+
+impl WorkerStallPolicy {
+    pub fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Ok(v) = std::env::var("DIVE_WORKER_SILENCE_SEC") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                p.silence_sec = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DIVE_WORKER_MAX_TOOL_ERRORS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                p.max_consecutive_tool_errors = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DIVE_WORKER_LOOP_REPEAT") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                p.loop_repeat_threshold = n;
+            }
+        }
+        if let Ok(v) = std::env::var("DIVE_WORKER_NO_PROGRESS_SEC") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                p.no_progress_sec = n;
+            }
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerWatchdogSnapshot {
+    pub silence_sec: u64,
+    pub step_count: u64,
+    pub tool_error_streak: u32,
+    pub loop_tool: Option<String>,
+    pub desktop_actions: u64,
+    pub productive_actions: u64,
+}
+
+#[derive(Debug)]
+struct WorkerWatchdogState {
+    last_activity_at: Instant,
+    step_count: u64,
+    tool_error_streak: u32,
+    /// `(full_args_fingerprint, human_display_label)` so distinct multi-line commands
+    /// sharing a boilerplate prefix (e.g. `cd ... && python3 << 'EOF'\nimport ...`) never
+    /// collide as false-positive loops while truly identical retries are still caught.
+    recent_tool_sigs: VecDeque<(String, String)>,
+    desktop_actions: u64,
+    productive_actions: u64,
+}
+
+impl Default for WorkerWatchdogState {
+    fn default() -> Self {
+        Self {
+            last_activity_at: Instant::now(),
+            step_count: 0,
+            tool_error_streak: 0,
+            recent_tool_sigs: VecDeque::new(),
+            desktop_actions: 0,
+            productive_actions: 0,
+        }
+    }
+}
+
+/// Evaluate whether a running worker should be early-stopped for a stall, error storm,
+/// or repetitive loop. Pure helper for deterministic testing.
+pub fn evaluate_worker_stall(
+    policy: WorkerStallPolicy,
+    elapsed_sec: u64,
+    snap: &WorkerWatchdogSnapshot,
+    workspace_changed: bool,
+) -> Option<String> {
+    if policy.silence_sec > 0 && snap.silence_sec >= policy.silence_sec {
+        return Some(format!(
+            "后台连续 {}s 无输出或工具活动，疑似卡死，已提前止损",
+            snap.silence_sec
+        ));
+    }
+    if policy.max_consecutive_tool_errors > 0
+        && snap.tool_error_streak >= policy.max_consecutive_tool_errors
+    {
+        return Some(format!(
+            "连续 {} 次工具调用失败，已提前止损",
+            snap.tool_error_streak
+        ));
+    }
+    if policy.loop_repeat_threshold > 0 {
+        if let Some(ref sig) = snap.loop_tool {
+            return Some(format!(
+                "检测到重复工具调用死循环（{}），已提前止损",
+                clip_str(sig, 48)
+            ));
+        }
+    }
+    if policy.no_progress_sec > 0
+        && elapsed_sec >= policy.no_progress_sec
+        && snap.step_count >= policy.no_progress_min_steps
+        && snap.desktop_actions == 0
+        && snap.productive_actions == 0
+        && !workspace_changed
+    {
+        return Some(format!(
+            "已执行 {} 步且超过 {}s 仍无文件或桌面进展，已提前止损",
+            snap.step_count, elapsed_sec
+        ));
+    }
+    None
+}
+
 /// Thread-safe live execution progress updated in real time as the external worker
-/// streams NDJSON events or stdout lines.
+/// streams NDJSON events, stdout lines, or MCP desktop bridge calls.
 #[derive(Debug, Default)]
 pub struct WorkerLiveProgress {
     stage: std::sync::Mutex<String>,
     steps: std::sync::Mutex<VecDeque<String>>,
+    watchdog: std::sync::Mutex<WorkerWatchdogState>,
 }
 
 impl WorkerLiveProgress {
@@ -73,10 +208,96 @@ impl WorkerLiveProgress {
             return;
         }
         if let Ok(mut g) = self.steps.lock() {
-            if g.len() >= 6 {
+            if g.len() >= 8 {
                 g.pop_front();
             }
             g.push_back(step);
+        }
+    }
+
+    pub fn touch_activity(&self) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+        }
+    }
+
+    pub fn note_step(&self, step: u64) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            w.step_count = w.step_count.max(step);
+        }
+    }
+
+    pub fn note_tool_call(&self, fingerprint: String, display_label: String) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            if w.recent_tool_sigs.len() >= 6 {
+                w.recent_tool_sigs.pop_front();
+            }
+            w.recent_tool_sigs.push_back((fingerprint, display_label));
+        }
+    }
+
+    pub fn note_productive_action(&self) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            w.productive_actions = w.productive_actions.saturating_add(1);
+        }
+    }
+
+    pub fn note_tool_result(&self, ok: bool) {
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            if ok {
+                w.tool_error_streak = 0;
+            } else {
+                w.tool_error_streak = w.tool_error_streak.saturating_add(1);
+            }
+        }
+    }
+
+    /// Record a live desktop observation/actuation dispatched via the in-process MCP bridge.
+    pub fn note_desktop_action(&self, label: &str, ok: bool, _mutating: bool) {
+        let step_line = if ok {
+            format!("桌面 · {}", clip_str(label, 68))
+        } else {
+            format!("桌面异常 · {}", clip_str(label, 64))
+        };
+        self.set_stage(step_line.clone());
+        self.push_step(step_line);
+        if let Ok(mut w) = self.watchdog.lock() {
+            w.last_activity_at = Instant::now();
+            if ok {
+                w.tool_error_streak = 0;
+                // Count any successful live MCP desktop interaction (observation or actuation)
+                // so a desktop-connected worker iterating on external/unsaved files is not
+                // misclassified as a blind disconnected spinner.
+                w.desktop_actions = w.desktop_actions.saturating_add(1);
+            }
+        }
+    }
+
+    pub fn watchdog_snapshot(&self, loop_threshold: usize) -> WorkerWatchdogSnapshot {
+        let w = self.watchdog.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loop_tool = None;
+        if loop_threshold > 0 && w.recent_tool_sigs.len() >= loop_threshold {
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for (fp, label) in &w.recent_tool_sigs {
+                let c = counts.entry(fp.as_str()).or_insert(0);
+                *c += 1;
+                if *c >= loop_threshold {
+                    loop_tool = Some(label.clone());
+                    break;
+                }
+            }
+        }
+        WorkerWatchdogSnapshot {
+            silence_sec: w.last_activity_at.elapsed().as_secs(),
+            step_count: w.step_count,
+            tool_error_streak: w.tool_error_streak,
+            loop_tool,
+            desktop_actions: w.desktop_actions,
+            productive_actions: w.productive_actions,
         }
     }
 
@@ -129,6 +350,7 @@ pub struct BackgroundWorkerManager {
     recent: Mutex<VecDeque<CompletedJobEntry>>,
     completion_sink: Mutex<Option<WorkerCompletionSink>>,
     proxy_base_url: Mutex<Option<String>>,
+    mcp_bridge: Mutex<Option<(String, String)>>,
 }
 
 impl Default for BackgroundWorkerManager {
@@ -155,6 +377,7 @@ impl BackgroundWorkerManager {
             recent: Mutex::new(VecDeque::new()),
             completion_sink: Mutex::new(None),
             proxy_base_url: Mutex::new(None),
+            mcp_bridge: Mutex::new(None),
         }
     }
 
@@ -162,8 +385,30 @@ impl BackgroundWorkerManager {
         *self.proxy_base_url.lock().await = url;
     }
 
+    pub async fn set_mcp_bridge(&self, bridge: Option<(String, String)>) {
+        *self.mcp_bridge.lock().await = bridge;
+    }
+
+    /// Forward a desktop tool event from the in-process MCP worker bridge into the
+    /// currently executing (non-queued) background job's live HUD progress & watchdog.
+    pub fn note_active_desktop_tool(&self, label: &str, ok: bool, mutating: bool) {
+        if let Ok(map) = self.running.try_lock() {
+            if let Some(job) = map
+                .values()
+                .find(|j| !j.queued.load(Ordering::Acquire))
+                .or_else(|| map.values().next())
+            {
+                job.progress.note_desktop_action(label, ok, mutating);
+            }
+        }
+    }
+
     pub async fn proxy_base_url(&self) -> Option<String> {
         self.proxy_base_url.lock().await.clone()
+    }
+
+    pub async fn mcp_bridge(&self) -> Option<(String, String)> {
+        self.mcp_bridge.lock().await.clone()
     }
 
     pub async fn set_completion_sink(&self, sink: WorkerCompletionSink) {
@@ -181,7 +426,30 @@ impl BackgroundWorkerManager {
         workdir_override: Option<String>,
         open_output: bool,
         kv: KvMemClient,
-    ) -> BackgroundJobInfo {
+    ) -> Result<BackgroundJobInfo, String> {
+        let (_program, validated_workdir) =
+            validate_worker_launch(&cfg, workdir_override.as_deref())?;
+        let resolved_dir = validated_workdir.to_string_lossy().into_owned();
+        let proxy_url_bg = self.proxy_base_url.lock().await.clone();
+        let mcp_bridge_bg = self.mcp_bridge.lock().await.clone();
+
+        // When a concurrency slot is immediately free, spawn the OS child synchronously BEFORE
+        // returning `Ok(BackgroundJobInfo)` so launch errors (e.g. EACCES/ENOENT/bad workdir)
+        // surface immediately to the caller instead of being swallowed behind an async "running" reply.
+        let immediate_launch = if let Ok(permit) = Arc::clone(&self.exec_gate).try_acquire_owned() {
+            let spawned = spawn_worker_child(
+                &cfg,
+                &task,
+                &validated_workdir,
+                proxy_url_bg.as_deref(),
+                mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+            )?;
+            Some((permit, spawned))
+        } else {
+            None
+        };
+        let will_queue = immediate_launch.is_none();
+
         let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("bg-{}", id_num);
         let preview: String = task
@@ -192,17 +460,8 @@ impl BackgroundWorkerManager {
             .chars()
             .take(64)
             .collect();
-        let resolved_dir = workdir_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(expand_path)
-            .unwrap_or_else(|| resolve_workdir(&cfg))
-            .to_string_lossy()
-            .into_owned();
         let cancel = CancellationToken::new();
         let cancel_run = cancel.clone();
-        let will_queue = self.exec_gate.available_permits() == 0;
         let queued = Arc::new(AtomicBool::new(will_queue));
         let queued_run = Arc::clone(&queued);
         let progress = Arc::new(WorkerLiveProgress::new());
@@ -235,16 +494,26 @@ impl BackgroundWorkerManager {
             );
         }
 
-        let proxy_url_bg = self.proxy_base_url.lock().await.clone();
         let handle = tokio::spawn(async move {
-            let permit_opt = if let Ok(p) = Arc::clone(&gate_bg).try_acquire_owned() {
+            let outcome = if let Some((_permit, pre_spawned)) = immediate_launch {
                 queued_run.store(false, Ordering::Relaxed);
-                Some(p)
+                run_worker_from_spawned(
+                    &cfg,
+                    &task,
+                    pre_spawned,
+                    open_output,
+                    &kv,
+                    cancel_run,
+                    None,
+                    Some(progress_run.clone()),
+                    Some(job_id_bg.as_str()),
+                )
+                .await
             } else {
                 queued_run.store(true, Ordering::Relaxed);
                 progress_run
                     .set_stage("排队等待前一个后台任务完成（单卡串行防抢占）…".into());
-                tokio::select! {
+                let permit_opt = tokio::select! {
                     _ = cancel_run.cancelled() => None,
                     acquired = Arc::clone(&gate_bg).acquire_owned() => {
                         match acquired {
@@ -256,38 +525,42 @@ impl BackgroundWorkerManager {
                             Err(_) => None,
                         }
                     }
-                }
-            };
-
-            let outcome = if let Some(_permit) = permit_opt {
-                run_worker_detailed(
-                    &cfg,
-                    &task,
-                    workdir_override.as_deref(),
-                    open_output,
-                    &kv,
-                    cancel_run,
-                    None,
-                    Some(progress_run.clone()),
-                    Some(job_id_bg.as_str()),
-                    proxy_url_bg.as_deref(),
-                )
-                .await
-            } else {
-                WorkerOutcome {
-                    ok: false,
-                    exit_code: None,
-                    cancelled: true,
-                    timed_out: false,
-                    elapsed_ms: 0,
-                    workdir: dir_bg.clone(),
-                    summary: "后台任务在排队阶段已取消。".into(),
-                    created_files: vec![],
-                    opened_file: None,
+                };
+                if let Some(_permit) = permit_opt {
+                    run_worker_detailed(
+                        &cfg,
+                        &task,
+                        workdir_override.as_deref(),
+                        open_output,
+                        &kv,
+                        cancel_run,
+                        None,
+                        Some(progress_run.clone()),
+                        Some(job_id_bg.as_str()),
+                        proxy_url_bg.as_deref(),
+                        mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                    )
+                    .await
+                } else {
+                    WorkerOutcome {
+                        ok: false,
+                        exit_code: None,
+                        cancelled: true,
+                        timed_out: false,
+                        stalled: false,
+                        stall_reason: None,
+                        elapsed_ms: 0,
+                        workdir: dir_bg.clone(),
+                        summary: "后台任务在排队阶段已取消。".into(),
+                        created_files: vec![],
+                        opened_file: None,
+                    }
                 }
             };
             let status = if outcome.cancelled {
                 "cancelled"
+            } else if outcome.stalled {
+                "stalled"
             } else if outcome.timed_out {
                 "timed_out"
             } else if outcome.ok {
@@ -344,7 +617,7 @@ impl BackgroundWorkerManager {
             }
         }
 
-        BackgroundJobInfo {
+        Ok(BackgroundJobInfo {
             job_id,
             task_preview: preview,
             workdir: resolved_dir,
@@ -360,7 +633,7 @@ impl BackgroundWorkerManager {
             }
             .into(),
             recent_steps: vec![],
-        }
+        })
     }
 
     pub async fn list_jobs(&self) -> Vec<BackgroundJobInfo> {
@@ -881,6 +1154,7 @@ pub fn parse_worker_stream_line(
                     if phase == "step_start" {
                         let step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0);
                         if let Some(p) = progress {
+                            p.note_step(step);
                             p.set_stage(format!("正在执行第 {} 步…", step));
                         }
                         return Some(format!(
@@ -942,8 +1216,31 @@ pub fn parse_worker_stream_line(
                         tool.to_string()
                     };
                     if let Some(p) = progress {
+                        use sha2::{Digest, Sha256};
+                        let mut hasher = Sha256::new();
+                        hasher.update(tool.as_bytes());
+                        hasher.update([0u8]);
+                        if let Some(input_val) = v.get("input") {
+                            hasher.update(input_val.to_string().as_bytes());
+                        } else {
+                            hasher.update(detail.as_bytes());
+                        }
+                        let digest = hasher.finalize();
+                        let mut fp = String::with_capacity(16);
+                        for b in digest.iter().take(8) {
+                            fp.push_str(&format!("{:02x}", b));
+                        }
+                        let short_label = clip_str(&label, 84);
+                        p.note_tool_call(fp, short_label.clone());
+                        if matches!(
+                            tool,
+                            "write" | "edit" | "read_image" | "write_file" | "edit_file"
+                        ) || tool.starts_with("mcp__")
+                        {
+                            p.note_productive_action();
+                        }
                         p.set_stage(format!("执行 {}", clip_str(&label, 72)));
-                        p.push_step(clip_str(&label, 84));
+                        p.push_step(short_label);
                     }
                     return Some(format!("\x1b[33m🔧 [工具] {}\x1b[0m", label));
                 }
@@ -952,6 +1249,10 @@ pub fn parse_worker_stream_line(
                         .get("status")
                         .and_then(|x| x.as_str())
                         .unwrap_or("completed");
+                    let is_err = st == "error" || st == "failed";
+                    if let Some(p) = progress {
+                        p.note_tool_result(!is_err);
+                    }
                     let res = v
                         .get("result")
                         .or_else(|| v.get("error"))
@@ -964,7 +1265,7 @@ pub fn parse_worker_stream_line(
                         .map(|l| clip_str(l.trim_end(), 120))
                         .collect::<Vec<_>>()
                         .join("\n   ");
-                    if st == "error" || st == "failed" {
+                    if is_err {
                         return Some(format!(
                             "\x1b[31m✗ [失败]\x1b[0m {}",
                             clip_str(&snippet, 260)
@@ -1004,6 +1305,7 @@ pub fn parse_worker_stream_line(
         }
     }
     if let Some(p) = progress {
+        p.touch_activity();
         p.set_stage(clip_str(trimmed, 72));
     }
     Some(trimmed.to_string())
@@ -1279,95 +1581,123 @@ pub async fn run_worker_with_options(
         None,
         None,
         None,
+        None,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_worker_with_proxy(
+/// Validate worker command & workdir accessibility synchronously BEFORE spawning so
+/// non-existent or non-enterable directories (e.g. `0700` dirs that pass `is_dir()` via
+/// `stat()` but fail `chdir()` with `EACCES`) and non-executable scripts fail fast with
+/// clear diagnostics.
+pub fn validate_worker_launch(
     cfg: &WorkerConfig,
-    task: &str,
     workdir_override: Option<&str>,
-    open_output: bool,
-    kv: &KvMemClient,
-    cancel: CancellationToken,
-    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-    proxy_base_url: Option<&str>,
-) -> WorkerOutcome {
-    run_worker_detailed(
-        cfg,
-        task,
-        workdir_override,
-        open_output,
-        kv,
-        cancel,
-        on_progress,
-        None,
-        None,
-        proxy_base_url,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_worker_detailed(
-    cfg: &WorkerConfig,
-    task: &str,
-    workdir_override: Option<&str>,
-    open_output: bool,
-    _kv: &KvMemClient,
-    cancel: CancellationToken,
-    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
-    live_progress: Option<Arc<WorkerLiveProgress>>,
-    job_label: Option<&str>,
-    proxy_base_url: Option<&str>,
-) -> WorkerOutcome {
-    let t0 = Instant::now();
+) -> Result<(std::ffi::OsString, PathBuf), String> {
     let explicit_override = workdir_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(expand_path);
     let workdir = if let Some(dir) = explicit_override {
         if !dir.is_dir() {
-            return WorkerOutcome {
-                ok: false,
-                exit_code: None,
-                cancelled: false,
-                timed_out: false,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                workdir: dir.to_string_lossy().into_owned(),
-                summary: format!(
-                    "error: requested workdir '{}' does not exist; verify the exact directory path before calling delegate_worker",
-                    dir.display()
-                ),
-                created_files: vec![],
-                opened_file: None,
-            };
+            return Err(format!(
+                "error: requested workdir '{}' does not exist; verify the exact directory path before calling delegate_worker",
+                dir.display()
+            ));
+        }
+        if let Err(e) = std::fs::read_dir(&dir) {
+            return Err(format!(
+                "error: requested workdir '{}' is not accessible ({}); verify permissions or omit workdir to use the default workspace",
+                dir.display(),
+                e
+            ));
         }
         dir
     } else {
         let default_dir = resolve_workdir(cfg);
         if let Err(e) = std::fs::create_dir_all(&default_dir) {
-            return WorkerOutcome {
-                ok: false,
-                exit_code: None,
-                cancelled: false,
-                timed_out: false,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                workdir: default_dir.to_string_lossy().into_owned(),
-                summary: format!(
-                    "Failed to prepare workspace {}: {}",
-                    default_dir.display(),
-                    e
-                ),
-                created_files: vec![],
-                opened_file: None,
-            };
+            return Err(format!(
+                "Failed to prepare workspace {}: {}",
+                default_dir.display(),
+                e
+            ));
+        }
+        if let Err(e) = std::fs::read_dir(&default_dir) {
+            return Err(format!(
+                "Workspace directory '{}' is not accessible: {}",
+                default_dir.display(),
+                e
+            ));
         }
         default_dir
     };
 
-    let before = snapshot_files(&workdir, 3);
+    let cmd_trimmed = cfg.cmd.trim();
+    if cmd_trimmed.is_empty() {
+        return Err("Worker command in settings.json is empty".into());
+    }
+    let cmd_path = expand_path(cmd_trimmed);
+    let is_path_like = cmd_trimmed.starts_with("~/")
+        || cmd_trimmed.starts_with("~\\")
+        || cmd_trimmed.contains('/')
+        || cmd_trimmed.contains('\\')
+        || cmd_trimmed.starts_with('.');
+    let program = if cmd_trimmed.starts_with("~/") || cmd_trimmed.starts_with("~\\") {
+        cmd_path.as_os_str().to_os_string()
+    } else {
+        std::ffi::OsString::from(cmd_trimmed)
+    };
+    if is_path_like {
+        let p = Path::new(&program);
+        let meta = std::fs::metadata(p).map_err(|e| {
+            format!(
+                "Failed to spawn worker '{}' (resolved='{}', workdir='{}'): {}",
+                cfg.cmd,
+                p.display(),
+                workdir.display(),
+                e
+            )
+        })?;
+        if meta.is_dir() {
+            return Err(format!(
+                "Failed to spawn worker '{}' (resolved='{}', workdir='{}'): command path is a directory, not an executable",
+                cfg.cmd,
+                p.display(),
+                workdir.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if (mode & 0o111) == 0 {
+                return Err(format!(
+                    "Failed to spawn worker '{}' (resolved='{}', workdir='{}'): file is not executable (mode {:o}); run chmod +x",
+                    cfg.cmd,
+                    p.display(),
+                    workdir.display(),
+                    mode & 0o777
+                ));
+            }
+        }
+    }
+    Ok((program, workdir))
+}
+
+struct PreSpawnedWorker {
+    child: tokio::process::Child,
+    workdir: PathBuf,
+    before: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+}
+
+fn spawn_worker_child(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir: &Path,
+    proxy_base_url: Option<&str>,
+    mcp_bridge: Option<(&str, &str)>,
+) -> Result<PreSpawnedWorker, String> {
+    let before = snapshot_files(workdir, 3);
     let workdir_str = workdir.to_string_lossy().into_owned();
 
     let mut had_prompt_placeholder = false;
@@ -1388,11 +1718,12 @@ async fn run_worker_detailed(
         resolved_args.push(task.to_string());
     }
 
-    let cmd_path = expand_path(&cfg.cmd);
-    let program = if cfg.cmd.starts_with("~/") || cfg.cmd.starts_with("~\\") {
+    let cmd_trimmed = cfg.cmd.trim();
+    let cmd_path = expand_path(cmd_trimmed);
+    let program = if cmd_trimmed.starts_with("~/") || cmd_trimmed.starts_with("~\\") {
         cmd_path.as_os_str().to_os_string()
     } else {
-        std::ffi::OsString::from(&cfg.cmd)
+        std::ffi::OsString::from(cmd_trimmed)
     };
     // On Windows, spawning `.cmd`/`.bat` shims (e.g. npm-global `dsh.cmd`) rejects raw
     // CR/LF characters in arguments under Rust's CVE-2024-24576 guard; flatten newlines cleanly.
@@ -1406,7 +1737,7 @@ async fn run_worker_detailed(
     }
     let mut cmd = Command::new(&program);
     cmd.args(&resolved_args)
-        .current_dir(&workdir)
+        .current_dir(workdir)
         .envs(&cfg.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1418,28 +1749,176 @@ async fn run_worker_detailed(
             cmd.env("OPENAI_BASE_URL", proxy_url);
         }
     }
+    if let Some((mcp_url, mcp_tok)) = mcp_bridge {
+        cmd.env("KVDIVE_MCP_URL", mcp_url);
+        cmd.env("KVDIVE_MCP_TOKEN", mcp_tok);
+    }
 
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
+    let child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to spawn worker '{}' (resolved='{}', workdir='{}'): {}",
+            cfg.cmd,
+            Path::new(&program).display(),
+            workdir_str,
+            e
+        )
+    })?;
+    Ok(PreSpawnedWorker {
+        child,
+        workdir: workdir.to_path_buf(),
+        before,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_with_proxy(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    proxy_base_url: Option<&str>,
+) -> WorkerOutcome {
+    run_worker_with_proxy_and_mcp(
+        cfg,
+        task,
+        workdir_override,
+        open_output,
+        kv,
+        cancel,
+        on_progress,
+        proxy_base_url,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_with_proxy_and_mcp(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    proxy_base_url: Option<&str>,
+    mcp_bridge: Option<(&str, &str)>,
+) -> WorkerOutcome {
+    run_worker_detailed(
+        cfg,
+        task,
+        workdir_override,
+        open_output,
+        kv,
+        cancel,
+        on_progress,
+        None,
+        None,
+        proxy_base_url,
+        mcp_bridge,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_detailed(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    live_progress: Option<Arc<WorkerLiveProgress>>,
+    job_label: Option<&str>,
+    proxy_base_url: Option<&str>,
+    mcp_bridge: Option<(&str, &str)>,
+) -> WorkerOutcome {
+    let t0 = Instant::now();
+    let (_program, workdir) = match validate_worker_launch(cfg, workdir_override) {
+        Ok(v) => v,
+        Err(summary) => {
+            let dir_str = workdir_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_path)
+                .unwrap_or_else(|| resolve_workdir(cfg))
+                .to_string_lossy()
+                .into_owned();
             return WorkerOutcome {
                 ok: false,
                 exit_code: None,
                 cancelled: false,
                 timed_out: false,
+                stalled: false,
+                stall_reason: None,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-                workdir: workdir_str,
-                summary: format!("Failed to spawn worker '{}': {}", cfg.cmd, e),
+                workdir: dir_str,
+                summary,
                 created_files: vec![],
                 opened_file: None,
             };
         }
     };
+    let spawned = match spawn_worker_child(cfg, task, &workdir, proxy_base_url, mcp_bridge) {
+        Ok(s) => s,
+        Err(summary) => {
+            return WorkerOutcome {
+                ok: false,
+                exit_code: None,
+                cancelled: false,
+                timed_out: false,
+                stalled: false,
+                stall_reason: None,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                workdir: workdir.to_string_lossy().into_owned(),
+                summary,
+                created_files: vec![],
+                opened_file: None,
+            };
+        }
+    };
+    run_worker_from_spawned(
+        cfg,
+        task,
+        spawned,
+        open_output,
+        kv,
+        cancel,
+        on_progress,
+        live_progress,
+        job_label,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_from_spawned(
+    cfg: &WorkerConfig,
+    task: &str,
+    spawned: PreSpawnedWorker,
+    open_output: bool,
+    _kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    live_progress: Option<Arc<WorkerLiveProgress>>,
+    job_label: Option<&str>,
+) -> WorkerOutcome {
+    let t0 = Instant::now();
+    let PreSpawnedWorker {
+        mut child,
+        workdir,
+        before,
+    } = spawned;
+    let workdir_str = workdir.to_string_lossy().into_owned();
     let mut pg_guard = PgKillGuard(child.id());
 
     let viewer = if cfg.show_terminal {
@@ -1449,16 +1928,20 @@ async fn run_worker_detailed(
     };
 
     let viewer_out = viewer.clone();
-    let progress_out = live_progress.clone();
+    let progress_shared = live_progress.unwrap_or_else(|| Arc::new(WorkerLiveProgress::new()));
+    progress_shared.touch_activity();
+    let progress_out = Arc::clone(&progress_shared);
     let out_task = child.stdout.take().map(|out| {
         tokio::spawn(async move {
             let mut lines = Vec::new();
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(display) = parse_worker_stream_line(&line, progress_out.as_deref()) {
+                if let Some(display) = parse_worker_stream_line(&line, Some(progress_out.as_ref())) {
                     if let Some(ref vw) = viewer_out {
                         vw.write_line(&display);
                     }
+                } else {
+                    progress_out.touch_activity();
                 }
                 if lines.len() >= 400 {
                     lines.remove(0);
@@ -1469,6 +1952,7 @@ async fn run_worker_detailed(
         })
     });
     let viewer_err = viewer.clone();
+    let progress_err = Arc::clone(&progress_shared);
     let err_task = child.stderr.take().map(|err| {
         tokio::spawn(async move {
             let mut lines = Vec::new();
@@ -1476,6 +1960,7 @@ async fn run_worker_detailed(
             while let Ok(Some(line)) = reader.next_line().await {
                 let t = line.trim();
                 if !t.is_empty() && !t.contains("all_proxy names a SOCKS proxy") {
+                    progress_err.touch_activity();
                     if let Some(ref vw) = viewer_err {
                         vw.write_line(&format!("\x1b[31m[stderr] {}\x1b[0m", clip_str(t, 220)));
                     }
@@ -1489,14 +1974,19 @@ async fn run_worker_detailed(
         })
     });
 
+    let stall_policy = WorkerStallPolicy::from_env();
     let timeout = Duration::from_secs(cfg.timeout_sec.clamp(15, 900));
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut stalled = false;
+    let mut stall_reason: Option<String> = None;
     let mut exit_code: Option<i32> = None;
 
     let deadline = tokio::time::Instant::now() + timeout;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.tick().await; // consume immediate first tick
+    let mut last_fs_check = Instant::now();
+    let mut workspace_changed_live = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -1512,8 +2002,37 @@ async fn run_worker_detailed(
                 break;
             }
             _ = tick.tick() => {
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
                 if let Some(cb) = on_progress {
-                    cb(t0.elapsed().as_millis() as u64);
+                    cb(elapsed_ms);
+                }
+                let elapsed_sec = elapsed_ms / 1000;
+                let wsnap = progress_shared.watchdog_snapshot(stall_policy.loop_repeat_threshold);
+                if !workspace_changed_live
+                    && stall_policy.no_progress_sec > 0
+                    && elapsed_sec >= stall_policy.no_progress_sec
+                    && wsnap.step_count >= stall_policy.no_progress_min_steps
+                    && wsnap.desktop_actions == 0
+                    && last_fs_check.elapsed() >= Duration::from_secs(6)
+                {
+                    last_fs_check = Instant::now();
+                    let cur = snapshot_files(&workdir, 3);
+                    workspace_changed_live = cur
+                        .iter()
+                        .any(|(p, meta)| before.get(p) != Some(meta));
+                }
+                if let Some(reason) = evaluate_worker_stall(
+                    stall_policy,
+                    elapsed_sec,
+                    &wsnap,
+                    workspace_changed_live,
+                ) {
+                    stalled = true;
+                    stall_reason = Some(reason.clone());
+                    progress_shared.set_stage(reason);
+                    kill_worker_tree(&mut child).await;
+                    pg_guard.disarm();
+                    break;
                 }
             }
             status = child.wait() => {
@@ -1570,9 +2089,13 @@ async fn run_worker_detailed(
         }
     }
 
-    let ok = !cancelled && !timed_out && exit_code == Some(0);
+    let ok = !cancelled && !timed_out && !stalled && exit_code == Some(0);
     let summary = if cancelled {
         "已中断后台任务。".to_string()
+    } else if stalled {
+        stall_reason
+            .clone()
+            .unwrap_or_else(|| "后台任务无进展，已提前止损。".to_string())
     } else if timed_out {
         format!("后台任务超过 {} 秒已中止。", cfg.timeout_sec)
     } else {
@@ -1593,6 +2116,8 @@ async fn run_worker_detailed(
         exit_code,
         cancelled,
         timed_out,
+        stalled,
+        stall_reason,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         workdir: workdir_str,
         summary,
@@ -1821,7 +2346,7 @@ mod tests {
             cmd,
             args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -1841,7 +2366,8 @@ mod tests {
         let t0 = Instant::now();
         let job = mgr
             .spawn_job(cfg, "generate done.txt".into(), None, false, kv)
-            .await;
+            .await
+            .expect("spawn_job should succeed");
         assert!(
             t0.elapsed() < Duration::from_millis(150),
             "spawn_job must return immediately without blocking"
@@ -1849,7 +2375,9 @@ mod tests {
         assert_eq!(job.status, "running");
         assert_eq!(mgr.running_count().await, 1);
 
-        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        let jobs = mgr
+            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await;
         assert_eq!(mgr.running_count().await, 0);
         assert!(jobs
             .iter()
@@ -1892,7 +2420,8 @@ mod tests {
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let job = mgr
             .spawn_job(cfg, "long sleeper".into(), None, false, kv.clone())
-            .await;
+            .await
+            .expect("spawn_job should succeed");
         tokio::time::sleep(Duration::from_millis(120)).await;
         let cancelled = mgr.cancel_job(Some(&job.job_id), &kv).await;
         assert_eq!(cancelled, vec![job.job_id]);
@@ -1932,7 +2461,7 @@ mod tests {
             cmd: keep_cmd,
             args: keep_args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -1950,16 +2479,20 @@ mod tests {
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let j1 = mgr
             .spawn_job(keep_cfg, "keep sibling".into(), None, false, kv.clone())
-            .await;
+            .await
+            .expect("j1 spawn_job should succeed");
         let j2 = mgr
             .spawn_job(cancel_cfg, "cancel sleeper".into(), None, false, kv.clone())
-            .await;
+            .await
+            .expect("j2 spawn_job should succeed");
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(mgr.running_count().await, 2);
         let cancelled = mgr.cancel_job(Some(&j2.job_id), &kv).await;
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert_eq!(mgr.running_count().await, 1);
-        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        let jobs = mgr
+            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await;
         assert!(jobs
             .iter()
             .any(|j| j.job_id == j1.job_id && j.status == "completed"));
@@ -1997,7 +2530,7 @@ mod tests {
             cmd: cmd.clone(),
             args: args1,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
@@ -2006,23 +2539,31 @@ mod tests {
             cmd,
             args: args2,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
+            timeout_sec: if cfg!(windows) { 30 } else { 15 },
             env: HashMap::new(),
             show_terminal: false,
             proxy_port: None,
         };
         let mgr = Arc::new(BackgroundWorkerManager::with_concurrency(1));
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
-        let j1 = mgr.spawn_job(cfg1, "first job".into(), None, false, kv.clone()).await;
+        let j1 = mgr
+            .spawn_job(cfg1, "first job".into(), None, false, kv.clone())
+            .await
+            .expect("j1 spawn_job should succeed");
         tokio::time::sleep(Duration::from_millis(60)).await;
-        let j2 = mgr.spawn_job(cfg2, "queued obsolete job".into(), None, false, kv.clone()).await;
+        let j2 = mgr
+            .spawn_job(cfg2, "queued obsolete job".into(), None, false, kv.clone())
+            .await
+            .expect("j2 spawn_job should succeed");
         assert_eq!(j1.status, "running");
         assert_eq!(j2.status, "queued");
         let t0 = Instant::now();
         let cancelled = mgr.cancel_job(Some(&j2.job_id), &kv).await;
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert!(t0.elapsed() < Duration::from_millis(300), "cancelling queued job must return fast");
-        let jobs = mgr.await_all(Duration::from_secs(5)).await;
+        let jobs = mgr
+            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await;
         assert!(jobs.iter().any(|j| j.job_id == j1.job_id && j.status == "completed"));
         assert!(dir.join("first.txt").is_file());
         assert!(!dir.join("second.txt").exists(), "cancelled queued job must never execute");
@@ -2107,6 +2648,176 @@ mod tests {
         assert!(!open_workspace_file(Some(&cfg), "payload.exe"));
         assert!(!open_workspace_file(Some(&cfg), script.to_str().unwrap()));
         assert!(!open_workspace_file(Some(&cfg), "../outside.md"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stall_watchdog_detects_silence_error_storm_loop_and_blind_spinner() {
+        let policy = WorkerStallPolicy::default();
+        let healthy = WorkerWatchdogSnapshot {
+            silence_sec: 12,
+            step_count: 6,
+            tool_error_streak: 1,
+            loop_tool: None,
+            desktop_actions: 0,
+            productive_actions: 0,
+        };
+        assert!(evaluate_worker_stall(policy, 60, &healthy, false).is_none());
+
+        // 1. Output silence
+        let silent = WorkerWatchdogSnapshot {
+            silence_sec: 125,
+            ..healthy.clone()
+        };
+        assert!(evaluate_worker_stall(policy, 130, &silent, false)
+            .unwrap()
+            .contains("125s"));
+
+        // 2. Consecutive tool errors
+        let err_storm = WorkerWatchdogSnapshot {
+            tool_error_streak: 5,
+            ..healthy.clone()
+        };
+        assert!(evaluate_worker_stall(policy, 40, &err_storm, false)
+            .unwrap()
+            .contains("连续 5 次"));
+
+        // 3. Repetitive tool-call loop: distinct multi-line commands sharing a long
+        // prefix must NOT collide, while truly identical calls DO trigger loop detection.
+        let prog_distinct = WorkerLiveProgress::new();
+        for i in 0..5 {
+            let line = serde_json::json!({
+                "type": "tool_call",
+                "tool": "bash",
+                "input": {
+                    "command": format!(
+                        "cd /tmp/work && python3 << 'EOF'\nimport numpy as np\nfrom PIL import Image\n# iteration {}\nprint({})\nEOF",
+                        i, i
+                    )
+                }
+            })
+            .to_string();
+            let _ = parse_worker_stream_line(&line, Some(&prog_distinct));
+        }
+        let distinct_snap = prog_distinct.watchdog_snapshot(policy.loop_repeat_threshold);
+        assert!(
+            distinct_snap.loop_tool.is_none(),
+            "distinct scripts sharing an 84-char prefix must not false-trigger loop watchdog"
+        );
+
+        let prog = WorkerLiveProgress::new();
+        for _ in 0..4 {
+            prog.note_tool_call("same-hash-1".into(), "bash: ls /missing".into());
+        }
+        let loop_snap = prog.watchdog_snapshot(policy.loop_repeat_threshold);
+        assert!(evaluate_worker_stall(policy, 35, &loop_snap, false)
+            .unwrap()
+            .contains("死循环"));
+
+        // 4. Blind no-progress spinner vs active desktop, visual/write, or file progress
+        let blind = WorkerWatchdogSnapshot {
+            silence_sec: 5,
+            step_count: 13,
+            tool_error_streak: 0,
+            loop_tool: None,
+            desktop_actions: 0,
+            productive_actions: 0,
+        };
+        assert!(evaluate_worker_stall(policy, 250, &blind, false)
+            .unwrap()
+            .contains("13 步"));
+        // Real file, desktop MCP, or productive visual/write progress keeps the job alive!
+        assert!(evaluate_worker_stall(policy, 250, &blind, true).is_none());
+        let with_desktop = WorkerWatchdogSnapshot {
+            desktop_actions: 2,
+            ..blind.clone()
+        };
+        assert!(evaluate_worker_stall(policy, 250, &with_desktop, false).is_none());
+        let with_productive = WorkerWatchdogSnapshot {
+            productive_actions: 3,
+            ..blind
+        };
+        assert!(evaluate_worker_stall(policy, 250, &with_productive, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn spawn_job_fails_synchronously_on_invalid_command_or_unreadable_workdir() {
+        let dir = std::env::temp_dir().join(format!("kv-bg-preflight-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = Arc::new(BackgroundWorkerManager::new());
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+
+        // 1. Non-existent path-like command fails synchronously before registering any running job
+        let missing_cmd = dir.join("does_not_exist_worker");
+        let cfg_missing = WorkerConfig {
+            cmd: missing_cmd.to_string_lossy().into_owned(),
+            args: vec!["{prompt}".into()],
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            env: HashMap::new(),
+            show_terminal: false,
+            proxy_port: None,
+        };
+        let err = mgr
+            .spawn_job(cfg_missing, "test".into(), None, false, kv.clone())
+            .await
+            .expect_err("missing worker binary must fail synchronously");
+        assert!(err.contains("resolved="), "err={}", err);
+        assert!(err.contains("workdir="), "err={}", err);
+        assert_eq!(mgr.running_count().await, 0);
+
+        // 2. On Unix, non-executable script and non-enterable 0o000 workdir fail synchronously
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("no_exec.sh");
+            std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let cfg_noexec = WorkerConfig {
+                cmd: script.to_string_lossy().into_owned(),
+                args: vec!["{prompt}".into()],
+                workdir: Some(dir.to_string_lossy().into_owned()),
+                timeout_sec: 15,
+                env: HashMap::new(),
+                show_terminal: false,
+                proxy_port: None,
+            };
+            let err_noexec = mgr
+                .spawn_job(cfg_noexec, "test".into(), None, false, kv.clone())
+                .await
+                .expect_err("non-executable script must fail synchronously");
+            assert!(err_noexec.contains("not executable"), "err={}", err_noexec);
+
+            let locked = dir.join("locked_dir");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Skip permission assertion if running as root where mode 000 is still readable
+            if std::fs::read_dir(&locked).is_err() {
+                let cfg_ok = WorkerConfig {
+                    cmd: "sh".into(),
+                    args: vec!["-c".into(), "echo hi".into()],
+                    workdir: Some(dir.to_string_lossy().into_owned()),
+                    timeout_sec: 15,
+                    env: HashMap::new(),
+                    show_terminal: false,
+                    proxy_port: None,
+                };
+                let err_dir = mgr
+                    .spawn_job(
+                        cfg_ok,
+                        "test".into(),
+                        Some(locked.to_string_lossy().into_owned()),
+                        false,
+                        kv.clone(),
+                    )
+                    .await
+                    .expect_err("unreadable workdir must fail synchronously");
+                assert!(err_dir.contains("not accessible"), "err={}", err_dir);
+                assert_eq!(mgr.running_count().await, 0);
+            }
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

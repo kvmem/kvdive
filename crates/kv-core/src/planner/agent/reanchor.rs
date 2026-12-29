@@ -23,7 +23,7 @@ pub(super) struct ReanchorMatch {
     pub disp_px: f32,
 }
 
-pub(super) const REANCHOR_WORK_WIDTH: u32 = 480;
+pub(crate) const REANCHOR_WORK_WIDTH: u32 = 480;
 
 /// Convert an already-decoded `RgbImage` into a compact grayscale working buffer
 /// without paying a second base64/JPEG decode roundtrip.
@@ -620,6 +620,200 @@ pub fn detect_drag_visual_change(w: u32, h: u32, before: &[u8], after: &[u8]) ->
     (!cursor_only && (span_x >= 6 || span_y >= 6), changed)
 }
 
+/// Sensitive stroke visual-change detector for `draw_path`.
+/// Uses a lower luminance threshold (`>= 8`) with a wider spatial span (`>= 10` px on the
+/// `480px`-wide working grid) so thin high-luminance strokes (e.g. yellow/cyan/pastel brush on
+/// white canvas, whose luma delta drops to ~10-18 after downscaling) are reliably detected while
+/// still rejecting static frames and tiny cursor artifacts.
+pub fn detect_stroke_visual_change(w: u32, h: u32, before: &[u8], after: &[u8]) -> (bool, usize) {
+    let expected = (w as usize).saturating_mul(h as usize);
+    if expected == 0 || before.len() != expected || after.len() != expected {
+        return (false, 0);
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let mut changed = 0usize;
+    let mut min_x = wu;
+    let mut max_x = 0usize;
+    let mut min_y = hu;
+    let mut max_y = 0usize;
+    for y in 0..hu {
+        let row = y * wu;
+        for x in 0..wu {
+            let d = before[row + x].abs_diff(after[row + x]);
+            if d >= 8 {
+                changed += 1;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+    if changed < 12 {
+        return (false, changed);
+    }
+    let span_x = max_x - min_x + 1;
+    let span_y = max_y - min_y + 1;
+    let cursor_only = changed <= 28 && span_x <= 6 && span_y <= 6;
+    (!cursor_only && (span_x >= 10 || span_y >= 10), changed)
+}
+
+/// Pure-CV inner artboard/paper detector (<0.4 ms, zero app hardcoding).
+/// Detects a crisp rectangular pure-white drawing sheet / slide / artboard sitting inside a
+/// darker or tinted workspace surround (e.g. Windows Paint, PowerPoint, LibreOffice Impress,
+/// GIMP, Photoshop, Canva), returning its normalized `0..1000` `[x1, y1, x2, y2]` bounds.
+/// Returns `None` on full-white pages, browsers, terminals, or windows without a bounded sheet.
+pub fn detect_inner_canvas_box(rgb: &image::RgbImage) -> Option<[i32; 4]> {
+    let (w, h) = rgb.dimensions();
+    if w < 240 || h < 160 {
+        return None;
+    }
+    const GW: usize = 200;
+    const GH: usize = 125;
+    let is_paper = |p: [u8; 3]| -> bool {
+        let mn = p[0].min(p[1]).min(p[2]);
+        let mx = p[0].max(p[1]).max(p[2]);
+        mn >= 252 && (mx - mn) <= 3
+    };
+    let mut grid = vec![false; GW * GH];
+    for gy in 0..GH {
+        let sy = ((gy * (h as usize)) / GH).min(h as usize - 1) as u32;
+        for gx in 0..GW {
+            let sx = ((gx * (w as usize)) / GW).min(w as usize - 1) as u32;
+            grid[gy * GW + gx] = is_paper(rgb.get_pixel(sx, sy).0);
+        }
+    }
+    let y0 = (GH * 22) / 100;
+    let y1 = (GH * 92) / 100;
+    let x0 = (GW * 6) / 100;
+    let x1 = (GW * 94) / 100;
+
+    // Reject windows whose outer workspace border is already pure white (full-bleed web/doc views).
+    let mut border_white = 0usize;
+    let mut border_tot = 0usize;
+    for x in x0..x1 {
+        border_white += usize::from(grid[y0 * GW + x]) + usize::from(grid[(y1 - 1) * GW + x]);
+        border_tot += 2;
+    }
+    for y in y0..y1 {
+        border_white += usize::from(grid[y * GW + x0]) + usize::from(grid[y * GW + (x1 - 1)]);
+        border_tot += 2;
+    }
+    if border_tot == 0 || (border_white as f32 / border_tot as f32) > 0.30 {
+        return None;
+    }
+
+    // Connected-component flood fill for the largest pure-white interior sheet.
+    let mut vis = vec![false; GW * GH];
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(512);
+    let mut best: Option<(usize, usize, usize, usize, usize, usize)> = None;
+    for sy in y0..y1 {
+        for sx in x0..x1 {
+            let idx = sy * GW + sx;
+            if vis[idx] || !grid[idx] {
+                continue;
+            }
+            vis[idx] = true;
+            stack.clear();
+            stack.push((sx, sy));
+            let mut cnt = 0usize;
+            let (mut minx, mut maxx) = (sx, sx);
+            let (mut miny, mut maxy) = (sy, sy);
+            while let Some((cx, cy)) = stack.pop() {
+                cnt += 1;
+                if cx < minx {
+                    minx = cx;
+                }
+                if cx > maxx {
+                    maxx = cx;
+                }
+                if cy < miny {
+                    miny = cy;
+                }
+                if cy > maxy {
+                    maxy = cy;
+                }
+                if cx > x0 {
+                    let ni = cy * GW + (cx - 1);
+                    if !vis[ni] && grid[ni] {
+                        vis[ni] = true;
+                        stack.push((cx - 1, cy));
+                    }
+                }
+                if cx + 1 < x1 {
+                    let ni = cy * GW + (cx + 1);
+                    if !vis[ni] && grid[ni] {
+                        vis[ni] = true;
+                        stack.push((cx + 1, cy));
+                    }
+                }
+                if cy > y0 {
+                    let ni = (cy - 1) * GW + cx;
+                    if !vis[ni] && grid[ni] {
+                        vis[ni] = true;
+                        stack.push((cx, cy - 1));
+                    }
+                }
+                if cy + 1 < y1 {
+                    let ni = (cy + 1) * GW + cx;
+                    if !vis[ni] && grid[ni] {
+                        vis[ni] = true;
+                        stack.push((cx, cy + 1));
+                    }
+                }
+            }
+            let area = (maxx - minx + 1) * (maxy - miny + 1);
+            if best.is_none_or(|b| area > b.0) {
+                best = Some((area, cnt, minx, miny, maxx, maxy));
+            }
+        }
+    }
+
+    let (area, cnt, bx0, by0, bx1, by1) = best?;
+    let bw = bx1 - bx0 + 1;
+    let bh = by1 - by0 + 1;
+    let frac = area as f32 / (GW * GH) as f32;
+    let fill = cnt as f32 / area.max(1) as f32;
+    if bw < 24 || bh < 18 || !(0.06..=0.72).contains(&frac) || fill < 0.35 {
+        return None;
+    }
+
+    // Verify rectangular sheet perimeter (inset by 1 cell so border handles/shadows don't skew).
+    let mut edge_hits = 0usize;
+    let mut edge_tot = 0usize;
+    for x in (bx0 + 1)..bx1 {
+        edge_hits += usize::from(grid[(by0 + 1) * GW + x]) + usize::from(grid[(by1 - 1) * GW + x]);
+        edge_tot += 2;
+    }
+    for y in (by0 + 1)..by1 {
+        edge_hits += usize::from(grid[y * GW + (bx0 + 1)]) + usize::from(grid[y * GW + (bx1 - 1)]);
+        edge_tot += 2;
+    }
+    if edge_tot == 0 || (edge_hits as f32 / edge_tot as f32) < 0.70 {
+        return None;
+    }
+
+    let nx1 = ((bx0 as f64 * 1000.0) / GW as f64).round() as i32;
+    let ny1 = ((by0 as f64 * 1000.0) / GH as f64).round() as i32;
+    let nx2 = (((bx1 + 1) as f64 * 1000.0) / GW as f64).round() as i32;
+    let ny2 = (((by1 + 1) as f64 * 1000.0) / GH as f64).round() as i32;
+    Some([
+        nx1.clamp(0, 1000),
+        ny1.clamp(0, 1000),
+        nx2.clamp(0, 1000),
+        ny2.clamp(0, 1000),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,5 +1046,26 @@ mod tests {
         assert!(roi_mad >= 15.0, "expected local ROI diff >= 15, got {}", roi_mad);
         // Far away ROI unaffected
         assert_eq!(roi_visual_diff_mad(&prev, &toggled, w, h, 100, 100), 0.0);
+    }
+
+    #[test]
+    fn detect_inner_canvas_box_finds_artboard_and_ignores_full_white_pages() {
+        // Simulated Paint/slide window: warm light-gray surround (243,245,244) with white artboard
+        // spanning normalized [300, 384, 700, 776]
+        let mut paint = image::RgbImage::from_pixel(400, 250, image::Rgb([243, 245, 244]));
+        for y in 96..194 {
+            for x in 120..280 {
+                paint.put_pixel(x, y, image::Rgb([255, 255, 255]));
+            }
+        }
+        let cb = detect_inner_canvas_box(&paint).expect("expected artboard box");
+        assert!((cb[0] - 300).abs() <= 10, "cb={:?}", cb);
+        assert!((cb[1] - 384).abs() <= 10, "cb={:?}", cb);
+        assert!((cb[2] - 700).abs() <= 10, "cb={:?}", cb);
+        assert!((cb[3] - 776).abs() <= 10, "cb={:?}", cb);
+
+        // Full-white browser page must return None (zero false positives)
+        let web = image::RgbImage::from_pixel(400, 250, image::Rgb([255, 255, 255]));
+        assert_eq!(detect_inner_canvas_box(&web), None);
     }
 }

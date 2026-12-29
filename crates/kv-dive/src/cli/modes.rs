@@ -4,21 +4,42 @@ use anyhow::Result;
 use kv_audio::asr::{find_sensevoice_assets, has_qwen_asr_assets};
 use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
-use kv_audio::{EchoSuppressMode, VoiceEvent, VoiceMode, VoicePipeline};
+use kv_audio::{
+    resolve_audio_guard_policy, AudioGuardInput, AudioGuardMode, EchoSuppressMode,
+    ResolvedAudioGuard, VoiceEvent, VoiceMode, VoicePipeline,
+};
 use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
-    default_settings_write_path, save_preferences_patch, Preferences, PreferencesPatch,
+    default_settings_write_path, load_preferences, save_preferences_patch, Preferences,
+    PreferencesPatch,
 };
-use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
+use kv_core::runtime::engine::{DesktopEngine, PreviewAction, VisualDirtyReason};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
-use kv_core::types::{DesktopBackend, EngineConfig, HudEvent, WorkerHudStatus};
+use kv_core::types::{
+    clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, FastRouteMode,
+    HudEvent, ThinkingMode, WorkerHudStatus,
+};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal};
 #[cfg(not(target_os = "linux"))]
 use kv_win::{HudHandle, HudSignal};
-use std::io::{self, Write};
+
+#[cfg(target_os = "windows")]
+mod platform_audio {
+    pub use kv_win::{
+        probe_default_render_endpoint, MediaGuardMode, PlaybackGateEvent, SpeakerPlaybackMonitor,
+    };
+}
+#[cfg(target_os = "linux")]
+mod platform_audio {
+    pub use kv_linux::{
+        probe_default_render_endpoint, MediaGuardMode, PlaybackGateEvent, SpeakerPlaybackMonitor,
+    };
+}
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,6 +252,28 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         if qwen_ok { "OK" } else { "MISSING" }
     );
     println!("  Audio input devices: {}", inputs.len());
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let mg_mode = platform_audio::MediaGuardMode::from_env();
+        match platform_audio::probe_default_render_endpoint() {
+            Some(ep) => println!(
+                "  Audio output endpoint: {} (form_factor={}, headphones={}, media_guard={}, peak={:.4})",
+                ep.name,
+                ep.form_factor,
+                ep.is_headphones,
+                mg_mode.as_str(),
+                ep.peak
+            ),
+            None => println!(
+                "  Audio output endpoint: NONE (media_guard={})",
+                mg_mode.as_str()
+            ),
+        }
+    }
+    println!(
+        "  Fast Route Mode: {}",
+        cfg.effective_fast_route_mode().as_str()
+    );
     println!(
         "  Guarded Local Shell: {}",
         if cfg.shell_actions {
@@ -258,6 +301,20 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         "  Permissions: allowDesktopApps={} allowSystemInput={}",
         cfg.allow_apps, cfg.allow_system_input
     );
+    println!(
+        "  Thinking Control: mode={}, effort={}, budget={}",
+        cfg.thinking_mode.as_str(),
+        cfg.thinking_effort.as_deref().unwrap_or("default"),
+        cfg.thinking_budget
+    );
+    let prefs_diag = load_preferences(None);
+    if let Some((ref bad_path, ref err)) = prefs_diag.parse_error {
+        println!(
+            "  Settings JSON ERROR ({}): {} (fix JSON or run `kv-dive init --yes --force`)",
+            bad_path.display(),
+            err
+        );
+    }
 
     if !kv_ok {
         std::process::exit(1);
@@ -400,6 +457,31 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             cfg.confirm_destructive = confirm;
         }
     }
+    if !env_is_set(&["DIVE_THINK_MODE"]) {
+        if let Some(ref mode_str) = prefs.thinking_mode {
+            if let Some(parsed) = ThinkingMode::parse_strict(mode_str) {
+                cfg.thinking_mode = parsed;
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_THINK_EFFORT"]) {
+        if let Some(ref effort) = prefs.thinking_effort {
+            cfg.thinking_effort = normalize_thinking_effort(Some(effort));
+        }
+    }
+    if !env_is_set(&["DIVE_THINK_BUDGET", "DIVE_ADAPTIVE_THINK_BUDGET"]) {
+        if let Some(budget) = prefs.thinking_budget {
+            cfg.thinking_budget = clamp_thinking_budget(budget);
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_MODE", "DIVE_FAST"]) {
+        if let Some(ref mode_str) = prefs.fast_route_mode {
+            if let Some(parsed) = FastRouteMode::parse_strict(mode_str) {
+                cfg.fast_route_mode = parsed;
+                cfg.fast_enabled = parsed.uses_fast_router();
+            }
+        }
+    }
     cfg
 }
 
@@ -408,13 +490,26 @@ struct RuntimeSettingsCtx {
     voice_available: bool,
     voice_backend: String,
     voice_mode: String,
+    ptt_key_label: Option<String>,
     echo_suppress: String,
+    echo_bypass_headphones: bool,
+    media_paused: bool,
     voice_idle_sec: u64,
     input_device: Option<String>,
     active_mic_name: String,
     available_mics: Vec<String>,
     endpoint_ok: bool,
     endpoint_detail: String,
+}
+
+fn should_ptt_drive_listening_hud(
+    mode: VoiceMode,
+    session_active: bool,
+    media_paused: bool,
+) -> bool {
+    mode == VoiceMode::Ptt
+        || (mode == VoiceMode::Session && !session_active)
+        || media_paused
 }
 
 impl RuntimeSettingsCtx {
@@ -456,13 +551,37 @@ impl RuntimeSettingsCtx {
             voice_available: false,
             voice_backend: "文字模式".into(),
             voice_mode,
+            ptt_key_label: None,
             echo_suppress,
+            echo_bypass_headphones: false,
+            media_paused: false,
             voice_idle_sec,
             input_device: prefs.input_device.clone(),
             active_mic_name: String::new(),
             available_mics: mics,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
+        }
+    }
+
+    fn hud_ptt_shortcut(&self) -> String {
+        self.ptt_key_label
+            .clone()
+            .unwrap_or_else(|| "Alt+V".into())
+    }
+
+    fn ptt_release_hint(&self) -> String {
+        match self.ptt_key_label.as_deref() {
+            Some(k) if self.voice_mode == "ptt" => format!("{}（或 Alt+V）", k),
+            Some(k) => k.to_string(),
+            None => "Alt+V".into(),
+        }
+    }
+
+    fn standby_detail(&self) -> String {
+        match self.ptt_key_label.as_deref() {
+            Some(k) => format!("按住 {} 说话 · 轻按 Alt+V 连续对话", k),
+            None => "按 Alt+V 或点麦克风开启语音".into(),
         }
     }
 
@@ -516,6 +635,7 @@ impl RuntimeSettingsCtx {
     }
 
     fn to_hud_state(&self, engine: &DesktopEngine, voice: Option<&VoicePipeline>) -> HudSettingsState {
+        let thinking = engine.thinking_settings();
         HudSettingsState {
             kvmem_url: engine.current_kvmem_url(),
             api_mode: engine.current_api_mode().as_str().into(),
@@ -523,18 +643,24 @@ impl RuntimeSettingsCtx {
             has_api_key: engine.has_api_key(),
             endpoint_ok: self.endpoint_ok,
             endpoint_detail: self.endpoint_detail.clone(),
+            thinking_mode: thinking.mode.as_str().into(),
+            thinking_effort: thinking.effort.unwrap_or_default(),
+            thinking_budget: thinking.budget,
             voice_available: self.voice_available,
             voice_backend: self.voice_backend.clone(),
             voice_mode: self.voice_mode.clone(),
             voice_session_active: voice.is_some_and(|v| v.is_session_active()),
-            ptt_shortcut: "Alt+V".into(),
+            ptt_shortcut: self.hud_ptt_shortcut(),
             echo_suppress: self.echo_suppress.clone(),
             loopback_active: voice.is_some_and(|v| v.is_loopback_active()),
+            echo_bypass_headphones: self.echo_bypass_headphones,
+            media_paused: self.media_paused,
             voice_idle_sec: self.voice_idle_sec,
             input_device: self.input_device.clone().unwrap_or_default(),
             active_mic_name: self.active_mic_name.clone(),
             available_mics: self.available_mics.clone(),
             confirm_destructive: engine.confirm_destructive(),
+            fast_route_mode: engine.fast_route_mode().as_str().into(),
             sound_enabled: kv_audio::is_sound_enabled(),
             autostart_supported: platform_autostart_supported(),
             autostart_enabled: platform_is_autostart_enabled(),
@@ -551,7 +677,10 @@ impl RuntimeSettingsCtx {
         } else if self.voice_mode == "session" {
             "直接说话即可 · 说「结束语音」或按 Alt+V 待命".into()
         } else if self.voice_mode == "ptt" {
-            "按住 Alt+V 说话 · Alt+Space 文字输入".into()
+            format!(
+                "按住 {} 说话 · Alt+Space 文字输入",
+                self.ptt_release_hint()
+            )
         } else {
             "等待语音指令…".into()
         }
@@ -568,7 +697,7 @@ impl RuntimeSettingsCtx {
                 return;
             }
             if self.voice_mode == "session" && !v.is_session_active() {
-                hud_state(hud, "standby", "语音待命", "按 Alt+V 或点麦克风开启语音");
+                hud_state(hud, "standby", "语音待命", &self.standby_detail());
                 return;
             }
         }
@@ -633,6 +762,40 @@ impl RuntimeSettingsCtx {
         if let Some(confirm) = patch.confirm_destructive {
             engine.set_confirm_destructive(confirm);
             pref_patch.confirm_destructive = Some(confirm);
+        }
+
+        if patch.thinking_mode.is_some()
+            || patch.thinking_effort.is_some()
+            || patch.thinking_budget.is_some()
+        {
+            let mut next = engine.thinking_settings();
+            if let Some(ref tm) = patch.thinking_mode {
+                let parsed = ThinkingMode::from_str_lossy(tm);
+                next.mode = parsed;
+                pref_patch.thinking_mode = Some(parsed.as_str().into());
+            }
+            if let Some(ref te) = patch.thinking_effort {
+                let norm = normalize_thinking_effort(Some(te));
+                next.effort = norm.clone();
+                pref_patch.thinking_effort = Some(norm);
+            }
+            if let Some(tb) = patch.thinking_budget {
+                let clamped = clamp_thinking_budget(tb);
+                next.budget = clamped;
+                pref_patch.thinking_budget = Some(clamped);
+            }
+            engine.set_thinking_settings(next);
+        }
+
+        let mut fast_mode_changed_to_router = false;
+        if let Some(ref fm) = patch.fast_route_mode {
+            if let Some(parsed) = FastRouteMode::parse_strict(fm) {
+                let prev = engine.set_fast_route_mode(parsed).await;
+                pref_patch.fast_route_mode = Some(parsed.as_str().into());
+                if prev != parsed && parsed.uses_fast_router() {
+                    fast_mode_changed_to_router = true;
+                }
+            }
         }
 
         if let Some(sound) = patch.sound_enabled {
@@ -725,8 +888,34 @@ impl RuntimeSettingsCtx {
         } else if voice_mode_changed {
             self.sync_idle_hud(hud, voice);
         }
+        if !endpoint_changed && fast_mode_changed_to_router && self.endpoint_ok {
+            let eng_bg = engine.clone();
+            tokio::spawn(async move {
+                if !eng_bg.is_busy().await {
+                    eng_bg.warm_fast_lane().await;
+                }
+            });
+        }
         self.sync_to_hud(engine, hud, voice);
     }
+}
+
+enum ChatEvent {
+    StdinLine(String),
+    StdinEof,
+    HudPrompt(String),
+}
+
+fn is_chat_exit_command(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "/quit" | "/exit" | ":q" | ":quit" | "quit" | "exit" | "退出"
+    )
 }
 
 pub async fn run_chat_mode(
@@ -753,7 +942,7 @@ pub async fn run_chat_mode(
         if caps.has_codesign() { "ON" } else { "STOCK" },
         proxy_info
     );
-    println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；空行退出。");
+    println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；输入 /quit、exit 或空行退出。");
     if ep_ok {
         hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
     } else {
@@ -762,75 +951,155 @@ pub async fn run_chat_mode(
 
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
 
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-    let stdin_tx_bg = stdin_tx.clone();
+    let stdin_is_tty = io::stdin().is_terminal();
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<ChatEvent>();
+    let input_tx_bg = input_tx.clone();
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut line = String::new();
-        while stdin.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-            let trimmed = line.trim().to_string();
-            let _ = stdin_tx_bg.send(trimmed);
-            line.clear();
+        loop {
+            match stdin.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = input_tx_bg.send(ChatEvent::StdinEof);
+                    break;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim().to_string();
+                    let _ = input_tx_bg.send(ChatEvent::StdinLine(trimmed));
+                    line.clear();
+                }
+                Err(_) => {
+                    let _ = input_tx_bg.send(ChatEvent::StdinEof);
+                    break;
+                }
+            }
         }
     });
 
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pending_piped: VecDeque<String> = VecDeque::new();
+    let mut eof_received = false;
+
+    let spawn_chat_turn = |line: String,
+                           eng: Arc<DesktopEngine>,
+                           hud_c: HudHandle,
+                           done_notify: mpsc::UnboundedSender<()>|
+     -> tokio::task::JoinHandle<()> {
+        clear_os_input_cancel();
+        tokio::spawn(async move {
+            hud_c.begin_turn(&line);
+            let res = eng.run(&line).await;
+            println!("{}", format_turn_banner(&res));
+            if res.cancelled {
+                hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
+            } else {
+                hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
+                kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+            }
+            let _ = done_notify.send(());
+        })
+    };
+
     loop {
         tokio::select! {
-            Some(line) = stdin_rx.recv() => {
-                if line.is_empty() {
-                    break;
+            Some(()) = done_rx.recv() => {
+                if active_task.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
+                    active_task = None;
                 }
-                if line == ":prewarm" {
-                    let ok = engine.on_speech_start().await;
-                    let hit = if ok { engine.await_speech_prefill().await } else { false };
-                    println!("[预热] screen_prefill={}", hit);
-                    continue;
-                }
-                if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
-                    let had_fg = active_task
-                        .as_ref()
-                        .map(|h| !h.is_finished())
-                        .unwrap_or(false);
-                    if had_fg {
-                        let stop_ms = engine.stop_and_reset("chat_barge_in").await;
-                        if let Some(h) = active_task.take() {
-                            drain_or_abort(h, 150).await;
+                if active_task.is_none() {
+                    let mut should_exit = false;
+                    while let Some(next_line) = pending_piped.pop_front() {
+                        if is_chat_exit_command(&next_line) {
+                            should_exit = true;
+                            break;
                         }
-                        println!("[打断 {}ms] 已停止当前操作", stop_ms);
-                    } else if engine.running_workers_count().await > 0 {
-                        let ids = engine.cancel_workers(None).await;
-                        println!("[已取消后台任务] {:?}", ids);
-                    } else {
-                        println!("[已停止] 当前无进行中任务");
+                        if next_line == ":prewarm" {
+                            let ok = engine.on_speech_start().await;
+                            let hit = if ok { engine.await_speech_prefill().await } else { false };
+                            println!("[预热] screen_prefill={}", hit);
+                            continue;
+                        }
+                        active_task = Some(spawn_chat_turn(
+                            next_line,
+                            engine.clone(),
+                            hud.clone(),
+                            done_tx.clone(),
+                        ));
+                        break;
                     }
-                    hud_state(&hud, "ready", "已停止", "等待下一条指令");
-                    continue;
-                }
-                if let Some(h) = active_task.take() {
-                    let stop_ms = engine.interrupt("chat_steer").await;
-                    drain_or_abort(h, 200).await;
-                    println!("[改口 {}ms] 保留进度并切换至新指令：{}", stop_ms, line);
-                }
-                let eng = engine.clone();
-                let hud_c = hud.clone();
-                clear_os_input_cancel();
-                active_task = Some(tokio::spawn(async move {
-                    hud_c.begin_turn(&line);
-                    let res = eng.run(&line).await;
-                    println!("{}", format_turn_banner(&res));
-                    if res.cancelled {
-                        hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
-                    } else {
-                        hud_c.finish_turn("ready", "已完成", &res.reply, res.elapsed_ms);
-                        kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                    if should_exit || (eof_received && active_task.is_none()) {
+                        break;
                     }
-                }));
+                }
+            }
+            Some(ev) = input_rx.recv() => {
+                match ev {
+                    ChatEvent::StdinEof => {
+                        eof_received = true;
+                        let busy = active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false);
+                        if !busy && pending_piped.is_empty() {
+                            break;
+                        }
+                    }
+                    ChatEvent::StdinLine(line) | ChatEvent::HudPrompt(line) => {
+                        let is_busy = active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false);
+                        // On non-TTY piped stdin, queue lines sequentially so a follow-up line or
+                        // `/quit` does not immediately cancel the previous turn at 0ms.
+                        if !stdin_is_tty && is_busy {
+                            pending_piped.push_back(line);
+                            continue;
+                        }
+                        if is_chat_exit_command(&line) {
+                            break;
+                        }
+                        if line == ":prewarm" {
+                            let ok = engine.on_speech_start().await;
+                            let hit = if ok { engine.await_speech_prefill().await } else { false };
+                            println!("[预热] screen_prefill={}", hit);
+                            continue;
+                        }
+                        if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
+                            if is_busy {
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                let stop_ms = engine.stop_and_reset("chat_barge_in").await;
+                                if let Some(h) = active_task.take() {
+                                    drain_or_abort(h, 150).await;
+                                }
+                                println!("[打断 {}ms] 已停止当前操作", stop_ms);
+                            } else if engine.running_workers_count().await > 0 {
+                                let ids = engine.cancel_workers(None).await;
+                                println!("[已取消后台任务] {:?}", ids);
+                            } else {
+                                println!("[已停止] 当前无进行中任务");
+                            }
+                            hud_state(&hud, "ready", "已停止", "等待下一条指令");
+                            continue;
+                        }
+                        if let Some(h) = active_task.take() {
+                            if !h.is_finished() {
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                let stop_ms = engine.interrupt("chat_steer").await;
+                                drain_or_abort(h, 200).await;
+                                println!("[改口 {}ms] 保留进度并切换至新指令：{}", stop_ms, line);
+                            }
+                        }
+                        active_task = Some(spawn_chat_turn(
+                            line,
+                            engine.clone(),
+                            hud.clone(),
+                            done_tx.clone(),
+                        ));
+                    }
+                }
             }
             Some(sig) = sig_rx.recv() => {
                 match sig {
                     HudSignal::Stop => {
                         emergency_release_os_inputs();
+                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                        }
                         let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
@@ -841,6 +1110,7 @@ pub async fn run_chat_mode(
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
                             emergency_release_os_inputs();
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
                                 drain_or_abort(h, 150).await;
@@ -883,9 +1153,11 @@ pub async fn run_chat_mode(
                         );
                     }
                     HudSignal::SubmitPrompt(text) => {
-                        let _ = stdin_tx.send(text);
+                        let _ = input_tx.send(ChatEvent::HudPrompt(text));
                     }
-                    HudSignal::ToggleVoiceSession | HudSignal::PttState(_) => {}
+                    HudSignal::ToggleVoiceSession
+                    | HudSignal::PttState(_)
+                    | HudSignal::HudInteracting(_) => {}
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
                         if let Err(e) = platform_set_autostart_enabled(next) {
@@ -894,7 +1166,7 @@ pub async fn run_chat_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, None);
                     }
                     HudSignal::UpdateSettings(patch) => {
-                        settings_ctx.apply_patch(patch, &engine, &hud, None).await;
+                        settings_ctx.apply_patch(*patch, &engine, &hud, None).await;
                     }
                     HudSignal::ProbeHealth => {
                         engine.kv().reset_capabilities().await;
@@ -930,6 +1202,61 @@ pub async fn run_chat_mode(
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn platform_media_guard_mode(mode: AudioGuardMode) -> platform_audio::MediaGuardMode {
+    match mode {
+        AudioGuardMode::Auto => platform_audio::MediaGuardMode::Auto,
+        AudioGuardMode::AlwaysOn => platform_audio::MediaGuardMode::AlwaysOn,
+        AudioGuardMode::Off => platform_audio::MediaGuardMode::Off,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_audio_guard(
+    echo_env_forced: bool,
+    media_guard_mode: AudioGuardMode,
+    media_guard_explicit: bool,
+    is_headphones: bool,
+    speaker_playing: bool,
+    settings_ctx: &mut RuntimeSettingsCtx,
+    voice: Option<&VoicePipeline>,
+) -> ResolvedAudioGuard {
+    let requested_echo = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
+    let loopback_active = voice.is_some_and(|v| v.is_loopback_active());
+    let policy = resolve_audio_guard_policy(AudioGuardInput {
+        requested_echo,
+        echo_env_forced,
+        media_guard_mode,
+        media_guard_explicit,
+        is_headphones,
+        loopback_active,
+        speaker_playing,
+    });
+    if let Some(v) = voice {
+        v.set_aec_bypass(policy.headphone_aec_bypass);
+        v.set_echo_suppress_mode(requested_echo);
+        v.set_media_paused(policy.media_paused);
+    }
+    settings_ctx.echo_bypass_headphones = policy.headphone_aec_bypass;
+    settings_ctx.media_paused = policy.media_paused;
+    policy
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+async fn recv_media_event(
+    rx: &mut Option<mpsc::UnboundedReceiver<platform_audio::PlaybackGateEvent>>,
+) -> Option<platform_audio::PlaybackGateEvent> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+async fn recv_media_event(_rx: &mut Option<u8>) -> Option<u8> {
+    std::future::pending().await
+}
+
 pub async fn run_mic_mode(
     engine: Arc<DesktopEngine>,
     hud: HudHandle,
@@ -938,6 +1265,34 @@ pub async fn run_mic_mode(
 ) -> Result<()> {
     let audio_dir = find_audio_dir();
     let mut settings_ctx = RuntimeSettingsCtx::new(&prefs);
+    settings_ctx.ptt_key_label = hud.ptt_shortcut_label();
+    let (env_echo_mode, env_echo_explicit) = EchoSuppressMode::from_env_with_explicit();
+    let echo_env_forced =
+        env_echo_explicit && matches!(env_echo_mode, EchoSuppressMode::Aec | EchoSuppressMode::Gate);
+    let (media_guard_mode, media_guard_explicit) = AudioGuardMode::from_env_with_explicit();
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let initial_endpoint = platform_audio::probe_default_render_endpoint();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let mut is_headphones = initial_endpoint.as_ref().is_some_and(|ep| ep.is_headphones);
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let is_headphones = false;
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let mut speaker_playing = false;
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let speaker_playing = false;
+
+    let init_requested_echo = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
+    let init_policy = resolve_audio_guard_policy(AudioGuardInput {
+        requested_echo: init_requested_echo,
+        echo_env_forced,
+        media_guard_mode,
+        media_guard_explicit,
+        is_headphones,
+        loopback_active: false,
+        speaker_playing,
+    });
+
     hud_state(
         &hud,
         "transcribing",
@@ -949,7 +1304,7 @@ pub async fn run_mic_mode(
 
     let omni_direct_audio = engine.current_api_mode() == LlmApiMode::OpenAiCompatible
         && kv_client::omni::is_omni_model(&engine.current_model());
-    let _omni_playback = if omni_direct_audio && kv_client::omni::omni_audio_output_enabled() {
+    let omni_playback = if omni_direct_audio && kv_client::omni::omni_audio_output_enabled() {
         let playback = kv_audio::start_audio_playback();
         let playback_sink = playback.clone();
         engine.kv().set_audio_sink(Some(Arc::new(
@@ -963,11 +1318,31 @@ pub async fn run_mic_mode(
         None
     };
 
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if let Some(ref ep) = initial_endpoint {
+        if init_policy.headphone_aec_bypass {
+            println!(
+                "[音频输出] 检测到耳机/耳麦（{} · form_factor={}），自动旁路回声消除与系统回路采集（零音色损耗）",
+                ep.name, ep.form_factor
+            );
+        } else {
+            println!(
+                "[音频输出] 默认输出设备：{}（form_factor={}，headphones={}，media_guard={}）",
+                ep.name,
+                ep.form_factor,
+                ep.is_headphones,
+                media_guard_mode.as_str()
+            );
+        }
+    }
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceEvent>();
     let warm_fut = engine.warm();
-    let voice_fut = VoicePipeline::start_with_options(
+    let voice_fut = VoicePipeline::start_with_echo_and_options(
         audio_dir,
         prefs.input_device.clone(),
+        init_requested_echo,
+        init_policy.headphone_aec_bypass,
         ev_tx,
         omni_direct_audio,
     );
@@ -977,9 +1352,7 @@ pub async fn run_mic_mode(
             settings_ctx.voice_available = true;
             settings_ctx.voice_backend = v.backend_name().to_string();
             let vm = VoiceMode::from_str_lossy(&settings_ctx.voice_mode);
-            let em = EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
             v.set_voice_mode(vm);
-            v.set_echo_suppress_mode(em);
             if vm == VoiceMode::Session {
                 // Start quietly in standby; tap Alt+V (or HUD mic) to start hands-free voice session.
                 v.set_session_active(false);
@@ -991,12 +1364,50 @@ pub async fn run_mic_mode(
             settings_ctx.voice_available = false;
             settings_ctx.voice_backend = "仅文字模式".into();
             hud.set_voice_hotkey_mode("off");
+            let setup_hint = if cfg!(target_os = "windows") {
+                "scripts\\setup-win.ps1"
+            } else {
+                "scripts/setup-linux.sh"
+            };
             eprintln!(
-                "[提示] 本地语音未启用（{}），已自动切换为文字快捷模式：按 Alt+Space 呼出指令栏，或运行 scripts\\setup-win.ps1 安装语音模型。",
-                e
+                "[提示] 本地语音未启用（{}），已自动切换为文字快捷模式：按 Alt+Space 呼出指令栏，或运行 {} 安装语音模型。",
+                e, setup_hint
             );
             None
         }
+    };
+
+    let active_policy = apply_audio_guard(
+        echo_env_forced,
+        media_guard_mode,
+        media_guard_explicit,
+        is_headphones,
+        speaker_playing,
+        &mut settings_ctx,
+        voice.as_ref(),
+    );
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let mut last_policy = Some(active_policy);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let (media_monitor, mut media_rx) = if voice.is_some() {
+        let speaker_playing_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (mtx, mrx) = mpsc::unbounded_channel::<platform_audio::PlaybackGateEvent>();
+        let mon = platform_audio::SpeakerPlaybackMonitor::start(
+            platform_media_guard_mode(media_guard_mode),
+            active_policy.monitor_speaker_peaks,
+            speaker_playing_flag,
+            Arc::new(kv_audio::is_chime_echo_guard_active),
+            mtx,
+        );
+        (Some(mon), Some(mrx))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let mut media_rx: Option<u8> = {
+        let _ = active_policy;
+        None
     };
 
     let ep_ok = settings_ctx.probe_endpoint(&engine).await;
@@ -1009,16 +1420,27 @@ pub async fn run_mic_mode(
         .unwrap_or_default();
     if let Some(ref v) = voice {
         let mode_hint = match settings_ctx.voice_mode.as_str() {
-            "session" => "当前已待命，轻按 Alt+V（或点胶囊麦克风）开启连续语音，说完可语音说「结束语音/休眠」退出",
-            "ptt" => "按住 Alt+V 说话，松开执行",
-            _ => "直接说话即可控制电脑",
+            "session" => match settings_ctx.ptt_key_label.as_deref() {
+                Some(k) => format!(
+                    "当前待命：按住 {} 即说即发，或轻按 Alt+V（/点胶囊麦克风）开启连续语音，说完说「结束语音/休眠」退出",
+                    k
+                ),
+                None => "当前已待命，轻按 Alt+V（或点胶囊麦克风）开启连续语音，说完可语音说「结束语音/休眠」退出".into(),
+            },
+            "ptt" => format!("按住 {} 说话，松开执行", settings_ctx.ptt_release_hint()),
+            _ => "直接说话即可控制电脑".into(),
+        };
+        let echo_label = if settings_ctx.echo_bypass_headphones {
+            format!("{}(耳机自动旁路)", settings_ctx.echo_suppress)
+        } else {
+            settings_ctx.echo_suppress.clone()
         };
         println!(
             "就绪（预热 {}ms，ASR={}，模式={}，回声抑制={}，KVMem 协同={}{}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+S 紧急停止；直接按回车退出。",
             warm_ms,
             v.backend_name(),
             settings_ctx.voice_mode,
-            settings_ctx.echo_suppress,
+            echo_label,
             if caps.has_codesign() { "ON" } else { "STOCK" },
             proxy_info,
             if omni_direct_audio { "，Qwen-Omni 直接音频" } else { "" },
@@ -1044,7 +1466,7 @@ pub async fn run_mic_mode(
     }
 
     let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_voice_activity = std::time::Instant::now();
     let mut in_speech_ui = false;
 
@@ -1070,6 +1492,24 @@ pub async fn run_mic_mode(
                     let cur_lb = v.is_loopback_active();
                     if cur_lb != last_loopback_active {
                         last_loopback_active = cur_lb;
+                        let policy = apply_audio_guard(
+                            echo_env_forced,
+                            media_guard_mode,
+                            media_guard_explicit,
+                            is_headphones,
+                            speaker_playing,
+                            &mut settings_ctx,
+                            voice.as_ref(),
+                        );
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
+                        {
+                            last_policy = Some(policy);
+                            if let Some(ref mon) = media_monitor {
+                                mon.set_enabled(policy.monitor_speaker_peaks);
+                            }
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                        let _ = policy;
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     let is_busy = active_task
@@ -1079,6 +1519,7 @@ pub async fn run_mic_mode(
                     if settings_ctx.voice_mode == "session"
                         && v.is_session_active()
                         && !v.is_muted()
+                        && !v.is_hud_paused()
                         && settings_ctx.voice_idle_sec > 0
                         && !in_speech_ui
                         && !is_busy
@@ -1088,12 +1529,80 @@ pub async fn run_mic_mode(
                         v.set_session_active(false);
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                         println!(
-                            "[自动待命] 连续 {}s 无语音交互，已自动进入待命（按 Alt+V 重新唤醒）",
-                            settings_ctx.voice_idle_sec
+                            "[自动待命] 连续 {}s 无语音交互，已自动进入待命（{}）",
+                            settings_ctx.voice_idle_sec,
+                            settings_ctx.standby_detail()
                         );
-                        hud_state(&hud, "standby", "空闲已待命", "按 Alt+V 或点麦克风重新唤醒");
+                        hud_state(&hud, "standby", "空闲已待命", &settings_ctx.standby_detail());
                     }
                 }
+            }
+            Some(media_ev) = recv_media_event(&mut media_rx) => {
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                {
+                    let prev_policy = last_policy;
+                    is_headphones = media_ev.is_headphones;
+                    speaker_playing = media_ev.paused;
+                    let policy = apply_audio_guard(
+                        echo_env_forced,
+                        media_guard_mode,
+                        media_guard_explicit,
+                        is_headphones,
+                        speaker_playing,
+                        &mut settings_ctx,
+                        voice.as_ref(),
+                    );
+                    last_policy = Some(policy);
+                    if let Some(ref mon) = media_monitor {
+                        mon.set_enabled(policy.monitor_speaker_peaks);
+                    }
+                    if media_ev.endpoint_changed {
+                        let dev_label = if media_ev.device_name.is_empty() {
+                            "默认输出设备"
+                        } else {
+                            media_ev.device_name.as_str()
+                        };
+                        if policy.headphone_aec_bypass {
+                            println!(
+                                "[音频输出] 切换至耳机/耳麦（{} · form_factor={}），已自动旁路回声消除与系统回路采集",
+                                dev_label, media_ev.form_factor
+                            );
+                        } else if prev_policy.is_some_and(|p| p.headphone_aec_bypass)
+                            && policy.run_loopback
+                        {
+                            println!(
+                                "[音频输出] 切换至外放设备（{} · form_factor={}），已恢复回声消除与系统回路采集",
+                                dev_label, media_ev.form_factor
+                            );
+                        } else {
+                            println!(
+                                "[音频输出] 默认输出设备切换为：{}（form_factor={}）",
+                                dev_label, media_ev.form_factor
+                            );
+                        }
+                    }
+                    let was_paused = prev_policy.is_some_and(|p| p.media_paused);
+                    if policy.media_paused && !was_paused {
+                        let dev_tag = if media_ev.device_name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{}）", media_ev.device_name)
+                        };
+                        println!(
+                            "[防误触] 检测到外放音频{}，已暂停免手监听（按住 {} 可随时说话；停播或戴耳机后自动恢复）",
+                            dev_tag,
+                            settings_ctx.hud_ptt_shortcut()
+                        );
+                    } else if !policy.media_paused && was_paused {
+                        println!("[防误触] 外放音频已停止，已恢复免手监听");
+                    }
+                    if prev_policy != Some(policy) {
+                        last_loopback_active = voice.as_ref().is_some_and(|v| v.is_loopback_active());
+                        settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                    }
+                }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                let _ = media_ev;
             }
             Some(line) = stdin_rx.recv() => {
                 if line.is_empty() {
@@ -1102,7 +1611,7 @@ pub async fn run_mic_mode(
                 if line.eq_ignore_ascii_case("m") || line.eq_ignore_ascii_case("mute") {
                     if let Some(ref v) = voice {
                         if settings_ctx.voice_mode == "session" {
-                            let next = !(v.is_session_active() && !v.is_muted());
+                            let next = !v.is_session_active() || v.is_muted();
                             v.set_muted(false);
                             v.set_session_active(next);
                             if next {
@@ -1131,8 +1640,11 @@ pub async fn run_mic_mode(
                     }
                 } else {
                     if let Some(h) = active_task.take() {
-                        let _ = engine.interrupt("typed_steer").await;
-                        drain_or_abort(h, 200).await;
+                        if !h.is_finished() {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                            let _ = engine.interrupt("typed_steer").await;
+                            drain_or_abort(h, 200).await;
+                        }
                     }
                     let eng = engine.clone();
                     let hud_c = hud.clone();
@@ -1155,6 +1667,12 @@ pub async fn run_mic_mode(
                 match sig {
                     HudSignal::Stop => {
                         emergency_release_os_inputs();
+                        if let Some(ref pb) = omni_playback {
+                            pb.stop();
+                        }
+                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                        }
                         let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
@@ -1165,7 +1683,7 @@ pub async fn run_mic_mode(
                     HudSignal::ToggleVoiceSession | HudSignal::Mute => {
                         if let Some(ref v) = voice {
                             if settings_ctx.voice_mode == "session" {
-                                let wake = !(v.is_session_active() && !v.is_muted());
+                                let wake = !v.is_session_active() || v.is_muted();
                                 v.set_muted(false);
                                 v.set_session_active(wake);
                                 if wake {
@@ -1175,8 +1693,8 @@ pub async fn run_mic_mode(
                                     hud_state(&hud, "ready", "语音会话中", "直接说话即可 · 说「结束语音」待命");
                                 } else {
                                     kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
-                                    println!("[语音会话] 已进入待命（按 Alt+V 或点麦克风重新唤醒）");
-                                    hud_state(&hud, "standby", "语音待命", "按 Alt+V 或点麦克风开启语音");
+                                    println!("[语音会话] 已进入待命（{}）", settings_ctx.standby_detail());
+                                    hud_state(&hud, "standby", "语音待命", &settings_ctx.standby_detail());
                                 }
                                 settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                             } else {
@@ -1214,12 +1732,39 @@ pub async fn run_mic_mode(
                                 .as_ref()
                                 .map(|h| !h.is_finished())
                                 .unwrap_or(false);
-                            if active && !v.is_muted() && !is_busy {
+                            let ptt_owns_ui = should_ptt_drive_listening_hud(
+                                v.voice_mode(),
+                                v.is_session_active(),
+                                v.is_media_paused(),
+                            );
+                            if active
+                                && !v.is_muted()
+                                && !v.is_hud_paused()
+                                && !is_busy
+                                && ptt_owns_ui
+                            {
+                                in_speech_ui = true;
+                                last_voice_activity = std::time::Instant::now();
                                 let _ = engine.on_speech_start().await;
                                 kv_audio::play_chime_async(kv_audio::ChimeKind::ListenStart);
-                                hud_state(&hud, "listening", "按住说话中…", "松开 Alt+V 开始执行");
+                                let hint = format!("松开 {} 开始执行", settings_ctx.ptt_release_hint());
+                                hud_state(&hud, "listening", "按住说话中…", &hint);
                             }
                         }
+                    }
+                    HudSignal::HudInteracting(active) => {
+                        let has_voice = voice.is_some();
+                        if let Some(ref v) = voice {
+                            v.set_hud_paused(active);
+                        }
+                        if active && in_speech_ui {
+                            in_speech_ui = false;
+                            engine.clear_speech_active();
+                        }
+                        if !active {
+                            last_voice_activity = std::time::Instant::now();
+                        }
+                        hud.set_hud_paused(active && has_voice);
                     }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
@@ -1234,9 +1779,33 @@ pub async fn run_mic_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     HudSignal::UpdateSettings(patch) => {
+                        let echo_patched = patch.echo_suppress.is_some();
                         settings_ctx
-                            .apply_patch(patch, &engine, &hud, voice.as_ref())
+                            .apply_patch(*patch, &engine, &hud, voice.as_ref())
                             .await;
+                        if echo_patched {
+                            let policy = apply_audio_guard(
+                                echo_env_forced,
+                                media_guard_mode,
+                                media_guard_explicit,
+                                is_headphones,
+                                speaker_playing,
+                                &mut settings_ctx,
+                                voice.as_ref(),
+                            );
+                            #[cfg(any(target_os = "windows", target_os = "linux"))]
+                            {
+                                last_policy = Some(policy);
+                                if let Some(ref mon) = media_monitor {
+                                    mon.set_enabled(policy.monitor_speaker_peaks);
+                                }
+                            }
+                            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                            let _ = policy;
+                            last_loopback_active =
+                                voice.as_ref().is_some_and(|v| v.is_loopback_active());
+                            settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                        }
                     }
                     HudSignal::ProbeHealth => {
                         settings_ctx.refresh_mics();
@@ -1259,8 +1828,12 @@ pub async fn run_mic_mode(
                         }
                     }
                     HudSignal::Takeover => {
+                        if let Some(ref pb) = omni_playback {
+                            pb.stop();
+                        }
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
                             emergency_release_os_inputs();
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
                                 drain_or_abort(h, 150).await;
@@ -1293,6 +1866,9 @@ pub async fn run_mic_mode(
                         if !trimmed.is_empty() {
                             if matches!(trimmed.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
                                 emergency_release_os_inputs();
+                                if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                                    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                }
                                 let _ = engine.stop_and_reset("hud_text_stop").await;
                                 if let Some(h) = active_task.take() {
                                     drain_or_abort(h, 150).await;
@@ -1300,8 +1876,11 @@ pub async fn run_mic_mode(
                                 hud_state(&hud, "ready", "已停止", "等待下一条指令");
                             } else {
                                 if let Some(h) = active_task.take() {
-                                    let _ = engine.interrupt("hud_text_steer").await;
-                                    drain_or_abort(h, 200).await;
+                                    if !h.is_finished() {
+                                        engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                        let _ = engine.interrupt("hud_text_steer").await;
+                                        drain_or_abort(h, 200).await;
+                                    }
                                 }
                                 let eng = engine.clone();
                                 let hud_c = hud.clone();
@@ -1325,6 +1904,25 @@ pub async fn run_mic_mode(
                         println!("[电源唤醒] 检测到系统从休眠恢复，正在重新连接麦克风与模型端点…");
                         hud_state(&hud, "transcribing", "唤醒重连中", "正在恢复麦克风与推理连接…");
                         tokio::time::sleep(Duration::from_millis(1200)).await;
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
+                        {
+                            if let Some(ep) = platform_audio::probe_default_render_endpoint() {
+                                is_headphones = ep.is_headphones;
+                            }
+                            let policy = apply_audio_guard(
+                                echo_env_forced,
+                                media_guard_mode,
+                                media_guard_explicit,
+                                is_headphones,
+                                speaker_playing,
+                                &mut settings_ctx,
+                                voice.as_ref(),
+                            );
+                            last_policy = Some(policy);
+                            if let Some(ref mon) = media_monitor {
+                                mon.set_enabled(policy.monitor_speaker_peaks);
+                            }
+                        }
                         if let Some(ref v) = voice {
                             v.restart_capture();
                         }
@@ -1353,6 +1951,9 @@ pub async fn run_mic_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     VoiceEvent::SpeechStart => {
+                        if let Some(ref pb) = omni_playback {
+                            pb.stop();
+                        }
                         in_speech_ui = true;
                         last_voice_activity = std::time::Instant::now();
                         let is_busy = active_task
@@ -1380,6 +1981,10 @@ pub async fn run_mic_mode(
                         if is_busy {
                             match engine.on_preview_text(&txt).await {
                                 PreviewAction::Cancel => {
+                                    if let Some(ref pb) = omni_playback {
+                                        pb.stop();
+                                    }
+                                    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                     let _ = engine.stop_and_reset("preview_cancel").await;
                                     if let Some(h) = active_task.take() {
                                         drain_or_abort(h, 150).await;
@@ -1406,16 +2011,19 @@ pub async fn run_mic_mode(
                         }
                     }
                     VoiceEvent::SpeechEmpty => {
-                        in_speech_ui = false;
+                        let ptt_held = voice.as_ref().is_some_and(|v| v.is_ptt_active());
+                        if !ptt_held {
+                            in_speech_ui = false;
+                            engine.clear_speech_active();
+                        }
                         last_voice_activity = std::time::Instant::now();
-                        engine.clear_speech_active();
                         let is_busy = active_task
                             .as_ref()
                             .map(|h| !h.is_finished())
                             .unwrap_or(false);
                         if is_busy {
                             engine.set_soft_hold(false);
-                        } else {
+                        } else if !ptt_held {
                             settings_ctx.sync_idle_hud(&hud, voice.as_ref());
                         }
                     }
@@ -1457,8 +2065,12 @@ pub async fn run_mic_mode(
                             }
                         );
                         if mode == TurnMode::SleepVoice {
+                            if let Some(ref pb) = omni_playback {
+                                pb.stop();
+                            }
                             if is_busy {
                                 emergency_release_os_inputs();
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                 let _ = engine.stop_and_reset("voice_sleep").await;
                                 if let Some(h) = active_task.take() {
                                     drain_or_abort(h, 150).await;
@@ -1475,11 +2087,15 @@ pub async fn run_mic_mode(
                             }
                             kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                             settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
-                            println!("[语音退出] 已进入待命（需要时按 Alt+V 或点麦克风重新唤醒）");
-                            hud_state(&hud, "standby", "已进入待命", "需要时按 Alt+V 或点麦克风唤醒");
+                            println!("[语音退出] 已进入待命（{}）", settings_ctx.standby_detail());
+                            hud_state(&hud, "standby", "已进入待命", &settings_ctx.standby_detail());
                             continue;
                         }
                         if is_busy {
+                            if let Some(ref pb) = omni_playback {
+                                pb.stop();
+                            }
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             if mode == TurnMode::Cancel {
                                 let stop_ms = engine.stop_and_reset("voice_cancel").await;
                                 if let Some(h) = active_task.take() {
@@ -1547,6 +2163,7 @@ pub async fn run_mic_mode(
                         if mode == TurnMode::SleepVoice {
                             if is_busy {
                                 emergency_release_os_inputs();
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                 let _ = engine.stop_and_reset("voice_sleep").await;
                                 if let Some(h) = active_task.take() {
                                     drain_or_abort(h, 150).await;
@@ -1563,11 +2180,12 @@ pub async fn run_mic_mode(
                             }
                             kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
                             settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
-                            println!("[语音退出] 已进入待命（需要时按 Alt+V 或点麦克风重新唤醒）");
-                            hud_state(&hud, "standby", "已进入待命", "需要时按 Alt+V 或点麦克风唤醒");
+                            println!("[语音退出] 已进入待命（{}）", settings_ctx.standby_detail());
+                            hud_state(&hud, "standby", "已进入待命", &settings_ctx.standby_detail());
                             continue;
                         }
                         if is_busy {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             if mode == TurnMode::Cancel {
                                 let stop_ms = engine.stop_and_reset("voice_cancel").await;
                                 if let Some(h) = active_task.take() {
@@ -1615,7 +2233,14 @@ pub async fn run_mic_mode(
     }
 
     worker_poller.abort();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if let Some(ref mon) = media_monitor {
+        mon.stop();
+    }
     let _ = engine.stop_and_reset_all("mic_exit").await;
+    if let Some(ref pb) = omni_playback {
+        pb.stop();
+    }
     engine.kv().set_audio_sink(None);
     if let Some(ref v) = voice {
         v.close().await;
@@ -1657,6 +2282,7 @@ pub async fn run_mcp_mode(
                 }
                 HudSignal::SubmitPrompt(_)
                 | HudSignal::ToggleVoiceSession
+                | HudSignal::HudInteracting(_)
                 | HudSignal::Mute
                 | HudSignal::ToggleSound
                 | HudSignal::PttState(_)
@@ -1699,6 +2325,8 @@ pub async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHa
             let secs = ev.outcome.elapsed_ms as f64 / 1000.0;
             let status_tag = if ev.outcome.cancelled {
                 "已取消"
+            } else if ev.outcome.stalled {
+                "已提前止损"
             } else if ev.outcome.timed_out {
                 "已超时"
             } else if ev.outcome.ok {
@@ -1747,11 +2375,15 @@ pub async fn wire_worker_completion_sink(engine: &Arc<DesktopEngine>, hud: HudHa
             let elapsed_ms = ev.outcome.elapsed_ms;
             let was_cancelled = ev.outcome.cancelled;
             let opened_artifacts: Vec<String> = ev.outcome.opened_file.iter().cloned().collect();
+            let ev_mem = ev.clone();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
                     hud_c.notify_balloon(&label, &body);
                     let busy = match eng_opt {
-                        Some(e) => e.is_busy().await,
+                        Some(ref e) => {
+                            e.record_worker_outcome_in_memory(&ev_mem).await;
+                            e.is_busy().await
+                        }
                         None => false,
                     };
                     if !busy {
@@ -1833,4 +2465,82 @@ pub fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {
         }
         hud.push_activity(&ev);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_exit_commands_match_explicit_exits_without_catching_normal_tasks() {
+        for cmd in ["", "   ", "/quit", "/QUIT", "/exit", ":q", ":quit", "quit", "exit", "退出"] {
+            assert!(is_chat_exit_command(cmd), "should exit on {:?}", cmd);
+        }
+        for prompt in ["退出浏览器", "quit Chrome", "你好", "停", "/help"] {
+            assert!(!is_chat_exit_command(prompt), "should not exit on {:?}", prompt);
+        }
+    }
+
+    #[test]
+    fn ptt_listening_hud_drives_session_standby_ptt_and_media_paused_only() {
+        // Default Session standby -> Right Ctrl hold drives listening HUD
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Session, false, false));
+        // Ptt mode -> always drives listening HUD
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Ptt, false, false));
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Ptt, false, true));
+        // Active Session / Continuous with speaker playback paused -> PTT override drives HUD
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Session, true, true));
+        assert!(should_ptt_drive_listening_hud(VoiceMode::Continuous, true, true));
+        // Active hands-free Session / Continuous without media pause -> do not clobber HUD
+        assert!(!should_ptt_drive_listening_hud(VoiceMode::Session, true, false));
+        assert!(!should_ptt_drive_listening_hud(VoiceMode::Continuous, true, false));
+    }
+
+    #[test]
+    fn apply_prefs_to_config_loads_persisted_thinking_settings() {
+        let base = EngineConfig::default();
+        let prefs = Preferences {
+            thinking_mode: Some("on".into()),
+            thinking_effort: Some("high".into()),
+            thinking_budget: Some(2048),
+            ..Default::default()
+        };
+        let merged = apply_prefs_to_config(base, &prefs);
+        if !env_is_set(&["DIVE_THINK_MODE"]) {
+            assert_eq!(merged.thinking_mode, ThinkingMode::On);
+        }
+        if !env_is_set(&["DIVE_THINK_EFFORT"]) {
+            assert_eq!(merged.thinking_effort.as_deref(), Some("high"));
+        }
+        if !env_is_set(&["DIVE_THINK_BUDGET", "DIVE_ADAPTIVE_THINK_BUDGET"]) {
+            assert_eq!(merged.thinking_budget, 2048);
+        }
+    }
+
+    #[test]
+    fn apply_prefs_to_config_applies_persisted_fast_route_mode() {
+        if env_is_set(&["DIVE_FAST_MODE", "DIVE_FAST"]) {
+            return;
+        }
+        let base = EngineConfig {
+            fast_enabled: true,
+            fast_route_mode: FastRouteMode::Slim,
+            compact_enabled: true,
+            ..Default::default()
+        };
+        let mut prefs = Preferences {
+            fast_route_mode: Some("direct".into()),
+            ..Default::default()
+        };
+        let direct_cfg = apply_prefs_to_config(base.clone(), &prefs);
+        assert_eq!(direct_cfg.effective_fast_route_mode(), FastRouteMode::Direct);
+        assert!(!direct_cfg.fast_enabled);
+        assert!(!direct_cfg.effective_compact_enabled());
+
+        prefs.fast_route_mode = Some("full".into());
+        let full_cfg = apply_prefs_to_config(base, &prefs);
+        assert_eq!(full_cfg.effective_fast_route_mode(), FastRouteMode::Full);
+        assert!(full_cfg.fast_enabled);
+        assert!(full_cfg.effective_compact_enabled());
+    }
 }

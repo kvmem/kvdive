@@ -1,14 +1,15 @@
 //! Thin native Win32 + WebView2 Acrylic host for the cross-platform macOS-style HUD frontend.
 //! Runs in software-composited mode (`+0 MiB` VRAM, ~87 MB private RAM), keeps `WS_EX_NOACTIVATE`
-//! by default (only allowing focus on-demand when typing in the composer), and stays 100% invisible
-//! to GDI screen captures via `WDA_EXCLUDEFROMCAPTURE`.
+//! by default (only allowing focus on-demand when typing in the composer/settings), and stays
+//! visible to screen recording / remote desktop while transiently applying `WDA_EXCLUDEFROMCAPTURE`
+//! during KV-Dive's own GDI screenshots (configurable via `DIVE_HUD_CAPTURE_VISIBLE` / `DIVE_CAPTURE_VISIBLE`).
 
 #![cfg(windows)]
 
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
@@ -30,28 +31,38 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsWindow, KillTimer, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
+    ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WM_ACTIVATE,
-    WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_ACTIVATE, WM_MOUSEACTIVATE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::hud_win::{
-    copy_text_to_clipboard, hud_dpi_scale, primary_work_area, set_webview_confirm_rects,
-    update_hud_screen_rect, WM_HUD_SHOW_MENU,
+    copy_text_to_clipboard, hud_dpi_scale, initial_capture_excluded, primary_work_area,
+    set_webview_confirm_rects, update_hud_screen_rect, WM_HUD_SHOW_MENU,
 };
 
 static WEBVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WEBVIEW_FOCUSABLE: AtomicBool = AtomicBool::new(false);
+static WEBVIEW_BROWSER_PID: AtomicU32 = AtomicU32::new(0);
+const TIMER_GUARD_NOACTIVATE: usize = 201;
+// Safety fallback well above software-composited WebView2's ~100-150ms cross-process activation
+// + IPC round-trip so clicking non-input HUD buttons returns focus to the prior foreground app
+// while clicking composer / spotlight / settings inputs still cancels the timer cleanly.
+const NOACTIVATE_GUARD_MS: u32 = 220;
 
 #[derive(Default)]
 struct WebViewGeoState {
@@ -76,6 +87,56 @@ fn lock_geo() -> std::sync::MutexGuard<'static, WebViewGeoState> {
 
 pub fn is_webview_active() -> bool {
     WEBVIEW_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn should_skip_redundant_focusable_true(already_focusable: bool, is_foreground: bool) -> bool {
+    already_focusable && is_foreground
+}
+
+#[inline]
+fn should_move_focus_to_webview(cur_fg: isize, self_hwnd: isize, cur_focus: isize) -> bool {
+    cur_fg != self_hwnd || cur_focus == self_hwnd
+}
+
+#[inline]
+fn should_restore_prev_foreground(prev_fg: isize, self_hwnd: isize, cur_fg: isize) -> bool {
+    prev_fg != 0 && prev_fg != self_hwnd && cur_fg == self_hwnd
+}
+
+#[inline]
+fn should_arm_noactivate_guard(active_state: u32, is_focusable: bool) -> bool {
+    active_state != WA_INACTIVE && !is_focusable
+}
+
+/// Keep the HUD host focusable across `WM_ACTIVATE(WA_INACTIVE)` when deactivation goes to
+/// an owned/child popup or a WebView2 browser-process window (`msedgewebview2.exe`, which hosts
+/// Chromium's native `<select>` dropdown `Chrome_WidgetWin_*` popups), while still revoking
+/// focusability cleanly when the user clicks an unrelated external application.
+#[inline]
+fn should_keep_focusable_on_deactivate(
+    target_owned_by_hud: bool,
+    target_pid: u32,
+    current_pid: u32,
+    webview_browser_pid: u32,
+) -> bool {
+    target_owned_by_hud
+        || (target_pid != 0
+            && (target_pid == current_pid
+                || (webview_browser_pid != 0 && target_pid == webview_browser_pid)))
+}
+
+#[inline]
+fn record_prev_fg_on_activate(
+    existing_prev_fg: isize,
+    deactivated_hwnd: isize,
+    self_hwnd: isize,
+) -> isize {
+    if existing_prev_fg == 0 && deactivated_hwnd != 0 && deactivated_hwnd != self_hwnd {
+        deactivated_hwnd
+    } else {
+        existing_prev_fg
+    }
 }
 
 #[derive(Deserialize)]
@@ -141,12 +202,90 @@ unsafe extern "system" fn wv_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE
-                && WEBVIEW_FOCUSABLE.swap(false, Ordering::SeqCst)
-            {
+            let active_state = (wp.0 & 0xFFFF) as u32;
+            if active_state == WA_INACTIVE {
+                // Chromium's native `<select>` dropdown popup (`Chrome_WidgetWin_*`) runs inside
+                // `msedgewebview2.exe`, so cross-process `WM_ACTIVATE(WA_INACTIVE)` may arrive
+                // with `lParam == 0` while `GetForegroundWindow()` holds the popup HWND.
+                let mut target = HWND(lp.0 as *mut core::ffi::c_void);
+                if target.0.is_null() {
+                    let fg = GetForegroundWindow();
+                    if !fg.0.is_null() && fg != hwnd {
+                        target = fg;
+                    }
+                }
+                let mut target_pid: u32 = 0;
+                let target_owned_by_hud = if !target.0.is_null() {
+                    let _ = GetWindowThreadProcessId(target, Some(&mut target_pid));
+                    let owner = GetWindow(target, GW_OWNER).unwrap_or_default();
+                    owner == hwnd || IsChild(hwnd, target).as_bool()
+                } else {
+                    false
+                };
+                if WEBVIEW_FOCUSABLE.load(Ordering::Acquire)
+                    && should_keep_focusable_on_deactivate(
+                        target_owned_by_hud,
+                        target_pid,
+                        GetCurrentProcessId(),
+                        WEBVIEW_BROWSER_PID.load(Ordering::Relaxed),
+                    )
+                {
+                    let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
+                    lock_geo().prev_fg = 0;
+                    if WEBVIEW_FOCUSABLE.swap(false, Ordering::SeqCst) {
+                        set_noactivate_style(hwnd, true);
+                    }
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            } else if should_arm_noactivate_guard(
+                active_state,
+                WEBVIEW_FOCUSABLE.load(Ordering::Relaxed),
+            ) {
+                // Chromium's child window can briefly activate our WS_EX_NOACTIVATE host on
+                // click. Record the prior foreground window and arm a 220ms fallback guard timer:
+                // - If the user clicked a composer, spotlight, or settings input/select, JS
+                //   pointerdown sends SetFocusable(true) within ~100-150ms, cancels the timer,
+                //   and inherits prev_fg with zero focus bounce.
+                // - If the user clicked a non-input HUD button, the 220ms timer restores the
+                //   previous foreground app cleanly without stealing focus.
                 set_noactivate_style(hwnd, true);
+                {
+                    let mut g = lock_geo();
+                    g.prev_fg = record_prev_fg_on_activate(g.prev_fg, lp.0, hwnd.0 as isize);
+                }
+                let _ = SetTimer(hwnd, TIMER_GUARD_NOACTIVATE, NOACTIVATE_GUARD_MS, None);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            } else {
+                let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
-            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_TIMER => {
+            if wp.0 == TIMER_GUARD_NOACTIVATE {
+                let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
+                if !WEBVIEW_FOCUSABLE.load(Ordering::Acquire) {
+                    set_noactivate_style(hwnd, true);
+                    let prev = {
+                        let mut g = lock_geo();
+                        let p = g.prev_fg;
+                        g.prev_fg = 0;
+                        p
+                    };
+                    let cur_fg = GetForegroundWindow();
+                    if should_restore_prev_foreground(prev, hwnd.0 as isize, cur_fg.0 as isize) {
+                        let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
+                        if IsWindow(prev_hwnd).as_bool() {
+                            let _ = SetForegroundWindow(prev_hwnd);
+                        }
+                    }
+                }
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
         }
         WM_DPICHANGED_MSG if lp.0 != 0 => {
             // Re-scale HUD window cleanly when dragged between monitors with different DPI scaling
@@ -338,8 +477,17 @@ unsafe fn handle_host_message(
             update_hud_screen_rect([nx, ny, nx + w, ny + h]);
         }
         HostMsg::SetFocusable { value } => {
+            let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
             if value {
                 let cur_fg = GetForegroundWindow();
+                if should_skip_redundant_focusable_true(
+                    WEBVIEW_FOCUSABLE.load(Ordering::Acquire),
+                    cur_fg == hwnd,
+                ) {
+                    // Already focusable & foreground: never call SetFocus(hwnd) on the outer
+                    // host HWND, which yanks focus out of Chromium and triggers blur ping-pong.
+                    return;
+                }
                 {
                     let mut g = lock_geo();
                     if cur_fg.0 as isize != 0 && cur_fg != hwnd {
@@ -348,28 +496,40 @@ unsafe fn handle_host_message(
                 }
                 WEBVIEW_FOCUSABLE.store(true, Ordering::SeqCst);
                 set_noactivate_style(hwnd, false);
-                let my_tid = GetCurrentThreadId();
-                let fg_tid = if cur_fg.0 as isize != 0 {
-                    GetWindowThreadProcessId(cur_fg, None)
-                } else {
-                    0
-                };
-                let attached = fg_tid != 0
-                    && fg_tid != my_tid
-                    && AttachThreadInput(fg_tid, my_tid, true).as_bool();
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(hwnd);
-                if attached {
-                    let _ = AttachThreadInput(fg_tid, my_tid, false);
+                let cur_focus = GetFocus();
+                let need_move_focus = should_move_focus_to_webview(
+                    cur_fg.0 as isize,
+                    hwnd.0 as isize,
+                    cur_focus.0 as isize,
+                );
+                if cur_fg != hwnd {
+                    let my_tid = GetCurrentThreadId();
+                    let fg_tid = if cur_fg.0 as isize != 0 {
+                        GetWindowThreadProcessId(cur_fg, None)
+                    } else {
+                        0
+                    };
+                    let attached = fg_tid != 0
+                        && fg_tid != my_tid
+                        && AttachThreadInput(fg_tid, my_tid, true).as_bool();
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetForegroundWindow(hwnd);
+                    if attached {
+                        let _ = AttachThreadInput(fg_tid, my_tid, false);
+                    }
                 }
-                if let Some(ctrl) = ctrl_holder.borrow().as_ref() {
-                    let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-                }
-                if let Some(wv) = wv_opt {
-                    let js = HSTRING::from(
-                        "(document.getElementById('spotlight-input') || document.getElementById('composer-input'))?.focus();",
-                    );
-                    let _ = wv.ExecuteScript(PCWSTR(js.as_ptr()), None);
+                if need_move_focus {
+                    if let Some(ctrl) = ctrl_holder.borrow().as_ref() {
+                        let _ = ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                    } else {
+                        let _ = SetFocus(hwnd);
+                    }
+                    if let Some(wv) = wv_opt {
+                        let js = HSTRING::from(
+                            "(function(){var ae=document.activeElement;if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.tagName==='SELECT'))return;var el=document.getElementById('spotlight-input')||document.getElementById('composer-input');if(el&&ae!==el){el.focus();}})();",
+                        );
+                        let _ = wv.ExecuteScript(PCWSTR(js.as_ptr()), None);
+                    }
                 }
             } else {
                 WEBVIEW_FOCUSABLE.store(false, Ordering::SeqCst);
@@ -380,7 +540,8 @@ unsafe fn handle_host_message(
                     g.prev_fg = 0;
                     p
                 };
-                if prev != 0 {
+                let cur_fg = GetForegroundWindow();
+                if should_restore_prev_foreground(prev, hwnd.0 as isize, cur_fg.0 as isize) {
                     let prev_hwnd = HWND(prev as *mut core::ffi::c_void);
                     if IsWindow(prev_hwnd).as_bool() {
                         let _ = SetForegroundWindow(prev_hwnd);
@@ -510,7 +671,12 @@ impl WebViewHudHost {
             &acrylic as *const _ as *const _,
             std::mem::size_of_val(&acrylic) as u32,
         );
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        let affinity = if initial_capture_excluded() {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        let _ = SetWindowDisplayAffinity(hwnd, affinity);
 
         {
             let mut g = lock_geo();
@@ -561,9 +727,9 @@ impl WebViewHudHost {
                         CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                             move |cres, ctrl| {
                                 if let (Ok(()), Some(ctrl)) = (&cres, ctrl) {
-                                    let (w, h, hidden) = {
+                                    let (w, h) = {
                                         let g = lock_geo();
-                                        (g.w, g.h, g.hidden)
+                                        (g.w, g.h)
                                     };
                                     let _ = ctrl.SetBounds(RECT {
                                         left: 0,
@@ -583,6 +749,13 @@ impl WebViewHudHost {
                                         );
                                     }
                                     if let Ok(wv) = ctrl.CoreWebView2() {
+                                        let mut browser_pid: u32 = 0;
+                                        if wv.BrowserProcessId(&mut browser_pid).is_ok()
+                                            && browser_pid != 0
+                                        {
+                                            WEBVIEW_BROWSER_PID
+                                                .store(browser_pid, Ordering::SeqCst);
+                                        }
                                         if let Ok(settings) = wv.Settings() {
                                             let _ = settings.SetAreDefaultContextMenusEnabled(false);
                                             let _ = settings.SetAreDevToolsEnabled(false);
@@ -623,10 +796,13 @@ impl WebViewHudHost {
                                     });
                                     *ctrl_inner.borrow_mut() = Some(ctrl);
                                     WEBVIEW_ACTIVE.store(true, Ordering::SeqCst);
-                                    if !hidden {
-                                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                    let (rect, cur_hidden) = {
                                         let g = lock_geo();
-                                        update_hud_screen_rect([g.x, g.y, g.x + g.w, g.y + g.h]);
+                                        ([g.x, g.y, g.x + g.w, g.y + g.h], g.hidden)
+                                    };
+                                    if !cur_hidden {
+                                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                        update_hud_screen_rect(rect);
                                     }
                                     ready_c();
                                 }
@@ -655,20 +831,39 @@ impl WebViewHudHost {
     }
 
     pub unsafe fn set_visible(&self, visible: bool) {
-        let mut g = lock_geo();
-        g.hidden = !visible;
+        let rect = {
+            let mut g = lock_geo();
+            let want_hidden = !visible;
+            if g.hidden == want_hidden {
+                return;
+            }
+            g.hidden = want_hidden;
+            [g.x, g.y, g.x + g.w, g.y + g.h]
+        };
         if visible {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            update_hud_screen_rect([g.x, g.y, g.x + g.w, g.y + g.h]);
+            update_hud_screen_rect(rect);
         } else {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             update_hud_screen_rect([0, 0, 0, 0]);
         }
     }
 
+    pub unsafe fn set_capture_excluded(&self, excluded: bool) {
+        if self.hwnd.0 as isize != 0 {
+            let aff = if excluded {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            let _ = SetWindowDisplayAffinity(self.hwnd, aff);
+        }
+    }
+
     pub unsafe fn destroy(&mut self) {
         WEBVIEW_ACTIVE.store(false, Ordering::SeqCst);
         WEBVIEW_FOCUSABLE.store(false, Ordering::SeqCst);
+        WEBVIEW_BROWSER_PID.store(0, Ordering::SeqCst);
         ACTIVE_WV_CTRL.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -676,9 +871,112 @@ impl WebViewHudHost {
             let _ = ctrl.Close();
         }
         if self.hwnd.0 as isize != 0 {
+            let _ = KillTimer(self.hwnd, TIMER_GUARD_NOACTIVATE);
             let _ = DestroyWindow(self.hwnd);
             self.hwnd = HWND::default();
         }
         update_hud_screen_rect([0, 0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_focusable_true_is_idempotent_when_already_focusable_and_foreground() {
+        assert!(should_skip_redundant_focusable_true(true, true));
+        assert!(!should_skip_redundant_focusable_true(false, true));
+        assert!(!should_skip_redundant_focusable_true(true, false));
+        assert!(!should_skip_redundant_focusable_true(false, false));
+    }
+
+    #[test]
+    fn move_focus_skips_when_host_is_foreground_and_chromium_child_holds_focus() {
+        // Host not yet foreground -> must call MoveFocus
+        assert!(should_move_focus_to_webview(0x100, 0x200, 0x300));
+        // Host is foreground, outer host HWND itself has focus -> must call MoveFocus
+        assert!(should_move_focus_to_webview(0x200, 0x200, 0x200));
+        // Host is foreground and Chromium child HWND already holds focus -> skip MoveFocus
+        assert!(!should_move_focus_to_webview(0x200, 0x200, 0x300));
+        assert!(!should_move_focus_to_webview(0x200, 0x200, 0));
+    }
+
+    #[test]
+    fn set_focusable_false_only_restores_prev_fg_while_still_foreground() {
+        // User dismissed via Esc/Enter while HUD is foreground: restore prev_fg
+        assert!(should_restore_prev_foreground(0x100, 0x200, 0x200));
+        // User clicked another window W2 (cur_fg != self_hwnd): never yank focus back
+        assert!(!should_restore_prev_foreground(0x100, 0x200, 0x300));
+        // prev_fg cleared on WA_INACTIVE or equals self_hwnd: never restore
+        assert!(!should_restore_prev_foreground(0, 0x200, 0x200));
+        assert!(!should_restore_prev_foreground(0x200, 0x200, 0x200));
+    }
+
+    #[test]
+    fn noactivate_guard_arms_only_for_unwanted_activation_and_preserves_first_prev_fg() {
+        // Guard arms only when activated (WA_ACTIVE=1 / WA_CLICKACTIVE=2) while non-focusable
+        assert!(should_arm_noactivate_guard(1, false));
+        assert!(should_arm_noactivate_guard(2, false));
+        assert!(!should_arm_noactivate_guard(WA_INACTIVE, false));
+        assert!(!should_arm_noactivate_guard(1, true));
+        assert!(!should_arm_noactivate_guard(2, true));
+
+        // First non-self deactivated HWND is recorded and preserved across subsequent activations
+        assert_eq!(record_prev_fg_on_activate(0, 0x100, 0x200), 0x100);
+        assert_eq!(record_prev_fg_on_activate(0x100, 0x300, 0x200), 0x100);
+        assert_eq!(record_prev_fg_on_activate(0, 0x200, 0x200), 0);
+        assert_eq!(record_prev_fg_on_activate(0, 0, 0x200), 0);
+    }
+
+    #[test]
+    fn deactivate_keeps_focusable_for_owned_same_pid_and_webview_browser_pid_only() {
+        let cur_pid = 4200;
+        let browser_pid = 9800;
+        let external_pid = 1337;
+
+        // Same process (kv-dive.exe owned window / dialog) -> keep focusable
+        assert!(should_keep_focusable_on_deactivate(
+            false,
+            cur_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // msedgewebview2.exe browser process (<select> Chrome_WidgetWin_* popup) -> keep focusable
+        assert!(should_keep_focusable_on_deactivate(
+            false,
+            browser_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // Owned or child popup HWND -> keep focusable even if target_pid is 0 or external
+        assert!(should_keep_focusable_on_deactivate(
+            true,
+            0,
+            cur_pid,
+            browser_pid
+        ));
+        assert!(should_keep_focusable_on_deactivate(
+            true,
+            external_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // Unrelated external app (Paint, Chrome, Notepad) -> revoke focusable
+        assert!(!should_keep_focusable_on_deactivate(
+            false,
+            external_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // Null/zero target HWND or PID -> never match even if webview_browser_pid is 0
+        assert!(!should_keep_focusable_on_deactivate(
+            false,
+            0,
+            cur_pid,
+            browser_pid
+        ));
+        assert!(!should_keep_focusable_on_deactivate(false, 0, cur_pid, 0));
+        assert!(!should_keep_focusable_on_deactivate(false, 0, 0, 0));
     }
 }

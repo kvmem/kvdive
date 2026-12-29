@@ -1,5 +1,12 @@
 pub mod apps_linux;
+pub mod audio_monitor_linux;
 pub mod hud_linux;
+
+pub use audio_monitor_linux::{
+    classify_linux_sink_form_factor, is_external_playback_sounding, parse_pactl_sink_inputs_activity,
+    probe_default_render_endpoint, AudioEndpointFormFactor, MediaGateTracker, MediaGuardMode,
+    PlaybackGateEvent, RenderEndpointInfo, SessionSoundActivity, SpeakerPlaybackMonitor,
+};
 
 #[cfg(target_os = "linux")]
 mod a11y_linux;
@@ -368,6 +375,19 @@ mod linux_impl {
                     to_x_thousandths,
                     to_y_thousandths,
                 )
+            })
+            .await?)
+        }
+
+        async fn stroke_paths(
+            &self,
+            target: &WindowInfo,
+            strokes: &[Vec<[i32; 2]>],
+        ) -> Result<bool> {
+            let t = target.clone();
+            let s = strokes.to_vec();
+            Ok(tokio::task::spawn_blocking(move || {
+                input_linux::stroke_paths_window_relative_sync(&t, &s)
             })
             .await?)
         }

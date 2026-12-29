@@ -1,6 +1,6 @@
 # KV-Dive
 
-简体中文 | [English](README.md) | [端到端部署手册（含 Agent 自动部署）](docs/deployment.zh-CN.md)
+简体中文 | [English](README.md) | [文档首页](docs/README.zh-CN.md) | [端到端部署手册（含 Agent 自动部署）](docs/deployment.zh-CN.md)
 
 **KV-Dive** 是一款基于 Rust 编写、本地优先的 **Windows / Linux** 桌面语音与 MCP 智能体，面向低延迟电脑操控设计，可与 [KVMem](https://github.com/kvmem/kvmem) 深度协同运行，也兼容任意 OpenAI 协议的多模态大模型端点。
 
@@ -85,7 +85,8 @@ DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --mic
 
 | 使用场景 | 命令 | 说明 |
 |---|---|---|
-| **首次配置与体检** | `kv-dive init` / `kv-dive doctor [--json]` | 生成配置文件、工作区目录，并逐项检查依赖与连通性 |
+| **首次配置与体检** | `kv-dive init` / `kv-dive doctor [--json]` | 生成配置文件、工作区目录，并逐项检查 8 项依赖与本机 GPU/KVMem 状态 |
+| **离线轨迹回放与脱敏导出** | `kv-dive replay [--anomalies] [--export-fixture out.json]` | 离线分析 `turns.jsonl` 延迟/KV 命中/工具耗时，并导出已脱敏回归样例 |
 | **桌面语音 + 悬浮窗** | `kv-dive --mic` | 日常主力模式：悬浮胶囊、语音会话、外放 AEC、`Alt+Space` 快捷栏（Linux 自带 `flock` 防重复启动） |
 | **终端交互对话** | `kv-dive --chat` | 非阻塞命令行与悬浮窗联动，运行中输 `停`/`stop` 可急停，输入新指令可中途改口 |
 | **挂载为 MCP Server** | `kv-dive --mcp` | 标准 stdio JSON-RPC 2.0，向外暴露 16 个桌面操作与视觉定位工具 |
@@ -108,7 +109,8 @@ DIVE_AUDIO_DIR="$(pwd)/audio" ./kv-dive --mic
 
 | 快捷键 / 操作 | 作用 |
 |---|---|
-| **`Alt+V`** | `session` 模式：轻按开启/退出连续语音会话；`ptt` 模式：按住说话、松开执行 |
+| **`右 Ctrl`（Win / Linux 默认）** | 全局按住说话（`DIVE_PTT_KEY` 可配置，支持 `session` 待命态与 `ptt` 模式；自带 140 ms 尾音保护与静音误触过滤） |
+| **`Alt+V`** | `session` 模式：轻按开启/退出连续语音会话；`ptt` 模式：与 `右 Ctrl` 并行支持按住说话、松开执行 |
 | **`Alt+Space`** | 在屏幕中上方呼出 / 收起 Spotlight 快捷指令栏（Linux 冲突时自动退让为 `Alt+Shift+Space`） |
 | **`Alt+Shift+S`** | **全局急停**：立即中止键鼠操作，并向 KVMem 发送 `< 1 ms` 服务端中断 |
 | **`Alt+Shift+M`** | 切换语音待命 / 麦克风静音（终端内输入 `m` 回车等效） |
@@ -180,7 +182,9 @@ flowchart LR
 | | `DIVE_API_MODE` | `openai_compatible` | 接口协议：`openai_compatible`（默认）/ `openai_responses` / `anthropic_messages`（也可在 `settings.json` 的 `apiMode` 或悬浮窗 `⚙` 中切换） |
 | | `KVMEM_API_KEY` | _(空)_ | 云端接口密钥（OpenAI 模式自动回退 `OPENAI_API_KEY`，Anthropic 模式自动回退 `ANTHROPIC_API_KEY`） |
 | **语音与防误触** | `DIVE_AUDIO_DIR` | `./audio` | 语音模型与 Sherpa 动态库目录 |
-| | `DIVE_VOICE_MODE` | `session` | 触发模式：`session`（语音会话）/ `ptt`（按住 `Alt+V`）/ `continuous` |
+| | `DIVE_VOICE_MODE` | `session` | 触发模式：`session`（默认待命，按住 `右 Ctrl` 即说即发，或轻按 `Alt+V` 连续对话）/ `ptt`（按住说话）/ `continuous` |
+| | `DIVE_PTT_KEY` | `rctrl` | Windows / Linux X11 全局单键按住说话键位（`rctrl` / `ralt` / `f2` / `f8` / `f9` / `pause` / `scrolllock` / `capslock` / `off`） |
+| | `DIVE_MEDIA_GUARD` | `auto` | 外放媒体门控与耳机自动旁路 AEC（Windows WASAPI / Linux PulseAudio·PipeWire）：`auto` / `on` / `off` |
 | | `DIVE_ECHO_SUPPRESS` | `aec` | 外放防误触：`aec`（自适应消除）/ `gate`（强抑制）/ `off`（关闭） |
 | | `DIVE_VOICE_IDLE_SEC` | `180` | `session` 模式下空闲自动待命秒数（`0` 关闭） |
 | | `DIVE_VAD_THRESHOLD` | `0.45` | Silero VAD 灵敏度（`0.25`–`0.85`，麦克风偏轻时可调到 `0.30`） |
@@ -227,10 +231,12 @@ python3 integrations/kvmem/test_codesign.py
 
 ## 更多文档与开源协议
 
+- [文档首页](docs/README.zh-CN.md) — 快速开始、配置、架构、部署和协议的中英文导航。
+- [配置参考](docs/zh-CN/configuration.md) ([English configuration reference](docs/en/configuration.md)) — 配置文件、服务商模式、安全、语音、追踪和环境变量覆盖。
 - [端到端部署手册（人类 & Agent 自动部署）](docs/deployment.zh-CN.md)
 - [英文完整文档 (README.md)](README.md)
-- [架构设计与三层执行链路](docs/architecture.md)
-- [KV-Dive × KVMem 全双工协同协议](docs/protocol/kvmem-duplex.md)
+- [架构设计与三层执行链路](docs/architecture.zh-CN.md) ([English architecture](docs/architecture.md))
+- [KV-Dive × KVMem 全双工协同协议中文摘要](docs/protocol/kvmem-duplex.zh-CN.md) ([English specification](docs/protocol/kvmem-duplex.md))
 - [版本变更记录 (CHANGELOG.md)](CHANGELOG.md)
 - [安全模型与权限边界 (SECURITY.md)](SECURITY.md)
 - [贡献指南 (CONTRIBUTING.md)](CONTRIBUTING.md)

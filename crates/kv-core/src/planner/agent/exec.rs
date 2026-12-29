@@ -13,14 +13,16 @@ use super::tools_io::{
     tool_edit_file, tool_fetch_url, tool_list_dir, tool_open_file, tool_preview_doc,
     tool_read_file, tool_search_files, tool_write_file,
 };
-use super::ui::{resolve_window_arg, FRAME_CHROME_BTN_RE};
+use super::ui::{clean_control_name, resolve_window_arg, FRAME_CHROME_BTN_RE};
 use super::visual_annotate::annotate_zoom_crop;
 use crate::grounding::overlay::{
     annotate_crop_anchor_ticks, handle_desktop_overlay, map_point, query_vision_point,
     WINDOW_REFINE_POLICY,
 };
 use crate::planner::verify::{assess_change, Verdict};
-use crate::planner::worker::{run_worker_with_proxy, BackgroundWorkerManager};
+use crate::planner::worker::{
+    run_worker_with_proxy_and_mcp, validate_worker_launch, BackgroundWorkerManager,
+};
 use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{
@@ -60,6 +62,97 @@ fn snapshot_file(path: &str) -> FileSnap {
             size: 0,
             mtime_ns: 0,
         },
+    }
+}
+
+fn is_ctrl_mod(mods: &[String]) -> bool {
+    mods.iter()
+        .any(|m| matches!(m.to_ascii_lowercase().as_str(), "ctrl" | "control"))
+}
+
+pub(crate) type KeyChord = (String, Vec<String>);
+
+/// Split a leading `Ctrl+A` (+ optional `Delete`/`Backspace` keys) clear prefix from any
+/// remaining keystrokes so pure-visual/canvas inputs can verify whether `Ctrl+A`/`Delete`
+/// actually cleared pixels before appending new text.
+pub(crate) fn split_visual_select_all_clear_prefix(
+    chords: &[KeyChord],
+) -> Option<(Vec<KeyChord>, Vec<KeyChord>)> {
+    let first = chords.first()?;
+    if !(first.0.eq_ignore_ascii_case("a") && is_ctrl_mod(&first.1)) {
+        return None;
+    }
+    let mut split_idx = 1usize;
+    while split_idx < chords.len() {
+        let (k, m) = &chords[split_idx];
+        let k_low = k.to_ascii_lowercase();
+        if m.is_empty() && matches!(k_low.as_str(), "delete" | "del" | "backspace" | "bs") {
+            split_idx += 1;
+        } else {
+            break;
+        }
+    }
+    // Only split when Ctrl+A is paired with Delete/Backspace or followed by replacement text
+    // (a bare Ctrl+A followed by Ctrl+C is a copy, not a clear-and-replace).
+    let next_is_copy = chords
+        .get(split_idx)
+        .is_some_and(|(k, m)| k.eq_ignore_ascii_case("c") && is_ctrl_mod(m));
+    if next_is_copy {
+        return None;
+    }
+    if split_idx == 1 && chords.len() == 1 {
+        return None;
+    }
+    Some((chords[..split_idx].to_vec(), chords[split_idx..].to_vec()))
+}
+
+/// True when `send_keys` executes in-field text editing shortcuts on a pure-visual/canvas
+/// window (such as `Ctrl+A`, `Delete`, `Backspace`, `Ctrl+Z`, `Ctrl+V`) without closing tabs
+/// or switching windows, so a post-action auto-screenshot should still be attached.
+pub(crate) fn is_canvas_edit_shortcut(chords: &[(String, Vec<String>)]) -> bool {
+    if chords.is_empty() {
+        return false;
+    }
+    let has_nav_or_window_mod = chords.iter().any(|(k, m)| {
+        let kl = k.to_ascii_lowercase();
+        let has_alt = m.iter().any(|x| x.eq_ignore_ascii_case("alt"));
+        if has_alt && matches!(kl.as_str(), "f4" | "tab" | "left" | "right") {
+            return true;
+        }
+        is_ctrl_mod(m) && matches!(kl.as_str(), "w" | "t" | "l" | "s" | "f4" | "n" | "r")
+    });
+    if has_nav_or_window_mod {
+        return false;
+    }
+    chords.iter().any(|(k, m)| {
+        let kl = k.to_ascii_lowercase();
+        (is_ctrl_mod(m) && matches!(kl.as_str(), "a" | "z" | "v" | "x"))
+            || matches!(kl.as_str(), "delete" | "del" | "backspace" | "bs")
+    })
+}
+
+/// Build an actionable closed-loop hint when `drag_point` produced no visible pixel change.
+pub(crate) fn build_drag_feedback_hint(
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    visual_changed: bool,
+) -> Option<String> {
+    if visual_changed {
+        return None;
+    }
+    let is_axis_drag = (end_y - start_y).abs() <= 18 || (end_x - start_x).abs() <= 18;
+    if is_axis_drag {
+        Some(format!(
+            "visual_changed=false: drag ({},{})->({},{}) did not move the control (the start point is marked with a red crosshair on the screenshot). Check if the red crosshair missed the knob/track center vertically or horizontally on the 4-edge rulers; for horizontal/vertical sliders, you can also click directly on the track at the desired target position via click_point(refine=false) instead of dragging.",
+            start_x, start_y, end_x, end_y
+        ))
+    } else {
+        Some(format!(
+            "visual_changed=false: drag ({},{})->({},{}) produced no visible change (the start point is marked with a red crosshair on the screenshot). Check whether an obstructing popup is blocking input or re-read exact start coordinates from the 4-edge rulers before retrying.",
+            start_x, start_y, end_x, end_y
+        ))
     }
 }
 
@@ -118,6 +211,29 @@ fn elevated_input_error(w: &WindowInfo) -> Option<String> {
 fn should_route_paste_via_literal_keys(visual_only_window: bool, text: &str) -> bool {
     visual_only_window && !text.is_empty() && text.chars().count() <= 64
 }
+
+/// Extract the completed stroke count from a mid-batch `stroke_paths` error such as
+/// `"interrupted by user takeover/stop after 3/10 strokes"`.
+pub(crate) fn parse_completed_strokes_from_err(err: &str) -> Option<usize> {
+    let idx = err.rfind("after ")?;
+    let mut parts = err[idx + "after ".len()..].split_whitespace();
+    let token = parts.next()?;
+    let unit = parts.next()?;
+    if !unit.starts_with("stroke") {
+        return None;
+    }
+    let (done_s, total_s) = token.split_once('/')?;
+    let done = done_s.parse::<usize>().ok()?;
+    let total = total_s.parse::<usize>().ok()?;
+    (done <= total).then_some(done)
+}
+
+fn unwrap_backend_bool(res: anyhow::Result<bool>) -> (bool, Option<String>) {
+    match res {
+        Ok(b) => (b, None),
+        Err(e) => (false, Some(e.to_string())),
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -135,6 +251,7 @@ pub(super) async fn execute_agent_tool(
     just_zoomed: bool,
     escalate_refine: bool,
     visual_only_window: bool,
+    fast_intermediate: bool,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -456,12 +573,12 @@ pub(super) async fn execute_agent_tool(
                         if !is_interactive && !is_text {
                             continue;
                         }
-                        let n = el.name.trim();
-                        let v = el.value.as_deref().unwrap_or("").trim();
+                        let n = clean_control_name(&el.name, el.inside_doc);
+                        let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
                         if n.is_empty() && v.is_empty() && !el.value_writable {
                             continue;
                         }
-                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(n)
+                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n)
                         {
                             continue;
                         }
@@ -661,12 +778,18 @@ pub(super) async fn execute_agent_tool(
             let mut fell_back_to_click = false;
             let mut fell_back_to_invoke = false;
             let mut verified_after: Option<WindowInfo> = None;
+            let mut act_err: Option<String> = None;
             let ok = match act {
                 "click" => {
-                    let r = backend.click_uia(&w, key).await.unwrap_or(false);
+                    let (r, e1) = unwrap_backend_bool(backend.click_uia(&w, key).await);
                     if !r {
                         fell_back_to_invoke = true;
-                        backend.invoke_uia(&w, key, false).await.unwrap_or(false)
+                        let (r2, e2) =
+                            unwrap_backend_bool(backend.invoke_uia(&w, key, false).await);
+                        if !r2 {
+                            act_err = e2.or(e1);
+                        }
+                        r2
                     } else if is_toggle_ctrl {
                         // A 14x14 px checkbox tick rarely trips a coarse 48x32 luma diff;
                         // verify the control's actual accessibility selected/checked state
@@ -715,10 +838,14 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
                 "invoke" => {
-                    let r = backend.invoke_uia(&w, key, false).await.unwrap_or(false);
+                    let (r, e1) = unwrap_backend_bool(backend.invoke_uia(&w, key, false).await);
                     if !r {
                         fell_back_to_click = true;
-                        backend.click_uia(&w, key).await.unwrap_or(false)
+                        let (r2, e2) = unwrap_backend_bool(backend.click_uia(&w, key).await);
+                        if !r2 {
+                            act_err = e2.or(e1);
+                        }
+                        r2
                     } else if is_toggle_ctrl {
                         tokio::time::sleep(Duration::from_millis(75)).await;
                         let toggled_ok = backend
@@ -769,18 +896,28 @@ pub(super) async fn execute_agent_tool(
                         .get("submit")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let via_val = backend.set_value_uia(&w, key, text).await.unwrap_or(false);
+                    let (via_val, e1) =
+                        unwrap_backend_bool(backend.set_value_uia(&w, key, text).await);
                     let typed = if via_val {
                         true
-                    } else if backend.click_uia(&w, key).await.unwrap_or(false) {
-                        tokio::time::sleep(Duration::from_millis(45)).await;
-                        let _ = backend
-                            .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
-                            .await;
-                        tokio::time::sleep(Duration::from_millis(35)).await;
-                        backend.paste_text(&w, text).await.unwrap_or(false)
                     } else {
-                        false
+                        let (clicked, e2) = unwrap_backend_bool(backend.click_uia(&w, key).await);
+                        if clicked {
+                            tokio::time::sleep(Duration::from_millis(45)).await;
+                            let _ = backend
+                                .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                            let (pasted, e3) =
+                                unwrap_backend_bool(backend.paste_text(&w, text).await);
+                            if !pasted {
+                                act_err = e3.or(e1);
+                            }
+                            pasted
+                        } else {
+                            act_err = e2.or(e1);
+                            false
+                        }
                     };
                     if typed && submit {
                         tokio::time::sleep(Duration::from_millis(55)).await;
@@ -791,6 +928,16 @@ pub(super) async fn execute_agent_tool(
                 _ => return ("error: unsupported action".into(), None, true),
             };
             if !ok {
+                if let Some(err) = act_err {
+                    return (
+                        format!(
+                            "error: act_control failed for key '{}' in window '{}': {}",
+                            key, before_win.title, err
+                        ),
+                        None,
+                        true,
+                    );
+                }
                 return (
                     format!(
                         "error: act_control failed for key '{}' in window '{}' — call inspect_window first to get valid [key] IDs",
@@ -918,9 +1065,19 @@ pub(super) async fn execute_agent_tool(
                 return ("error: missing text or chords".into(), None, true);
             }
             let has_modifier = chords.iter().any(|(_, m)| !m.is_empty());
+            let canvas_edit_shortcut = visual_only_window && is_canvas_edit_shortcut(&chords);
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
+            let is_tab_close = chords.iter().any(|(k, m)| {
+                (k.eq_ignore_ascii_case("w") || k.eq_ignore_ascii_case("f4"))
+                    && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
+            });
+            let is_folder_launch = w.folder.is_some()
+                && !has_modifier
+                && chords.iter().any(|(k, _)| {
+                    matches!(k.to_ascii_lowercase().as_str(), "enter" | "return")
+                });
             let may_change_window = has_modifier
                 || chords.iter().any(|(k, _)| {
                     matches!(
@@ -928,12 +1085,174 @@ pub(super) async fn execute_agent_tool(
                         "enter" | "return" | "escape" | "esc" | "f4" | "tab"
                     )
                 });
-            let ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
+            // On pure-visual/canvas windows, custom text boxes frequently ignore `Ctrl+A` / `Delete`
+            // while still appending literal characters. Split-probe the leading clear prefix first
+            // so we never pile up duplicated text (`ShipShip...`) when `Ctrl+A` had no effect.
+            if visual_only_window {
+                if let Some((clear_prefix, rest_chords)) =
+                    split_visual_select_all_clear_prefix(&chords)
+                {
+                    let before_clear_gray =
+                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await;
+                    let (clear_sent, clear_err) =
+                        unwrap_backend_bool(backend.send_keys(&w, &clear_prefix).await);
+                    if !clear_sent {
+                        let mut receipt = json!({
+                            "ok": false,
+                            "sent": 0,
+                            "window_id": w.id,
+                            "has_modifier": has_modifier,
+                            "canvas_edit_shortcut": true,
+                            "visual_changed": false,
+                            "before_title": w.title,
+                            "active_title": w.title,
+                            "title_changed": false,
+                            "active_window_id": w.id,
+                            "active_window_changed": false,
+                        });
+                        if let Some(err) = clear_err {
+                            receipt["error"] = json!(err);
+                        }
+                        return (receipt.to_string(), None, true);
+                    }
+                    let clear_changed = if clear_sent {
+                        if let Some((bw, bh, ref bgray)) = before_clear_gray {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            if let Some((aw, ah, agray)) =
+                                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                            {
+                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                {
+                                    super::reanchor::detect_drag_visual_change(
+                                        bw, bh, bgray, &aligned,
+                                    )
+                                    .0
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if clear_sent && !clear_changed {
+                        let hint = if rest_chords.is_empty() {
+                            "Ctrl+A/Delete produced no visible change in this custom visual/canvas input. Custom canvas text editors often ignore Ctrl+A/Delete and only accept Backspace; erase existing text using repeated Backspace keys (e.g. chords=[{\"key\":\"backspace\",\"repeat\":12}]) and verify it is empty before typing."
+                        } else {
+                            "Ctrl+A/Delete produced no visible change in this custom visual/canvas input, so the trailing text was NOT typed (preventing duplicated text). Erase existing text using repeated Backspace keys (e.g. chords=[{\"key\":\"backspace\",\"repeat\":12}]) and verify the field is cleared before typing new text."
+                        };
+                        return (
+                            json!({
+                                "ok": rest_chords.is_empty(),
+                                "sent": clear_prefix.len(),
+                                "window_id": w.id,
+                                "has_modifier": has_modifier,
+                                "canvas_edit_shortcut": true,
+                                "clear_ignored_by_canvas": true,
+                                "visual_changed": false,
+                                "before_title": w.title,
+                                "active_title": w.title,
+                                "title_changed": false,
+                                "active_window_id": w.id,
+                                "active_window_changed": false,
+                                "hint": hint,
+                            })
+                            .to_string(),
+                            None,
+                            false,
+                        );
+                    }
+                    // Clear succeeded visually; send remaining chords (if any) and fall through
+                    // to standard post-key settle.
+                    let (rest_ok, rest_err) = if rest_chords.is_empty() {
+                        (clear_sent, None)
+                    } else if clear_sent {
+                        unwrap_backend_bool(backend.send_keys(&w, &rest_chords).await)
+                    } else {
+                        (false, None)
+                    };
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    let after_win = backend
+                        .list_windows(true, false)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active));
+                    let after_title = after_win
+                        .as_ref()
+                        .map(|x| x.title.clone())
+                        .unwrap_or_else(|| w.title.clone());
+                    let after_wid = after_win
+                        .as_ref()
+                        .map(|x| x.id.clone())
+                        .unwrap_or_else(|| w.id.clone());
+                    let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
+                    let title_changed = after_title != w.title;
+                    let mut receipt = json!({
+                        "ok": rest_ok,
+                        "sent": if rest_ok { chords.len() } else { clear_prefix.len() },
+                        "window_id": w.id,
+                        "has_modifier": has_modifier,
+                        "canvas_edit_shortcut": true,
+                        "visual_changed": clear_changed,
+                        "before_title": w.title,
+                        "active_title": after_title,
+                        "title_changed": title_changed,
+                        "active_window_id": after_wid,
+                        "active_window_changed": active_window_changed,
+                    });
+                    if let Some(err) = rest_err {
+                        receipt["error"] = json!(err);
+                    }
+                    return (receipt.to_string(), None, !rest_ok);
+                }
+            }
+            let (ok, backend_err) = unwrap_backend_bool(backend.send_keys(&w, &chords).await);
             let mut after_title = w.title.clone();
             let mut after_wid = w.id.clone();
-            if is_save {
-                for wait_ms in [150u64, 200, 250] {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if ok {
+                if is_save {
+                    for wait_ms in [150u64, 200, 250] {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        if let Some(aw) = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active))
+                        {
+                            after_title = aw.title;
+                            after_wid = aw.id;
+                        }
+                        if after_wid != w.id || after_title != w.title {
+                            break;
+                        }
+                    }
+                } else if is_folder_launch {
+                    // Pressing Enter on a selected file in a file-manager window may launch an
+                    // external editor or an OS file-association chooser (~450-650ms). Poll slightly
+                    // longer and return as soon as the new window or chooser takes focus.
+                    for wait_ms in [90u64, 140, 200, 260] {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        if let Some(aw) = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active))
+                        {
+                            after_title = aw.title;
+                            after_wid = aw.id;
+                        }
+                        if after_wid != w.id || after_title != w.title {
+                            break;
+                        }
+                    }
+                } else if !may_change_window {
+                    // Non-modifier directional/character keystrokes do not switch windows or titles;
+                    // settle briefly (55ms ≈ 3 frames at 60Hz) instead of burning 240ms polling titles.
+                    tokio::time::sleep(Duration::from_millis(55)).await;
                     if let Some(aw) = backend
                         .list_windows(true, false)
                         .await
@@ -943,60 +1262,51 @@ pub(super) async fn execute_agent_tool(
                         after_title = aw.title;
                         after_wid = aw.id;
                     }
-                    if after_wid != w.id || after_title != w.title {
-                        break;
+                } else {
+                    for wait_ms in [55u64, 80, 105] {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        if let Some(aw) = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active))
+                        {
+                            after_title = aw.title;
+                            after_wid = aw.id;
+                        }
+                        if (after_wid != w.id || after_title != w.title)
+                            && !is_transient_nav_title(&after_title)
+                        {
+                            break;
+                        }
                     }
-                }
-            } else if !may_change_window {
-                // Non-modifier directional/character keystrokes do not switch windows or titles;
-                // settle briefly (55ms ≈ 3 frames at 60Hz) instead of burning 240ms polling titles.
-                tokio::time::sleep(Duration::from_millis(55)).await;
-                if let Some(aw) = backend
-                    .list_windows(true, false)
-                    .await
-                    .ok()
-                    .and_then(|v| v.into_iter().find(|x| x.active))
-                {
-                    after_title = aw.title;
-                    after_wid = aw.id;
-                }
-            } else {
-                for wait_ms in [55u64, 80, 105] {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    if let Some(aw) = backend
-                        .list_windows(true, false)
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|x| x.active))
-                    {
-                        after_title = aw.title;
-                        after_wid = aw.id;
-                    }
-                    if (after_wid != w.id || after_title != w.title)
-                        && !is_transient_nav_title(&after_title)
-                    {
-                        break;
+                    if is_tab_close {
+                        // Browser tab-strip close animation lags window-title updates by ~150ms on
+                        // Windows; wait briefly so attach_ui_diff reads the post-close TabItem list.
+                        tokio::time::sleep(Duration::from_millis(160)).await;
                     }
                 }
             }
             let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
             let title_changed = after_title != w.title;
-            (
-                json!({
-                    "ok": ok,
-                    "sent": chords.len(),
-                    "window_id": w.id,
-                    "has_modifier": has_modifier,
-                    "before_title": w.title,
-                    "active_title": after_title,
-                    "title_changed": title_changed,
-                    "active_window_id": after_wid,
-                    "active_window_changed": active_window_changed,
-                })
-                .to_string(),
-                None,
-                !ok,
-            )
+            let mut receipt = json!({
+                "ok": ok,
+                "sent": if ok { chords.len() } else { 0 },
+                "window_id": w.id,
+                "has_modifier": has_modifier,
+                "before_title": w.title,
+                "active_title": after_title,
+                "title_changed": title_changed,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+            });
+            if canvas_edit_shortcut {
+                receipt["canvas_edit_shortcut"] = json!(true);
+            }
+            if let Some(err) = backend_err {
+                receipt["error"] = json!(err);
+            }
+            (receipt.to_string(), None, !ok)
         }
         "paste_text" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -1056,9 +1366,10 @@ pub(super) async fn execute_agent_tool(
             let mut fallback_typed = false;
             let mut visual_changed;
             let mut ok;
+            let mut backend_err: Option<String>;
             if should_route_paste_via_literal_keys(visual_only_window, text) {
                 let lit = vec![(format!("\0lit:{}", text), vec![])];
-                ok = backend.send_keys(&w, &lit).await.unwrap_or(false);
+                (ok, backend_err) = unwrap_backend_bool(backend.send_keys(&w, &lit).await);
                 fallback_typed = ok;
                 visual_changed = ok;
             } else {
@@ -1069,7 +1380,7 @@ pub(super) async fn execute_agent_tool(
                 } else {
                     None
                 };
-                ok = backend.paste_text(&w, text).await.unwrap_or(false);
+                (ok, backend_err) = unwrap_backend_bool(backend.paste_text(&w, text).await);
                 visual_changed = ok;
                 if let Some((bw, bh, ref bgray)) = before_paste_gray {
                     tokio::time::sleep(Duration::from_millis(55)).await;
@@ -1094,8 +1405,11 @@ pub(super) async fn execute_agent_tool(
                     visual_changed = paste_changed;
                     if (!ok || !paste_changed) && text.len() <= 64 {
                         if let Some(chords) = assemble_literal_char_chords(text) {
-                            if backend.send_keys(&w, &chords).await.unwrap_or(false) {
+                            let (fb_ok, fb_err) =
+                                unwrap_backend_bool(backend.send_keys(&w, &chords).await);
+                            if fb_ok {
                                 ok = true;
+                                backend_err = None;
                                 fallback_typed = true;
                                 tokio::time::sleep(Duration::from_millis(45)).await;
                                 if let Some((aw, ah, agray)) =
@@ -1116,6 +1430,8 @@ pub(super) async fn execute_agent_tool(
                                                 >= 0.25;
                                     }
                                 }
+                            } else if backend_err.is_none() {
+                                backend_err = fb_err;
                             }
                         }
                     }
@@ -1124,21 +1440,30 @@ pub(super) async fn execute_agent_tool(
             let mut after_title = w.title.clone();
             if ok && submit {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = backend.send_keys(&w, &[("enter".into(), vec![])]).await;
-                for wait_ms in [70u64, 110, 160, 220] {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    after_title = backend
-                        .list_windows(true, false)
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|x| x.active))
-                        .map(|x| x.title)
-                        .unwrap_or_default();
-                    if after_title != w.title && !is_transient_nav_title(&after_title) {
-                        break;
+                let (enter_ok, enter_err) =
+                    unwrap_backend_bool(backend.send_keys(&w, &[("enter".into(), vec![])]).await);
+                if !enter_ok {
+                    ok = false;
+                    if backend_err.is_none() {
+                        backend_err = enter_err;
                     }
                 }
-            } else {
+                if ok {
+                    for wait_ms in [70u64, 110, 160, 220] {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        after_title = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active))
+                            .map(|x| x.title)
+                            .unwrap_or_default();
+                        if after_title != w.title && !is_transient_nav_title(&after_title) {
+                            break;
+                        }
+                    }
+                }
+            } else if ok {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 after_title = backend
                     .list_windows(true, false)
@@ -1148,18 +1473,18 @@ pub(super) async fn execute_agent_tool(
                     .map(|x| x.title)
                     .unwrap_or_default();
             }
-            (
-                json!({
-                    "ok": ok,
-                    "before_title": w.title,
-                    "active_title": after_title,
-                    "visual_changed": visual_changed,
-                    "fallback_typed": fallback_typed
-                })
-                .to_string(),
-                None,
-                !ok,
-            )
+            let mut receipt = json!({
+                "ok": ok,
+                "window_id": w.id,
+                "before_title": w.title,
+                "active_title": after_title,
+                "visual_changed": visual_changed,
+                "fallback_typed": fallback_typed
+            });
+            if let Some(err) = backend_err {
+                receipt["error"] = json!(err);
+            }
+            (receipt.to_string(), None, !ok)
         }
         "scroll" => {
             let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -1179,10 +1504,10 @@ pub(super) async fn execute_agent_tool(
                 return (err, None, true);
             }
             let delta = if dir == "up" { lines } else { -lines };
-            let ok = backend.scroll_window(&w, delta).await.unwrap_or(false);
-            tokio::time::sleep(Duration::from_millis(90)).await;
+            let (ok, backend_err) = unwrap_backend_bool(backend.scroll_window(&w, delta).await);
             let mut visual_changed = ok;
             if ok {
+                tokio::time::sleep(Duration::from_millis(90)).await;
                 if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
                     if let Some((cw, ch, cgray)) =
                         capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
@@ -1205,6 +1530,9 @@ pub(super) async fn execute_agent_tool(
                 receipt["hint"] = json!(
                     "Viewport did not change after scrolling — you have reached the scroll boundary; scroll in the opposite direction if your target was passed."
                 );
+            }
+            if let Some(err) = backend_err {
+                receipt["error"] = json!(err);
             }
             (receipt.to_string(), None, !ok)
         }
@@ -1266,17 +1594,26 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
                 match backend.capture_window(&w, cfg.visual_max_edge).await {
-                    Ok(url) => (
-                        json!({
+                    Ok(url) => {
+                        let mut receipt = json!({
                             "ok": true,
                             "window_id": w.id,
                             "title": w.title,
                             "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the top X and left Y rulers; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
-                        })
-                        .to_string(),
-                        Some(url),
-                        false,
-                    ),
+                        });
+                        if let Some(wb) = parse_window_bounds(&w) {
+                            let ww = (wb[2] - wb[0]).max(1);
+                            let wh = (wb[3] - wb[1]).max(1);
+                            let ar = ((ww as f64 / wh as f64) * 100.0).round() / 100.0;
+                            receipt["window_size_px"] = json!([ww, wh]);
+                            receipt["aspect_ratio"] = json!(ar);
+                            receipt["circle_ry_note"] = json!(format!(
+                                "In normalized 0..1000 space on this window, a true circle of horizontal radius rx has vertical radius ry = round(rx * {:.2})",
+                                ar
+                            ));
+                        }
+                        (receipt.to_string(), Some(url), false)
+                    }
                     Err(e) => (format!("error: {}", e), None, true),
                 }
             }
@@ -1407,13 +1744,14 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = should_refine_target(
-                args.get("refine").and_then(|v| v.as_bool()),
-                target_desc,
-                just_zoomed,
-            );
+            let explicit_refine = args.get("refine").and_then(|v| v.as_bool());
             let mut click_x = (x as i32).clamp(1, 999);
             let mut click_y = (y as i32).clamp(1, 999);
+            let uia_grounded_non_tiny = explicit_refine.is_none()
+                && point_matches_ctrl_map(last_ctrl_map, click_x, click_y)
+                && !super::guardrails::is_tiny_or_ordinal_target(target_desc);
+            let want_refine = !uia_grounded_non_tiny
+                && should_refine_target(explicit_refine, target_desc, just_zoomed);
             let mut refined_json: Option<Value> = None;
             let mut refined_label = target_desc.to_string();
 
@@ -1482,7 +1820,7 @@ pub(super) async fn execute_agent_tool(
                     let (cx, cy) = map_point([click_x, click_y], wb);
                     let crop_sz = (((wb[2] - wb[0]) as f64) * 0.17)
                         .round()
-                        .clamp(520.0, 540.0) as u32;
+                        .clamp(448.0, 480.0) as u32;
                     if let Ok(crop) = backend.crop_screen(cx, cy, crop_sz).await {
                         telemetry.observe(format!(
                             "1:1 局部精定位 · {}",
@@ -1499,7 +1837,7 @@ pub(super) async fn execute_agent_tool(
                         let marked_crop =
                             annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
                         let refine_prompt = format!(
-                            "User request: {}\nTarget to click: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Stay on the row/group near y={} unless it is blank space, count carefully within that cluster from its visible left border, and return the EXACT visual center of the requested target (x,y in 2..998 of THIS crop). If this target is NOT visible anywhere inside this crop, return {{\"blocked\":true}}.",
+                            "Task: {}\nTarget: {}\nCoarse tick anchor: ({}, {}). Stay near row y={} unless blank; return exact target center (x,y in 2..998) or {{\"blocked\":true}}.",
                             serde_json::to_string(spoken).unwrap_or_default(),
                             serde_json::to_string(target_desc).unwrap_or_default(),
                             anchor_nx,
@@ -1637,10 +1975,11 @@ pub(super) async fn execute_agent_tool(
                 });
             }
 
-            let ok = backend
-                .click_window_relative_button(&w, click_x, click_y, button)
-                .await
-                .unwrap_or(false);
+            let (ok, backend_err) = unwrap_backend_bool(
+                backend
+                    .click_window_relative_button(&w, click_x, click_y, button)
+                    .await,
+            );
             let compound_text = args
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -1651,6 +1990,7 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let mut typed_ok = false;
+            let mut typed_err: Option<String> = None;
             if ok {
                 if let Some((hx, hy)) = screen_pt {
                     backend.emit_halo(&HaloTarget {
@@ -1677,50 +2017,62 @@ pub(super) async fn execute_agent_tool(
                     if compound_enter {
                         chords.push(("enter".into(), vec![]));
                     }
-                    typed_ok = backend.send_keys(&w, &chords).await.unwrap_or(false);
+                    (typed_ok, typed_err) =
+                        unwrap_backend_bool(backend.send_keys(&w, &chords).await);
                 }
             }
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
             let mut visual_changed = typed_ok;
             if ok {
-                // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 45ms
-                // instead of sleeping 500ms on small icon/toggle/canvas updates.
-                let waits: &[u64] = if button == MouseButton::Hover {
-                    &[120u64, 120]
+                if fast_intermediate && button != MouseButton::Hover && compound_text.is_none() {
+                    // Intermediate click inside a multi-action batch: let the UI process the
+                    // click cleanly without spending 230 ms on redundant per-click verification
+                    // loops; the final action in the batch performs full settle + screenshot.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    visual_changed = true;
                 } else {
-                    &[45u64, 75, 110]
-                };
-                for (iter_idx, &delay_ms) in waits.iter().enumerate() {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    if let Some(cur) = backend
-                        .list_windows(true, cfg.verify_enabled)
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
-                    {
-                        after_title = cur.title.clone();
-                        let t_changed = after_title != before_win.title;
-                        let mut v_changed =
-                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
-                        if !v_changed && iter_idx <= 1 {
-                            if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
-                                if let Some((cw, ch, cgray)) =
-                                    capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 35ms
+                    // (~2 frames at 60 Hz) instead of sleeping 500ms on small icon/toggle updates.
+                    let waits: &[u64] = if button == MouseButton::Hover {
+                        &[120u64, 120]
+                    } else {
+                        &[35u64, 65, 95]
+                    };
+                    for (iter_idx, &delay_ms) in waits.iter().enumerate() {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if let Some(cur) = backend
+                            .list_windows(true, cfg.verify_enabled)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                        {
+                            after_title = cur.title.clone();
+                            let t_changed = after_title != before_win.title;
+                            let mut v_changed =
+                                assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                            if !v_changed && iter_idx <= 1 {
+                                if let Some(ref_frame) =
+                                    last_visual.filter(|f| f.window_id == w.id)
                                 {
-                                    let roi_mad = roi_visual_diff_mad(
-                                        ref_frame, &cgray, cw, ch, click_x, click_y,
-                                    );
-                                    if roi_mad >= 3.5 {
-                                        v_changed = true;
+                                    if let Some((cw, ch, cgray)) =
+                                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH)
+                                            .await
+                                    {
+                                        let roi_mad = roi_visual_diff_mad(
+                                            ref_frame, &cgray, cw, ch, click_x, click_y,
+                                        );
+                                        if roi_mad >= 3.5 {
+                                            v_changed = true;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        visual_changed = visual_changed || v_changed;
-                        after_win = Some(cur);
-                        if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
-                            break;
+                            visual_changed = visual_changed || v_changed;
+                            after_win = Some(cur);
+                            if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1761,6 +2113,25 @@ pub(super) async fn execute_agent_tool(
                 .map(|x| x.id.clone())
                 .unwrap_or_else(|| before_win.id.clone());
             let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            let hit_screen_pt = screen_pt.or_else(|| {
+                after_win
+                    .as_ref()
+                    .and_then(parse_window_bounds)
+                    .map(|wb| map_point([click_x, click_y], wb))
+            });
+            let clicked_control = if ok {
+                if let Some((sx, sy)) = hit_screen_pt {
+                    backend
+                        .control_at_point(sx, sy)
+                        .await
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut receipt = json!({
                 "ok": ok,
                 "window_id": before_win.id,
@@ -1775,6 +2146,9 @@ pub(super) async fn execute_agent_tool(
                 "screen_changed": screen_changed,
                 "verify": verify_str,
             });
+            if let Some(ctrl) = clicked_control {
+                receipt["clicked_control"] = json!(ctrl);
+            }
             if let Some(rf) = refined_json {
                 receipt["refined"] = rf;
             }
@@ -1785,6 +2159,11 @@ pub(super) async fn execute_agent_tool(
                 receipt["typed_text"] = json!(txt);
                 receipt["typed_ok"] = json!(typed_ok);
                 receipt["press_enter"] = json!(compound_enter);
+            }
+            if let Some(err) = backend_err {
+                receipt["error"] = json!(err);
+            } else if let Some(err) = typed_err {
+                receipt["typed_error"] = json!(err);
             }
             (receipt.to_string(), None, !ok)
         }
@@ -1898,7 +2277,7 @@ pub(super) async fn execute_agent_tool(
                         let marked_crop =
                             annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
                         let refine_prompt = format!(
-                            "User request: {}\nDraggable object/handle to grab at drag start: {}\nCoarse full-window anchor in THIS crop: ({}, {}) — marked by the red tick marks on the 4 outer edges. Return the EXACT horizontal and vertical visual center of the ENTIRE draggable object/text phrase (NOT one edge or single letter) in 2..998 of THIS crop so dragging its center lands accurately. If this target is NOT visible anywhere inside this crop, return {{\"blocked\":true}}.",
+                            "Task: {}\nDraggable start target: {}\nCoarse tick anchor: ({}, {}). Return exact center of the ENTIRE draggable object/text (x,y in 2..998) or {{\"blocked\":true}}.",
                             serde_json::to_string(spoken).unwrap_or_default(),
                             serde_json::to_string(target_desc).unwrap_or_default(),
                             anchor_nx,
@@ -2086,10 +2465,11 @@ pub(super) async fn execute_agent_tool(
                 None
             };
 
-            let ok = backend
-                .drag_window_relative(&w, start_x, start_y, end_x, end_y)
-                .await
-                .unwrap_or(false);
+            let (ok, backend_err) = unwrap_backend_bool(
+                backend
+                    .drag_window_relative(&w, start_x, start_y, end_x, end_y)
+                    .await,
+            );
             if ok {
                 if let Some(wb) = wb_opt {
                     let (ex, ey) = map_point([end_x, end_y], wb);
@@ -2198,8 +2578,201 @@ pub(super) async fn execute_agent_tool(
             if let Some(rf) = refined_json {
                 receipt["refined_from"] = rf;
             }
+            if let Some(err) = backend_err {
+                receipt["error"] = json!(err);
+            }
             if ok && (visual_changed || screen_changed) {
                 receipt["moved_to"] = json!([end_x, end_y]);
+                receipt["delta"] = json!([end_x - start_x, end_y - start_y]);
+            } else if ok {
+                if let Some(hint) =
+                    build_drag_feedback_hint(start_x, start_y, end_x, end_y, false)
+                {
+                    receipt["hint"] = json!(hint);
+                }
+            }
+            (receipt.to_string(), None, !ok)
+        }
+        "draw_path" => {
+            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let Some(strokes_val) = args.get("strokes") else {
+                return ("error: draw_path missing required `strokes` array".into(), None, true);
+            };
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
+            }
+            if last_visual.is_none() {
+                return (
+                    "error: capture a live screenshot of the drawing window first (call screenshot(full_screen=false)) so you can see the exact blank canvas boundaries below any top toolbar/ribbon before calling draw_path.".into(),
+                    None,
+                    true,
+                );
+            }
+            if !w.active {
+                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let before_win = if cfg.verify_enabled {
+                backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && x.same_identity(&w)))
+                    .unwrap_or_else(|| w.clone())
+            } else {
+                w.clone()
+            };
+            let wb_opt = parse_window_bounds(&before_win);
+            let aspect = wb_opt
+                .map(|wb| ((wb[2] - wb[0]).max(1) as f64) / ((wb[3] - wb[1]).max(1) as f64))
+                .unwrap_or(1.5);
+            let compiled = match super::draw::compile_draw_strokes(strokes_val, aspect) {
+                Ok(c) => c,
+                Err(e) => return (format!("error: invalid draw_path strokes: {}", e), None, true),
+            };
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let strokes_n = compiled.len();
+            let total_pts: usize = compiled.iter().map(|s| s.len()).sum();
+            telemetry.action(if desc.is_empty() {
+                format!("绘制路径 · {} 笔", strokes_n)
+            } else {
+                format!(
+                    "绘制 · {} ({} 笔)",
+                    desc.chars().take(20).collect::<String>(),
+                    strokes_n
+                )
+            });
+            if let (Some(wb), Some(first_pt)) = (wb_opt, compiled.first().and_then(|s| s.first())) {
+                let (hx, hy) = map_point(*first_pt, wb);
+                backend.emit_halo(&HaloTarget {
+                    x: hx,
+                    y: hy,
+                    width: Some(48),
+                    height: Some(36),
+                    label: if desc.is_empty() {
+                        format!("绘制 {} 笔", strokes_n)
+                    } else {
+                        format!("绘制 · {}", desc.chars().take(14).collect::<String>())
+                    },
+                    style: HaloStyle::Preview,
+                });
+            }
+            let before_gray = if cfg.verify_enabled {
+                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+            } else {
+                None
+            };
+            let (ok, backend_err) = unwrap_backend_bool(backend.stroke_paths(&w, &compiled).await);
+            let strokes_drawn = if ok {
+                strokes_n
+            } else {
+                backend_err
+                    .as_deref()
+                    .and_then(parse_completed_strokes_from_err)
+                    .unwrap_or(0)
+                    .min(strokes_n)
+            };
+            if ok {
+                if let (Some(wb), Some(last_pt)) = (wb_opt, compiled.last().and_then(|s| s.last())) {
+                    let (ex, ey) = map_point(*last_pt, wb);
+                    backend.emit_halo(&HaloTarget {
+                        x: ex,
+                        y: ey,
+                        width: Some(40),
+                        height: Some(36),
+                        label: "绘制完成".into(),
+                        style: HaloStyle::Click,
+                    });
+                }
+            }
+            let mut after_win: Option<WindowInfo> = None;
+            let mut after_title = w.title.clone();
+            let mut visual_changed = false;
+            let mut changed_px = 0usize;
+            if ok {
+                for delay_ms in [70u64, 90] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(cur) = backend
+                        .list_windows(true, cfg.verify_enabled)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                    {
+                        after_title = cur.title.clone();
+                        let v_changed =
+                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                        visual_changed = visual_changed || v_changed;
+                        after_win = Some(cur);
+                    }
+                    if let Some((bw, bh, ref bgray)) = before_gray {
+                        if let Some((aw, ah, agray)) =
+                            capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                        {
+                            if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
+                                let (hi_changed, px) = super::reanchor::detect_stroke_visual_change(
+                                    bw, bh, bgray, &aligned,
+                                );
+                                changed_px = px;
+                                if hi_changed {
+                                    visual_changed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if visual_changed {
+                        break;
+                    }
+                }
+            }
+            let after_wid = after_win
+                .as_ref()
+                .map(|x| x.id.clone())
+                .unwrap_or_else(|| before_win.id.clone());
+            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            let title_changed = after_title != before_win.title;
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (1000i32, 1000i32, 0i32, 0i32);
+            for s in &compiled {
+                for p in s {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+            }
+            let mut receipt = json!({
+                "ok": ok,
+                "window_id": w.id,
+                "strokes_drawn": strokes_drawn,
+                "strokes_requested": strokes_n,
+                "total_points": total_pts,
+                "stroke_bounds": [min_x, min_y, max_x, max_y],
+                "aspect_ratio": (aspect * 100.0).round() / 100.0,
+                "before_title": before_win.title,
+                "active_title": after_title,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+                "title_changed": title_changed,
+                "visual_changed": visual_changed,
+                "screen_changed": visual_changed,
+                "verify": if visual_changed {
+                    format!("confirmed/draw_visual({}px)", changed_px)
+                } else {
+                    "unchanged/none".into()
+                },
+            });
+            if let Some(err) = backend_err {
+                receipt["error"] = json!(err);
+            }
+            if let Some(wb) = wb_opt {
+                receipt["window_size_px"] = json!([(wb[2] - wb[0]).max(1), (wb[3] - wb[1]).max(1)]);
             }
             (receipt.to_string(), None, !ok)
         }
@@ -2532,18 +3105,8 @@ pub(super) async fn execute_agent_tool(
                 .get("workdir")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty());
-            if let Some(dir_str) = workdir_override {
-                let expanded = crate::planner::worker::expand_path(dir_str);
-                if !expanded.is_dir() {
-                    return (
-                        format!(
-                            "error: requested workdir '{}' does not exist; verify the exact directory path before calling delegate_worker",
-                            expanded.display()
-                        ),
-                        None,
-                        true,
-                    );
-                }
+            if let Err(err) = validate_worker_launch(worker_cfg, workdir_override) {
+                return (err, None, true);
             }
             let replace_job_id = args
                 .get("replace_job_id")
@@ -2556,7 +3119,7 @@ pub(super) async fn execute_agent_tool(
                 Vec::new()
             };
             if async_worker_enabled {
-                let job = workers
+                let job = match workers
                     .spawn_job(
                         worker_cfg.clone(),
                         task.to_string(),
@@ -2564,7 +3127,11 @@ pub(super) async fn execute_agent_tool(
                         open_output,
                         kv.clone(),
                     )
-                    .await;
+                    .await
+                {
+                    Ok(j) => j,
+                    Err(err) => return (err, None, true),
+                };
                 let state_msg = if job.status == "queued" {
                     format!(
                         "Background slow-brain worker {} queued in {} (waiting for current active job to finish so single-GPU latency stays fast). Reply concisely now; you will notify the user automatically upon completion.",
@@ -2594,7 +3161,8 @@ pub(super) async fn execute_agent_tool(
                 telemetry.thinking(format!("后台慢脑执行中 ({}s)…", elapsed_ms / 1000));
             };
             let proxy_url = workers.proxy_base_url().await;
-            let outcome = run_worker_with_proxy(
+            let mcp_bridge = workers.mcp_bridge().await;
+            let outcome = run_worker_with_proxy_and_mcp(
                 worker_cfg,
                 task,
                 workdir_override,
@@ -2603,6 +3171,7 @@ pub(super) async fn execute_agent_tool(
                 cancel,
                 Some(&progress_cb),
                 proxy_url.as_deref(),
+                mcp_bridge.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
             )
             .await;
             let is_err = !outcome.ok;
@@ -2953,5 +3522,67 @@ mod tests {
         assert!(!should_route_paste_via_literal_keys(true, ""));
         let long_text = "a".repeat(80);
         assert!(!should_route_paste_via_literal_keys(true, &long_text));
+    }
+
+    #[test]
+    fn visual_select_all_clear_splitter_and_drag_feedback_helpers_work() {
+        let clear_and_type = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("delete".into(), vec![]),
+            ("\0lit:Ship".into(), vec![]),
+        ];
+        let (prefix, rest) =
+            split_visual_select_all_clear_prefix(&clear_and_type).expect("must split");
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(rest, vec![("\0lit:Ship".into(), vec![])]);
+
+        let clear_only = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("backspace".into(), vec![]),
+        ];
+        let (p2, r2) = split_visual_select_all_clear_prefix(&clear_only).expect("must split");
+        assert_eq!(p2.len(), 2);
+        assert!(r2.is_empty());
+
+        let select_and_copy = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("c".into(), vec!["ctrl".into()]),
+        ];
+        assert!(split_visual_select_all_clear_prefix(&select_and_copy).is_none());
+
+        assert!(is_canvas_edit_shortcut(&clear_and_type));
+        assert!(!is_canvas_edit_shortcut(&[("w".into(), vec!["ctrl".into()])]));
+        assert!(!is_canvas_edit_shortcut(&[("s".into(), vec!["ctrl".into()])]));
+
+        assert!(build_drag_feedback_hint(600, 360, 520, 360, true).is_none());
+        let slider_hint = build_drag_feedback_hint(600, 360, 520, 360, false)
+            .expect("axis noop drag must guide slider adjustment");
+        assert!(slider_hint.contains("red crosshair"));
+        assert!(slider_hint.contains("click_point"));
+    }
+
+    #[test]
+    fn parse_completed_strokes_from_err_extracts_partial_counts_cleanly() {
+        assert_eq!(
+            parse_completed_strokes_from_err("interrupted by user takeover/stop after 3/10 strokes"),
+            Some(3)
+        );
+        assert_eq!(
+            parse_completed_strokes_from_err("SendInput blocked by OS/UIPI after 0/5 strokes"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_completed_strokes_from_err("target window lost foreground focus after 1/1 stroke"),
+            Some(1)
+        );
+        // Reject out-of-range or unrelated error strings
+        assert_eq!(
+            parse_completed_strokes_from_err("blocked by protected HUD/overlay area at norm [850, 40]"),
+            None
+        );
+        assert_eq!(
+            parse_completed_strokes_from_err("interrupted after 9/3 strokes"),
+            None
+        );
     }
 }

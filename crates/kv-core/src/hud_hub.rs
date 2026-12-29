@@ -4,6 +4,7 @@
 use crate::types::{ActivityEvent, ActivityKind, ConfirmDecision, HudEvent, WorkerHudStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -20,6 +21,18 @@ fn default_api_mode() -> String {
     "openai_compatible".into()
 }
 
+fn default_thinking_mode() -> String {
+    "adaptive".into()
+}
+
+fn default_thinking_budget() -> u32 {
+    crate::types::DEFAULT_THINKING_BUDGET
+}
+
+fn default_fast_route_mode() -> String {
+    "slim".into()
+}
+
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSettingsState {
@@ -30,6 +43,12 @@ pub struct HudSettingsState {
     pub has_api_key: bool,
     pub endpoint_ok: bool,
     pub endpoint_detail: String,
+    #[serde(default = "default_thinking_mode")]
+    pub thinking_mode: String,
+    #[serde(default)]
+    pub thinking_effort: String,
+    #[serde(default = "default_thinking_budget")]
+    pub thinking_budget: u32,
     pub voice_available: bool,
     pub voice_backend: String,
     pub voice_mode: String,
@@ -37,11 +56,17 @@ pub struct HudSettingsState {
     pub ptt_shortcut: String,
     pub echo_suppress: String,
     pub loopback_active: bool,
+    #[serde(default)]
+    pub echo_bypass_headphones: bool,
+    #[serde(default)]
+    pub media_paused: bool,
     pub voice_idle_sec: u64,
     pub input_device: String,
     pub active_mic_name: String,
     pub available_mics: Vec<String>,
     pub confirm_destructive: bool,
+    #[serde(default = "default_fast_route_mode")]
+    pub fast_route_mode: String,
     pub sound_enabled: bool,
     pub autostart_supported: bool,
     pub autostart_enabled: bool,
@@ -56,6 +81,9 @@ impl Default for HudSettingsState {
             has_api_key: false,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
+            thinking_mode: default_thinking_mode(),
+            thinking_effort: String::new(),
+            thinking_budget: default_thinking_budget(),
             voice_available: false,
             voice_backend: "文字模式".into(),
             voice_mode: "session".into(),
@@ -63,11 +91,14 @@ impl Default for HudSettingsState {
             ptt_shortcut: "Alt+V".into(),
             echo_suppress: "aec".into(),
             loopback_active: false,
+            echo_bypass_headphones: false,
+            media_paused: false,
             voice_idle_sec: 180,
             input_device: String::new(),
             active_mic_name: String::new(),
             available_mics: Vec::new(),
             confirm_destructive: true,
+            fast_route_mode: default_fast_route_mode(),
             sound_enabled: true,
             autostart_supported: cfg!(windows),
             autostart_enabled: false,
@@ -89,6 +120,8 @@ pub struct HudSettingsPatch {
     #[serde(default)]
     pub confirm_destructive: Option<bool>,
     #[serde(default)]
+    pub fast_route_mode: Option<String>,
+    #[serde(default)]
     pub sound_enabled: Option<bool>,
     #[serde(default)]
     pub autostart_enabled: Option<bool>,
@@ -100,6 +133,12 @@ pub struct HudSettingsPatch {
     pub model: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub thinking_mode: Option<String>,
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
+    #[serde(default)]
+    pub thinking_budget: Option<u32>,
 }
 
 /// Unified user/system HUD signal shared across Windows and Linux runtimes.
@@ -115,8 +154,9 @@ pub enum HudSignal {
     SubmitPrompt(String),
     ToggleVoiceSession,
     PttState(bool),
+    HudInteracting(bool),
     ToggleAutostart,
-    UpdateSettings(HudSettingsPatch),
+    UpdateSettings(Box<HudSettingsPatch>),
     ProbeHealth,
     PowerResume,
     Quit,
@@ -171,6 +211,8 @@ pub struct HudSnapshot {
     pub spotlight_open: bool,
     pub spotlight_shortcut: String,
     pub sound_enabled: bool,
+    #[serde(default)]
+    pub hud_paused: bool,
     pub settings: HudSettingsState,
 }
 
@@ -187,7 +229,8 @@ pub enum HudUiAction {
     ConfirmDecision { decision: String },
     DrawerChanged { open: bool },
     SpotlightChanged { open: bool },
-    UpdateSettings(HudSettingsPatch),
+    HudInteracting { active: bool },
+    UpdateSettings(Box<HudSettingsPatch>),
     ProbeHealth,
     Quit,
 }
@@ -219,6 +262,8 @@ struct HudHubInner {
     spotlight_open: bool,
     spotlight_shortcut: String,
     sound_enabled: bool,
+    hud_paused: bool,
+    hud_interacting_requested: bool,
     settings: HudSettingsState,
 }
 
@@ -245,6 +290,8 @@ impl Default for HudHubInner {
             spotlight_open: false,
             spotlight_shortcut: "Alt+Space".into(),
             sound_enabled: true,
+            hud_paused: false,
+            hud_interacting_requested: false,
             settings: HudSettingsState::default(),
         }
     }
@@ -257,9 +304,56 @@ pub type ConfirmResolver = Arc<dyn Fn(ConfirmDecision) + Send + Sync>;
 pub struct HudHub {
     inner: Arc<Mutex<HudHubInner>>,
     ver_tx: Arc<watch::Sender<u64>>,
+    sse_clients: Arc<AtomicUsize>,
     port: u16,
     token: String,
     shutdown_tx: Arc<watch::Sender<bool>>,
+}
+
+struct SseClientGuard {
+    sse_clients: Arc<AtomicUsize>,
+    inner: Arc<Mutex<HudHubInner>>,
+    ver_tx: Arc<watch::Sender<u64>>,
+    signal_tx: mpsc::UnboundedSender<HudSignal>,
+}
+
+impl SseClientGuard {
+    fn enter(
+        sse_clients: Arc<AtomicUsize>,
+        inner: Arc<Mutex<HudHubInner>>,
+        ver_tx: Arc<watch::Sender<u64>>,
+        signal_tx: mpsc::UnboundedSender<HudSignal>,
+    ) -> Self {
+        sse_clients.fetch_add(1, Ordering::SeqCst);
+        Self {
+            sse_clients,
+            inner,
+            ver_tx,
+            signal_tx,
+        }
+    }
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        let prev = self.sse_clients.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            let should_resume = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let was_active = g.hud_paused || g.hud_interacting_requested;
+                g.hud_interacting_requested = false;
+                if g.hud_paused {
+                    g.hud_paused = false;
+                    g.seq = g.seq.saturating_add(1);
+                    let _ = self.ver_tx.send(g.seq);
+                }
+                was_active
+            };
+            if should_resume {
+                let _ = self.signal_tx.send(HudSignal::HudInteracting(false));
+            }
+        }
+    }
 }
 
 fn is_active_turn_state(state: &str) -> bool {
@@ -352,11 +446,13 @@ impl HudHub {
         let inner = Arc::new(Mutex::new(HudHubInner::default()));
         let (ver_tx, _ver_rx) = watch::channel(1u64);
         let ver_tx = Arc::new(ver_tx);
+        let sse_clients = Arc::new(AtomicUsize::new(0));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let shutdown_tx = Arc::new(shutdown_tx);
 
         let inner_srv = inner.clone();
         let ver_srv = ver_tx.clone();
+        let sse_srv = sse_clients.clone();
         let tok_srv = token.clone();
         let sig_srv = signal_tx;
         let conf_srv = confirm_resolver;
@@ -378,12 +474,13 @@ impl HudHub {
                         };
                         let inner_c = inner_srv.clone();
                         let ver_c = ver_srv.clone();
+                        let sse_c = sse_srv.clone();
                         let tok_c = tok_srv.clone();
                         let sig_c = sig_srv.clone();
                         let conf_c = conf_srv.clone();
                         let shut_c = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            let _ = handle_http_conn(stream, inner_c, ver_c, tok_c, sig_c, conf_c, shut_c).await;
+                            let _ = handle_http_conn(stream, inner_c, ver_c, sse_c, tok_c, sig_c, conf_c, shut_c).await;
                         });
                     }
                 }
@@ -393,6 +490,7 @@ impl HudHub {
         Ok(Self {
             inner,
             ver_tx,
+            sse_clients,
             port,
             token,
             shutdown_tx,
@@ -646,6 +744,21 @@ impl HudHub {
         }
     }
 
+    pub fn set_hud_paused(&self, paused: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if paused {
+            g.hud_interacting_requested = true;
+        }
+        if g.hud_paused != paused {
+            g.hud_paused = paused;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn active_sse_clients(&self) -> usize {
+        self.sse_clients.load(Ordering::Acquire)
+    }
+
     pub fn set_settings(&self, settings: HudSettingsState) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.settings != settings || g.sound_enabled != settings.sound_enabled {
@@ -724,6 +837,7 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         spotlight_open: g.spotlight_open,
         spotlight_shortcut: g.spotlight_shortcut.clone(),
         sound_enabled: g.sound_enabled,
+        hud_paused: g.hud_paused,
         settings: g.settings.clone(),
     }
 }
@@ -757,10 +871,12 @@ async fn write_http_response(
     stream.flush().await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_http_conn(
     stream: tokio::net::TcpStream,
     inner: Arc<Mutex<HudHubInner>>,
     ver_tx: Arc<watch::Sender<u64>>,
+    sse_clients: Arc<AtomicUsize>,
     token: String,
     signal_tx: mpsc::UnboundedSender<HudSignal>,
     confirm_resolver: Option<ConfirmResolver>,
@@ -900,6 +1016,13 @@ async fn handle_http_conn(
                             let _ = ver_tx.send(g.seq);
                         }
                     }
+                    HudUiAction::HudInteracting { active } => {
+                        {
+                            let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                            g.hud_interacting_requested = active;
+                        }
+                        let _ = signal_tx.send(HudSignal::HudInteracting(active));
+                    }
                     HudUiAction::UpdateSettings(patch) => {
                         let _ = signal_tx.send(HudSignal::UpdateSettings(patch));
                     }
@@ -915,6 +1038,12 @@ async fn handle_http_conn(
             write_http_response(&mut s, "200 OK", "application/json", b"{\"ok\":true}").await?;
         }
         ("GET", "/api/events") => {
+            let _sse_guard = SseClientGuard::enter(
+                sse_clients,
+                inner.clone(),
+                ver_tx.clone(),
+                signal_tx.clone(),
+            );
             let mut s = reader.into_inner();
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
             s.write_all(hdr.as_bytes()).await?;
@@ -923,6 +1052,7 @@ async fn handle_http_conn(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_payload = String::new();
             let mut idle_ticks: u32 = 0;
+            let mut eof_buf = [0u8; 16];
 
             loop {
                 let payload = {
@@ -951,6 +1081,12 @@ async fn handle_http_conn(
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             break;
+                        }
+                    }
+                    read_res = s.read(&mut eof_buf) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
                         }
                     }
                     res = ver_rx.changed() => {
@@ -1058,6 +1194,7 @@ mod tests {
         assert_eq!(sig, HudSignal::SubmitPrompt("打开计算器".into()));
 
         // Settings update + health probe actions
+        assert_eq!(snap.settings.fast_route_mode, "slim");
         let r_set = client
             .post(format!(
                 "http://127.0.0.1:{}/api/action?token={}",
@@ -1067,7 +1204,11 @@ mod tests {
             .json(&serde_json::json!({
                 "type": "update_settings",
                 "voice_mode": "ptt",
-                "confirm_destructive": false
+                "confirm_destructive": false,
+                "thinking_mode": "on",
+                "thinking_effort": "high",
+                "thinking_budget": 2048,
+                "fast_route_mode": "direct"
             }))
             .send()
             .await
@@ -1079,12 +1220,29 @@ mod tests {
             .unwrap();
         assert_eq!(
             sig2,
-            HudSignal::UpdateSettings(HudSettingsPatch {
+            HudSignal::UpdateSettings(Box::new(HudSettingsPatch {
                 voice_mode: Some("ptt".into()),
                 confirm_destructive: Some(false),
+                thinking_mode: Some("on".into()),
+                thinking_effort: Some("high".into()),
+                thinking_budget: Some(2048),
+                fast_route_mode: Some("direct".into()),
                 ..Default::default()
-            })
+            }))
         );
+
+        // Verify HudSettingsState defaults and round-trip serialization with thinking fields
+        let def_settings = HudSettingsState::default();
+        assert_eq!(def_settings.thinking_mode, "adaptive");
+        assert_eq!(def_settings.thinking_effort, "");
+        assert_eq!(def_settings.thinking_budget, 256);
+        let mut custom_settings = def_settings.clone();
+        custom_settings.thinking_mode = "server".into();
+        custom_settings.thinking_effort = "xhigh".into();
+        custom_settings.thinking_budget = 0;
+        let roundtrip: HudSettingsState =
+            serde_json::from_value(serde_json::to_value(&custom_settings).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom_settings);
 
         let r_probe = client
             .post(format!(
@@ -1102,6 +1260,105 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sig3, HudSignal::ProbeHealth);
+
+        hub.shutdown();
+    }
+
+    #[tokio::test]
+    async fn hud_interacting_action_and_last_sse_disconnect_auto_resume() {
+        let (sig_tx, mut sig_rx) = mpsc::unbounded_channel();
+        let hub = HudHub::start_with_handle(&tokio::runtime::Handle::current(), sig_tx, None)
+            .expect("start hub");
+        let client = reqwest::Client::new();
+        let action_url = format!(
+            "http://127.0.0.1:{}/api/action?token={}",
+            hub.port(),
+            hub.token()
+        );
+        let state_url = format!(
+            "http://127.0.0.1:{}/api/state?token={}",
+            hub.port(),
+            hub.token()
+        );
+
+        // Open two raw TCP SSE connections to verify ref-counted last-client disconnect guard
+        let open_sse = || async {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", hub.port()))
+                .await
+                .unwrap();
+            let req = format!(
+                "GET /api/events?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                hub.token()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            stream
+        };
+
+        let sse1 = open_sse().await;
+        let sse2 = open_sse().await;
+        assert_eq!(hub.active_sse_clients(), 2);
+
+        // Dispatch hud_interacting=true and reflect hud_paused in snapshot
+        let r_on = client
+            .post(&action_url)
+            .json(&serde_json::json!({ "type": "hud_interacting", "active": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_on.status(), 200);
+        let sig = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig, HudSignal::HudInteracting(true));
+        hub.set_hud_paused(true);
+
+        let snap: HudSnapshot = client
+            .get(&state_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(snap.hud_paused);
+
+        // Dropping the first of two SSE clients must NOT prematurely resume
+        drop(sse1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(hub.active_sse_clients(), 1);
+        assert!(hub.snapshot().hud_paused);
+        assert!(sig_rx.try_recv().is_err());
+
+        // Dropping the LAST SSE client must automatically emit HudInteracting(false) and clear hud_paused
+        drop(sse2);
+        let resume_sig = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resume_sig, HudSignal::HudInteracting(false));
+        assert!(!hub.snapshot().hud_paused);
+        assert_eq!(hub.active_sse_clients(), 0);
+
+        // Explicit hud_interacting=false action also parses cleanly
+        let r_off = client
+            .post(&action_url)
+            .json(&serde_json::json!({ "type": "hud_interacting", "active": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_off.status(), 200);
+        let sig_off = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig_off, HudSignal::HudInteracting(false));
 
         hub.shutdown();
     }

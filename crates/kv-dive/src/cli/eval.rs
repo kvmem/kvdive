@@ -88,6 +88,13 @@ impl DesktopBackend for EvalBackendWrapper {
             .drag_window_relative(target, from_x, from_y, to_x, to_y)
             .await
     }
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool> {
+        self.inner.stroke_paths(target, strokes).await
+    }
     async fn read_uia(
         &self,
         target: &WindowInfo,

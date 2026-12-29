@@ -325,7 +325,217 @@ pub struct WorkerConfig {
     pub proxy_port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub const DEFAULT_THINKING_BUDGET: u32 = 256;
+pub const MAX_THINKING_BUDGET: u32 = 32_768;
+
+fn default_thinking_budget() -> u32 {
+    DEFAULT_THINKING_BUDGET
+}
+
+/// Live reasoning/thinking control mode for agent inference steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingMode {
+    /// Default backward-compatible mode: routine steps stay thinking-free while
+    /// troubleshooting steps (`zoom_inspect`, `tool_error`, `false_refusal_retry`,
+    /// `stuck_recovery`, `final_verify`) engage bounded short thinking.
+    #[default]
+    Adaptive,
+    /// Enable thinking on every agent step, applying optional effort and budget (`0` = unlimited).
+    On,
+    /// Disable thinking on every agent step and skip adaptive short-thinking triggers.
+    Off,
+    /// Omit thinking/reasoning overrides so the LLM server / PolyStrata CLI defaults apply.
+    Server,
+}
+
+impl ThinkingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "adaptive" | "auto" | "short" => Some(Self::Adaptive),
+            "on" | "always" | "enabled" | "true" | "1" => Some(Self::On),
+            "off" | "never" | "disabled" | "false" | "0" => Some(Self::Off),
+            "server" | "passthrough" | "server_default" | "server-default" => Some(Self::Server),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or_default()
+    }
+}
+
+/// Normalize optional reasoning effort (`"low" | "medium" | "high" | "xhigh"`).
+/// Empty strings, `"default"`, `"auto"`, `"none"`, or unrecognized values map to `None`.
+pub fn normalize_thinking_effort(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "low" => Some("low".to_string()),
+        "medium" => Some("medium".to_string()),
+        "high" => Some("high".to_string()),
+        "xhigh" => Some("xhigh".to_string()),
+        _ => None,
+    }
+}
+
+/// Clamp thinking token budget into the valid `0..=32768` range.
+pub fn clamp_thinking_budget(budget: u32) -> u32 {
+    budget.min(MAX_THINKING_BUDGET)
+}
+
+/// Parse a thinking token budget string (default `256`, clamped to `0..=32768`).
+pub fn parse_thinking_budget(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_THINKING_BUDGET)
+        .min(MAX_THINKING_BUDGET)
+}
+
+/// Live thinking controls snapshot hot-reloaded on every agent step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingSettings {
+    #[serde(default)]
+    pub mode: ThinkingMode,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default = "default_thinking_budget")]
+    pub budget: u32,
+}
+
+impl Default for ThinkingSettings {
+    fn default() -> Self {
+        Self {
+            mode: ThinkingMode::Adaptive,
+            effort: None,
+            budget: DEFAULT_THINKING_BUDGET,
+        }
+    }
+}
+
+impl ThinkingSettings {
+    pub fn normalized(self) -> Self {
+        Self {
+            mode: self.mode,
+            effort: normalize_thinking_effort(self.effort.as_deref()),
+            budget: clamp_thinking_budget(self.budget),
+        }
+    }
+}
+
+/// Fast-router dispatch tier controlling how much work runs ahead of `AgentSession`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastRouteMode {
+    /// Plan A ("精简快路由", default): keeps only 6 unambiguous, zero-context
+    /// reflex/window ops (`ignore`, `cancel`, `refuse`, `open`, `launch`, `window`)
+    /// and delegates everything else to `AgentSession`. Disables `dive-compact`.
+    #[default]
+    Slim,
+    /// Direct ("直达主模型"): skips the fast router and compact UIA lane entirely,
+    /// routing every utterance straight into `AgentSession`.
+    Direct,
+    /// Full ("完整快路由"): legacy full fast router (`keys`, `controls`, `folder`,
+    /// `desktop`, `clarify`, etc.) for low-spec / non-KVMem compatibility.
+    Full,
+}
+
+impl FastRouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slim => "slim",
+            Self::Direct => "direct",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Slim => 0,
+            Self::Direct => 1,
+            Self::Full => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Direct,
+            2 => Self::Full,
+            _ => Self::Slim,
+        }
+    }
+
+    /// Strict parser for persisted settings and HUD patches (`slim` | `direct` | `full`).
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slim" => Some(Self::Slim),
+            "direct" => Some(Self::Direct),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Flexible parser for `DIVE_FAST_MODE` and backward-compatible `DIVE_FAST` env vars.
+    pub fn parse_env_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slim" | "1" | "true" | "on" => Some(Self::Slim),
+            "direct" | "0" | "false" | "off" | "none" => Some(Self::Direct),
+            "full" | "legacy" | "all" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Resolve mode with explicit `DIVE_FAST_MODE` taking precedence over legacy `DIVE_FAST`.
+    pub fn resolve_from_env_values(
+        fast_mode_env: Option<&str>,
+        fast_env: Option<&str>,
+    ) -> Self {
+        if let Some(m) = fast_mode_env.and_then(Self::parse_env_value) {
+            return m;
+        }
+        if let Some(m) = fast_env.and_then(Self::parse_env_value) {
+            return m;
+        }
+        Self::Slim
+    }
+
+    pub fn from_env() -> Self {
+        let mode_env = std::env::var("DIVE_FAST_MODE").ok();
+        let fast_env = std::env::var("DIVE_FAST").ok();
+        Self::resolve_from_env_values(mode_env.as_deref(), fast_env.as_deref())
+    }
+
+    /// Whether the `dive-fast` LLM router runs ahead of `AgentSession`.
+    pub fn uses_fast_router(self) -> bool {
+        !matches!(self, Self::Direct)
+    }
+
+    /// Whether the `dive-compact` / `dive-compact-live` UIA control lane is allowed.
+    pub fn allows_compact(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Runtime op allowlist enforced by `fast.rs`.
+    pub fn allows_op(self, op: &str) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Slim => matches!(
+                op,
+                "ignore" | "cancel" | "refuse" | "open" | "launch" | "window"
+            ),
+            Self::Full => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model: String,
     pub kvmem_url: String,
@@ -340,6 +550,8 @@ pub struct EngineConfig {
     pub overlay_actions: bool,
     pub shell_actions: bool,
     pub fast_enabled: bool,
+    #[serde(default)]
+    pub fast_route_mode: FastRouteMode,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
     pub window_visual_refine: bool,
@@ -351,11 +563,48 @@ pub struct EngineConfig {
     pub visual_max_edge: u32,
     pub overlay_max_edge: u32,
     #[serde(default)]
-    pub adaptive_think_budget: u32,
+    pub thinking_mode: ThinkingMode,
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
+    #[serde(default = "default_thinking_budget", alias = "adaptive_think_budget")]
+    pub thinking_budget: u32,
     #[serde(default)]
     pub worker: Option<WorkerConfig>,
     #[serde(default)]
     pub async_worker: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            kvmem_url: String::new(),
+            api_mode: LlmApiMode::default(),
+            api_key: None,
+            defaults: HashMap::new(),
+            allow_apps: false,
+            allow_system_input: false,
+            folder_actions: false,
+            overlay_actions: false,
+            shell_actions: false,
+            fast_enabled: false,
+            fast_route_mode: FastRouteMode::default(),
+            compact_enabled: false,
+            visual_enabled: false,
+            window_visual_refine: false,
+            verify_enabled: false,
+            kvcache_enabled: false,
+            screen_prewarm: false,
+            confirm_destructive: false,
+            visual_max_edge: 0,
+            overlay_max_edge: 0,
+            thinking_mode: ThinkingMode::default(),
+            thinking_effort: None,
+            thinking_budget: DEFAULT_THINKING_BUDGET,
+            worker: None,
+            async_worker: false,
+        }
+    }
 }
 
 impl EngineConfig {
@@ -396,11 +645,22 @@ impl EngineConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024);
-        let adaptive_think_budget = std::env::var("DIVE_ADAPTIVE_THINK_BUDGET")
+        let thinking_mode = std::env::var("DIVE_THINK_MODE")
             .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(1024);
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| ThinkingMode::from_str_lossy(&s))
+            .unwrap_or_default();
+        let thinking_effort =
+            normalize_thinking_effort(std::env::var("DIVE_THINK_EFFORT").ok().as_deref());
+        let raw_budget = std::env::var("DIVE_THINK_BUDGET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DIVE_ADAPTIVE_THINK_BUDGET")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let thinking_budget = parse_thinking_budget(raw_budget.as_deref());
         let env_worker = std::env::var("KVDIVE_WORKER_CMD")
             .ok()
             .map(|s| s.trim().to_string())
@@ -432,6 +692,8 @@ impl EngineConfig {
                     proxy_port,
                 }
             });
+        let fast_route_mode = FastRouteMode::from_env();
+        let fast_enabled = fast_route_mode.uses_fast_router();
         Self {
             model,
             kvmem_url,
@@ -443,7 +705,8 @@ impl EngineConfig {
             folder_actions: allow_apps && allow_system_input && env_on("DIVE_FILES"),
             overlay_actions: allow_apps && allow_system_input && env_on("DIVE_OVERLAY"),
             shell_actions: allow_apps && allow_system_input && env_on("DIVE_SHELL"),
-            fast_enabled: env_on("DIVE_FAST"),
+            fast_enabled,
+            fast_route_mode,
             compact_enabled: env_on("DIVE_COMPACT"),
             visual_enabled: env_on("DIVE_VISUAL"),
             window_visual_refine: env_on("DIVE_WINDOW_REFINE")
@@ -454,12 +717,29 @@ impl EngineConfig {
             confirm_destructive: env_on("DIVE_CONFIRM_GATE"),
             visual_max_edge,
             overlay_max_edge,
-            adaptive_think_budget,
+            thinking_mode,
+            thinking_effort,
+            thinking_budget,
             worker: env_worker,
             async_worker: std::env::var("DIVE_ASYNC_WORKER")
                 .map(|v| v == "1")
                 .unwrap_or(false),
         }
+    }
+
+    /// Effective fast-router mode honoring legacy `fast_enabled: false` overrides.
+    pub fn effective_fast_route_mode(&self) -> FastRouteMode {
+        if !self.fast_enabled {
+            FastRouteMode::Direct
+        } else {
+            self.fast_route_mode
+        }
+    }
+
+    /// Whether the `dive-compact` UIA lane may be warmed or invoked.
+    /// Always `false` in `Slim` and `Direct` modes so a KV cache slot is saved for `AgentSession`.
+    pub fn effective_compact_enabled(&self) -> bool {
+        self.compact_enabled && self.effective_fast_route_mode().allows_compact()
     }
 
     pub fn with_worker(mut self, worker: Option<WorkerConfig>) -> Self {
@@ -492,6 +772,15 @@ impl EngineConfig {
             w.show_terminal = enabled;
         }
         self
+    }
+
+    pub fn thinking_settings(&self) -> ThinkingSettings {
+        ThinkingSettings {
+            mode: self.thinking_mode,
+            effort: self.thinking_effort.clone(),
+            budget: self.thinking_budget,
+        }
+        .normalized()
     }
 }
 
@@ -543,6 +832,31 @@ pub trait DesktopBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Trace one or more continuous freehand mouse strokes (`[[x, y], ...]` in `0..1000`
+    /// window-relative coordinates) with left button held throughout each stroke.
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool> {
+        if strokes.is_empty() {
+            return Ok(false);
+        }
+        let mut any_ok = false;
+        for stroke in strokes {
+            if stroke.len() < 2 {
+                continue;
+            }
+            for win in stroke.windows(2) {
+                let ok = self
+                    .drag_window_relative(target, win[0][0], win[0][1], win[1][0], win[1][1])
+                    .await?;
+                any_ok |= ok;
+            }
+        }
+        Ok(any_ok)
+    }
+
     async fn read_uia(
         &self,
         target: &WindowInfo,
@@ -553,6 +867,12 @@ pub trait DesktopBackend: Send + Sync {
     async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool>;
     async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool>;
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
+    /// Inspect the UIA control located at screen coordinates `(x, y)` (e.g. after a `click_point`)
+    /// and return a concise human-readable description including its live state (such as
+    /// `[selected]` / `[on]`). Defaults to `None` on backends that do not implement hit-testing.
+    async fn control_at_point(&self, _x: i32, _y: i32) -> Option<String> {
+        None
+    }
 
     async fn capture_window(&self, target: &WindowInfo, max_edge: u32) -> Result<String>;
     /// Optional fast path to capture a window directly as a downscaled 8-bit grayscale buffer
@@ -692,6 +1012,11 @@ pub trait InputDriver: Send + Sync {
         to_x: i32,
         to_y: i32,
     ) -> Result<bool>;
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool>;
 }
 
 #[async_trait]
@@ -724,6 +1049,9 @@ pub trait A11yBackend: Send + Sync {
     async fn invoke_uia(&self, target: &WindowInfo, key: &str, select_only: bool) -> Result<bool>;
     async fn set_value_uia(&self, target: &WindowInfo, key: &str, text: &str) -> Result<bool>;
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool>;
+    async fn control_at_point(&self, _x: i32, _y: i32) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait]
@@ -788,6 +1116,13 @@ impl<T: DesktopBackend + ?Sized> InputDriver for T {
     ) -> Result<bool> {
         DesktopBackend::drag_window_relative(self, target, fx, fy, tx, ty).await
     }
+    async fn stroke_paths(
+        &self,
+        target: &WindowInfo,
+        strokes: &[Vec<[i32; 2]>],
+    ) -> Result<bool> {
+        DesktopBackend::stroke_paths(self, target, strokes).await
+    }
 }
 
 #[async_trait]
@@ -838,6 +1173,9 @@ impl<T: DesktopBackend + ?Sized> A11yBackend for T {
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
         DesktopBackend::click_uia(self, target, key).await
     }
+    async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+        DesktopBackend::control_at_point(self, x, y).await
+    }
 }
 
 #[async_trait]
@@ -846,4 +1184,181 @@ impl<T: DesktopBackend + ?Sized> ConfirmGate for T {
         DesktopBackend::request_confirmation(self, req).await
     }
 }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_adaptive_think_budget(raw: Option<&str>) -> u32 {
+    parse_thinking_budget(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_think_budget_defaults_to_256_and_honors_explicit_zero() {
+        assert_eq!(parse_adaptive_think_budget(None), 256);
+        assert_eq!(parse_adaptive_think_budget(Some("")), 256);
+        assert_eq!(parse_adaptive_think_budget(Some("invalid")), 256);
+        assert_eq!(parse_adaptive_think_budget(Some("0")), 0);
+        assert_eq!(parse_adaptive_think_budget(Some(" 0 ")), 0);
+        assert_eq!(parse_adaptive_think_budget(Some("384")), 384);
+        assert_eq!(parse_adaptive_think_budget(Some("4096")), 4096);
+        assert_eq!(parse_adaptive_think_budget(Some("32768")), 32_768);
+        assert_eq!(parse_adaptive_think_budget(Some("65536")), 32_768);
+    }
+
+    #[test]
+    fn thinking_mode_serde_and_lossy_parsing() {
+        assert_eq!(ThinkingMode::default(), ThinkingMode::Adaptive);
+        for (raw, expected) in [
+            ("adaptive", ThinkingMode::Adaptive),
+            (" AUTO ", ThinkingMode::Adaptive),
+            ("on", ThinkingMode::On),
+            ("Always", ThinkingMode::On),
+            ("off", ThinkingMode::Off),
+            ("FALSE", ThinkingMode::Off),
+            ("server", ThinkingMode::Server),
+            ("passthrough", ThinkingMode::Server),
+            ("unknown", ThinkingMode::Adaptive),
+            ("", ThinkingMode::Adaptive),
+        ] {
+            assert_eq!(ThinkingMode::from_str_lossy(raw), expected, "raw={:?}", raw);
+        }
+        assert_eq!(ThinkingMode::parse_strict("bogus"), None);
+
+        for (mode, wire) in [
+            (ThinkingMode::Adaptive, "\"adaptive\""),
+            (ThinkingMode::On, "\"on\""),
+            (ThinkingMode::Off, "\"off\""),
+            (ThinkingMode::Server, "\"server\""),
+        ] {
+            let s = serde_json::to_string(&mode).unwrap();
+            assert_eq!(s, wire);
+            let rt: ThinkingMode = serde_json::from_str(&s).unwrap();
+            assert_eq!(rt, mode);
+        }
+    }
+
+    #[test]
+    fn thinking_effort_and_settings_normalize_cleanly() {
+        assert_eq!(normalize_thinking_effort(None), None);
+        assert_eq!(normalize_thinking_effort(Some("")), None);
+        assert_eq!(normalize_thinking_effort(Some("   ")), None);
+        assert_eq!(normalize_thinking_effort(Some("default")), None);
+        assert_eq!(normalize_thinking_effort(Some("AUTO")), None);
+        assert_eq!(normalize_thinking_effort(Some("bogus")), None);
+        assert_eq!(normalize_thinking_effort(Some(" Low ")).as_deref(), Some("low"));
+        assert_eq!(normalize_thinking_effort(Some("MEDIUM")).as_deref(), Some("medium"));
+        assert_eq!(normalize_thinking_effort(Some("High")).as_deref(), Some("high"));
+        assert_eq!(normalize_thinking_effort(Some(" XHigh ")).as_deref(), Some("xhigh"));
+
+        let s = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some(" HIGH ".into()),
+            budget: 99_999,
+        }
+        .normalized();
+        assert_eq!(s.mode, ThinkingMode::On);
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        assert_eq!(s.budget, MAX_THINKING_BUDGET);
+    }
+
+    #[test]
+    fn fast_route_mode_env_parsing_and_capabilities() {
+        assert_eq!(FastRouteMode::default(), FastRouteMode::Slim);
+        // Unset -> Slim
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(None, None),
+            FastRouteMode::Slim
+        );
+        // Backward-compatible DIVE_FAST values
+        for raw in ["0", "false", "FALSE", "off", "direct", "none"] {
+            assert_eq!(
+                FastRouteMode::resolve_from_env_values(None, Some(raw)),
+                FastRouteMode::Direct,
+                "DIVE_FAST={raw} must map to Direct"
+            );
+        }
+        for raw in ["full", "FULL", "legacy", "all"] {
+            assert_eq!(
+                FastRouteMode::resolve_from_env_values(None, Some(raw)),
+                FastRouteMode::Full,
+                "DIVE_FAST={raw} must map to Full"
+            );
+        }
+        for raw in ["slim", "1", "true", "on"] {
+            assert_eq!(
+                FastRouteMode::resolve_from_env_values(None, Some(raw)),
+                FastRouteMode::Slim,
+                "DIVE_FAST={raw} must map to Slim"
+            );
+        }
+        // DIVE_FAST_MODE takes precedence over DIVE_FAST
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("direct"), Some("full")),
+            FastRouteMode::Direct
+        );
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("full"), Some("0")),
+            FastRouteMode::Full
+        );
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("slim"), Some("0")),
+            FastRouteMode::Slim
+        );
+        // Invalid DIVE_FAST_MODE falls back cleanly to valid DIVE_FAST or Slim
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("bogus"), Some("full")),
+            FastRouteMode::Full
+        );
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("bogus"), None),
+            FastRouteMode::Slim
+        );
+        // Strict parser rejects booleans/aliases reserved for env vars
+        assert_eq!(FastRouteMode::parse_strict("slim"), Some(FastRouteMode::Slim));
+        assert_eq!(
+            FastRouteMode::parse_strict("DIRECT"),
+            Some(FastRouteMode::Direct)
+        );
+        assert_eq!(FastRouteMode::parse_strict("full"), Some(FastRouteMode::Full));
+        assert_eq!(FastRouteMode::parse_strict("legacy"), None);
+        assert_eq!(FastRouteMode::parse_strict("1"), None);
+
+        // Capability and allowlist contracts
+        assert!(FastRouteMode::Slim.uses_fast_router());
+        assert!(!FastRouteMode::Slim.allows_compact());
+        assert!(!FastRouteMode::Direct.uses_fast_router());
+        assert!(!FastRouteMode::Direct.allows_compact());
+        assert!(FastRouteMode::Full.uses_fast_router());
+        assert!(FastRouteMode::Full.allows_compact());
+
+        for op in ["ignore", "cancel", "refuse", "open", "launch", "window"] {
+            assert!(FastRouteMode::Slim.allows_op(op), "Slim must allow {op}");
+            assert!(!FastRouteMode::Direct.allows_op(op));
+            assert!(FastRouteMode::Full.allows_op(op));
+        }
+        for op in [
+            "keys", "controls", "folder", "mkdir", "rename", "copy", "desktop", "clarify",
+            "delegate", "unknown",
+        ] {
+            assert!(!FastRouteMode::Slim.allows_op(op), "Slim must reject {op}");
+        }
+
+        // Legacy EngineConfig { fast_enabled: false, .. } forces Direct & disables compact
+        let mut cfg = EngineConfig {
+            fast_enabled: false,
+            fast_route_mode: FastRouteMode::Full,
+            compact_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_fast_route_mode(), FastRouteMode::Direct);
+        assert!(!cfg.effective_compact_enabled());
+        cfg.fast_enabled = true;
+        assert_eq!(cfg.effective_fast_route_mode(), FastRouteMode::Full);
+        assert!(cfg.effective_compact_enabled());
+        cfg.fast_route_mode = FastRouteMode::Slim;
+        assert!(!cfg.effective_compact_enabled());
+    }
 }

@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::BSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -19,15 +19,20 @@ use windows::Win32::System::Ole::{
     SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, ToggleState_On, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TogglePatternId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_CONTROLTYPE_ID,
+    IUIAutomationValuePattern, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
+    UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -43,6 +48,11 @@ enum UiaCmd {
     },
     FocusedControl {
         reply: tokio::sync::oneshot::Sender<Option<(u32, String)>>,
+    },
+    ElementAtPoint {
+        x: i32,
+        y: i32,
+        reply: tokio::sync::oneshot::Sender<Option<String>>,
     },
     Invoke {
         hwnd: isize,
@@ -109,6 +119,9 @@ impl UiaWorker {
                             UiaCmd::FocusedControl { reply } => {
                                 let _ = reply.send(None);
                             }
+                            UiaCmd::ElementAtPoint { reply, .. } => {
+                                let _ = reply.send(None);
+                            }
                             UiaCmd::Invoke { reply, .. }
                             | UiaCmd::SetValue { reply, .. }
                             | UiaCmd::Click { reply, .. } => {
@@ -122,6 +135,10 @@ impl UiaWorker {
                     match cmd {
                         UiaCmd::FocusedControl { reply } => {
                             let res = focused_control_sync(auto);
+                            let _ = reply.send(res);
+                        }
+                        UiaCmd::ElementAtPoint { x, y, reply } => {
+                            let res = element_at_point_sync(auto, x, y);
                             let _ = reply.send(res);
                         }
                         UiaCmd::ReadTree {
@@ -200,6 +217,25 @@ impl UiaWorker {
             return None;
         }
         tokio::time::timeout(Duration::from_millis(120), rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
+    }
+
+    pub async fn element_at_point(&self, x: i32, y: i32) -> Option<String> {
+        if self.busy.load(Ordering::Acquire) {
+            return None;
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(UiaCmd::ElementAtPoint { x, y, reply })
+            .is_err()
+        {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_millis(100), rx)
             .await
             .ok()?
             .ok()
@@ -418,30 +454,19 @@ fn inspect_element(
 
         let (select_pattern, mut selected) =
             if matches!(kind, "TabItem" | "RadioButton" | "ListItem") {
-                if let Ok(sp) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                    UIA_SelectionItemPatternId,
-                ) {
-                    (
-                        true,
-                        sp.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false),
-                    )
-                } else {
-                    (false, false)
+                match read_selection_state(el) {
+                    Some(sel) => (true, sel),
+                    None => (false, false),
                 }
             } else {
                 (false, false)
             };
 
         if matches!(kind, "CheckBox" | "Button" | "MenuItem") {
-            if let Ok(tp) =
-                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-            {
+            if let Some(ts) = read_toggle_state(el) {
                 invoke_pattern = true;
                 if kind == "CheckBox" {
-                    selected = tp
-                        .CurrentToggleState()
-                        .map(|s| s == ToggleState_On)
-                        .unwrap_or(false);
+                    selected = ts == ToggleStateKind::On;
                 }
             }
         }
@@ -754,4 +779,666 @@ fn click_sync(
         }
     }
     Ok((false, None))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleStateKind {
+    On,
+    Off,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpandStateKind {
+    Expanded,
+    Collapsed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PointControlInfo {
+    kind: &'static str,
+    name: String,
+    value: Option<String>,
+    enabled: bool,
+    toggle_state: Option<ToggleStateKind>,
+    selected: Option<bool>,
+    expanded: Option<ExpandStateKind>,
+}
+
+impl Default for PointControlInfo {
+    fn default() -> Self {
+        Self {
+            kind: "Other",
+            name: String::new(),
+            value: None,
+            enabled: true,
+            toggle_state: None,
+            selected: None,
+            expanded: None,
+        }
+    }
+}
+
+unsafe fn read_toggle_state(el: &IUIAutomationElement) -> Option<ToggleStateKind> {
+    let tp = el
+        .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+        .ok()?;
+    match tp.CurrentToggleState().ok()? {
+        s if s == ToggleState_On => Some(ToggleStateKind::On),
+        s if s == ToggleState_Off => Some(ToggleStateKind::Off),
+        s if s == ToggleState_Indeterminate => Some(ToggleStateKind::Indeterminate),
+        _ => None,
+    }
+}
+
+unsafe fn read_selection_state(el: &IUIAutomationElement) -> Option<bool> {
+    let sp = el
+        .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        .ok()?;
+    Some(sp.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false))
+}
+
+unsafe fn read_expand_state(el: &IUIAutomationElement) -> Option<ExpandStateKind> {
+    let ep = el
+        .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+        .ok()?;
+    match ep.CurrentExpandCollapseState().ok()? {
+        s if s == ExpandCollapseState_Expanded => Some(ExpandStateKind::Expanded),
+        s if s == ExpandCollapseState_Collapsed => Some(ExpandStateKind::Collapsed),
+        _ => None,
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn point_control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
+    let (kind, _) = control_type_name(ct);
+    if kind != "Other" {
+        return kind;
+    }
+    match ct {
+        UIA_SplitButtonControlTypeId => "SplitButton",
+        UIA_SliderControlTypeId => "Slider",
+        UIA_SpinnerControlTypeId => "Spinner",
+        UIA_PaneControlTypeId => "Pane",
+        UIA_WindowControlTypeId => "Window",
+        UIA_GroupControlTypeId => "Group",
+        UIA_ImageControlTypeId => "Image",
+        UIA_CustomControlTypeId => "Custom",
+        UIA_ToolBarControlTypeId => "ToolBar",
+        UIA_MenuBarControlTypeId => "MenuBar",
+        UIA_TitleBarControlTypeId => "TitleBar",
+        _ => "Other",
+    }
+}
+
+fn is_primary_interactive_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Button"
+            | "CheckBox"
+            | "RadioButton"
+            | "MenuItem"
+            | "TabItem"
+            | "ComboBox"
+            | "Edit"
+            | "Hyperlink"
+            | "ListItem"
+            | "TreeItem"
+            | "DataItem"
+            | "HeaderItem"
+            | "SplitButton"
+            | "Slider"
+            | "Spinner"
+    )
+}
+
+fn is_container_boundary_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Window" | "Document" | "ToolBar" | "MenuBar" | "TitleBar"
+    )
+}
+
+fn is_noisy_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Pane"
+            | "Window"
+            | "Group"
+            | "Image"
+            | "Custom"
+            | "Document"
+            | "ToolBar"
+            | "MenuBar"
+            | "TitleBar"
+            | "Other"
+    )
+}
+
+/// Strip Private Use Area icon-font glyphs (Segoe MDL2 / Fluent Icons), control characters,
+/// collapse whitespace, replace embedded double-quotes, and truncate cleanly.
+fn sanitize_control_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if (0xE000..=0xF8FF).contains(&code) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        let mapped = if ch == '"' { '\'' } else { ch };
+        out.push(mapped);
+        prev_space = false;
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn format_point_control(info: &PointControlInfo) -> Option<String> {
+    let clean_name = sanitize_control_text(&info.name, 48);
+    let clean_val = info
+        .value
+        .as_deref()
+        .map(|v| sanitize_control_text(v, 32))
+        .filter(|v| !v.is_empty() && v != &clean_name);
+
+    let has_interactive_state = info.toggle_state.is_some()
+        || info.selected.is_some()
+        || info.expanded.is_some()
+        || !info.enabled;
+
+    if is_noisy_container_kind(info.kind) {
+        // Pure canvases, unnamed panes, bare windows, and static images/documents must not
+        // pollute click receipts. Only retain a Custom container if it has BOTH a real name
+        // and an explicit interactive UIA pattern state (e.g. a custom toggle widget).
+        if info.kind != "Custom" || clean_name.is_empty() || !has_interactive_state {
+            return None;
+        }
+    } else if info.kind == "Text" {
+        if clean_name.is_empty() {
+            return None;
+        }
+    } else if clean_name.is_empty() && clean_val.is_none() && !has_interactive_state {
+        // Keep unambiguous unnamed input/choice widgets as a minimal kind label; drop
+        // unlabeled generic items/buttons with no state so icon wrappers don't leak noise.
+        if !matches!(
+            info.kind,
+            "Edit" | "ComboBox" | "Slider" | "Spinner" | "CheckBox" | "RadioButton"
+        ) {
+            return None;
+        }
+    }
+
+    let mut out = String::from(info.kind);
+    if !clean_name.is_empty() {
+        out.push_str(" \"");
+        out.push_str(&clean_name);
+        out.push('"');
+    }
+    if let Some(val) = clean_val {
+        out.push_str(" value=\"");
+        out.push_str(&val);
+        out.push('"');
+    }
+
+    let mut tags: Vec<&'static str> = Vec::new();
+    if let Some(ts) = info.toggle_state {
+        tags.push(match ts {
+            ToggleStateKind::On => "on",
+            ToggleStateKind::Off => "off",
+            ToggleStateKind::Indeterminate => "indeterminate",
+        });
+    }
+    if let Some(sel) = info.selected {
+        if sel {
+            tags.push("selected");
+        } else if info.toggle_state.is_none() {
+            tags.push("unselected");
+        }
+    }
+    if let Some(exp) = info.expanded {
+        tags.push(match exp {
+            ExpandStateKind::Expanded => "expanded",
+            ExpandStateKind::Collapsed => "collapsed",
+        });
+    }
+    if !info.enabled {
+        tags.push("disabled");
+    }
+
+    if !tags.is_empty() {
+        out.push_str(" [");
+        out.push_str(&tags.join(", "));
+        out.push(']');
+    }
+    Some(out)
+}
+
+/// Resolve a hit-tested leaf and up to a few ancestor controls (`chain[0]` is the leaf returned
+/// by `ElementFromPoint`, followed by immediate ControlView parents). Promotes presentational
+/// child leaves (e.g. `Image`/`Text` inside a WinUI `Button`/`ListItem`) to their interactive
+/// parent without crossing window/document/toolbar boundaries.
+fn resolve_point_control_chain(chain: &[PointControlInfo]) -> Option<String> {
+    let leaf = chain.first()?;
+    if is_container_boundary_kind(leaf.kind) {
+        return None;
+    }
+    if is_primary_interactive_kind(leaf.kind) {
+        if let Some(formatted) = format_point_control(leaf) {
+            return Some(formatted);
+        }
+    }
+
+    let leaf_text = if leaf.kind == "Text" {
+        let s = sanitize_control_text(&leaf.name, 48);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    } else {
+        None
+    };
+
+    for anc in chain.iter().skip(1) {
+        if is_container_boundary_kind(anc.kind) {
+            break;
+        }
+        if is_primary_interactive_kind(anc.kind) {
+            let mut merged = anc.clone();
+            if sanitize_control_text(&merged.name, 48).is_empty() {
+                if let Some(ref txt) = leaf_text {
+                    merged.name = txt.clone();
+                }
+            }
+            if let Some(formatted) = format_point_control(&merged) {
+                return Some(formatted);
+            }
+        }
+    }
+
+    format_point_control(leaf)
+}
+
+fn inspect_point_element(el: &IUIAutomationElement) -> Option<PointControlInfo> {
+    unsafe {
+        let ct = el.CurrentControlType().ok()?;
+        let kind = point_control_type_name(ct);
+        if is_container_boundary_kind(kind) {
+            return Some(PointControlInfo {
+                kind,
+                ..Default::default()
+            });
+        }
+        let mut name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+        if sanitize_control_text(&name, 48).is_empty() {
+            if let Ok(help) = el.CurrentHelpText() {
+                let h = help.to_string();
+                if !sanitize_control_text(&h, 48).is_empty() {
+                    name = h;
+                }
+            }
+        }
+        let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let password = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+
+        let value = if !password && matches!(kind, "Edit" | "ComboBox" | "Slider" | "Spinner") {
+            el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|vp| vp.CurrentValue().ok())
+                .map(|v| v.to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let check_patterns = is_primary_interactive_kind(kind) || kind == "Custom";
+        let toggle_state = if check_patterns {
+            read_toggle_state(el)
+        } else {
+            None
+        };
+        let selected = if check_patterns {
+            read_selection_state(el)
+        } else {
+            None
+        };
+        let expanded = if matches!(
+            kind,
+            "ComboBox" | "SplitButton" | "Button" | "MenuItem" | "TreeItem"
+        ) {
+            read_expand_state(el)
+        } else {
+            None
+        };
+
+        Some(PointControlInfo {
+            kind,
+            name,
+            value,
+            enabled,
+            toggle_state,
+            selected,
+            expanded,
+        })
+    }
+}
+
+fn element_at_point_sync(auto: &IUIAutomation, x: i32, y: i32) -> Option<String> {
+    let leaf = unsafe { auto.ElementFromPoint(POINT { x, y }).ok()? };
+    let leaf_info = inspect_point_element(&leaf)?;
+    if is_container_boundary_kind(leaf_info.kind) {
+        return None;
+    }
+    if is_primary_interactive_kind(leaf_info.kind) {
+        if let Some(formatted) = format_point_control(&leaf_info) {
+            return Some(formatted);
+        }
+    }
+
+    let mut chain = vec![leaf_info];
+    if let Ok(walker) = unsafe { auto.ControlViewWalker() } {
+        let mut cur = leaf;
+        for _ in 0..3 {
+            let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+                break;
+            };
+            if let Some(pinfo) = inspect_point_element(&parent) {
+                let stop = is_container_boundary_kind(pinfo.kind);
+                chain.push(pinfo);
+                if stop {
+                    break;
+                }
+            }
+            cur = parent;
+        }
+    }
+    resolve_point_control_chain(&chain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        format_point_control, resolve_point_control_chain, sanitize_control_text, ExpandStateKind,
+        PointControlInfo, ToggleStateKind,
+    };
+
+    #[test]
+    fn formats_interactive_controls_and_uia_pattern_states() {
+        let selected_btn = PointControlInfo {
+            kind: "Button",
+            name: "三角形".into(),
+            selected: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&selected_btn).as_deref(),
+            Some("Button \"三角形\" [selected]")
+        );
+
+        let checked_box = PointControlInfo {
+            kind: "CheckBox",
+            name: "填充".into(),
+            toggle_state: Some(ToggleStateKind::On),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&checked_box).as_deref(),
+            Some("CheckBox \"填充\" [on]")
+        );
+
+        let unchecked_box = PointControlInfo {
+            kind: "CheckBox",
+            name: "轮廓".into(),
+            toggle_state: Some(ToggleStateKind::Off),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&unchecked_box).as_deref(),
+            Some("CheckBox \"轮廓\" [off]")
+        );
+
+        let indet_box = PointControlInfo {
+            kind: "CheckBox",
+            name: "全选".into(),
+            toggle_state: Some(ToggleStateKind::Indeterminate),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&indet_box).as_deref(),
+            Some("CheckBox \"全选\" [indeterminate]")
+        );
+
+        let menu_item = PointControlInfo {
+            kind: "MenuItem",
+            name: "保存".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&menu_item).as_deref(),
+            Some("MenuItem \"保存\"")
+        );
+
+        let disabled_btn = PointControlInfo {
+            kind: "Button",
+            name: "提交".into(),
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&disabled_btn).as_deref(),
+            Some("Button \"提交\" [disabled]")
+        );
+
+        let combo = PointControlInfo {
+            kind: "ComboBox",
+            name: "粗细".into(),
+            value: Some("3 px".into()),
+            expanded: Some(ExpandStateKind::Expanded),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&combo).as_deref(),
+            Some("ComboBox \"粗细\" value=\"3 px\" [expanded]")
+        );
+
+        let unselected_item = PointControlInfo {
+            kind: "ListItem",
+            name: "矩形".into(),
+            selected: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&unselected_item).as_deref(),
+            Some("ListItem \"矩形\" [unselected]")
+        );
+
+        // Toggle On + selected=false should not emit contradictory "unselected"
+        let toggle_and_unselected = PointControlInfo {
+            kind: "Button",
+            name: "粗体".into(),
+            toggle_state: Some(ToggleStateKind::On),
+            selected: Some(false),
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&toggle_and_unselected).as_deref(),
+            Some("Button \"粗体\" [on, disabled]")
+        );
+
+        // Unnamed Edit keeps minimal kind label; unnamed stateless Button drops noise;
+        // unnamed stateful Button keeps state tag.
+        assert_eq!(
+            format_point_control(&PointControlInfo {
+                kind: "Edit",
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("Edit")
+        );
+        assert_eq!(
+            format_point_control(&PointControlInfo {
+                kind: "Button",
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            format_point_control(&PointControlInfo {
+                kind: "Button",
+                selected: Some(true),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("Button [selected]")
+        );
+    }
+
+    #[test]
+    fn filters_pure_canvas_unnamed_panes_and_bare_windows() {
+        for noisy in [
+            PointControlInfo {
+                kind: "Pane",
+                name: String::new(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Pane",
+                name: "Canvas".into(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Group",
+                name: "Shapes".into(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Window",
+                name: "无标题 - 画图".into(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Document",
+                name: "Example Page".into(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Image",
+                name: String::new(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Custom",
+                name: String::new(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Text",
+                name: "\u{E710}   ".into(),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                format_point_control(&noisy),
+                None,
+                "expected None for {noisy:?}"
+            );
+        }
+
+        // Custom widget with BOTH real name and explicit toggle state is kept
+        let custom_toggle = PointControlInfo {
+            kind: "Custom",
+            name: "静音".into(),
+            toggle_state: Some(ToggleStateKind::On),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_point_control(&custom_toggle).as_deref(),
+            Some("Custom \"静音\" [on]")
+        );
+    }
+
+    #[test]
+    fn promotes_icon_or_text_leaf_to_interactive_parent_within_window_boundary() {
+        // WinUI 3 / Ribbon icon inside a selectable ListItem
+        let chain = vec![
+            PointControlInfo {
+                kind: "Image",
+                name: String::new(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "ListItem",
+                name: "三角形".into(),
+                selected: Some(true),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            resolve_point_control_chain(&chain).as_deref(),
+            Some("ListItem \"三角形\" [selected]")
+        );
+
+        // Text child inside an unnamed toggle button inherits the leaf label
+        let unnamed_parent_chain = vec![
+            PointControlInfo {
+                kind: "Text",
+                name: "填充".into(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Button",
+                name: String::new(),
+                toggle_state: Some(ToggleStateKind::On),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            resolve_point_control_chain(&unnamed_parent_chain).as_deref(),
+            Some("Button \"填充\" [on]")
+        );
+
+        // Canvas Pane inside Window must stop at Window boundary and return None
+        let canvas_chain = vec![
+            PointControlInfo {
+                kind: "Pane",
+                name: String::new(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Window",
+                name: "画图".into(),
+                ..Default::default()
+            },
+            PointControlInfo {
+                kind: "Button",
+                name: "ShouldNotCrossBoundary".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(resolve_point_control_chain(&canvas_chain), None);
+    }
+
+    #[test]
+    fn sanitizes_icon_glyphs_whitespace_quotes_and_truncates() {
+        assert_eq!(
+            sanitize_control_text(" \u{E710}  \"三角形\"\n\t按钮 ", 48),
+            "'三角形' 按钮"
+        );
+        assert_eq!(sanitize_control_text("\u{E700}\u{E701}", 48), "");
+        assert_eq!(sanitize_control_text("abcdefghij", 6), "abcde…");
+    }
 }

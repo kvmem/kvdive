@@ -41,11 +41,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, FindWindowExW,
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow, ASFW_ANY,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -58,6 +58,80 @@ const SID_STOPLEVELBROWSER: GUID = GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00A
 pub fn is_overlay_title(title: &str) -> bool {
     let t = title.trim();
     t == "KV-Dive HUD" || t == "KV-Dive Halo" || t == "KV-Dive Aura"
+}
+
+fn normalized_proc_stem(proc_name: &str) -> String {
+    let trimmed = proc_name.trim().trim_matches('"');
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let low = base.to_ascii_lowercase();
+    low.strip_suffix(".exe").unwrap_or(&low).to_string()
+}
+
+/// Windows touch-keyboard, handwriting canvas, and text-input host ghost windows
+/// (`TabTip`, `TextInputHost`, `Shell Handwriting Canvas`, etc.) that must never enter
+/// switchable, closeable, or foreground window candidate lists.
+pub fn is_system_input_ghost_window(proc_name: &str, title: &str, class_name: &str) -> bool {
+    let proc_stem = normalized_proc_stem(proc_name);
+    if matches!(
+        proc_stem.as_str(),
+        "tabtip" | "tabtip32" | "textinputhost" | "inputapp"
+    ) {
+        return true;
+    }
+
+    let trimmed_title = title.trim();
+    let title_low = trimmed_title.to_ascii_lowercase();
+    if matches!(
+        title_low.as_str(),
+        "shell handwriting canvas"
+            | "windows input experience"
+            | "windows 输入体验"
+            | "microsoft text input application"
+            | "tablet pc input panel"
+            | "touch keyboard"
+            | "tabtip"
+    ) || matches!(trimmed_title, "触摸键盘" | "手写面板")
+    {
+        return true;
+    }
+
+    let class_low = class_name.trim().to_ascii_lowercase();
+    class_low.starts_with("iptip_main_window")
+        || matches!(
+            class_low.as_str(),
+            "tabtip"
+                | "tabletinputpanel"
+                | "shellhandwritingcanvas"
+                | "shell_handwriting_canvas"
+                | "shell_inputswitchtoplevelwindow"
+                | "shell_inputswitchdismissoverlay"
+        )
+}
+
+/// Unified window exclusion predicate applied unconditionally across both
+/// `foreground_only=true` and `foreground_only=false` window enumeration paths.
+pub(crate) fn should_exclude_window(proc_name: &str, title: &str, class_name: &str) -> bool {
+    is_overlay_title(title) || is_system_input_ghost_window(proc_name, title, class_name)
+}
+
+/// Returns true if a window (including any UWP hosted process) should be kept in
+/// `list_windows_sync` results, regardless of `foreground_only`.
+pub(crate) fn should_include_listed_window(
+    proc_name: &str,
+    uwp_name: Option<&str>,
+    title: &str,
+    class_name: &str,
+    _foreground_only: bool,
+) -> bool {
+    if should_exclude_window(proc_name, title, class_name) {
+        return false;
+    }
+    if let Some(uwp) = uwp_name {
+        if is_system_input_ghost_window(uwp, title, class_name) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Windows that must never be clicked by desktop overlay grounding (assistant UI only).
@@ -93,6 +167,17 @@ pub fn window_title(hwnd: HWND) -> String {
         }
         let mut buf = vec![0u16; (len as usize).min(256) + 1];
         let n = GetWindowTextW(hwnd, &mut buf);
+        if n <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+pub fn window_class_name(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut buf);
         if n <= 0 {
             return String::new();
         }
@@ -357,15 +442,26 @@ fn extract_existing_file_arg_for_title(cmdline: &str, title: &str) -> Option<Str
 }
 
 /// Query active Explorer folder path AND selected file/folder paths via ShellWindows COM
-/// without spawning PowerShell.
+/// without spawning PowerShell. On Windows 11 tabbed File Explorer, all tabs share the same
+/// top-level `CabinetWClass` HWND, so we match `IShellBrowser::GetWindow()` against the
+/// active `ShellTabWindowClass` child window (first in Z-order) rather than always returning Tab 1.
 fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let need_uninit = hr.is_ok();
+        let active_tab_hwnd = FindWindowExW(
+            target_hwnd,
+            HWND::default(),
+            w!("ShellTabWindowClass"),
+            PCWSTR::null(),
+        )
+        .ok()
+        .filter(|h| !h.0.is_null());
         let res = (|| -> Option<(Option<String>, Vec<String>)> {
             let sw: IShellWindows =
                 CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
             let count = sw.Count().ok()?;
+            let mut fallback: Option<(Option<String>, Vec<String>)> = None;
             for i in 0..count {
                 let idx = VARIANT::from(i);
                 let Ok(disp) = sw.Item(&idx) else { continue };
@@ -382,6 +478,13 @@ fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<Stri
                 let Ok(browser) = sp.QueryService::<IShellBrowser>(&SID_STOPLEVELBROWSER) else {
                     continue;
                 };
+                let is_active_tab = match active_tab_hwnd {
+                    Some(tab_h) => browser.GetWindow().map(|bh| bh == tab_h).unwrap_or(false),
+                    None => true,
+                };
+                if !is_active_tab && fallback.is_some() {
+                    continue;
+                }
                 let Ok(view) = browser.QueryActiveShellView() else {
                     continue;
                 };
@@ -425,9 +528,14 @@ fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<Stri
                         }
                     }
                 }
-                return Some((folder, selected_files));
+                if is_active_tab {
+                    return Some((folder, selected_files));
+                }
+                if fallback.is_none() {
+                    fallback = Some((folder, selected_files));
+                }
             }
-            None
+            fallback
         })();
         if need_uninit {
             CoUninitialize();
@@ -505,21 +613,29 @@ pub fn sample_window_luma_grid(hwnd: HWND, gw: i32, gh: i32) -> Option<String> {
     }
 }
 
-/// Keep titled visible windows and untitled foreground/owned modal confirmation dialogs
-/// (e.g. Electron/Qt/Office unsaved-changes alerts), while filtering tiny helper popups
-/// and non-activating tool/overlay bars.
+/// Keep titled visible windows and untitled interactive modal dialogs (e.g. Electron/Qt/Office
+/// unsaved-changes alerts and Windows XAML foreground app-chooser/flyout modals that set
+/// `WS_EX_TOOLWINDOW` only to stay off the taskbar), while filtering non-activating floating
+/// tool/overlay bars (`WS_EX_NOACTIVATE`), background toolwindows, and tiny helper popups.
 pub(crate) fn should_keep_top_level_window(
     title_empty: bool,
     is_fg: bool,
     has_owner: bool,
-    is_tool_or_noactivate: bool,
+    is_toolwindow: bool,
+    is_noactivate: bool,
     width: i32,
     height: i32,
 ) -> bool {
     if !title_empty {
         return true;
     }
-    (is_fg || has_owner) && !is_tool_or_noactivate && width >= 120 && height >= 60
+    if is_noactivate {
+        return false;
+    }
+    if is_toolwindow {
+        return is_fg && width >= 180 && height >= 120;
+    }
+    (is_fg || has_owner) && width >= 120 && height >= 60
 }
 
 pub fn enum_visible_hwnds() -> Vec<HWND> {
@@ -531,12 +647,20 @@ pub fn enum_visible_hwnds() -> Vec<HWND> {
         if IsWindowVisible(hwnd).as_bool() && !is_cloaked(hwnd) {
             let state = &mut *(lp.0 as *mut EnumState);
             let title_empty = GetWindowTextLengthW(hwnd) <= 0;
-            let keep = if !title_empty {
-                let title = window_title(hwnd);
-                !is_overlay_title(&title)
+            let title = if title_empty {
+                String::new()
+            } else {
+                window_title(hwnd)
+            };
+            let class_name = window_class_name(hwnd);
+            let keep = if should_exclude_window("", &title, &class_name) {
+                false
+            } else if !title_empty {
+                true
             } else {
                 let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                let is_tool_or_noactivate = (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0;
+                let is_toolwindow = (ex & WS_EX_TOOLWINDOW.0) != 0;
+                let is_noactivate = (ex & WS_EX_NOACTIVATE.0) != 0;
                 let has_owner = GetWindow(hwnd, GW_OWNER)
                     .map(|h| !h.0.is_null())
                     .unwrap_or(false);
@@ -547,13 +671,24 @@ pub fn enum_visible_hwnds() -> Vec<HWND> {
                     true,
                     hwnd == state.fg,
                     has_owner,
-                    is_tool_or_noactivate,
+                    is_toolwindow,
+                    is_noactivate,
                     w,
                     h,
                 )
             };
             if keep {
-                state.out.push(hwnd);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let is_ghost_proc = pid != 0
+                    && process_info(pid)
+                        .map(|(_, pname, _)| {
+                            is_system_input_ghost_window(&pname, &title, &class_name)
+                        })
+                        .unwrap_or(false);
+                if !is_ghost_proc {
+                    state.out.push(hwnd);
+                }
             }
         }
         BOOL(1)
@@ -588,7 +723,8 @@ pub fn list_windows_sync(
     let mut rows = Vec::with_capacity(handles.len());
     for h in handles {
         let title = window_title(h);
-        if foreground_only && is_overlay_title(&title) {
+        let class_name = window_class_name(h);
+        if should_exclude_window("", &title, &class_name) {
             continue;
         }
         let mut pid = 0u32;
@@ -601,7 +737,7 @@ pub fn list_windows_sync(
         let Some((exe, name, start)) = process_info(pid) else {
             continue;
         };
-        if name.eq_ignore_ascii_case("TextInputHost") {
+        if should_exclude_window(&name, &title, &class_name) {
             continue;
         }
         let uwp = if name.eq_ignore_ascii_case("ApplicationFrameHost") {
@@ -614,6 +750,15 @@ pub fn list_windows_sync(
         } else {
             None
         };
+        if !should_include_listed_window(
+            &name,
+            uwp.as_deref(),
+            &title,
+            &class_name,
+            foreground_only,
+        ) {
+            continue;
+        }
         let active = h == fg;
         let min = unsafe { IsIconic(h).as_bool() };
         let bounds = crate::capture_win::clamped_window_rect(h)
@@ -750,6 +895,7 @@ pub fn bring_to_front(hwnd: HWND) -> bool {
                 ki: KEYBDINPUT {
                     wVk: VK_MENU,
                     dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                    dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,
                     ..Default::default()
                 },
             },
@@ -826,7 +972,8 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
         return Ok(false);
     };
     let title = window_title(hwnd);
-    if is_overlay_title(&title) {
+    let class_name = window_class_name(hwnd);
+    if should_exclude_window("", &title, &class_name) {
         return Ok(false);
     }
     let mut actual_pid = 0u32;
@@ -836,9 +983,12 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
     if actual_pid == 0 || actual_pid != target.pid {
         return Ok(false);
     }
-    let Some((exe, _, start)) = process_info(actual_pid) else {
+    let Some((exe, proc_name, start)) = process_info(actual_pid) else {
         return Ok(false);
     };
+    if should_exclude_window(&proc_name, &title, &class_name) {
+        return Ok(false);
+    }
     if !target.start.is_empty() && start != target.start {
         return Ok(false);
     }
@@ -914,31 +1064,188 @@ pub fn window_action_sync(target: &WindowInfo, action: WindowAction) -> Result<b
 
 #[cfg(test)]
 mod tests {
-    use super::should_keep_top_level_window;
+    use super::{
+        is_system_input_ghost_window, should_exclude_window, should_include_listed_window,
+        should_keep_top_level_window,
+    };
 
     #[test]
     fn untitled_modal_dialog_filter_keeps_active_or_owned_modals_and_drops_tool_overlays() {
         // Normal titled window is always kept
         assert!(should_keep_top_level_window(
-            false, false, false, false, 800, 600
+            false, false, false, false, false, 800, 600
         ));
         // Untitled foreground or owned modal confirmation dialog (>= 120x60) is kept
         assert!(should_keep_top_level_window(
-            true, true, false, false, 420, 180
+            true, true, false, false, false, 420, 180
         ));
         assert!(should_keep_top_level_window(
-            true, false, true, false, 360, 140
+            true, false, true, false, false, 360, 140
         ));
-        // Floating toolwindow / non-activating overlay bar is dropped
+        // Active foreground interactive XAML chooser modal (`WS_EX_TOOLWINDOW`, NOT `WS_EX_NOACTIVATE`) is kept
+        assert!(should_keep_top_level_window(
+            true, true, false, true, false, 460, 520
+        ));
+        // Non-activating floating overlay bar (`WS_EX_NOACTIVATE`) is dropped even when foreground
         assert!(!should_keep_top_level_window(
-            true, true, true, true, 400, 160
+            true, true, true, true, true, 400, 160
+        ));
+        // Background toolwindow (`!is_fg && WS_EX_TOOLWINDOW`) is dropped
+        assert!(!should_keep_top_level_window(
+            true, false, true, true, false, 400, 160
         ));
         // Tiny untitled helper popup (< 120x60) or unowned background window is dropped
         assert!(!should_keep_top_level_window(
-            true, true, false, false, 80, 40
+            true, true, false, false, false, 80, 40
         ));
         assert!(!should_keep_top_level_window(
-            true, false, false, false, 400, 200
+            true, false, false, false, false, 400, 200
         ));
+    }
+
+    #[test]
+    fn excludes_tabtip_textinputhost_and_shell_handwriting_regardless_of_foreground_only() {
+        let ghosts = [
+            // TabTip variants (process stem, .exe, full path, IPTip_Main_Window class)
+            ("TabTip", None, "", ""),
+            ("TabTip.exe", None, "TabTip", "IPTip_Main_Window"),
+            (
+                r"C:\Program Files\Common Files\microsoft shared\ink\TabTip.exe",
+                None,
+                "",
+                "",
+            ),
+            ("explorer", None, "", "IPTip_Main_Window"),
+            ("explorer", None, "", "IPTip_Main_Window_Minimal"),
+            // TextInputHost / Windows Input Experience (direct & UWP hosted)
+            (
+                "TextInputHost",
+                None,
+                "Windows Input Experience",
+                "Windows.UI.Core.CoreWindow",
+            ),
+            ("TextInputHost.exe", None, "", ""),
+            (
+                "ApplicationFrameHost",
+                Some("TextInputHost"),
+                "Windows Input Experience",
+                "ApplicationFrameWindow",
+            ),
+            ("explorer", None, "Windows Input Experience", ""),
+            // Shell Handwriting Canvas (even when hosted by explorer or another shell host)
+            (
+                "explorer",
+                None,
+                "Shell Handwriting Canvas",
+                "Windows.UI.Core.CoreWindow",
+            ),
+            ("", None, "  shell handwriting canvas  ", ""),
+            ("explorer", None, "", "ShellHandwritingCanvas"),
+            // Touch keyboard / InputApp equivalents
+            ("InputApp", None, "Microsoft Text Input Application", ""),
+            ("explorer", None, "触摸键盘", ""),
+        ];
+
+        for (proc_name, uwp, title, class_name) in ghosts {
+            for foreground_only in [false, true] {
+                assert!(
+                    !should_include_listed_window(
+                        proc_name,
+                        uwp,
+                        title,
+                        class_name,
+                        foreground_only
+                    ),
+                    "ghost window must be excluded (foreground_only={foreground_only}): proc={proc_name:?} uwp={uwp:?} title={title:?} class={class_name:?}"
+                );
+            }
+        }
+
+        // KV-Dive overlays are also excluded unconditionally for both modes
+        for overlay in ["KV-Dive HUD", "KV-Dive Halo", "KV-Dive Aura"] {
+            assert!(should_exclude_window(
+                "kv-dive",
+                overlay,
+                "Chrome_WidgetWin_1"
+            ));
+            assert!(!should_include_listed_window(
+                "kv-dive",
+                None,
+                overlay,
+                "Chrome_WidgetWin_1",
+                false
+            ));
+            assert!(!should_include_listed_window(
+                "kv-dive",
+                None,
+                overlay,
+                "Chrome_WidgetWin_1",
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn normal_user_windows_are_not_falsely_excluded() {
+        let normal_windows = [
+            (
+                "chrome",
+                None,
+                "TabTip documentation - Google Chrome",
+                "Chrome_WidgetWin_1",
+            ),
+            (
+                "msedge",
+                None,
+                "Windows Input Experience issue - Microsoft Edge",
+                "Chrome_WidgetWin_1",
+            ),
+            ("mspaint", None, "无标题 - 画图", "MSPaintApp"),
+            (
+                "ApplicationFrameHost",
+                Some("mspaint"),
+                "画图",
+                "ApplicationFrameWindow",
+            ),
+            ("Notepad", None, "notes.txt - 记事本", "Notepad"),
+            ("vlc", None, "demo.mp4 - VLC media player", "Qt5QWindowIcon"),
+            (
+                "PotPlayerMini64",
+                None,
+                "video.mkv - PotPlayer",
+                "PotPlayer64",
+            ),
+            (
+                "explorer",
+                None,
+                "KVMem-Lab - 文件资源管理器",
+                "CabinetWClass",
+            ),
+            (
+                "ApplicationFrameHost",
+                Some("CalculatorApp"),
+                "计算器",
+                "ApplicationFrameWindow",
+            ),
+        ];
+
+        for (proc_name, uwp, title, class_name) in normal_windows {
+            assert!(
+                !is_system_input_ghost_window(proc_name, title, class_name),
+                "normal window falsely flagged as ghost: proc={proc_name:?} title={title:?} class={class_name:?}"
+            );
+            for foreground_only in [false, true] {
+                assert!(
+                    should_include_listed_window(
+                        proc_name,
+                        uwp,
+                        title,
+                        class_name,
+                        foreground_only
+                    ),
+                    "normal window falsely excluded (foreground_only={foreground_only}): proc={proc_name:?} title={title:?}"
+                );
+            }
+        }
     }
 }

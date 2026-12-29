@@ -1,5 +1,9 @@
 use crate::grounding::resolve::resolve_target_window;
-use crate::planner::agent::{agent_tools_schema, AgentSession};
+pub use crate::planner::agent::VisualDirtyReason;
+use crate::planner::agent::{
+    agent_tools_schema, compaction_has_meaningful_reduction, sanitize_history_vec, AgentSession,
+    AgentSlot, CompactionEnvOverrides, HistoryStats,
+};
 use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
 use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
@@ -11,13 +15,14 @@ use crate::runtime::intent::{
 };
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
-    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, WindowAction,
-    WindowInfo,
+    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, FastRouteMode,
+    ThinkingSettings,
+    WindowAction, WindowInfo,
 };
 use base64::Engine as _;
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
@@ -315,9 +320,11 @@ pub struct DesktopEngine {
     kv: KvMemClient,
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
+    live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
+    fast_route_mode: AtomicU8,
     tracker: Mutex<TurnTracker>,
-    memory: Mutex<SessionMemory>,
-    agent: Mutex<AgentSession>,
+    memory: Arc<Mutex<SessionMemory>>,
+    agent: Arc<Mutex<AgentSession>>,
     workers: Arc<BackgroundWorkerManager>,
     foreground_gate: Arc<ForegroundGate>,
     worker_proxy: Mutex<Option<WorkerPriorityProxy>>,
@@ -326,8 +333,13 @@ pub struct DesktopEngine {
     active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
     soft_hold: Arc<AtomicBool>,
     soft_hold_notify: Arc<Notify>,
-    prewarmed_screen: Arc<Mutex<Option<PrewarmedScreen>>>,
+    pending_visual_dirty: Arc<AtomicU8>,
+    visual_dirty_epoch: Arc<AtomicU64>,
+    prewarmed_screen: Arc<Mutex<Option<(u64, PrewarmedScreen)>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    fast_warm_cancel: Mutex<Option<CancellationToken>>,
+    bg_compact_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    bg_compact_settle_ms: AtomicU64,
     activity_sink: Option<ActivitySink>,
 }
 
@@ -348,14 +360,18 @@ impl DesktopEngine {
             api_key: cfg.api_key.clone(),
             confirm_destructive: cfg.confirm_destructive,
         });
+        let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
+        let fast_route_mode = AtomicU8::new(cfg.effective_fast_route_mode().as_u8());
         Self {
             backend,
             kv,
             cfg,
             live_cfg,
+            live_thinking,
+            fast_route_mode,
             tracker: Mutex::new(TurnTracker::new(30_000)),
-            memory: Mutex::new(SessionMemory::new()),
-            agent: Mutex::new(AgentSession::new()),
+            memory: Arc::new(Mutex::new(SessionMemory::new())),
+            agent: Arc::new(Mutex::new(AgentSession::new())),
             workers: Arc::new(BackgroundWorkerManager::new()),
             foreground_gate: Arc::new(ForegroundGate::new()),
             worker_proxy: Mutex::new(None),
@@ -364,14 +380,27 @@ impl DesktopEngine {
             active_telemetry: Mutex::new(None),
             soft_hold: Arc::new(AtomicBool::new(false)),
             soft_hold_notify: Arc::new(Notify::new()),
+            pending_visual_dirty: Arc::new(AtomicU8::new(0)),
+            visual_dirty_epoch: Arc::new(AtomicU64::new(0)),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
+            fast_warm_cancel: Mutex::new(None),
+            bg_compact_handle: Mutex::new(None),
+            bg_compact_settle_ms: AtomicU64::new(
+                std::env::var("DIVE_BG_COMPACT_SETTLE_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(250),
+            ),
             activity_sink: None,
         }
     }
 
     fn effective_cfg(&self) -> EngineConfig {
         let mut c = self.cfg.clone();
+        let mode = self.fast_route_mode();
+        c.fast_route_mode = mode;
+        c.fast_enabled = mode.uses_fast_router();
         if let Ok(g) = self.live_cfg.read() {
             c.kvmem_url = g.kvmem_url.clone();
             c.api_mode = g.api_mode;
@@ -379,7 +408,77 @@ impl DesktopEngine {
             c.api_key = g.api_key.clone();
             c.confirm_destructive = g.confirm_destructive;
         }
+        let th = self.thinking_settings();
+        c.thinking_mode = th.mode;
+        c.thinking_effort = th.effort;
+        c.thinking_budget = th.budget;
         c
+    }
+
+    pub fn thinking_settings(&self) -> ThinkingSettings {
+        self.live_thinking
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn set_thinking_settings(&self, settings: ThinkingSettings) {
+        let normalized = settings.normalized();
+        let mut g = self
+            .live_thinking
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = normalized;
+    }
+
+    pub fn fast_route_mode(&self) -> FastRouteMode {
+        FastRouteMode::from_u8(self.fast_route_mode.load(Ordering::Acquire))
+    }
+
+    /// Hot-switch the fast-router tier (`Slim` / `Direct` / `Full`) immediately for the
+    /// next utterance. Clears stale `dive-fast` (and `dive-compact` when leaving `Full`)
+    /// lane seed state without touching `dive-agent` / `dive-agent-anchor`.
+    pub async fn set_fast_route_mode(&self, mode: FastRouteMode) -> FastRouteMode {
+        let prev = FastRouteMode::from_u8(self.fast_route_mode.swap(mode.as_u8(), Ordering::AcqRel));
+        if prev != mode {
+            if let Some(tok) = self.fast_warm_cancel.lock().await.take() {
+                tok.cancel();
+            }
+            self.kv.clear_lane_seed("fast").await;
+            if !mode.allows_compact() {
+                if let Some(h) = self.prewarm_handle.lock().await.take() {
+                    h.abort();
+                }
+                self.kv.clear_lane_seed("compact").await;
+                self.kv.clear_screen_anchor().await;
+                let mut pw = self.prewarmed_screen.lock().await;
+                if pw
+                    .as_ref()
+                    .is_some_and(|(_, s)| s.prefilled_compact && !s.agent_prefilled)
+                {
+                    *pw = None;
+                }
+            }
+        }
+        prev
+    }
+
+    /// Warm ONLY the active `dive-fast` lane policy (no-op in `Direct` mode, never
+    /// touches `dive-agent` / `dive-agent-anchor`).
+    pub async fn warm_fast_lane(&self) {
+        let cfg = self.effective_cfg();
+        let mode_snapshot = cfg.effective_fast_route_mode();
+        let cancel = CancellationToken::new();
+        {
+            let mut slot = self.fast_warm_cancel.lock().await;
+            if let Some(old) = slot.replace(cancel.clone()) {
+                old.cancel();
+            }
+        }
+        warm_fast(&self.kv, &cfg, cancel).await;
+        if self.fast_route_mode() != mode_snapshot {
+            self.kv.clear_lane_seed("fast").await;
+        }
     }
 
     pub fn confirm_destructive(&self) -> bool {
@@ -502,18 +601,122 @@ impl DesktopEngine {
         self.workers.cancel_job(job_id, &self.kv).await
     }
 
+    /// Record a completed/stalled/failed background worker outcome into shared session memory
+    /// so subsequent voice/text follow-ups know what happened and which files were created.
+    pub async fn record_worker_outcome_in_memory(
+        &self,
+        ev: &crate::planner::worker::WorkerCompletionEvent,
+    ) {
+        let mut mem = self.memory.lock().await;
+        let turn_id = mem.next_turn_id();
+        for p in &ev.outcome.created_files {
+            mem.observe_path(
+                p,
+                EntityKind::WorkerOutput,
+                None,
+                EntityStatus::Produced,
+                turn_id,
+            );
+        }
+        if let Some(ref opened) = ev.outcome.opened_file {
+            mem.observe_path(
+                opened,
+                EntityKind::WorkerOutput,
+                None,
+                EntityStatus::Open,
+                turn_id,
+            );
+            self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+        }
+        let status = if ev.outcome.cancelled {
+            "cancelled"
+        } else if ev.outcome.stalled {
+            "stalled"
+        } else if ev.outcome.timed_out {
+            "timed_out"
+        } else if ev.outcome.ok {
+            "completed"
+        } else {
+            "failed"
+        };
+        let note = format!(
+            "worker {} {} ({:.1}s): {}",
+            ev.job_id,
+            status,
+            ev.outcome.elapsed_ms as f64 / 1000.0,
+            ev.outcome
+                .stall_reason
+                .as_deref()
+                .unwrap_or(ev.outcome.summary.trim())
+                .chars()
+                .take(180)
+                .collect::<String>()
+        );
+        mem.record_episode(
+            turn_id,
+            &ev.task_preview,
+            "worker",
+            None,
+            None,
+            vec![note],
+            &ev.outcome.summary,
+        );
+    }
+
     /// Start (idempotently) the loopback priority proxy for external slow-brain CLI workers
-    /// so foreground voice/GUI turns strictly preempt background worker LLM requests.
+    /// so foreground voice/GUI turns strictly preempt background worker LLM requests, AND
+    /// expose an authenticated Streamable HTTP MCP bridge (`POST /mcp`) sharing live desktop
+    /// eyes/hands with the slow brain under `ForegroundGate` protection.
     pub async fn ensure_worker_proxy(&self) -> Option<String> {
         let worker_cfg = self.cfg.worker.as_ref()?;
         let mut guard = self.worker_proxy.lock().await;
         if let Some(ref existing) = *guard {
             return Some(existing.base_url());
         }
-        match WorkerPriorityProxy::start(
+        let workers_weak = Arc::downgrade(&self.workers);
+        let mem_weak = Arc::downgrade(&self.memory);
+        let dirty_flag = Arc::clone(&self.pending_visual_dirty);
+        let dirty_epoch = Arc::clone(&self.visual_dirty_epoch);
+        let mcp_bridge: Arc<dyn crate::planner::worker_proxy::McpRpcDispatcher> =
+            Arc::new(crate::mcp::McpServer::new_worker_bridge(
+            Arc::clone(&self.backend),
+            self.effective_cfg(),
+            Arc::clone(&self.foreground_gate),
+            Some(Arc::new(move |ev: crate::mcp::WorkerMcpEvent| {
+                if let Some(w) = workers_weak.upgrade() {
+                    w.note_active_desktop_tool(&ev.detail, ev.ok, ev.mutating);
+                }
+                if ev.mutating || ev.opened_path.is_some() {
+                    merge_visual_dirty_atomic(
+                        &dirty_flag,
+                        &dirty_epoch,
+                        VisualDirtyReason::ExternalScreenChange,
+                    );
+                }
+                if let Some(path) = ev.opened_path {
+                    if let Some(m) = mem_weak.upgrade() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let mut g = m.lock().await;
+                                let tid = g.current_turn_id().max(1);
+                                g.observe_path(
+                                    &path,
+                                    EntityKind::WorkerOutput,
+                                    None,
+                                    EntityStatus::Open,
+                                    tid,
+                                );
+                            });
+                        }
+                    }
+                }
+            })),
+        ));
+        match WorkerPriorityProxy::start_with_mcp(
             self.cfg.kvmem_url.clone(),
             worker_cfg.proxy_port,
             Arc::clone(&self.foreground_gate),
+            Some(mcp_bridge),
         )
         .await
         {
@@ -522,6 +725,11 @@ impl DesktopEngine {
                 self.workers
                     .set_proxy_base_url(Some(base_url.clone()))
                     .await;
+                if let (Some(mcp_url), Some(mcp_tok)) = (proxy.mcp_url(), proxy.mcp_token()) {
+                    self.workers
+                        .set_mcp_bridge(Some((mcp_url, mcp_tok.to_string())))
+                        .await;
+                }
                 *guard = Some(proxy);
                 Some(base_url)
             }
@@ -530,6 +738,14 @@ impl DesktopEngine {
                 None
             }
         }
+    }
+
+    pub async fn worker_mcp_bridge_url(&self) -> Option<String> {
+        self.worker_proxy
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|p| p.mcp_url())
     }
 
     pub async fn worker_proxy_url(&self) -> Option<String> {
@@ -584,6 +800,28 @@ impl DesktopEngine {
         self.soft_hold.load(Ordering::Acquire)
     }
 
+    /// Lock-free signal that earlier screenshots in `AgentSession` history may be stale.
+    /// Safe to call from physical takeover / emergency-stop hot paths without waiting on
+    /// `AgentSession`'s async mutex so interrupt latency stays 0-2 ms.
+    pub fn mark_visual_dirty(&self, reason: VisualDirtyReason) {
+        merge_visual_dirty_atomic(&self.pending_visual_dirty, &self.visual_dirty_epoch, reason);
+    }
+
+    /// Inspect any queued visual-dirty reason without clearing it.
+    pub fn pending_visual_dirty(&self) -> Option<VisualDirtyReason> {
+        VisualDirtyReason::from_u8(self.pending_visual_dirty.load(Ordering::Acquire))
+    }
+
+    /// Atomically drain any queued visual-dirty reason.
+    pub fn take_pending_visual_dirty(&self) -> Option<VisualDirtyReason> {
+        VisualDirtyReason::from_u8(self.pending_visual_dirty.swap(0, Ordering::AcqRel))
+    }
+
+    /// Inspect the agent session's current `visual_dirty` state.
+    pub async fn agent_visual_dirty(&self) -> Option<VisualDirtyReason> {
+        self.agent.lock().await.visual_dirty()
+    }
+
     pub async fn active_actions_count(&self) -> usize {
         self.active_telemetry
             .lock()
@@ -620,11 +858,25 @@ impl DesktopEngine {
     pub async fn warm(&self) -> u64 {
         let t0 = Instant::now();
         let cfg = self.effective_cfg();
+        let mode_snapshot = cfg.effective_fast_route_mode();
         let _ = self.ensure_worker_proxy().await;
         let _ = self.kv.probe_capabilities().await;
+        let fast_cancel = CancellationToken::new();
+        {
+            let mut slot = self.fast_warm_cancel.lock().await;
+            if let Some(old) = slot.replace(fast_cancel.clone()) {
+                old.cancel();
+            }
+        }
+        warm_fast(&self.kv, &cfg, fast_cancel).await;
+        if self.fast_route_mode() != mode_snapshot {
+            self.kv.clear_lane_seed("fast").await;
+        }
         let cancel = CancellationToken::new();
-        warm_fast(&self.kv, &cfg, cancel.clone()).await;
         warm_compact(&self.kv, &cfg, cancel.clone()).await;
+        if !self.fast_route_mode().allows_compact() {
+            self.kv.clear_lane_seed("compact").await;
+        }
         AgentSession::warm(&self.kv, &cfg, cancel).await;
         t0.elapsed().as_millis() as u64
     }
@@ -649,6 +901,8 @@ impl DesktopEngine {
         let kv = self.kv.clone();
         let cfg = self.effective_cfg();
         let slot = self.prewarmed_screen.clone();
+        let dirty_epoch = Arc::clone(&self.visual_dirty_epoch);
+        let epoch_before = dirty_epoch.load(Ordering::Acquire);
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let agent_sys = AgentSession::system_prompt(&cfg, include_vision);
         let agent_tools =
@@ -679,7 +933,9 @@ impl DesktopEngine {
                     )
                     .await
                     {
-                        *slot.lock().await = Some(pw);
+                        if dirty_epoch.load(Ordering::Acquire) == epoch_before {
+                            *slot.lock().await = Some((epoch_before, pw));
+                        }
                     }
                 }
             }
@@ -695,6 +951,152 @@ impl DesktopEngine {
             let _ = h.await;
         }
         self.prewarmed_screen.lock().await.is_some()
+    }
+
+    /// Wait for any in-flight post-turn background compaction task to finish
+    /// (used in deterministic tests and diagnostics).
+    pub async fn await_bg_compaction(&self) {
+        let h = self.bg_compact_handle.lock().await.take();
+        if let Some(h) = h {
+            let _ = h.await;
+        }
+    }
+
+    pub async fn agent_active_lane(&self) -> AgentSlot {
+        self.agent.lock().await.active_lane()
+    }
+
+    pub async fn set_compaction_overrides(&self, overrides: CompactionEnvOverrides) {
+        self.agent.lock().await.set_compaction_overrides(overrides);
+    }
+
+    pub fn set_bg_compact_settle_ms(&self, ms: u64) {
+        self.bg_compact_settle_ms.store(ms, Ordering::Release);
+    }
+
+    /// Post-turn lock-free background compaction hook: runs AFTER the turn reply is
+    /// already produced (zero latency added to user reply). If Soft Watermark is
+    /// exceeded and the server supports `prefill_only`, compacts a snapshot outside
+    /// the `AgentSession` mutex, prefills the standby alternate lane (`dive-agent-a`
+    /// or `dive-agent-b`) with `kv_priority: "background"`, and CAS-commits ONLY if
+    /// `turn_seq` is unchanged and prefill succeeded cleanly.
+    async fn maybe_schedule_post_turn_bg_compaction(&self, cfg: &EngineConfig) {
+        if !cfg.kvcache_enabled
+            || !self.kv.enabled()
+            || !self.kv.api_mode().supports_kvmem_extensions()
+        {
+            return;
+        }
+        let caps = self.kv.capabilities().await;
+        if !caps.prefill_only {
+            return;
+        }
+        let plan = {
+            let mut session = self.agent.lock().await;
+            session.prepare_post_turn_bg_compaction(&caps)
+        };
+        let Some(plan) = plan else {
+            return;
+        };
+        let mut draft_history = plan.raw_history.clone();
+        sanitize_history_vec(&mut draft_history);
+        if draft_history.is_empty()
+            || !compaction_has_meaningful_reduction(&plan.raw_history, &draft_history)
+        {
+            tracing::debug!(
+                "post-turn background compaction skipped (seq={}, no meaningful reduction)",
+                plan.captured_seq
+            );
+            return;
+        }
+        let after_stats = HistoryStats::measure(&draft_history);
+        let include_vision = cfg.visual_enabled && caps.vision_supported();
+        let sys = AgentSession::system_prompt(cfg, include_vision);
+        let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
+        let model = cfg.model.clone();
+        let settle_ms = self.bg_compact_settle_ms.load(Ordering::Acquire);
+        let bg_cancel = self.kv.begin_bg_compact().await;
+        let kv = self.kv.clone();
+        let agent = Arc::clone(&self.agent);
+        let handle = tokio::spawn(async move {
+            if settle_ms > 0 {
+                tokio::select! {
+                    _ = bg_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
+                }
+            }
+            if bg_cancel.is_cancelled() {
+                return;
+            }
+            match kv
+                .prefill_compacted_agent_lane(
+                    plan.standby_lane.lane_name(),
+                    &model,
+                    &sys,
+                    tools,
+                    draft_history.clone(),
+                    bg_cancel.clone(),
+                )
+                .await
+            {
+                Ok(res) if res.is_ok() => {
+                    if bg_cancel.is_cancelled() {
+                        tracing::debug!(
+                            "post-turn background compaction discarded after cancel (seq={})",
+                            plan.captured_seq
+                        );
+                        return;
+                    }
+                    let committed = {
+                        let mut session = agent.lock().await;
+                        session.commit_post_turn_bg_compaction(
+                            plan.captured_seq,
+                            plan.standby_lane,
+                            draft_history,
+                        )
+                    };
+                    if committed {
+                        tracing::info!(
+                            "post-turn background compaction CAS committed -> {} (seq={}, msgs {} -> {}, est_tokens {} -> {}, images {} -> {}, prompt_tokens={}, cached_tokens={}, prefill_ms={})",
+                            plan.standby_lane.cache_key(),
+                            plan.captured_seq,
+                            plan.before_stats.messages,
+                            after_stats.messages,
+                            plan.before_stats.est_tokens,
+                            after_stats.est_tokens,
+                            plan.before_stats.live_images,
+                            after_stats.live_images,
+                            res.prompt_tokens,
+                            res.cached_tokens,
+                            res.prefill_ms
+                        );
+                    } else {
+                        tracing::debug!(
+                            "post-turn background compaction CAS aborted due to newer turn (captured_seq={})",
+                            plan.captured_seq
+                        );
+                    }
+                }
+                Ok(res) => {
+                    tracing::debug!(
+                        "post-turn background compaction not committed (seq={}, status={}, preempted={})",
+                        plan.captured_seq,
+                        res.status,
+                        res.preempted
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "post-turn background compaction failed (seq={}): {}",
+                        plan.captured_seq,
+                        e
+                    );
+                }
+            }
+        });
+        if let Some(prev) = self.bg_compact_handle.lock().await.replace(handle) {
+            prev.abort();
+        }
     }
 
     async fn snapshot_fast_memory(&self) -> Option<serde_json::Value> {
@@ -715,7 +1117,9 @@ impl DesktopEngine {
         if let Some(h) = self.prewarm_handle.lock().await.take() {
             h.abort();
         }
+        *self.prewarmed_screen.lock().await = None;
         if let Some(tok) = self.active_cancel.lock().await.take() {
+            self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
             tok.cancel();
         }
         let _ = self.kv.interrupt_server("fast", reason).await;
@@ -736,6 +1140,7 @@ impl DesktopEngine {
     pub async fn stop_and_reset(&self, reason: &str) -> u64 {
         let ms = self.interrupt(reason).await;
         self.agent.lock().await.reset();
+        self.pending_visual_dirty.store(0, Ordering::Release);
         self.memory.lock().await.clear();
         ms
     }
@@ -752,7 +1157,12 @@ impl DesktopEngine {
 
     pub async fn reset_session(&self) {
         self.set_soft_hold(false);
+        self.kv.cancel_background().await;
+        if let Some(h) = self.bg_compact_handle.lock().await.take() {
+            h.abort();
+        }
         self.agent.lock().await.reset();
+        self.pending_visual_dirty.store(0, Ordering::Release);
         self.memory.lock().await.clear();
         self.tracker.lock().await.clear();
         *self.prewarmed_screen.lock().await = None;
@@ -768,11 +1178,8 @@ impl DesktopEngine {
     /// OpenAI-compatible Omni request. The ordinary text-only entry point above
     /// remains unchanged for every existing model and caller.
     pub async fn run_with_audio(&self, spoken: &str, wav: &[u8]) -> TurnOutcome {
-        let data_url = format!(
-            "data:audio/wav;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(wav)
-        );
-        self.run_inner(spoken, Some(data_url)).await
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(wav);
+        self.run_inner(spoken, Some(raw_b64)).await
     }
 
     async fn run_inner(&self, spoken: &str, audio_data_url: Option<String>) -> TurnOutcome {
@@ -854,6 +1261,7 @@ impl DesktopEngine {
         }
 
         self.set_soft_hold(false);
+        self.kv.cancel_background().await;
         let cancel = CancellationToken::new();
         let telemetry = Arc::new(TurnTelemetry::with_sink(
             self.soft_hold.clone(),
@@ -863,6 +1271,7 @@ impl DesktopEngine {
         let was_active = {
             let mut slot = self.active_cancel.lock().await;
             if let Some(old) = slot.replace(cancel.clone()) {
+                self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                 old.cancel();
                 true
             } else {
@@ -873,6 +1282,10 @@ impl DesktopEngine {
         let is_steer = classified.mode == TurnMode::Steer || was_active;
         self.kv.set_steering(is_steer).await;
         if was_active {
+            if let Some(h) = self.prewarm_handle.lock().await.take() {
+                h.abort();
+            }
+            *self.prewarmed_screen.lock().await = None;
             let _ = self.kv.interrupt_server("fast", "steer_override").await;
         }
 
@@ -894,6 +1307,13 @@ impl DesktopEngine {
                         .backend
                         .window_action(&resolved.window, WindowAction::Focus)
                         .await;
+                    // Only mark visual dirty when switching to a genuinely different target window
+                    // (`mention` / `default:*`); stepping aside from KV-Dive's own HUD/Spotlight/CLI
+                    // (`behind`) simply returns focus to the existing desktop target.
+                    if resolved.reason != "behind" {
+                        self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                        *self.prewarmed_screen.lock().await = None;
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             } else {
@@ -908,19 +1328,55 @@ impl DesktopEngine {
         } else {
             raw
         };
-        let fast_memory = self.snapshot_fast_memory().await;
-        let fast_res = route_fast_with_rows(
-            self.backend.as_ref(),
-            &self.kv,
-            &cfg,
-            fast_text,
-            cached_rows,
-            fast_memory.as_ref(),
-            audio_data_url.as_deref(),
-            &telemetry,
-            cancel.clone(),
-        )
-        .await;
+        let fast_mode = cfg.effective_fast_route_mode();
+        // Active multi-turn agent continuation bypass: when the unified agent already holds
+        // live conversation history on GPU (`dive-agent-live`) and the user sends a substantive
+        // steer/follow-up (>28 chars), go straight into `agent` without parking `dive-agent-live`
+        // for a redundant `dive-fast -> delegate` hop.
+        let active_agent_followup = fast_mode.uses_fast_router()
+            && matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
+            && raw.chars().count() > 28
+            && self.agent.lock().await.has_history();
+        let fast_res = if !fast_mode.uses_fast_router() || active_agent_followup {
+            let rows = match cached_rows {
+                Some(r) => r,
+                None => self
+                    .backend
+                    .list_windows(false, false)
+                    .await
+                    .unwrap_or_default(),
+            };
+            let focused = rows.iter().find(|w| w.active && !w.min).cloned();
+            let others: Vec<WindowInfo> = rows
+                .iter()
+                .filter(|w| !w.active && !w.min)
+                .take(5)
+                .cloned()
+                .collect();
+            FastOutcome::Delegate {
+                route: if !fast_mode.uses_fast_router() {
+                    "direct".into()
+                } else {
+                    "delegate".into()
+                },
+                focused,
+                others,
+            }
+        } else {
+            let fast_memory = self.snapshot_fast_memory().await;
+            route_fast_with_rows(
+                self.backend.as_ref(),
+                &self.kv,
+                &cfg,
+                fast_text,
+                cached_rows,
+                fast_memory.as_ref(),
+                audio_data_url.as_deref(),
+                &telemetry,
+                cancel.clone(),
+            )
+            .await
+        };
 
         let mut prewarm_hit = false;
         let mut outcome = match fast_res {
@@ -929,35 +1385,47 @@ impl DesktopEngine {
                 reply,
                 verify,
                 file_result,
-            } => TurnOutcome {
-                reply,
-                route,
-                steps: vec![],
-                verify,
-                file_result,
-                compact_calls: 0,
-                compact_final_hits: 0,
-                visual_calls: 0,
-                agent_calls: 0,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                ttfa_ms: 0,
-                actions_dispatched: 0,
-                action_timestamps_ms: vec![],
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                kv_evictions: 0,
-                speculative_hit: false,
-                prewarm_hit: false,
-                codesign_active: false,
-                cancelled: cancel.is_cancelled(),
-                turn_mode: classified.mode.as_str().into(),
-                profile: TurnProfile::default(),
-            },
+            } => {
+                if is_screen_changing_fast_route(&route)
+                    && (!cancel.is_cancelled() || telemetry.actions_count() > 0)
+                    && (route != "desktop" || telemetry.actions_count() > 0)
+                {
+                    self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                    *self.prewarmed_screen.lock().await = None;
+                }
+                TurnOutcome {
+                    reply,
+                    route,
+                    steps: vec![],
+                    verify,
+                    file_result,
+                    compact_calls: 0,
+                    compact_final_hits: 0,
+                    visual_calls: 0,
+                    agent_calls: 0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    ttfa_ms: 0,
+                    actions_dispatched: 0,
+                    action_timestamps_ms: vec![],
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    kv_evictions: 0,
+                    speculative_hit: false,
+                    prewarm_hit: false,
+                    codesign_active: false,
+                    cancelled: cancel.is_cancelled(),
+                    turn_mode: classified.mode.as_str().into(),
+                    profile: TurnProfile::default(),
+                }
+            }
             FastOutcome::Controls { window } => {
-                let prewarmed = self.prewarmed_screen.lock().await.take().filter(|pw| {
-                    pw.window_id == window.id
+                let cur_dirty_epoch = self.visual_dirty_epoch.load(Ordering::Acquire);
+                let prewarmed = self.prewarmed_screen.lock().await.take().and_then(|(ep, pw)| {
+                    (ep == cur_dirty_epoch
+                        && pw.window_id == window.id
                         && pw.window_title == window.title
-                        && pw.prefilled_at.elapsed() <= Duration::from_secs(15)
+                        && pw.prefilled_at.elapsed() <= Duration::from_secs(15))
+                    .then_some(pw)
                 });
                 prewarm_hit = prewarmed
                     .as_ref()
@@ -990,30 +1458,36 @@ impl DesktopEngine {
                         compact_calls,
                         compact_final_hits,
                         visual_calls,
-                    } => TurnOutcome {
-                        reply,
-                        route: "controls".into(),
-                        steps: vec!["compact".into()],
-                        verify,
-                        file_result: None,
-                        compact_calls,
-                        compact_final_hits,
-                        visual_calls,
-                        agent_calls: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        ttfa_ms: 0,
-                        actions_dispatched: 0,
-                        action_timestamps_ms: vec![],
-                        prompt_tokens: 0,
-                        cached_tokens: 0,
-                        kv_evictions: 0,
-                        speculative_hit: false,
-                        prewarm_hit,
-                        codesign_active: false,
-                        cancelled: cancel.is_cancelled(),
-                        turn_mode: classified.mode.as_str().into(),
-                        profile: TurnProfile::default(),
-                    },
+                    } => {
+                        if telemetry.actions_count() > 0 {
+                            self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                            *self.prewarmed_screen.lock().await = None;
+                        }
+                        TurnOutcome {
+                            reply,
+                            route: "controls".into(),
+                            steps: vec!["compact".into()],
+                            verify,
+                            file_result: None,
+                            compact_calls,
+                            compact_final_hits,
+                            visual_calls,
+                            agent_calls: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            ttfa_ms: 0,
+                            actions_dispatched: 0,
+                            action_timestamps_ms: vec![],
+                            prompt_tokens: 0,
+                            cached_tokens: 0,
+                            kv_evictions: 0,
+                            speculative_hit: false,
+                            prewarm_hit,
+                            codesign_active: false,
+                            cancelled: cancel.is_cancelled(),
+                            turn_mode: classified.mode.as_str().into(),
+                            profile: TurnProfile::default(),
+                        }
+                    }
                     CompactOutcome::Delegate {
                         compact_calls,
                         compact_final_hits,
@@ -1021,6 +1495,9 @@ impl DesktopEngine {
                         handoff,
                         handoff_image,
                     } => {
+                        if telemetry.actions_count() > 0 {
+                            self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                        }
                         let rows = self
                             .backend
                             .list_windows(false, false)
@@ -1034,8 +1511,11 @@ impl DesktopEngine {
                             .collect();
                         let recent_turns = self.snapshot_planner_memory().await;
                         let mut agent = self.agent.lock().await;
+                        if let Some(reason) = self.take_pending_visual_dirty() {
+                            agent.mark_visual_dirty(reason);
+                        }
                         let ares = agent
-                            .run_turn(
+                            .run_turn_with_audio(
                                 self.backend.as_ref(),
                                 &self.kv,
                                 &cfg,
@@ -1050,6 +1530,7 @@ impl DesktopEngine {
                                 is_steer,
                                 &self.workers,
                                 self.async_worker_enabled(),
+                                Some(&self.live_thinking),
                                 &telemetry,
                                 cancel.clone(),
                             )
@@ -1086,11 +1567,14 @@ impl DesktopEngine {
                 focused,
                 others,
             } => {
+                let cur_dirty_epoch = self.visual_dirty_epoch.load(Ordering::Acquire);
                 let prewarmed = match focused.as_ref() {
-                    Some(w) => self.prewarmed_screen.lock().await.take().filter(|pw| {
-                        pw.window_id == w.id
+                    Some(w) => self.prewarmed_screen.lock().await.take().and_then(|(ep, pw)| {
+                        (ep == cur_dirty_epoch
+                            && pw.window_id == w.id
                             && pw.window_title == w.title
-                            && pw.prefilled_at.elapsed() <= Duration::from_secs(15)
+                            && pw.prefilled_at.elapsed() <= Duration::from_secs(15))
+                        .then_some(pw)
                     }),
                     None => None,
                 };
@@ -1100,8 +1584,11 @@ impl DesktopEngine {
                     .unwrap_or(false);
                 let recent_turns = self.snapshot_planner_memory().await;
                 let mut agent = self.agent.lock().await;
+                if let Some(reason) = self.take_pending_visual_dirty() {
+                    agent.mark_visual_dirty(reason);
+                }
                 let ares = agent
-                    .run_turn(
+                    .run_turn_with_audio(
                         self.backend.as_ref(),
                         &self.kv,
                         &cfg,
@@ -1116,6 +1603,7 @@ impl DesktopEngine {
                         is_steer,
                         &self.workers,
                         self.async_worker_enabled(),
+                        Some(&self.live_thinking),
                         &telemetry,
                         cancel.clone(),
                     )
@@ -1205,6 +1693,9 @@ impl DesktopEngine {
                     &outcome.reply,
                 );
             }
+            if outcome.agent_calls > 0 {
+                self.maybe_schedule_post_turn_bg_compaction(&cfg).await;
+            }
         }
         let kv_hit_pct = if outcome.prompt_tokens > 0 {
             ((outcome.cached_tokens as f64 / outcome.prompt_tokens as f64) * 1000.0).round() / 10.0
@@ -1212,6 +1703,27 @@ impl DesktopEngine {
             0.0
         };
         let include_txt = crate::runtime::trace::include_text_in_trace();
+        let tool_steps: Vec<crate::runtime::trace::ToolStepTrace> = outcome
+            .profile
+            .tool_calls
+            .iter()
+            .map(|tc| crate::runtime::trace::ToolStepTrace {
+                name: tc.name.clone(),
+                duration_ms: tc.elapsed_ms,
+                ok: tc.ok,
+            })
+            .collect();
+        let anomaly_flags = crate::runtime::trace::compute_anomaly_flags(
+            outcome.elapsed_ms,
+            outcome.ttfa_ms,
+            outcome.actions_dispatched,
+            outcome.prompt_tokens,
+            kv_hit_pct,
+            outcome.prewarm_hit,
+            outcome.cancelled,
+            outcome.kv_evictions,
+            &tool_steps,
+        );
         crate::runtime::trace::record_turn_trace(&crate::runtime::trace::TurnTraceRecord {
             ts_epoch_ms: crate::runtime::trace::now_epoch_ms(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1227,9 +1739,50 @@ impl DesktopEngine {
             cancelled: outcome.cancelled,
             spoken_chars: raw.chars().count(),
             reply_chars: outcome.reply.chars().count(),
+            llm_calls: outcome.profile.llm_calls.len(),
+            llm_ms: outcome.profile.llm_total_ms,
+            prefill_ms: outcome.profile.prefill_total_ms,
+            decode_ms: outcome.profile.decode_total_ms,
+            tool_ms: outcome.profile.tool_total_ms,
+            decode_tok_s: outcome.profile.decode_tok_s,
+            kv_evictions: outcome.kv_evictions,
+            tool_steps,
+            anomaly_flags,
             spoken_preview: include_txt.then(|| raw.chars().take(120).collect()),
             reply_preview: include_txt.then(|| outcome.reply.chars().take(160).collect()),
         });
         outcome
     }
+}
+
+fn merge_visual_dirty_atomic(slot: &AtomicU8, epoch: &AtomicU64, reason: VisualDirtyReason) {
+    epoch.fetch_add(1, Ordering::AcqRel);
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        let next = VisualDirtyReason::merge(VisualDirtyReason::from_u8(cur), reason).as_u8();
+        if cur == next {
+            break;
+        }
+        match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn is_screen_changing_fast_route(route: &str) -> bool {
+    matches!(
+        route,
+        "keys"
+            | "controls"
+            | "window"
+            | "open"
+            | "launch"
+            | "desktop"
+            | "overlay"
+            | "folder"
+            | "mkdir"
+            | "rename"
+            | "copy"
+    )
 }

@@ -1,6 +1,6 @@
 # KV-Dive
 
-English | [简体中文](README.zh-CN.md) | [Deployment Guide](docs/deployment.md) | [中文部署手册](docs/deployment.zh-CN.md)
+[简体中文](README.zh-CN.md) | English | [Documentation](docs/README.md) | [Deployment Guide](docs/deployment.md) | [中文部署手册](docs/deployment.zh-CN.md)
 
 **KV-Dive** is a native Rust, local-first voice and MCP desktop agent for **Windows and Linux**, engineered for low-latency computer use alongside [KVMem](https://github.com/kvmem/kvmem).
 
@@ -97,7 +97,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1
 
 # Manual CLI initialization & 7-point diagnostic
 ./target/release/kv-dive init            # Interactive first-run setup (creates settings.json & workspace)
-./target/release/kv-dive doctor          # 7-point check: display, permissions, LLM/vision, VAD/ASR, trace, worker, config
+./target/release/kv-dive doctor          # 8-point check: display, permissions, LLM/vision, GPU/KVMem, VAD/ASR, trace, worker, config
+./target/release/kv-dive replay          # Offline turns.jsonl latency/KV diagnostics & PII-scrubbed fixture export
 ./target/release/kv-dive --dump-config   # Print validated effective RuntimeConfig as JSON
 ./target/release/kv-dive --list-inputs   # List available microphone input devices
 ```
@@ -108,7 +109,8 @@ Or copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) manually 
 
 | Mode | Command | Description |
 |---|---|---|
-| **Setup & health check** | `kv-dive init` / `kv-dive doctor [--json]` | First-run settings generator and full 7-point environment diagnostic |
+| **Setup & health check** | `kv-dive init` / `kv-dive doctor [--json]` | First-run settings generator and full 8-point environment diagnostic |
+| **Trace replay & export** | `kv-dive replay [--anomalies] [--export-fixture out.json]` | Offline `turns.jsonl` latency/KV-hit analyzer and PII-scrubbed regression fixture exporter |
 | **Voice assistant** | `kv-dive --mic` | Full-duplex local microphone mode with Silero VAD, local ASR, Linux `flock` single-instance lock, and floating HUD |
 | **Interactive chat** | `kv-dive --chat` | Non-blocking terminal & HUD chat (type `停`/`stop` to barge in, type a new command to steer, or `:prewarm` for speculative screen prefill) |
 | **MCP server** | `kv-dive --mcp` | Stdio JSON-RPC 2.0 server exposing 16 desktop automation tools to external agents |
@@ -160,7 +162,8 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 ### Runtime Controls (Windows & Linux X11)
 
 - **`Alt+Space`** (`Alt+Shift+Space` fallback on Linux) — Toggle the centered Spotlight quick-command bar in the frosted-glass HUD.
-- **`Alt+V`** (Windows & Linux) — In default **Voice Session** mode (`session`), single-tap (or click the HUD mic button) to start a hands-free multi-turn voice session from standby, and tap again or say **"结束语音" / "先不用了" / "休眠" / "stop listening"** to return to standby. In **Push-to-Talk** mode (`ptt`), hold `Alt+V` to speak and release to execute.
+- **Hold `Right Ctrl`** (Windows & Linux X11 default, configurable via `DIVE_PTT_KEY`) — Global Push-to-Talk active out of the box even in `session` standby and `ptt` modes (includes a 140 ms release tail to preserve final syllables and a duration/RMS silent-tap guard to ignore accidental taps).
+- **`Alt+V`** (Windows & Linux) — In default **Voice Session** mode (`session`), single-tap (or click the HUD mic button) to start a hands-free multi-turn voice session from standby, and tap again or say **"结束语音" / "先不用了" / "休眠" / "stop listening"** to return to standby. In **Push-to-Talk** mode (`ptt`), hold `Right Ctrl` or `Alt+V` to speak and release to execute.
 - **`Alt+Shift+S`** — Emergency stop (cancels local actions + sends `POST /v1/kv/interrupt` in `< 1 ms`).
 - **`Alt+Shift+M`** (or type `m` + Enter) — Toggle voice session standby / microphone mute.
 - **Manual mouse click / scroll wheel** — Automatically pauses an active assistant turn (synthetic clicks are ignored).
@@ -188,7 +191,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_VAD_THRESHOLD` | `0.45` | Silero VAD speech probability threshold (`0.25`–`0.85`) |
 | `DIVE_VAD_SILENCE_MS` | `650` | End-of-utterance silence threshold (ms) for Silero VAD (`350`–`2000`) |
 | `DIVE_VAD_PREROLL_MS` | `650` | Pre-speech audio buffer (ms) kept before VAD trigger to preserve leading syllables |
-| `DIVE_VOICE_MODE` | `session` | Voice trigger mode: `session` (start standby, tap `Alt+V` for hands-free multi-turn, voice-exit or idle sleep), `ptt` (hold `Alt+V`), or `continuous` |
+| `DIVE_VOICE_MODE` | `session` | Voice trigger mode: `session` (start standby; hold `Right Ctrl` for instant PTT, or tap `Alt+V` for hands-free multi-turn with voice-exit/idle sleep), `ptt` (hold `Right Ctrl` or `Alt+V`), or `continuous` |
+| `DIVE_PTT_KEY` | `rctrl` | Global single-key hold-to-talk key on Windows & Linux X11 (`rctrl`, `ralt`, `f2`, `f8`, `f9`, `pause`, `scrolllock`, `capslock`, or `off`) |
+| `DIVE_MEDIA_GUARD` | `auto` | Speaker playback peak guard & headphone AEC auto-bypass on Windows (WASAPI) and Linux (PulseAudio/PipeWire): `auto`, `on`, or `off` |
 | `DIVE_ECHO_SUPPRESS` | `aec` | Speaker-loopback echo suppression: `aec` (delay-aligned NLMS + residual gate), `gate` (strict playback ducking), or `off` |
 | `DIVE_VOICE_IDLE_SEC` | `180` | Idle auto-standby timeout (seconds) in `session` mode when silent and no tasks are active (`0` disables) |
 | `DIVE_STREAM_ASR` | `1` | Enable rolling preview ASR during speech for fast barge-in stop words (`0` disables) |
@@ -198,7 +203,8 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_SOUND` | `1` | Enable subtle UI audio chimes on turn start, completion, and confirmation alert (`0` silences) |
 | `DIVE_CONFIRM_GATE` | `0` | Require explicit physical-pointer local confirmation before destructive/high-risk actions (`1` enables) |
 | `DIVE_TAKEOVER` | `1` | Pause active turns on manual mouse click or scroll wheel (`0` disables) |
-| `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop (`0` routes straight into the unified `agent` loop) |
+| `DIVE_FAST_MODE` | `slim` | Fast-router dispatch tier: `slim` (default: 6 zero-context reflex/window ops only, disables `dive-compact`), `direct` (skip fast router straight to main agent), or `full` (legacy full fast router); `DIVE_FAST` (`0`/`false`/`off`/`direct`/`none`, `full`/`legacy`/`all`, `slim`/`1`/`true`) remains supported |
+| `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop in `full` fast-route mode (`0` routes straight into the unified `agent` loop; always disabled in `slim` and `direct` modes) |
 | `DIVE_SHELL` | `1` | Enable guarded local workspace/office tools (`list_dir`, `search_files`, `read_file`, `edit_file`, `write_file`, `open_file`, `fetch_url`, `preview_doc`, `run_command`) |
 | `DIVE_PYTHON` | auto | Optional explicit Python interpreter path for office extraction (skips broken Windows Store stubs) |
 | `DIVE_WINDOW_REFINE` | `1` | Enable adaptive 520px 1:1 crop refinement for small/dense visual targets (`0` forces single-pass click) |
@@ -207,7 +213,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_VISUAL_FOLLOWUP_EDGE` | `896` | Follow-up screenshot max edge (px) inside multi-step visual loops |
 | `DIVE_OVERLAY_MAX_EDGE` | `1024` | Maximum image edge (px) for full-screen desktop overlay screenshots |
 | `DIVE_VISION_WINDOW_MAX` | `8` | Sliding visual frame window kept active in long-horizon multimodal loops |
-| `DIVE_ADAPTIVE_THINK_BUDGET` | `1` | Dynamically tighten reasoning budget on low-complexity visual follow-up steps (`0` disables) |
+| `DIVE_THINK_MODE` | `adaptive` | Live agent thinking mode (`adaptive` \| `on` \| `off` \| `server`; hot-reloadable from the HUD Settings drawer) |
+| `DIVE_THINK_EFFORT` | _(unset)_ | Optional reasoning effort (`low` \| `medium` \| `high` \| `xhigh`; unset uses model/server default) |
+| `DIVE_THINK_BUDGET` | `256` | Thinking token budget (`0..=32768`; `0` disables adaptive short-thinking in `adaptive` mode or means unlimited in `on` mode; falls back to legacy `DIVE_ADAPTIVE_THINK_BUDGET`) |
 | `DIVE_X11_NO_SHM` | `0` | Disable Linux X11 MIT-SHM fast capture and fall back to standard `GetImage` (`1` disables SHM) |
 | `DIVE_NO_REAPER` | `0` | Disable Linux `InputReaperGuard` helper process (`1` disables; not recommended for daily use) |
 | `DIVE_NO_LOCK` | `0` | Disable Linux advisory `flock` single-instance guard in `--mic` mode (`1` disables) |
@@ -292,6 +300,8 @@ See [benchmarks/README.md](benchmarks/README.md) for all 14 reproducible suites 
 
 ## Documentation & Community
 
+- [Documentation home](docs/README.md) — Bilingual navigation for getting started, configuration, architecture, deployment, and protocol reference.
+- [Configuration reference](docs/en/configuration.md) ([中文配置参考](docs/zh-CN/configuration.md)) — Settings file, provider modes, safety, voice, tracing, and environment overrides.
 - [CHANGELOG.md](CHANGELOG.md) — Release history and version highlights.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Local dev workflow, test gates, and PR hygiene rules.
 - [docs/deployment.md](docs/deployment.md) ([中文部署手册](docs/deployment.zh-CN.md)) — End-to-end human & agent deployment guide (backend recipes, one-click Windows/Linux scripts, machine-verifiable checklist, troubleshooting).

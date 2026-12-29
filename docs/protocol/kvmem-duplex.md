@@ -1,5 +1,7 @@
 # KV-Dive × KVMem Full-Duplex Co-Design Protocol (v2)
 
+[简体中文摘要](kvmem-duplex.zh-CN.md) | English | [Documentation home](../README.md)
+
 This specification defines the serving-layer co-design protocol between **KV-Dive** (`crates/kv-client` + `crates/kv-core`) and **KVMem** (formalized natively in `kvmem/backends/polystrata/terminal/serve/codesign.py` with contract tests, plus the backwards-compatible `integrations/kvmem/` patcher for stock external installs). Every extension is **100% backwards-compatible**: standard OpenAI-compatible servers and stock KVMem ignore unknown fields, return HTTP 404 on `/v1/kv/*`, and degrade gracefully with zero configuration changes.
 
 ---

@@ -473,4 +473,30 @@ mod tests {
         assert_eq!(res.tool_calls[0].name, "first");
         assert_eq!(res.tool_calls[1].name, "second");
     }
+
+    #[test]
+    fn strips_thinking_extension_fields_and_handles_omitted_chat_template_kwargs() {
+        let with_thinking = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 4096,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 1024,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let req1 = build_request(&with_thinking, true);
+        assert!(req1.get("chat_template_kwargs").is_none());
+        assert!(req1.get("reasoning_budget_tokens").is_none());
+        assert!(req1.get("reasoning_effort").is_none());
+        assert_eq!(req1["max_tokens"], json!(4096));
+
+        let omitted = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let req2 = build_request(&omitted, false);
+        assert!(req2.get("chat_template_kwargs").is_none());
+        assert_eq!(req2["max_tokens"], json!(4096));
+    }
 }

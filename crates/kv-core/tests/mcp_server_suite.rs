@@ -19,6 +19,10 @@ struct MockMcpState {
     halos: Vec<HaloTarget>,
     halo_cleared: usize,
     confirm_decision: Option<ConfirmDecision>,
+    control_at_point_seq: VecDeque<Option<String>>,
+    control_at_point_queries: Vec<(i32, i32)>,
+    window_image_url: Option<String>,
+    input_error: Option<String>,
 }
 
 struct MockMcpBackend {
@@ -76,18 +80,27 @@ impl DesktopBackend for MockMcpBackend {
         let mut st = self.st.lock().unwrap();
         st.actions
             .push(format!("keys:{}:{}", target.id, chords.len()));
+        if let Some(ref msg) = st.input_error {
+            return Err(anyhow::anyhow!(msg.clone()));
+        }
         Ok(true)
     }
 
     async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("paste:{}:{}", target.id, text));
+        if let Some(ref msg) = st.input_error {
+            return Err(anyhow::anyhow!(msg.clone()));
+        }
         Ok(true)
     }
 
     async fn scroll_window(&self, target: &WindowInfo, delta: i32) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("scroll:{}:{}", target.id, delta));
+        if let Some(ref msg) = st.input_error {
+            return Err(anyhow::anyhow!(msg.clone()));
+        }
         Ok(true)
     }
 
@@ -106,6 +119,9 @@ impl DesktopBackend for MockMcpBackend {
         let mut st = self.st.lock().unwrap();
         st.actions
             .push(format!("click_rel:{}:{:?}:{},{}", target.id, button, x, y));
+        if let Some(ref msg) = st.input_error {
+            return Err(anyhow::anyhow!(msg.clone()));
+        }
         Ok(true)
     }
 
@@ -120,6 +136,19 @@ impl DesktopBackend for MockMcpBackend {
         let mut st = self.st.lock().unwrap();
         st.actions
             .push(format!("drag:{}:{},{}->{},{}", target.id, fx, fy, tx, ty));
+        if let Some(ref msg) = st.input_error {
+            return Err(anyhow::anyhow!(msg.clone()));
+        }
+        Ok(true)
+    }
+
+    async fn stroke_paths(&self, target: &WindowInfo, strokes: &[Vec<[i32; 2]>]) -> Result<bool> {
+        let mut st = self.st.lock().unwrap();
+        st.actions
+            .push(format!("stroke_paths:{}:{}", target.id, strokes.len()));
+        if let Some(ref msg) = st.input_error {
+            return Err(anyhow::anyhow!(msg.clone()));
+        }
         Ok(true)
     }
 
@@ -166,8 +195,19 @@ impl DesktopBackend for MockMcpBackend {
         Ok(true)
     }
 
+    async fn control_at_point(&self, x: i32, y: i32) -> Option<String> {
+        let mut st = self.st.lock().unwrap();
+        st.control_at_point_queries.push((x, y));
+        if st.control_at_point_seq.len() > 1 {
+            st.control_at_point_seq.pop_front().flatten()
+        } else {
+            st.control_at_point_seq.front().cloned().flatten()
+        }
+    }
+
     async fn capture_window(&self, _: &WindowInfo, _: u32) -> Result<String> {
-        Ok("data:image/jpeg;base64,/9j/4AAQ".into())
+        let custom = self.st.lock().unwrap().window_image_url.clone();
+        Ok(custom.unwrap_or_else(|| "data:image/jpeg;base64,/9j/4AAQ".into()))
     }
 
     async fn capture_screen(&self, _: u32) -> Result<ScreenCapture> {
@@ -265,6 +305,7 @@ fn make_server(backend: Arc<MockMcpBackend>, kvmem_url: String, confirm: bool) -
         allow_apps: true,
         allow_system_input: true,
         fast_enabled: true,
+        fast_route_mode: FastRouteMode::Full,
         compact_enabled: true,
         verify_enabled: false,
         confirm_destructive: confirm,
@@ -412,7 +453,7 @@ async fn mcp_handshake_tools_list_and_protocol_errors() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 4. tools/list exposes all 16 fast/full desktop tools
+    // 4. tools/list exposes all 18 fast/full desktop tools
     let list = srv
         .handle_rpc_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
         .await
@@ -423,7 +464,7 @@ async fn mcp_handshake_tools_list_and_protocol_errors() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 18);
     for required in [
         "desktop_do",
         "list_windows",
@@ -750,4 +791,236 @@ async fn mcp_window_close_surfaces_unsaved_modal_and_desktop_do_runs_fast_lane()
     assert!(wc_json["dialog_controls"]
         .to_string()
         .contains("Close without Saving"));
+}
+
+#[tokio::test]
+async fn mcp_click_point_reports_clicked_control_for_window_and_screen_modes() {
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Painter", true)],
+        control_at_point_seq: VecDeque::from(vec![
+            Some("Button \"Brush\" [selected]".into()),
+            Some("CheckBox \"Grid\" [on]".into()),
+            None,
+        ]),
+        ..Default::default()
+    });
+    let srv = make_server(backend.clone(), "http://127.0.0.1:1".into(), false);
+
+    // 1. Window mode maps normalized 0..1000 via window bounds (0,0,1920,1080) -> (960, 270)
+    let w_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"click_point","arguments":{"window_id":"100","x":500,"y":250}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (w_json, err) = parse_tool_payload(&w_resp);
+    assert!(!err && w_json["ok"] == true);
+    assert_eq!(w_json["clicked_control"], "Button \"Brush\" [selected]");
+
+    // 2. Screen mode queries hit-tested control directly at screen (x, y)
+    let s_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"click_point","arguments":{"coord_mode":"screen","x":420,"y":180}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (s_json, err) = parse_tool_payload(&s_resp);
+    assert!(!err && s_json["ok"] == true);
+    assert_eq!(s_json["clicked_control"], "CheckBox \"Grid\" [on]");
+
+    // 3. When control_at_point returns None (non-Windows / canvas), omit clicked_control cleanly
+    let none_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"click_point","arguments":{"window_id":"100","x":500,"y":500}}}).to_string(),
+        )
+        .await
+        .unwrap();
+    let (none_json, err) = parse_tool_payload(&none_resp);
+    assert!(!err && none_json["ok"] == true);
+    assert!(none_json.get("clicked_control").is_none());
+
+    assert_eq!(
+        backend.st.lock().unwrap().control_at_point_queries,
+        vec![(960, 270), (420, 180), (960, 540)]
+    );
+}
+
+#[tokio::test]
+async fn mcp_screenshot_save_path_exports_clean_image_and_blocks_traversal() {
+    use base64::Engine as _;
+    use std::io::Cursor;
+
+    let mut img = image::RgbaImage::new(4, 3);
+    for p in img.pixels_mut() {
+        *p = image::Rgba([240, 190, 60, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+    );
+
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Canvas", true)],
+        window_image_url: Some(data_url),
+        ..Default::default()
+    });
+    let srv = make_server(backend, "http://127.0.0.1:1".into(), false);
+
+    let dir = std::env::temp_dir().join(format!("kv-mcp-shot-{}", uuid::Uuid::new_v4()));
+    let out_file = dir.join("clean_capture.png");
+
+    // 1. Valid save_path writes raw ruler-free PNG and returns dimensions
+    let resp = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc":"2.0","id":50,"method":"tools/call",
+                "params":{"name":"screenshot","arguments":{
+                    "window_id":"100",
+                    "annotate_ruler":true,
+                    "save_path": out_file.to_string_lossy()
+                }}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (meta, err) = parse_tool_payload(&resp);
+    assert!(!err && meta["ok"] == true, "meta={}", meta);
+    assert_eq!(meta["image_width"], 4);
+    assert_eq!(meta["image_height"], 3);
+    assert!(out_file.is_file(), "expected saved PNG at {:?}", out_file);
+    let saved = image::open(&out_file).unwrap();
+    assert_eq!((saved.width(), saved.height()), (4, 3));
+
+    // 2. Parent-directory traversal must be rejected
+    let bad_resp = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc":"2.0","id":51,"method":"tools/call",
+                "params":{"name":"screenshot","arguments":{
+                    "window_id":"100",
+                    "save_path": "../escape.png"
+                }}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (bad_meta, bad_err) = parse_tool_payload(&bad_resp);
+    assert!(bad_err && bad_meta["ok"] == false);
+
+    // 3. Non-image extensions must be rejected
+    let ext_resp = srv
+        .handle_rpc_line(
+            &json!({
+                "jsonrpc":"2.0","id":52,"method":"tools/call",
+                "params":{"name":"screenshot","arguments":{
+                    "window_id":"100",
+                    "save_path": dir.join("evil.sh").to_string_lossy()
+                }}
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (ext_meta, ext_err) = parse_tool_payload(&ext_resp);
+    assert!(ext_err && ext_meta["ok"] == false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_input_tools_propagate_backend_errors_and_report_accurate_strokes_drawn() {
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 10, "Painter", true)],
+        input_error: Some(
+            "blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [850, 40] (screen 1632, 43)"
+                .into(),
+        ),
+        ..Default::default()
+    });
+    let srv = make_server(backend.clone(), "http://127.0.0.1:1".into(), false);
+
+    for (id, tool, args) in [
+        (
+            60,
+            "click_point",
+            json!({"window_id": "100", "x": 850, "y": 40}),
+        ),
+        (
+            61,
+            "drag_point",
+            json!({"window_id": "100", "from_x": 850, "from_y": 40, "to_x": 500, "to_y": 500}),
+        ),
+        (
+            62,
+            "send_keys",
+            json!({"window_id": "100", "text": "hello"}),
+        ),
+        (
+            63,
+            "scroll",
+            json!({"window_id": "100", "direction": "down", "lines": 3}),
+        ),
+        (
+            64,
+            "draw_path",
+            json!({"window_id": "100", "strokes": [
+                {"points": [[850, 40], [880, 60]]},
+                {"points": [[400, 400], [500, 500]]}
+            ]}),
+        ),
+    ] {
+        let resp = srv
+            .handle_rpc_line(
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}).to_string(),
+            )
+            .await
+            .unwrap();
+        let (val, is_err) = parse_tool_payload(&resp);
+        assert!(is_err, "{tool} must set isError=true on backend Err");
+        assert_eq!(val["ok"], json!(false), "{tool} val={val}");
+        assert!(
+            val["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protected HUD/overlay"),
+            "{tool} must propagate backend error, got val={val}"
+        );
+        if tool == "draw_path" {
+            assert_eq!(val["strokes"], json!(0));
+            assert_eq!(val["strokes_drawn"], json!(0));
+            assert_eq!(val["strokes_requested"], json!(2));
+        }
+        if tool == "send_keys" {
+            assert_eq!(val["dispatched"], json!(0));
+        }
+    }
+
+    // Mid-batch interruption reports exact completed stroke count
+    backend.st.lock().unwrap().input_error =
+        Some("interrupted by user takeover/stop after 2/3 strokes".into());
+    let partial_resp = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":65,"method":"tools/call","params":{"name":"draw_path","arguments":{
+                "window_id":"100",
+                "strokes":[
+                    {"points":[[200,200],[300,200]]},
+                    {"points":[[200,260],[300,260]]},
+                    {"points":[[200,320],[300,320]]}
+                ]
+            }}})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let (partial_val, is_err) = parse_tool_payload(&partial_resp);
+    assert!(is_err && partial_val["ok"] == json!(false));
+    assert_eq!(partial_val["strokes"], json!(2));
+    assert_eq!(partial_val["strokes_drawn"], json!(2));
+    assert_eq!(partial_val["strokes_requested"], json!(3));
 }
