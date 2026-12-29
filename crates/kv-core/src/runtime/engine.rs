@@ -1,4 +1,5 @@
 use crate::grounding::resolve::resolve_target_window;
+pub use crate::planner::agent::VisualDirtyReason;
 use crate::planner::agent::{
     agent_tools_schema, compaction_has_meaningful_reduction, sanitize_history_vec, AgentSession,
     AgentSlot, CompactionEnvOverrides, HistoryStats,
@@ -19,7 +20,7 @@ use crate::types::{
 };
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
@@ -329,6 +330,7 @@ pub struct DesktopEngine {
     active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
     soft_hold: Arc<AtomicBool>,
     soft_hold_notify: Arc<Notify>,
+    pending_visual_dirty: AtomicU8,
     prewarmed_screen: Arc<Mutex<Option<PrewarmedScreen>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     bg_compact_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -371,6 +373,7 @@ impl DesktopEngine {
             active_telemetry: Mutex::new(None),
             soft_hold: Arc::new(AtomicBool::new(false)),
             soft_hold_notify: Arc::new(Notify::new()),
+            pending_visual_dirty: AtomicU8::new(0),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
             bg_compact_handle: Mutex::new(None),
@@ -725,6 +728,43 @@ impl DesktopEngine {
         self.soft_hold.load(Ordering::Acquire)
     }
 
+    /// Lock-free signal that earlier screenshots in `AgentSession` history may be stale.
+    /// Safe to call from physical takeover / emergency-stop hot paths without waiting on
+    /// `AgentSession`'s async mutex so interrupt latency stays 0-2 ms.
+    pub fn mark_visual_dirty(&self, reason: VisualDirtyReason) {
+        let mut cur = self.pending_visual_dirty.load(Ordering::Acquire);
+        loop {
+            let next = VisualDirtyReason::merge(VisualDirtyReason::from_u8(cur), reason).as_u8();
+            if cur == next {
+                break;
+            }
+            match self.pending_visual_dirty.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Inspect any queued visual-dirty reason without clearing it.
+    pub fn pending_visual_dirty(&self) -> Option<VisualDirtyReason> {
+        VisualDirtyReason::from_u8(self.pending_visual_dirty.load(Ordering::Acquire))
+    }
+
+    /// Atomically drain any queued visual-dirty reason.
+    pub fn take_pending_visual_dirty(&self) -> Option<VisualDirtyReason> {
+        VisualDirtyReason::from_u8(self.pending_visual_dirty.swap(0, Ordering::AcqRel))
+    }
+
+    /// Inspect the agent session's current `visual_dirty` state.
+    pub async fn agent_visual_dirty(&self) -> Option<VisualDirtyReason> {
+        self.agent.lock().await.visual_dirty()
+    }
+
     pub async fn active_actions_count(&self) -> usize {
         self.active_telemetry
             .lock()
@@ -1002,7 +1042,9 @@ impl DesktopEngine {
         if let Some(h) = self.prewarm_handle.lock().await.take() {
             h.abort();
         }
+        *self.prewarmed_screen.lock().await = None;
         if let Some(tok) = self.active_cancel.lock().await.take() {
+            self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
             tok.cancel();
         }
         let _ = self.kv.interrupt_server("fast", reason).await;
@@ -1023,6 +1065,7 @@ impl DesktopEngine {
     pub async fn stop_and_reset(&self, reason: &str) -> u64 {
         let ms = self.interrupt(reason).await;
         self.agent.lock().await.reset();
+        self.pending_visual_dirty.store(0, Ordering::Release);
         self.memory.lock().await.clear();
         ms
     }
@@ -1044,6 +1087,7 @@ impl DesktopEngine {
             h.abort();
         }
         self.agent.lock().await.reset();
+        self.pending_visual_dirty.store(0, Ordering::Release);
         self.memory.lock().await.clear();
         self.tracker.lock().await.clear();
         *self.prewarmed_screen.lock().await = None;
@@ -1135,6 +1179,7 @@ impl DesktopEngine {
         let was_active = {
             let mut slot = self.active_cancel.lock().await;
             if let Some(old) = slot.replace(cancel.clone()) {
+                self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                 old.cancel();
                 true
             } else {
@@ -1166,6 +1211,7 @@ impl DesktopEngine {
                         .backend
                         .window_action(&resolved.window, WindowAction::Focus)
                         .await;
+                    self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             } else {
@@ -1230,30 +1276,38 @@ impl DesktopEngine {
                 reply,
                 verify,
                 file_result,
-            } => TurnOutcome {
-                reply,
-                route,
-                steps: vec![],
-                verify,
-                file_result,
-                compact_calls: 0,
-                compact_final_hits: 0,
-                visual_calls: 0,
-                agent_calls: 0,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                ttfa_ms: 0,
-                actions_dispatched: 0,
-                action_timestamps_ms: vec![],
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                kv_evictions: 0,
-                speculative_hit: false,
-                prewarm_hit: false,
-                codesign_active: false,
-                cancelled: cancel.is_cancelled(),
-                turn_mode: classified.mode.as_str().into(),
-                profile: TurnProfile::default(),
-            },
+            } => {
+                if is_screen_changing_fast_route(&route)
+                    && (route != "desktop" || telemetry.actions_count() > 0)
+                {
+                    self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                    *self.prewarmed_screen.lock().await = None;
+                }
+                TurnOutcome {
+                    reply,
+                    route,
+                    steps: vec![],
+                    verify,
+                    file_result,
+                    compact_calls: 0,
+                    compact_final_hits: 0,
+                    visual_calls: 0,
+                    agent_calls: 0,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    ttfa_ms: 0,
+                    actions_dispatched: 0,
+                    action_timestamps_ms: vec![],
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    kv_evictions: 0,
+                    speculative_hit: false,
+                    prewarm_hit: false,
+                    codesign_active: false,
+                    cancelled: cancel.is_cancelled(),
+                    turn_mode: classified.mode.as_str().into(),
+                    profile: TurnProfile::default(),
+                }
+            }
             FastOutcome::Controls { window } => {
                 let prewarmed = self.prewarmed_screen.lock().await.take().filter(|pw| {
                     pw.window_id == window.id
@@ -1290,30 +1344,34 @@ impl DesktopEngine {
                         compact_calls,
                         compact_final_hits,
                         visual_calls,
-                    } => TurnOutcome {
-                        reply,
-                        route: "controls".into(),
-                        steps: vec!["compact".into()],
-                        verify,
-                        file_result: None,
-                        compact_calls,
-                        compact_final_hits,
-                        visual_calls,
-                        agent_calls: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        ttfa_ms: 0,
-                        actions_dispatched: 0,
-                        action_timestamps_ms: vec![],
-                        prompt_tokens: 0,
-                        cached_tokens: 0,
-                        kv_evictions: 0,
-                        speculative_hit: false,
-                        prewarm_hit,
-                        codesign_active: false,
-                        cancelled: cancel.is_cancelled(),
-                        turn_mode: classified.mode.as_str().into(),
-                        profile: TurnProfile::default(),
-                    },
+                    } => {
+                        self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                        *self.prewarmed_screen.lock().await = None;
+                        TurnOutcome {
+                            reply,
+                            route: "controls".into(),
+                            steps: vec!["compact".into()],
+                            verify,
+                            file_result: None,
+                            compact_calls,
+                            compact_final_hits,
+                            visual_calls,
+                            agent_calls: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            ttfa_ms: 0,
+                            actions_dispatched: 0,
+                            action_timestamps_ms: vec![],
+                            prompt_tokens: 0,
+                            cached_tokens: 0,
+                            kv_evictions: 0,
+                            speculative_hit: false,
+                            prewarm_hit,
+                            codesign_active: false,
+                            cancelled: cancel.is_cancelled(),
+                            turn_mode: classified.mode.as_str().into(),
+                            profile: TurnProfile::default(),
+                        }
+                    }
                     CompactOutcome::Delegate {
                         compact_calls,
                         compact_final_hits,
@@ -1321,6 +1379,9 @@ impl DesktopEngine {
                         handoff,
                         handoff_image,
                     } => {
+                        if telemetry.actions_count() > 0 {
+                            self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                        }
                         let rows = self
                             .backend
                             .list_windows(false, false)
@@ -1334,6 +1395,9 @@ impl DesktopEngine {
                             .collect();
                         let recent_turns = self.snapshot_planner_memory().await;
                         let mut agent = self.agent.lock().await;
+                        if let Some(reason) = self.take_pending_visual_dirty() {
+                            agent.mark_visual_dirty(reason);
+                        }
                         let ares = agent
                             .run_turn(
                                 self.backend.as_ref(),
@@ -1400,6 +1464,9 @@ impl DesktopEngine {
                     .unwrap_or(false);
                 let recent_turns = self.snapshot_planner_memory().await;
                 let mut agent = self.agent.lock().await;
+                if let Some(reason) = self.take_pending_visual_dirty() {
+                    agent.mark_visual_dirty(reason);
+                }
                 let ares = agent
                     .run_turn(
                         self.backend.as_ref(),
@@ -1565,4 +1632,21 @@ impl DesktopEngine {
         });
         outcome
     }
+}
+
+fn is_screen_changing_fast_route(route: &str) -> bool {
+    matches!(
+        route,
+        "keys"
+            | "controls"
+            | "window"
+            | "open"
+            | "launch"
+            | "desktop"
+            | "overlay"
+            | "folder"
+            | "mkdir"
+            | "rename"
+            | "copy"
+    )
 }

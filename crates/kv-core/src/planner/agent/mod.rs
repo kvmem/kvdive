@@ -440,6 +440,54 @@ pub(crate) struct BgCompactionPlan {
     pub before_stats: HistoryStats,
 }
 
+/// Generic reason explaining why screenshots stored earlier in `AgentSession`
+/// history may no longer match the live screen on the next turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum VisualDirtyReason {
+    /// A mutating tool ran after the most recent visual observation in a turn.
+    MutatedAfterVisual = 1,
+    /// An active turn was interrupted, cancelled, or physically taken over.
+    InterruptedOrTakeover = 2,
+    /// A fast-lane / compact-controls action mutated the screen outside `AgentSession`.
+    ExternalScreenChange = 3,
+}
+
+impl VisualDirtyReason {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::MutatedAfterVisual),
+            2 => Some(Self::InterruptedOrTakeover),
+            3 => Some(Self::ExternalScreenChange),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MutatedAfterVisual => "mutated_after_visual",
+            Self::InterruptedOrTakeover => "interrupted_or_takeover",
+            Self::ExternalScreenChange => "external_screen_change",
+        }
+    }
+
+    /// Merge an incoming dirty reason with an existing one, keeping
+    /// `InterruptedOrTakeover` highest-priority so an interrupt/takeover notice
+    /// is never downgraded by a subsequent mutation signal.
+    pub const fn merge(existing: Option<Self>, incoming: Self) -> Self {
+        match existing {
+            Some(Self::InterruptedOrTakeover) => Self::InterruptedOrTakeover,
+            _ => incoming,
+        }
+    }
+}
+
+const VISUAL_DIRTY_STATE_NOTICE: &str = "[STATE NOTICE: The screen changed or the previous turn was interrupted/taken over after an earlier screenshot. Treat earlier screenshots in conversation history as STALE — judge the current UI strictly from the newest screenshot or take a fresh screenshot before claiming the current state.]";
+
 pub struct AgentSession {
     history: Vec<Value>,
     compacted_up_to: usize,
@@ -447,6 +495,7 @@ pub struct AgentSession {
     active_lane: AgentSlot,
     bg_compact_attempted_seq: Option<u64>,
     watermark_overrides: Option<CompactionEnvOverrides>,
+    visual_dirty: Option<VisualDirtyReason>,
 }
 
 impl Default for AgentSession {
@@ -464,6 +513,7 @@ impl AgentSession {
             active_lane: AgentSlot::A,
             bg_compact_attempted_seq: None,
             watermark_overrides: None,
+            visual_dirty: None,
         }
     }
 
@@ -473,6 +523,7 @@ impl AgentSession {
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.active_lane = AgentSlot::A;
         self.bg_compact_attempted_seq = None;
+        self.visual_dirty = None;
     }
 
     pub fn has_history(&self) -> bool {
@@ -545,6 +596,27 @@ impl AgentSession {
         true
     }
 
+    pub fn visual_dirty(&self) -> Option<VisualDirtyReason> {
+        self.visual_dirty
+    }
+
+    pub fn mark_visual_dirty(&mut self, reason: VisualDirtyReason) {
+        self.visual_dirty = Some(VisualDirtyReason::merge(self.visual_dirty, reason));
+    }
+
+    pub fn clear_visual_dirty(&mut self) {
+        self.visual_dirty = None;
+    }
+
+    fn abort_interrupted_turn(&mut self, calls: usize, steps: Vec<String>) -> AgentRunResult {
+        self.repair_interrupted_history();
+        self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+        AgentRunResult {
+            reply: "已停止。".into(),
+            calls,
+            steps,
+        }
+    }
     /// Repair conversation history after a mid-turn interrupt / steer so all completed
     /// tool observations and KV prefixes are preserved while any dangling assistant
     /// `tool_calls` batch without matching tool responses is cleanly trimmed.
@@ -719,6 +791,7 @@ impl AgentSession {
         cancel: CancellationToken,
     ) -> AgentRunResult {
         self.turn_seq = self.turn_seq.wrapping_add(1);
+        let had_prior_image = history_has_image(&self.history);
         self.repair_interrupted_history();
         let caps = kv.probe_capabilities().await;
         let watermarks = self.resolve_watermarks(&caps);
@@ -737,6 +810,9 @@ impl AgentSession {
                 self.sanitize_history();
             }
         }
+        let has_prior_image =
+            !self.history.is_empty() && (had_prior_image || history_has_image(&self.history));
+        let dirty_reason = self.visual_dirty.take();
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
         let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
@@ -934,6 +1010,53 @@ impl AgentSession {
         let mut just_zoomed_win: Option<(String, Instant)> = None;
         let mut last_som_candidates: Vec<SomCandidate> = Vec::new();
 
+        // Append-only KV-cache safe dirty refresh: NEVER mutate or strip prior history messages.
+        // When prior screenshots exist and the screen changed or the previous turn was interrupted,
+        // attach one fresh lightweight screenshot + stale-history notice ONLY on the new trailing
+        // user message (reusing `turn1_visual` if a fresh frame was already provided, and skipping
+        // extra vision capture on pure-text sessions with no prior images in history).
+        let mut dirty_state_notice = false;
+        let mut dirty_fresh_captured = false;
+        if let Some(reason) = dirty_reason {
+            if include_vision && turn1_visual.is_none() && has_prior_image {
+                if let Some(win) = focused.filter(|w| !w.id.is_empty()) {
+                    telemetry.observe("屏幕状态已变更，自动刷新当前窗口画面…");
+                    let refresh_edge = resolve_adaptive_followup_edge(
+                        env_followup_edge_override(),
+                        cfg.visual_max_edge,
+                        visual_only_window,
+                        false,
+                        0,
+                        caps.tight_vram_moe,
+                        estimate_history_budget_chars(&self.history),
+                    );
+                    if let Ok(img) = backend.capture_window(win, refresh_edge).await {
+                        if !img.is_empty() {
+                            let (ruled_url, gray_opt, _) =
+                                process_window_screenshot_once(&img, None, REANCHOR_WORK_WIDTH);
+                            turn1_visual = Some(PrewarmedVisual {
+                                data_url: ruled_url,
+                                gray: gray_opt,
+                            });
+                            dirty_fresh_captured = true;
+                        }
+                    }
+                }
+            }
+            if has_prior_image
+                || (!self.history.is_empty() && reason == VisualDirtyReason::InterruptedOrTakeover)
+            {
+                dirty_state_notice = true;
+                tracing::info!(
+                    "agent visual_dirty handled (reason={}, has_prior_image={}, fresh_captured={}, reused_turn1_visual={})",
+                    reason.label(),
+                    has_prior_image,
+                    dirty_fresh_captured,
+                    turn1_visual.is_some() && !dirty_fresh_captured
+                );
+            }
+        }
+
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
             task_parts.push(bg_line);
@@ -951,6 +1074,9 @@ impl AgentSession {
             task_parts.push(h.to_string());
         }
         task_parts.push(prompt.to_string());
+        if dirty_state_notice {
+            task_parts.push(VISUAL_DIRTY_STATE_NOTICE.to_string());
+        }
         if turn1_visual.is_some() {
             task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
         }
@@ -1106,12 +1232,7 @@ impl AgentSession {
 
         'agent_loop: for _iter in 0..28 {
             if cancel.is_cancelled() {
-                self.repair_interrupted_history();
-                return AgentRunResult {
-                    reply: "已停止。".into(),
-                    calls,
-                    steps,
-                };
+                return self.abort_interrupted_turn(calls, steps);
             }
             // Estimate budget using text size + fixed token-equivalent per 1024px image (~600
             // vision tokens = 1,800 chars) instead of raw base64 length, and scale compaction
@@ -1226,12 +1347,7 @@ impl AgentSession {
                 Ok(r) => r,
                 Err(e) => {
                     if cancel.is_cancelled() {
-                        self.repair_interrupted_history();
-                        return AgentRunResult {
-                            reply: "已停止。".into(),
-                            calls,
-                            steps,
-                        };
+                        return self.abort_interrupted_turn(calls, steps);
                     }
                     // Graceful degradation on text-only servers without a vision encoder:
                     // strip attached image_url parts from history and guide the model to use inspect_window.
@@ -1639,6 +1755,15 @@ impl AgentSession {
                     {
                         adaptive_think_reason = Some("stuck_recovery");
                     }
+                    if !is_err && is_visual_mutating_tool(&tc.name) {
+                        self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+                    }
+                    if !is_err
+                        && img_opt.is_some()
+                        && matches!(tc.name.as_str(), "screenshot" | "inspect_window")
+                    {
+                        self.visual_dirty = None;
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -1711,12 +1836,7 @@ impl AgentSession {
                     }
                 }
                 if cancel.is_cancelled() {
-                    self.repair_interrupted_history();
-                    return AgentRunResult {
-                        reply: "已停止。".into(),
-                        calls,
-                        steps,
-                    };
+                    return self.abort_interrupted_turn(calls, steps);
                 }
                 if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
                     tracing::warn!(
@@ -1748,12 +1868,7 @@ impl AgentSession {
                 let batch_len = res.tool_calls.len();
                 for (tc_idx, tc) in res.tool_calls.iter().enumerate() {
                     if cancel.is_cancelled() {
-                        self.repair_interrupted_history();
-                        return AgentRunResult {
-                            reply: "已停止。".into(),
-                            calls,
-                            steps,
-                        };
+                        return self.abort_interrupted_turn(calls, steps);
                     }
                     let is_action_tool = matches!(
                         tc.name.as_str(),
@@ -1774,12 +1889,7 @@ impl AgentSession {
                             | "delegate_worker"
                     );
                     if is_action_tool && !telemetry.gate_action(&cancel).await {
-                        self.repair_interrupted_history();
-                        return AgentRunResult {
-                            reply: "已停止。".into(),
-                            calls,
-                            steps,
-                        };
+                        return self.abort_interrupted_turn(calls, steps);
                     }
                     let sig = format!("{}:{}", tc.name, tc.arguments);
                     steps.push(tc.name.clone());
@@ -3420,6 +3530,16 @@ impl AgentSession {
                     {
                         adaptive_think_reason = Some("stuck_recovery");
                     }
+                    if !is_err && !cancelled_gate && is_visual_mutating_tool(&tc.name) {
+                        self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+                    }
+                    if !is_err
+                        && img_opt.is_some()
+                        && (matches!(tc.name.as_str(), "screenshot" | "inspect_window")
+                            || img_caption.starts_with("[LIVE SCREENSHOT"))
+                    {
+                        self.visual_dirty = None;
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -3717,6 +3837,20 @@ impl AgentSession {
                         .push(json!({"role": "assistant", "content": final_reply}));
                 }
             }
+        }
+
+        if cancel.is_cancelled() {
+            self.repair_interrupted_history();
+            self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+            return AgentRunResult {
+                reply: if final_reply.is_empty() {
+                    "已停止。".into()
+                } else {
+                    final_reply
+                },
+                calls,
+                steps,
+            };
         }
 
         if final_reply.is_empty() {
@@ -4299,6 +4433,37 @@ fn is_parallel_readonly_tool(name: &str) -> bool {
         name,
         "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows" | "inspect_dom"
     )
+}
+
+fn is_visual_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "click_point"
+            | "drag_point"
+            | "draw_path"
+            | "send_keys"
+            | "paste_text"
+            | "scroll"
+            | "act_control"
+            | "window_action"
+            | "launch_app"
+            | "apply_folder"
+            | "desktop_overlay"
+            | "open_file"
+            | "run_command"
+    )
+}
+
+fn history_has_image(history: &[Value]) -> bool {
+    history.iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn detect_stuck_two_step_cycle(
@@ -6119,5 +6284,142 @@ mod tests {
             guard.record_error("click_point", "200", &other_err.to_string(), Some(&other_err)),
             FailureGuardAction::None
         );
+    }
+
+    #[test]
+    fn visual_dirty_reason_round_trip_labels_and_priority_merge() {
+        for (reason, expected_u8, expected_label) in [
+            (
+                VisualDirtyReason::MutatedAfterVisual,
+                1u8,
+                "mutated_after_visual",
+            ),
+            (
+                VisualDirtyReason::InterruptedOrTakeover,
+                2u8,
+                "interrupted_or_takeover",
+            ),
+            (
+                VisualDirtyReason::ExternalScreenChange,
+                3u8,
+                "external_screen_change",
+            ),
+        ] {
+            assert_eq!(reason.as_u8(), expected_u8);
+            assert_eq!(VisualDirtyReason::from_u8(expected_u8), Some(reason));
+            assert_eq!(reason.label(), expected_label);
+        }
+        assert_eq!(VisualDirtyReason::from_u8(0), None);
+        assert_eq!(VisualDirtyReason::from_u8(4), None);
+        assert_eq!(VisualDirtyReason::from_u8(u8::MAX), None);
+
+        // Priority merge: InterruptedOrTakeover is never downgraded by weaker reasons.
+        assert_eq!(
+            VisualDirtyReason::merge(None, VisualDirtyReason::MutatedAfterVisual),
+            VisualDirtyReason::MutatedAfterVisual
+        );
+        assert_eq!(
+            VisualDirtyReason::merge(
+                Some(VisualDirtyReason::MutatedAfterVisual),
+                VisualDirtyReason::InterruptedOrTakeover
+            ),
+            VisualDirtyReason::InterruptedOrTakeover
+        );
+        assert_eq!(
+            VisualDirtyReason::merge(
+                Some(VisualDirtyReason::InterruptedOrTakeover),
+                VisualDirtyReason::MutatedAfterVisual
+            ),
+            VisualDirtyReason::InterruptedOrTakeover
+        );
+        assert_eq!(
+            VisualDirtyReason::merge(
+                Some(VisualDirtyReason::InterruptedOrTakeover),
+                VisualDirtyReason::ExternalScreenChange
+            ),
+            VisualDirtyReason::InterruptedOrTakeover
+        );
+
+        let mut sess = AgentSession::new();
+        assert_eq!(sess.visual_dirty(), None);
+        sess.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+        assert_eq!(sess.visual_dirty(), Some(VisualDirtyReason::MutatedAfterVisual));
+        sess.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+        assert_eq!(
+            sess.visual_dirty(),
+            Some(VisualDirtyReason::InterruptedOrTakeover)
+        );
+        sess.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+        assert_eq!(
+            sess.visual_dirty(),
+            Some(VisualDirtyReason::InterruptedOrTakeover)
+        );
+        sess.clear_visual_dirty();
+        assert_eq!(sess.visual_dirty(), None);
+        sess.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+        sess.reset();
+        assert_eq!(sess.visual_dirty(), None);
+    }
+
+    #[test]
+    fn visual_dirty_helpers_classify_mutating_tools_and_history_images() {
+        for mutating in [
+            "click_point",
+            "drag_point",
+            "draw_path",
+            "send_keys",
+            "paste_text",
+            "scroll",
+            "act_control",
+            "window_action",
+            "launch_app",
+            "apply_folder",
+            "desktop_overlay",
+            "open_file",
+            "run_command",
+        ] {
+            assert!(
+                is_visual_mutating_tool(mutating),
+                "expected mutating tool: {mutating}"
+            );
+        }
+        for readonly in [
+            "list_windows",
+            "list_apps",
+            "inspect_window",
+            "inspect_dom",
+            "screenshot",
+            "zoom_region",
+            "list_dir",
+            "search_files",
+            "read_file",
+            "preview_doc",
+            "fetch_url",
+            "worker_jobs",
+        ] {
+            assert!(
+                !is_visual_mutating_tool(readonly),
+                "expected non-mutating tool: {readonly}"
+            );
+        }
+
+        let text_only = vec![
+            json!({"role": "user", "content": "Compute 2+2"}),
+            json!({"role": "assistant", "content": "4"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "No image part"}]}),
+        ];
+        assert!(!history_has_image(&text_only));
+
+        let with_image = vec![
+            json!({"role": "user", "content": "Inspect window"}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"type": "text", "text": "[LIVE SCREENSHOT #1]"}
+                ]
+            }),
+        ];
+        assert!(history_has_image(&with_image));
     }
 }

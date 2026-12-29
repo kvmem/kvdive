@@ -15,7 +15,7 @@ use kv_core::prefs::{
     default_settings_write_path, load_preferences, save_preferences_patch, Preferences,
     PreferencesPatch,
 };
-use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
+use kv_core::runtime::engine::{DesktopEngine, PreviewAction, VisualDirtyReason};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
 use kv_core::types::{
     clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, HudEvent,
@@ -1029,6 +1029,7 @@ pub async fn run_chat_mode(
                         }
                         if matches!(line.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
                             if is_busy {
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                 let stop_ms = engine.stop_and_reset("chat_barge_in").await;
                                 if let Some(h) = active_task.take() {
                                     drain_or_abort(h, 150).await;
@@ -1045,6 +1046,7 @@ pub async fn run_chat_mode(
                         }
                         if let Some(h) = active_task.take() {
                             if !h.is_finished() {
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                 let stop_ms = engine.interrupt("chat_steer").await;
                                 drain_or_abort(h, 200).await;
                                 println!("[改口 {}ms] 保留进度并切换至新指令：{}", stop_ms, line);
@@ -1063,6 +1065,9 @@ pub async fn run_chat_mode(
                 match sig {
                     HudSignal::Stop => {
                         emergency_release_os_inputs();
+                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                        }
                         let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
@@ -1073,6 +1078,7 @@ pub async fn run_chat_mode(
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
                             emergency_release_os_inputs();
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
                                 drain_or_abort(h, 150).await;
@@ -1584,8 +1590,11 @@ pub async fn run_mic_mode(
                     }
                 } else {
                     if let Some(h) = active_task.take() {
-                        let _ = engine.interrupt("typed_steer").await;
-                        drain_or_abort(h, 200).await;
+                        if !h.is_finished() {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                            let _ = engine.interrupt("typed_steer").await;
+                            drain_or_abort(h, 200).await;
+                        }
                     }
                     let eng = engine.clone();
                     let hud_c = hud.clone();
@@ -1608,6 +1617,9 @@ pub async fn run_mic_mode(
                 match sig {
                     HudSignal::Stop => {
                         emergency_release_os_inputs();
+                        if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                        }
                         let stop_ms = engine.stop_and_reset_all("hotkey_stop").await;
                         if let Some(h) = active_task.take() {
                             drain_or_abort(h, 150).await;
@@ -1765,6 +1777,7 @@ pub async fn run_mic_mode(
                     HudSignal::Takeover => {
                         if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
                             emergency_release_os_inputs();
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             let stop_ms = engine.interrupt("manual_takeover").await;
                             if let Some(h) = active_task.take() {
                                 drain_or_abort(h, 150).await;
@@ -1797,6 +1810,9 @@ pub async fn run_mic_mode(
                         if !trimmed.is_empty() {
                             if matches!(trimmed.as_str(), "停" | "停止" | "别动" | "stop" | "cancel") {
                                 emergency_release_os_inputs();
+                                if active_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                                    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                }
                                 let _ = engine.stop_and_reset("hud_text_stop").await;
                                 if let Some(h) = active_task.take() {
                                     drain_or_abort(h, 150).await;
@@ -1804,8 +1820,11 @@ pub async fn run_mic_mode(
                                 hud_state(&hud, "ready", "已停止", "等待下一条指令");
                             } else {
                                 if let Some(h) = active_task.take() {
-                                    let _ = engine.interrupt("hud_text_steer").await;
-                                    drain_or_abort(h, 200).await;
+                                    if !h.is_finished() {
+                                        engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                        let _ = engine.interrupt("hud_text_steer").await;
+                                        drain_or_abort(h, 200).await;
+                                    }
                                 }
                                 let eng = engine.clone();
                                 let hud_c = hud.clone();
@@ -1903,6 +1922,7 @@ pub async fn run_mic_mode(
                         if is_busy {
                             match engine.on_preview_text(&txt).await {
                                 PreviewAction::Cancel => {
+                                    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                     let _ = engine.stop_and_reset("preview_cancel").await;
                                     if let Some(h) = active_task.take() {
                                         drain_or_abort(h, 150).await;
@@ -1971,6 +1991,7 @@ pub async fn run_mic_mode(
                         if mode == TurnMode::SleepVoice {
                             if is_busy {
                                 emergency_release_os_inputs();
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                                 let _ = engine.stop_and_reset("voice_sleep").await;
                                 if let Some(h) = active_task.take() {
                                     drain_or_abort(h, 150).await;
@@ -1992,6 +2013,7 @@ pub async fn run_mic_mode(
                             continue;
                         }
                         if is_busy {
+                            engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                             if mode == TurnMode::Cancel {
                                 let stop_ms = engine.stop_and_reset("voice_cancel").await;
                                 if let Some(h) = active_task.take() {
