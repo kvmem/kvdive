@@ -109,17 +109,21 @@ pub(crate) fn build_request(payload: &Value, stream: bool) -> Value {
         "input": [],
         "stream": stream,
     });
-    if let Some(v) = payload["temperature"].as_f64() {
-        out["temperature"] = json!(v);
+    let reasoning_effort = payload["reasoning_effort"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Official OpenAI `/v1/responses` rejects `temperature` on reasoning-enabled requests.
+    let suppress_temperature = reasoning_effort.is_some_and(|e| !e.eq_ignore_ascii_case("none"));
+    if !suppress_temperature {
+        if let Some(v) = payload["temperature"].as_f64() {
+            out["temperature"] = json!(v);
+        }
     }
     if let Some(v) = payload["max_tokens"].as_u64() {
         out["max_output_tokens"] = json!(v);
     }
-    if let Some(effort) = payload["reasoning_effort"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(effort) = reasoning_effort {
         out["reasoning"] = json!({"effort": effort});
     }
     if let Some(format) = payload["response_format"].as_object() {

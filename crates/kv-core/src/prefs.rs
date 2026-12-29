@@ -273,12 +273,14 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     }
     if let Some(ref mode) = patch.thinking_mode {
         let norm = ThinkingMode::from_str_lossy(mode).as_str();
+        obj.remove("thinking_mode");
         obj.insert(
             "thinkingMode".into(),
             serde_json::Value::String(norm.into()),
         );
     }
     if let Some(ref effort_opt) = patch.thinking_effort {
+        obj.remove("thinking_effort");
         match normalize_thinking_effort(effort_opt.as_deref()) {
             Some(effort) => {
                 obj.insert(
@@ -292,6 +294,7 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
         }
     }
     if let Some(budget) = patch.thinking_budget {
+        obj.remove("thinking_budget");
         obj.insert(
             "thinkingBudget".into(),
             serde_json::Value::Number(clamp_thinking_budget(budget).into()),

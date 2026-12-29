@@ -252,6 +252,7 @@ pub struct VoicePipeline {
     echo_mode: Arc<AtomicU8>,
     aec_bypassed: Arc<AtomicBool>,
     media_paused: Arc<AtomicBool>,
+    hud_paused: Arc<AtomicBool>,
     loopback_ref: LoopbackReference,
     cancel: CancellationToken,
     mic_cancel: std::sync::Mutex<CancellationToken>,
@@ -267,11 +268,15 @@ fn should_gate_vad_to_silence(
     in_speech: bool,
     echo_guard_active: bool,
     media_paused: bool,
+    hud_paused: bool,
     mode: VoiceMode,
     session_active: bool,
     ptt_active: bool,
     in_ptt_release_tail: bool,
 ) -> bool {
+    if hud_paused {
+        return true;
+    }
     if ptt_active || in_ptt_release_tail {
         return false;
     }
@@ -364,6 +369,7 @@ impl VoicePipeline {
         let echo_mode = Arc::new(AtomicU8::new(init_echo.to_u8()));
         let aec_bypassed = Arc::new(AtomicBool::new(init_aec_bypass));
         let media_paused = Arc::new(AtomicBool::new(false));
+        let hud_paused = Arc::new(AtomicBool::new(false));
         let loopback_ref = LoopbackReference::new();
         let cancel = CancellationToken::new();
 
@@ -399,6 +405,7 @@ impl VoicePipeline {
         let echo_mode_bg = echo_mode.clone();
         let aec_bypassed_bg = aec_bypassed.clone();
         let media_paused_bg = media_paused.clone();
+        let hud_paused_bg = hud_paused.clone();
         let loopback_ref_bg = loopback_ref.clone();
         tokio::spawn(async move {
             let ev_tx = ev_tx_bg;
@@ -418,6 +425,7 @@ impl VoicePipeline {
             let mut last_level_emit = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(200))
                 .unwrap_or_else(std::time::Instant::now);
+            let mut was_hud_paused = false;
 
             loop {
                 let chunk = tokio::select! {
@@ -438,6 +446,40 @@ impl VoicePipeline {
                 let in_ptt_tail =
                     is_in_ptt_release_tail(now_ms, ptt_release_bg.load(Ordering::Relaxed));
                 let is_media_paused = media_paused_bg.load(Ordering::Relaxed);
+                let is_hud_paused = hud_paused_bg.load(Ordering::Relaxed);
+
+                if is_hud_paused {
+                    let entered_hud_pause = !was_hud_paused;
+                    was_hud_paused = true;
+                    // Soft-pause voice capture while user interacts with the HUD (Settings /
+                    // Spotlight / Composer): reset any active speech or PTT capture and feed
+                    // silence into VAD while keeping loopback drained in lockstep, WITHOUT
+                    // mutating VoiceMode, session_active, or muted.
+                    if ptt_capture.is_recording() {
+                        let _ = ptt_capture.push_frame(&chunk, true, false, false);
+                        let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
+                        let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                    }
+                    if in_speech || active_preview_cancel.is_some() || cached_preview.is_some() {
+                        in_speech = false;
+                        utterance_used_ptt = false;
+                        if let Some(tok) = active_preview_cancel.take() {
+                            tok.cancel();
+                        }
+                        cached_preview = None;
+                        detector.flush_silence_reset();
+                        let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
+                        let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                    } else if entered_hud_pause {
+                        // Also flush pre-SpeechStart rolling frames on the rising edge so brief
+                        // HUD opens cannot leak partial ambient audio into the next utterance.
+                        detector.flush_silence_reset();
+                    }
+                    let silence = vec![0u8; chunk.len()];
+                    let _ = detector.feed(&silence);
+                    continue;
+                }
+                was_hud_paused = false;
 
                 if should_use_direct_ptt_capture(
                     mode,
@@ -493,6 +535,7 @@ impl VoicePipeline {
                     in_speech,
                     chime::is_chime_echo_guard_active(),
                     is_media_paused,
+                    is_hud_paused,
                     mode,
                     sess_on,
                     ptt_on,
@@ -663,6 +706,7 @@ impl VoicePipeline {
             echo_mode,
             aec_bypassed,
             media_paused,
+            hud_paused,
             loopback_ref,
             cancel,
             mic_cancel: std::sync::Mutex::new(mic_cancel_tok),
@@ -825,6 +869,19 @@ impl VoicePipeline {
         self.media_paused.load(Ordering::Relaxed)
     }
 
+    /// Soft-pause ambient voice capture / VAD while the user interacts with HUD controls
+    /// (Settings, Spotlight, Composer) without changing `VoiceMode`, `session_active`, or `muted`.
+    pub fn set_hud_paused(&self, paused: bool) {
+        self.hud_paused.store(paused, Ordering::SeqCst);
+        if paused {
+            self.ptt_release_until_ms.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_hud_paused(&self) -> bool {
+        self.hud_paused.load(Ordering::Relaxed)
+    }
+
     pub fn is_loopback_active(&self) -> bool {
         !self.aec_bypassed.load(Ordering::Relaxed)
             && self.echo_suppress_mode() != EchoSuppressMode::Off
@@ -883,6 +940,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             VoiceMode::Session,
             false,
             false,
@@ -890,6 +948,7 @@ mod tests {
         ));
         assert!(should_gate_vad_to_silence(
             true,
+            false,
             false,
             false,
             VoiceMode::Session,
@@ -902,6 +961,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             VoiceMode::Session,
             false,
             true,
@@ -911,12 +971,14 @@ mod tests {
             true,
             false,
             true,
+            false,
             VoiceMode::Session,
             false,
             false,
             true
         ));
         assert!(!should_gate_vad_to_silence(
+            false,
             false,
             false,
             false,
@@ -929,6 +991,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             VoiceMode::Session,
             true,
             false,
@@ -937,6 +1000,7 @@ mod tests {
         assert!(!should_gate_vad_to_silence(
             true,
             true,
+            false,
             false,
             VoiceMode::Session,
             true,
@@ -948,6 +1012,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             VoiceMode::Session,
             true,
             false,
@@ -957,6 +1022,7 @@ mod tests {
             true,
             false,
             true,
+            false,
             VoiceMode::Session,
             true,
             false,
@@ -966,6 +1032,7 @@ mod tests {
             true,
             false,
             true,
+            false,
             VoiceMode::Session,
             true,
             false,
@@ -977,6 +1044,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             VoiceMode::Continuous,
             false,
             false,
@@ -985,6 +1053,7 @@ mod tests {
         assert!(should_gate_vad_to_silence(
             false,
             true,
+            false,
             false,
             VoiceMode::Continuous,
             false,
@@ -995,6 +1064,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             VoiceMode::Continuous,
             false,
             false,
@@ -1004,6 +1074,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             VoiceMode::Continuous,
             false,
             false,
@@ -1013,6 +1084,7 @@ mod tests {
             true,
             false,
             true,
+            false,
             VoiceMode::Continuous,
             false,
             false,
@@ -1022,6 +1094,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             VoiceMode::Continuous,
             false,
             true,
@@ -1033,6 +1106,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             VoiceMode::Ptt,
             false,
             false,
@@ -1042,6 +1116,7 @@ mod tests {
             true,
             false,
             false,
+            false,
             VoiceMode::Ptt,
             false,
             false,
@@ -1051,6 +1126,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             VoiceMode::Ptt,
             false,
             true,
@@ -1060,6 +1136,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             VoiceMode::Ptt,
             false,
             true,
@@ -1069,11 +1146,22 @@ mod tests {
             true,
             true,
             true,
+            false,
             VoiceMode::Ptt,
             false,
             false,
             true
         ));
+
+        // HUD soft pause gates ALL modes to silence (including in-speech and PTT) without changing mode
+        for mode in [VoiceMode::Session, VoiceMode::Ptt, VoiceMode::Continuous] {
+            assert!(should_gate_vad_to_silence(
+                false, false, false, true, mode, true, false, false
+            ));
+            assert!(should_gate_vad_to_silence(
+                true, false, false, true, mode, true, true, true
+            ));
+        }
 
         // Media-gated segment drops apply to hands-free modes, never PTT-originated utterances
         assert!(should_drop_media_gated_segment(
@@ -1103,6 +1191,90 @@ mod tests {
             VoiceMode::Session,
             false
         ));
+    }
+
+    #[test]
+    fn hud_paused_suppresses_speech_pickup_resets_in_progress_vad_and_resumes_cleanly() {
+        use crate::vad::test_support::EnergyMockVad;
+
+        let mut det = UtteranceDetector::new(
+            Some(Box::new(EnergyMockVad::new(2))),
+            Box::new(EnergyMockVad::new(4)),
+            64,
+            None,
+        );
+        let quiet = vec![0u8; 1024];
+        let loud: Vec<u8> = (0..512).flat_map(|_| (12000i16).to_le_bytes()).collect();
+
+        // 1. Ambient speech begins right before user opens HUD Settings
+        let mut started = false;
+        for _ in 0..3 {
+            for ev in det.feed(&loud) {
+                if matches!(ev, VadOutput::SpeechStart) {
+                    started = true;
+                }
+            }
+        }
+        assert!(started, "expected speech to start before HUD soft pause");
+
+        // 2. HUD interaction begins -> flush_silence_reset discards in-progress speech,
+        //    and subsequent loud frames gated to silence emit zero speech events.
+        det.flush_silence_reset();
+        for _ in 0..6 {
+            let gated = if should_gate_vad_to_silence(
+                false,
+                false,
+                false,
+                true,
+                VoiceMode::Continuous,
+                true,
+                false,
+                false,
+            ) {
+                &quiet
+            } else {
+                &loud
+            };
+            let outs = det.feed(gated);
+            assert!(
+                outs.is_empty(),
+                "expected zero VAD events while hud_paused, got {:?}",
+                outs
+            );
+        }
+
+        // 3. HUD interaction ends -> fresh speech is picked up and finalized cleanly
+        assert!(!should_gate_vad_to_silence(
+            false,
+            false,
+            false,
+            false,
+            VoiceMode::Continuous,
+            true,
+            false,
+            false
+        ));
+        let mut resumed_outs = Vec::new();
+        for _ in 0..3 {
+            resumed_outs.extend(det.feed(&loud));
+        }
+        for _ in 0..4 {
+            resumed_outs.extend(det.feed(&quiet));
+        }
+        assert!(
+            resumed_outs
+                .iter()
+                .any(|o| matches!(o, VadOutput::SpeechStart)),
+            "expected SpeechStart after clearing hud_paused"
+        );
+        let final_pcm = resumed_outs.iter().find_map(|o| match o {
+            VadOutput::Final(pcm) => Some(pcm),
+            _ => None,
+        });
+        assert!(
+            final_pcm.is_some(),
+            "expected Final utterance after clearing hud_paused"
+        );
     }
 
     #[test]
