@@ -71,8 +71,25 @@ fn capture_region_bgra_scaled(
             dst_h
         ));
     }
+    let hud_exclude = crate::hud_win::begin_capture_exclusion_for_rect(Some([
+        sx,
+        sy,
+        sx + sw,
+        sy + sh,
+    ]));
+    if let Some(bgra) = crate::dxgi_win::capture_region_bgra_scaled(
+        sx,
+        sy,
+        sw,
+        sh,
+        dst_w,
+        dst_h,
+        hud_exclude.is_engaged(),
+    ) {
+        return Ok(bgra);
+    }
     unsafe {
-        let _hud_exclude = crate::hud_win::begin_capture_exclusion();
+        let _hud_exclude = hud_exclude;
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Result<Vec<u8>> {
             let scr = GetDC(HWND::default());
@@ -210,8 +227,25 @@ pub fn invalidate_capture_cache() {
 }
 
 pub fn sample_region_luma(sx: i32, sy: i32, sw: i32, sh: i32, gw: i32, gh: i32) -> Option<Vec<u8>> {
+    let hud_exclude = crate::hud_win::begin_capture_exclusion_for_rect(Some([
+        sx,
+        sy,
+        sx + sw,
+        sy + sh,
+    ]));
+    if let Some(luma) = crate::dxgi_win::sample_region_luma(
+        sx,
+        sy,
+        sw,
+        sh,
+        gw,
+        gh,
+        hud_exclude.is_engaged(),
+    ) {
+        return Some(luma);
+    }
     unsafe {
-        let _hud_exclude = crate::hud_win::begin_capture_exclusion();
+        let _hud_exclude = hud_exclude;
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Option<Vec<u8>> {
             let scr = GetDC(HWND::default());
