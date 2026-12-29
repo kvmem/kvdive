@@ -133,9 +133,9 @@ static ARROW_MAPPING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:→|
 static VISUAL_SUBGOAL_CATS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     [
         Regex::new(r"(?i)(?:\bcolor\b|\brecolor\b|\bswatch\b|颜色|改色|配色|变绿|变蓝|变红|红色|绿色|蓝色|黄色|橙色)").unwrap(),
-        Regex::new(r"(?i)(?:\badd\b|\bcreate\b|\bnew\s+(?:box|node)\b|\btype\b|\benter\b|\bwrite\b|新增|添加|新建|输入|打字|命名)").unwrap(),
+        Regex::new(r"(?i)(?:\badd\b|\bcreate\b|\bdraw\b|\bdiagram\b|\brectangle\b|\bnew\s+(?:box|node)\b|\btype\b|\benter\b|\bwrite\b|画图|画一个|矩形|流程图|架构图|新增|添加|新建|输入|打字|命名)").unwrap(),
         Regex::new(r"(?i)(?:\bconnect\b|\barrow\b|\bedge\b|\blink\b|连线|连接|箭头)").unwrap(),
-        Regex::new(r"(?i)(?:\balign\b|\bdrag\b|\bmove\b|对齐|拖动|拖拽|移动|摆正)").unwrap(),
+        Regex::new(r"(?i)(?:\balign(?:ed|ment)?\b|\bdrag(?:ged)?\b|\bmove\b|对齐|拖动|拖拽|移动|摆正)").unwrap(),
         Regex::new(r"(?i)(?:\bslider\b|\badjust\b|\bbrightness\b|\bcontrast\b|\bvolume\b|\brate\b|滑块|调到|调节|调整|设为)").unwrap(),
         Regex::new(r"(?i)(?:\btoggle\b|\bswitch\b|\bcheckbox\b|\bturn\b[^,.，。]{0,24}\b(?:on|off)\b|\bcheck\b|\buncheck\b|\bhide\b|开关|勾选|取消勾选|打开|关闭|隐藏)").unwrap(),
         Regex::new(r"(?i)(?:\bexport\b|\bsave\b|\bapply\b|\bsubmit\b|\bdeploy\b|导出|保存|应用|提交|发布|部署)").unwrap(),
@@ -891,7 +891,9 @@ pub fn check_uncommitted_ui_action(
 
 /// Catch premature completion claims when a visual turn mutated the UI/canvas after its
 /// last screenshot and has not yet visually inspected the resulting state (e.g. clicking
-/// OK/Apply in a modal dialog without looking back at the updated main canvas).
+/// OK/Apply in a modal dialog without looking back at the updated main canvas, or running
+/// `draw_path` authorized by a cross-turn `SavedWindowShot` when the post-action
+/// auto-screenshot did not succeed).
 pub fn check_unseen_visual_mutation(
     candidate_reply: &str,
     took_screenshot_this_turn: bool,
@@ -1141,6 +1143,7 @@ pub(crate) struct FinalVerifyInput<'a> {
     pub visual_mutations: usize,
     pub commit_action_performed: bool,
     pub took_screenshot_this_turn: bool,
+    pub used_saved_draw_shot: bool,
     pub action_since_last_shot: bool,
     pub only_launch_app_action: bool,
     pub launch_reused_existing: Option<bool>,
@@ -1221,10 +1224,11 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
         return Some(nudge);
     }
 
-    // 6. Visual turn mutated UI/canvas after its last screenshot without inspecting the result.
+    // 6. Visual turn mutated UI/canvas after its last screenshot without inspecting the result
+    // (including turns that drew via a cross-turn SavedWindowShot whose auto-screenshot failed).
     if let Some(nudge) = check_unseen_visual_mutation(
         input.candidate_reply,
-        input.took_screenshot_this_turn,
+        input.took_screenshot_this_turn || input.used_saved_draw_shot,
         input.action_since_last_shot,
         input.visual_mutations,
         input.edited_gui_content,
@@ -1237,6 +1241,19 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multi_subgoal_visual_audit_recognizes_canvas_diagram_drawing_prompts() {
+        let prompt = "Draw a two-box diagram aligned horizontally on the canvas: draw a rectangle labeled User, draw a second rectangle KV-Dive, and connect them with an arrow.";
+        assert!(super::prompt_requires_multi_subgoal_visual_audit(prompt));
+        assert!(super::check_multi_subgoal_visual_checklist(
+            prompt,
+            "The diagram has been drawn with two rectangles connected by an arrow.",
+            true,
+            4,
+        )
+        .is_some());
+    }
+
     use super::*;
 
     #[test]
@@ -1432,6 +1449,45 @@ mod tests {
         assert!(check_unseen_visual_mutation("已完成调整！", false, true, 0, true).is_none());
         // Honest failure/refusal reply -> passes cleanly
         assert!(check_unseen_visual_mutation("未能完成修改，工具报错。", true, true, 3, true).is_none());
+    }
+
+    #[test]
+    fn evaluate_final_verification_guards_saved_draw_shot_when_auto_shot_missing() {
+        let ctrl_map = BTreeMap::new();
+        let make_input = |used_saved_draw_shot: bool,
+                          action_since_last_shot: bool,
+                          visual_mutations: usize| FinalVerifyInput {
+            prompt: "在画布上再画一个圆",
+            candidate_reply: "已完成绘制！",
+            steps_count: 1,
+            edited_gui_content: true,
+            saw_explicit_save_after_edit: false,
+            visual_only_window: false,
+            visual_mutations,
+            commit_action_performed: false,
+            took_screenshot_this_turn: false,
+            used_saved_draw_shot,
+            action_since_last_shot,
+            only_launch_app_action: false,
+            launch_reused_existing: None,
+            active_window_title: None,
+            ctrl_map: &ctrl_map,
+            default_cwd: None,
+            open_doc_paths: &[],
+            turn_started_sys: SystemTime::now(),
+        };
+
+        // Turn 2 drew via cross-turn SavedWindowShot and post-action auto-screenshot failed ->
+        // must still guard against unverified completion claims.
+        let nudge = evaluate_final_verification(&make_input(true, true, 1))
+            .expect("saved draw_path without post-action screenshot must trigger SYSTEM VERIFY");
+        assert!(nudge.contains("screenshot()"), "nudge={nudge}");
+
+        // Once post-action screenshot succeeds (`action_since_last_shot == false`), passes cleanly.
+        assert!(evaluate_final_verification(&make_input(true, false, 1)).is_none());
+
+        // Non-visual UIA edit turn (`used_saved_draw_shot == false`, `visual_mutations == 0`) stays unaffected.
+        assert!(evaluate_final_verification(&make_input(false, true, 0)).is_none());
     }
 
     #[test]
@@ -1815,6 +1871,7 @@ mod tests {
             visual_mutations: 0,
             commit_action_performed: false,
             took_screenshot_this_turn: false,
+            used_saved_draw_shot: false,
             action_since_last_shot: true,
             only_launch_app_action: true,
             launch_reused_existing: Some(true),

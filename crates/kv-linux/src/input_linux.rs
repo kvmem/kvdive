@@ -292,14 +292,78 @@ pub fn send_keys_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> 
     .unwrap_or(false)
 }
 
+/// Single printable ASCII keystrokes inside `send_keys(text=...)` (e.g. `"2"`, `"5"`, `"r"`, `" "`)
+/// must be dispatched as real X11 key events rather than X11 `Ctrl+V` clipboard pastes, so web apps
+/// and canvas editors trigger keyboard tool shortcuts instead of pasting a floating text box.
+fn single_ascii_key_for_literal(lit: &str) -> Option<String> {
+    let bytes = lit.as_bytes();
+    if bytes.len() != 1 {
+        return None;
+    }
+    match bytes[0] {
+        b' ' => Some("space".to_string()),
+        0x21..=0x7e => Some(lit.to_string()),
+        _ => None,
+    }
+}
+
+fn linux_cjk_im_env_active() -> bool {
+    for var in ["GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS"] {
+        if let Ok(val) = std::env::var(var) {
+            let low = val.to_ascii_lowercase();
+            if low.contains("ibus")
+                || low.contains("fcitx")
+                || low.contains("uim")
+                || low.contains("scim")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Convert a short pure-ASCII string into direct X11 key chords (avoiding `Ctrl+V` paste
+/// interception on canvas/whiteboard editors when no CJK IME env is active).
+fn ascii_literal_to_direct_chords(text: &str) -> Option<Vec<(String, Vec<String>)>> {
+    if text.is_empty() || text.len() > 48 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b' ' => out.push(("space".to_string(), vec![])),
+            0x21..=0x7e => out.push(((b as char).to_string(), vec![])),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn send_keys_literal_sync(target: &WindowInfo, chords: &[(String, Vec<String>)]) -> bool {
     let mut dispatched = 0usize;
-    for (raw_key, raw_mods) in chords {
+    let cjk_im = linux_cjk_im_env_active();
+    for (idx, (raw_key, raw_mods)) in chords.iter().enumerate() {
         if raw_mods.is_empty() {
             if let Some(lit) = raw_key.strip_prefix("\0lit:") {
+                if let Some(single_key) = single_ascii_key_for_literal(lit) {
+                    if send_keys_sync(target, &[(single_key, vec![])]) {
+                        dispatched += 1;
+                    }
+                    continue;
+                }
                 let mut text_buf = String::new();
                 let flush_text = |buf: &mut String, count: &mut usize| {
                     if !buf.is_empty() {
+                        if !cjk_im {
+                            if let Some(direct) = ascii_literal_to_direct_chords(buf) {
+                                if send_keys_sync(target, &direct) {
+                                    *count += direct.len();
+                                    buf.clear();
+                                    return;
+                                }
+                            }
+                        }
                         if paste_text_sync(target, buf) {
                             *count += buf.chars().count();
                         }
@@ -335,6 +399,21 @@ fn send_keys_literal_sync(target: &WindowInfo, chords: &[(String, Vec<String>)])
         }
         if send_keys_sync(target, &[(raw_key.clone(), raw_mods.clone())]) {
             dispatched += 1;
+            // When a leading Enter/F2 opens an inline editor (e.g. whiteboard shape label or
+            // spreadsheet/slide text box) right before literal text, let the editor mount cleanly.
+            let next_is_lit = chords
+                .get(idx + 1)
+                .map(|(k, m)| m.is_empty() && k.starts_with("\0lit:"))
+                .unwrap_or(false);
+            if next_is_lit
+                && raw_mods.is_empty()
+                && matches!(
+                    raw_key.trim().to_ascii_lowercase().as_str(),
+                    "enter" | "return" | "f2"
+                )
+            {
+                std::thread::sleep(Duration::from_millis(80));
+            }
         }
     }
     chords.is_empty() || dispatched > 0
@@ -345,6 +424,7 @@ fn send_keys_literal_sync(target: &WindowInfo, chords: &[(String, Vec<String>)])
 /// target app actually reads the clipboard payload so `paste_text_sync` avoids fixed sleeps.
 fn spawn_x11_clipboard_owner(
     text: String,
+    claim_primary: bool,
 ) -> Result<(std::thread::JoinHandle<()>, mpsc::Receiver<()>)> {
     let (tx, rx) = mpsc::channel::<Result<()>>();
     let (served_tx, served_rx) = mpsc::channel::<()>();
@@ -384,9 +464,14 @@ fn spawn_x11_clipboard_owner(
                 let utf8 = atom(b"UTF8_STRING")?;
                 let text_plain_utf8 = atom(b"text/plain;charset=utf-8")?;
                 let text_plain = atom(b"text/plain")?;
-                let primary: Atom = AtomEnum::PRIMARY.into();
                 conn.set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)?;
-                conn.set_selection_owner(win, primary, x11rb::CURRENT_TIME)?;
+                // Only claim PRIMARY for PTY terminals that may fall back to Shift+Insert;
+                // claiming PRIMARY on regular GTK/office/browser windows sends SelectionClear
+                // and immediately wipes any active Ctrl+A / double-click text selection.
+                if claim_primary {
+                    let primary: Atom = AtomEnum::PRIMARY.into();
+                    conn.set_selection_owner(win, primary, x11rb::CURRENT_TIME)?;
+                }
                 conn.sync()?;
                 Ok(ClipboardX11 {
                     conn,
@@ -516,10 +601,11 @@ fn is_pty_terminal_window(target: &WindowInfo) -> bool {
 }
 
 pub fn paste_text_sync(target: &WindowInfo, text: &str) -> bool {
-    let Ok((_clip_guard, served_rx)) = spawn_x11_clipboard_owner(text.to_string()) else {
+    let is_pty = is_pty_terminal_window(target);
+    let Ok((_clip_guard, served_rx)) = spawn_x11_clipboard_owner(text.to_string(), is_pty) else {
         return false;
     };
-    if is_pty_terminal_window(target) {
+    if is_pty {
         let ok = send_keys_sync(target, &[("v".into(), vec!["ctrl".into(), "shift".into()])]);
         if ok && served_rx.recv_timeout(Duration::from_millis(260)).is_ok() {
             std::thread::sleep(Duration::from_millis(60));
@@ -1172,6 +1258,33 @@ pub fn click_screen_guarded(x: i32, y: i32) -> OverlayClickResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_ascii_key_for_literal_routes_single_printable_keys_and_preserves_paste() {
+        assert_eq!(super::single_ascii_key_for_literal("2").as_deref(), Some("2"));
+        assert_eq!(super::single_ascii_key_for_literal("r").as_deref(), Some("r"));
+        assert_eq!(super::single_ascii_key_for_literal("A").as_deref(), Some("A"));
+        assert_eq!(super::single_ascii_key_for_literal(" ").as_deref(), Some("space"));
+        assert_eq!(super::single_ascii_key_for_literal("/").as_deref(), Some("/"));
+        assert_eq!(super::single_ascii_key_for_literal(""), None);
+        assert_eq!(super::single_ascii_key_for_literal("\n"), None);
+        assert_eq!(super::single_ascii_key_for_literal("\t"), None);
+        assert_eq!(super::single_ascii_key_for_literal("2\n"), None);
+        assert_eq!(super::single_ascii_key_for_literal("Ship"), None);
+        assert_eq!(super::single_ascii_key_for_literal("=SUM(B2:B5)"), None);
+        assert_eq!(super::single_ascii_key_for_literal("中"), None);
+    }
+
+    #[test]
+    fn ascii_literal_to_direct_chords_converts_short_ascii_and_rejects_cjk() {
+        let user = super::ascii_literal_to_direct_chords("User").unwrap();
+        assert_eq!(user.len(), 4);
+        assert_eq!(user[0].0, "U");
+        let spaced = super::ascii_literal_to_direct_chords("a b").unwrap();
+        assert_eq!(spaced[1].0, "space");
+        assert!(super::ascii_literal_to_direct_chords("中文").is_none());
+        assert!(super::ascii_literal_to_direct_chords("").is_none());
+    }
+
     use super::*;
 
     #[test]

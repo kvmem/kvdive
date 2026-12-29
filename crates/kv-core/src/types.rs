@@ -106,7 +106,7 @@ pub struct AppEntry {
     pub is_running: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiaElement {
     pub key: String,
     pub kind: String,
@@ -115,6 +115,8 @@ pub struct UiaElement {
     pub focused: bool,
     pub enabled: bool,
     pub value_writable: bool,
+    #[serde(default)]
+    pub text_editable: bool,
     pub invoke_pattern: bool,
     pub select_pattern: bool,
     pub selected: bool,

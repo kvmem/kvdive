@@ -1,4 +1,4 @@
-use crate::types::UiaTreeSnapshot;
+use crate::types::{UiaElement, UiaTreeSnapshot};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,6 +134,67 @@ impl Default for SurfaceProjector {
     }
 }
 
+/// Returns `true` when `el` is an enabled, non-password `Document` control with positive
+/// platform-reported write or rich-text editing capability (`value_writable` or `text_editable`).
+///
+/// Capability rules (zero app-name heuristics, zero reliance on unrelated controls):
+/// - Windows UIA sets `value_writable` only for writable `ValuePattern` (`!is_read_only`), and
+///   sets `text_editable` only from explicit UIA editing patterns (`TextEditPattern` or
+///   `TextPattern` reporting `IsReadOnly == false`), with any explicit read-only pattern vetoing
+///   both flags.
+/// - Linux AT-SPI sets both from `StateType.EDITABLE && ENABLED && !READ_ONLY`.
+pub fn is_fillable_document(el: &UiaElement) -> bool {
+    el.kind == "Document" && el.enabled && !el.password && (el.value_writable || el.text_editable)
+}
+
+/// Positively validate whether `el` is an eligible, non-password, enabled fill target for
+/// `act_control(action="fill")` (both agent and MCP paths). Rejects read-only `Document` / `Edit` /
+/// `Slider` controls and non-input controls (e.g. `Button`, `Hyperlink`, `MenuItem`) so `fill`
+/// can never bypass destructive-click confirmation or paste into read-only surfaces.
+pub fn validate_fillable_control(el: &UiaElement) -> Result<(), &'static str> {
+    if el.password {
+        return Err("refusing to fill password control");
+    }
+    if !el.enabled {
+        return Err("target control is disabled");
+    }
+    match el.kind.as_str() {
+        "Document" => {
+            if is_fillable_document(el) {
+                Ok(())
+            } else {
+                Err("target control is a read-only Document and cannot be filled")
+            }
+        }
+        "Edit" => {
+            if el.value_writable {
+                Ok(())
+            } else {
+                Err("target control is a read-only Edit and cannot be filled")
+            }
+        }
+        "ComboBox" => Ok(()),
+        "Slider" => {
+            if el.value_writable {
+                Ok(())
+            } else {
+                Err("target control is a non-writable Slider and cannot be filled")
+            }
+        }
+        "Button" | "Hyperlink" | "MenuItem" | "TabItem" | "CheckBox" | "RadioButton"
+        | "ListItem" | "TreeItem" | "HeaderItem" => {
+            Err("target control is not a fillable input control")
+        }
+        _ => {
+            if el.value_writable {
+                Ok(())
+            } else {
+                Err("target control is not a fillable input control")
+            }
+        }
+    }
+}
+
 impl SurfaceProjector {
     pub fn new() -> Self {
         Self {
@@ -184,7 +245,7 @@ impl SurfaceProjector {
                 .collect();
 
             let is_edit = el.kind == "Edit" && el.value_writable;
-            let is_doc = el.kind == "Document" && el.value_writable;
+            let is_doc = is_fillable_document(el);
             let is_tab = el.kind == "TabItem" && (el.select_pattern || el.invoke_pattern);
             let is_check = matches!(el.kind.as_str(), "CheckBox" | "RadioButton")
                 && (el.invoke_pattern || el.select_pattern || !clean_name.is_empty());
@@ -203,7 +264,7 @@ impl SurfaceProjector {
             }
             // Native desktop apps (GTK/Qt/Win32/WPF) have no Document container: their own
             // non-tab controls ARE the 2D content surface and deserve full capacity + @(x,y).
-            let is_surface = el.inside_doc || (!has_doc && !is_tab);
+            let is_surface = el.inside_doc || is_doc || (!has_doc && !is_tab);
             let mut label = if is_tab && el.selected {
                 format!("{} [selected]", clean_name)
             } else if el.kind == "CheckBox" {
@@ -744,6 +805,7 @@ mod tests {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -790,6 +852,7 @@ mod tests {
                     focused: false,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: true,
                     select_pattern: false,
                     selected: true,
@@ -806,6 +869,7 @@ mod tests {
                     focused: false,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: true,
                     select_pattern: false,
                     selected: false,
@@ -822,6 +886,7 @@ mod tests {
                     focused: false,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: false,
                     select_pattern: true,
                     selected: true,
@@ -859,6 +924,7 @@ mod tests {
                     focused: false,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: false,
                     select_pattern: true,
                     selected: false,
@@ -875,6 +941,7 @@ mod tests {
                     focused: false,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: true,
                     select_pattern: false,
                     selected: false,
@@ -891,6 +958,7 @@ mod tests {
                     focused: true,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: false,
                     select_pattern: true,
                     selected: true,
@@ -907,6 +975,7 @@ mod tests {
                     focused: false,
                     enabled: true,
                     value_writable: false,
+                    text_editable: false,
                     invoke_pattern: true,
                     select_pattern: false,
                     selected: false,
@@ -935,6 +1004,7 @@ mod tests {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -965,5 +1035,208 @@ mod tests {
             .map(|it| it.label.split_whitespace().next().unwrap_or(""))
             .collect();
         assert_eq!(names, vec!["R1_1", "R1_2", "R2_1", "R2_2"]);
+    }
+
+    #[test]
+    fn readonly_web_document_is_not_projected_as_fillable_field() {
+        let mk_el = |key: &str, kind: &str, name: &str| UiaElement {
+            key: key.into(),
+            kind: kind.into(),
+            name: name.into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            text_editable: false,
+            invoke_pattern: false,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([0, 80, 1200, 760]),
+        };
+
+        // Case 1: Web page Document without ValuePattern, even when focused, with inside_doc links
+        let mut web_doc = mk_el("doc", "Document", "Article Page");
+        web_doc.focused = true;
+        let mut addr = mk_el("addr", "Edit", "Address and search bar");
+        addr.value_writable = true;
+        let mut tab = mk_el("tab1", "TabItem", "Article Page");
+        tab.select_pattern = true;
+        tab.selected = true;
+        let mut link = mk_el("lnk1", "Hyperlink", "Reference");
+        link.invoke_pattern = true;
+        link.inside_doc = true;
+        let web_snap = UiaTreeSnapshot {
+            window_id: "1".into(),
+            title: "Article Page - Browser".into(),
+            bounds: "0,0,1200,800".into(),
+            elements: vec![tab.clone(), addr.clone(), web_doc, link],
+            truncated: false,
+        };
+        let mut proj = SurfaceProjector::new();
+        let _ = proj.project(&web_snap, false);
+        assert!(
+            !proj.current_items().iter().any(|it| it.kind == "Document"),
+            "read-only web page Document must NOT be projected as a fillable field"
+        );
+
+        // Case 2: Focused text-only web page where include_text=false left 0 inside_doc elements
+        // and read-only ValuePattern yielded empty value (value=None, value_writable=false, text_editable=false)
+        let mut focused_ro_doc = mk_el("doc_ro", "Document", "Text-Only Page");
+        focused_ro_doc.focused = true;
+        let text_only_snap = UiaTreeSnapshot {
+            window_id: "2".into(),
+            title: "Text-Only Page - Browser".into(),
+            bounds: "0,0,1200,800".into(),
+            elements: vec![tab.clone(), addr.clone(), focused_ro_doc],
+            truncated: true,
+        };
+        assert!(!is_fillable_document(&text_only_snap.elements[2]));
+        let mut proj2 = SurfaceProjector::new();
+        let _ = proj2.project(&text_only_snap, false);
+        assert!(!proj2.current_items().iter().any(|it| it.kind == "Document"));
+
+        // Case 3: Standalone read-only Document without positive text_editable capability
+        let ro_viewer = mk_el("doc_pdf", "Document", "Manual.pdf");
+        assert!(!is_fillable_document(&ro_viewer));
+    }
+
+    #[test]
+    fn rich_text_editor_document_without_value_pattern_remains_fillable_in_compact_planner() {
+        let mk_el = |key: &str, kind: &str, name: &str| UiaElement {
+            key: key.into(),
+            kind: kind.into(),
+            name: name.into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            text_editable: false,
+            invoke_pattern: false,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([0, 60, 900, 680]),
+        };
+
+        // 1. Standalone editor Document without ValuePattern, with positive text_editable capability
+        let mut editor_doc = mk_el("doc", "Document", "Text Editor");
+        editor_doc.text_editable = true;
+        let editor_snap = UiaTreeSnapshot {
+            window_id: "10".into(),
+            title: "Untitled - Editor".into(),
+            bounds: "0,0,900,700".into(),
+            elements: vec![editor_doc.clone()],
+            truncated: false,
+        };
+        let mut proj = SurfaceProjector::new();
+        let patch = proj.project(&editor_snap, false);
+        assert!(has_substantive_controls(&patch));
+        assert_eq!(proj.current_items().len(), 1);
+        assert_eq!(proj.current_items()[0].kind, "Document");
+        assert!(proj.current_items()[0].edit);
+
+        let view = merge_view(None, &patch);
+        let act = validate_decision(
+            &json!({"fill": 1, "text": "hello world", "final": true}),
+            &view,
+            "write hello world",
+            &[],
+        );
+        assert_eq!(
+            act,
+            Some(CompactAction::Fill {
+                ref_id: 1,
+                text: "hello world".into(),
+                submit: false,
+                invoke: None,
+                final_step: true,
+            })
+        );
+
+        // 2. Unfocused ribbon editor (TabItem + outer Search Edit) AND mixed editor/preview window
+        // with embedded Hyperlink inside the preview Document: eligibility is per-element, independent
+        // of focus or unrelated sibling controls!
+        let mut ribbon_tab = mk_el("t1", "TabItem", "Home");
+        ribbon_tab.select_pattern = true;
+        ribbon_tab.selected = true;
+        let mut ribbon_search = mk_el("search", "Edit", "Search");
+        ribbon_search.value_writable = true;
+        let preview_doc = mk_el("preview", "Document", "Preview Pane");
+        let mut preview_link = mk_el("plink", "Hyperlink", "See Spec");
+        preview_link.invoke_pattern = true;
+        preview_link.inside_doc = true;
+        let mixed_snap = UiaTreeSnapshot {
+            window_id: "12".into(),
+            title: "Report.docx".into(),
+            bounds: "0,0,1200,800".into(),
+            elements: vec![
+                ribbon_tab,
+                ribbon_search,
+                editor_doc,
+                preview_doc,
+                preview_link,
+            ],
+            truncated: false,
+        };
+        assert!(
+            is_fillable_document(&mixed_snap.elements[2]),
+            "unfocused rich-text editor Document must remain fillable even alongside ribbon Edit and preview links"
+        );
+        assert!(
+            !is_fillable_document(&mixed_snap.elements[3]),
+            "read-only preview Document in same window must NOT be fillable"
+        );
+        let mut mixed_proj = SurfaceProjector::new();
+        let _ = mixed_proj.project(&mixed_snap, false);
+        let projected_docs: Vec<&str> = mixed_proj
+            .current_items()
+            .iter()
+            .filter(|it| it.kind == "Document")
+            .map(|it| it.key.as_str())
+            .collect();
+        assert_eq!(projected_docs, vec!["doc"]);
+
+        // 3. Disabled and password Documents are never fillable even if text_editable/value_writable
+        let mut disabled_doc = mk_el("doc_dis", "Document", "Locked");
+        disabled_doc.enabled = false;
+        disabled_doc.value_writable = true;
+        disabled_doc.text_editable = true;
+        let mut pwd_doc = mk_el("doc_pwd", "Document", "Secret");
+        pwd_doc.password = true;
+        pwd_doc.value_writable = true;
+        pwd_doc.text_editable = true;
+        assert!(!is_fillable_document(&disabled_doc));
+        assert!(!is_fillable_document(&pwd_doc));
+
+        // 4. validate_fillable_control positively enforces allowed fill targets
+        let mut del_btn = mk_el("del", "Button", "Delete all");
+        del_btn.invoke_pattern = true;
+        assert!(validate_fillable_control(&del_btn).is_err());
+        // Even if a provider spuriously sets value_writable=true on an actionable Button, reject it!
+        del_btn.value_writable = true;
+        assert!(validate_fillable_control(&del_btn).is_err());
+
+        let ro_edit = mk_el("ro_ed", "Edit", "Version");
+        assert!(validate_fillable_control(&ro_edit).is_err());
+
+        let mut rw_edit = mk_el("rw_ed", "Edit", "Amount");
+        rw_edit.value_writable = true;
+        assert!(validate_fillable_control(&rw_edit).is_ok());
+
+        let combo = mk_el("cb", "ComboBox", "Format");
+        assert!(validate_fillable_control(&combo).is_ok());
+
+        let mut ro_slider = mk_el("sl0", "Slider", "Zoom");
+        assert!(validate_fillable_control(&ro_slider).is_err());
+        ro_slider.value_writable = true;
+        assert!(validate_fillable_control(&ro_slider).is_ok());
+
+        assert!(validate_fillable_control(&disabled_doc).is_err());
+        assert!(validate_fillable_control(&pwd_doc).is_err());
     }
 }

@@ -286,47 +286,110 @@ pub(crate) fn parse_bare_nav_key_for_visual(text: &str) -> Option<Vec<(String, V
     }
 }
 
-/// Parse one element of `send_keys(chords=[...])`, accepting both structured
-/// `{"key":"left","mods":["ctrl"],"repeat":2}` objects and shorthand strings (`"Tab"`, `"ctrl+s"`).
-pub(crate) fn parse_send_keys_chord_value(c: &Value) -> Vec<(String, Vec<String>)> {
-    if let Some(raw) = c.as_str() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let parts: Vec<&str> = trimmed
+fn normalize_mod_token(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some("ctrl"),
+        "alt" | "option" | "menu" => Some("alt"),
+        "shift" => Some("shift"),
+        "win" | "super" | "meta" | "cmd" | "command" => Some("win"),
+        _ => None,
+    }
+}
+
+fn split_inline_chord_str(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "+" {
+        return Some(("+".to_string(), Vec::new()));
+    }
+    if let Some(prefix) = trimmed.strip_suffix("++") {
+        let parts: Vec<&str> = prefix
             .split('+')
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .collect();
-        let Some(&last) = parts.last() else {
-            return Vec::new();
-        };
-        let key = last.to_string();
-        let mods = parts[..parts.len() - 1]
-            .iter()
-            .map(|m| m.to_ascii_lowercase())
-            .collect();
-        return vec![(key, mods)];
+        if !parts.is_empty() && parts.iter().all(|m| normalize_mod_token(m).is_some()) {
+            let mods = parts
+                .iter()
+                .filter_map(|m| normalize_mod_token(m).map(String::from))
+                .collect();
+            return Some(("+".to_string(), mods));
+        }
+    }
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() >= 2 && parts[..parts.len() - 1].iter().all(|m| normalize_mod_token(m).is_some()) {
+        let mut mods: Vec<String> = Vec::new();
+        for m in &parts[..parts.len() - 1] {
+            if let Some(nm) = normalize_mod_token(m) {
+                if !mods.iter().any(|x| x == nm) {
+                    mods.push(nm.to_string());
+                }
+            }
+        }
+        return Some((parts[parts.len() - 1].to_string(), mods));
+    }
+    Some((trimmed.to_string(), Vec::new()))
+}
+
+fn collect_mods_from_value(val: &Value, out: &mut Vec<String>) {
+    let mut push_raw = |s: &str| {
+        for part in s.split('+') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let norm = normalize_mod_token(tok)
+                .map(String::from)
+                .unwrap_or_else(|| tok.to_ascii_lowercase());
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                out.push(norm);
+            }
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_raw(s);
+            }
+        }
+    } else if let Some(s) = val.as_str() {
+        push_raw(s);
+    }
+}
+
+/// Parse one element of `send_keys(chords=[...])`, accepting both structured
+/// `{"key":"left","mods":["ctrl"],"repeat":2}` objects (including `"modifiers"`/`"modifier"`/`"mod"`
+/// aliases, string modifiers, and inline `"key":"ctrl+a"`) and shorthand strings (`"Tab"`, `"ctrl+s"`).
+pub(crate) fn parse_send_keys_chord_value(c: &Value) -> Vec<(String, Vec<String>)> {
+    if let Some(raw) = c.as_str() {
+        return split_inline_chord_str(raw).into_iter().collect();
     }
     let mut out = Vec::new();
-    if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
-        let mods: Vec<String> = c
-            .get("mods")
-            .and_then(|m| m.as_array())
-            .map(|ms| {
-                ms.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+    if let Some(raw_k) = c.get("key").and_then(|v| v.as_str()) {
+        let Some((key, mut mods)) = split_inline_chord_str(raw_k) else {
+            return out;
+        };
+        for field in ["mods", "modifiers", "modifier", "mod"] {
+            if let Some(v) = c.get(field) {
+                collect_mods_from_value(v, &mut mods);
+            }
+        }
         let repeat = c
             .get("repeat")
             .and_then(|r| r.as_i64())
             .unwrap_or(1)
             .clamp(1, 30) as usize;
         for _ in 0..repeat {
-            out.push((k.to_string(), mods.clone()));
+            out.push((key.clone(), mods.clone()));
         }
     }
     out
@@ -380,6 +443,7 @@ fn is_leading_prep_chord(key: &str, mods: &[String]) -> bool {
                 | "end"
                 | "esc"
                 | "escape"
+                | "f2"
         );
     }
     if has_ctrl && !has_shift {
@@ -409,12 +473,40 @@ pub(crate) fn assemble_send_keys_chords(
         return vec![lit];
     }
     let mut split_at = 0usize;
+    // On whiteboards/slides/shapes, `chords=["enter", "escape"]` paired with `text="User"`
+    // means: press Enter FIRST to enter centered inline shape-label edit mode, type text,
+    // then press Escape to exit. Keep bare `chords=["enter"]` trailing as form submit.
+    let leading_enter_edit = normalized_chords.len() >= 2
+        && normalized_chords[0].1.is_empty()
+        && matches!(
+            normalized_chords[0].0.trim().to_ascii_lowercase().as_str(),
+            "enter" | "return"
+        )
+        && normalized_chords[1..].iter().any(|(k, m)| {
+            m.is_empty()
+                && matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "escape" | "esc" | "enter" | "return" | "tab"
+                )
+        });
+    if leading_enter_edit {
+        split_at = 1;
+    }
     while split_at < normalized_chords.len()
         && is_leading_prep_chord(
             &normalized_chords[split_at].0,
             &normalized_chords[split_at].1,
         )
     {
+        if leading_enter_edit
+            && normalized_chords[split_at].1.is_empty()
+            && matches!(
+                normalized_chords[split_at].0.trim().to_ascii_lowercase().as_str(),
+                "esc" | "escape"
+            )
+        {
+            break;
+        }
         split_at += 1;
     }
     let trailing = normalized_chords.split_off(split_at);

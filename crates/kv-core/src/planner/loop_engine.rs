@@ -974,9 +974,16 @@ pub async fn run_compact_loop(
                     };
                     telemetry.action(format!("输入「{}」{}", clip_txt, suffix));
                     let typed = if field.kind == "Document" {
-                        let _ = backend.click_uia(&before_win, &field.key).await;
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        backend.paste_text(&before_win, text).await.unwrap_or(false)
+                        let clicked = backend
+                            .click_uia(&before_win, &field.key)
+                            .await
+                            .unwrap_or(false);
+                        if clicked {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            backend.paste_text(&before_win, text).await.unwrap_or(false)
+                        } else {
+                            false
+                        }
                     } else {
                         let via_val = backend
                             .set_value_uia(&before_win, &field.key, text)
@@ -985,13 +992,20 @@ pub async fn run_compact_loop(
                         if via_val {
                             true
                         } else {
-                            let _ = backend.click_uia(&before_win, &field.key).await;
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            let _ = backend
-                                .send_keys(&before_win, &[("a".into(), vec!["ctrl".into()])])
-                                .await;
-                            tokio::time::sleep(Duration::from_millis(40)).await;
-                            backend.paste_text(&before_win, text).await.unwrap_or(false)
+                            let clicked = backend
+                                .click_uia(&before_win, &field.key)
+                                .await
+                                .unwrap_or(false);
+                            if clicked {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                let _ = backend
+                                    .send_keys(&before_win, &[("a".into(), vec!["ctrl".into()])])
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                backend.paste_text(&before_win, text).await.unwrap_or(false)
+                            } else {
+                                false
+                            }
                         }
                     };
                     if !typed {
