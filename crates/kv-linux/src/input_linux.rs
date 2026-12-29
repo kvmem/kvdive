@@ -741,6 +741,11 @@ pub fn click_window_relative_button_sync(
     .unwrap_or(false)
 }
 
+fn adaptive_drag_steps(sx: i32, sy: i32, ex: i32, ey: i32) -> usize {
+    let dist_px = ((ex - sx) as f64).hypot((ey - sy) as f64);
+    (dist_px / 32.0).round().clamp(10.0, 24.0) as usize
+}
+
 pub fn drag_window_relative_sync(
     target: &WindowInfo,
     from_x_thousandths: i32,
@@ -816,7 +821,7 @@ pub fn drag_window_relative_sync(
         )?
         .check()?;
         std::thread::sleep(Duration::from_millis(25));
-        let steps = 10i32;
+        let steps = adaptive_drag_steps(sx, sy, ex, ey) as i32;
         for i in 1..=steps {
             if is_input_cancelled() {
                 let _ = release_all_inputs_on_conn(conn, root, Instant::now());
@@ -837,7 +842,8 @@ pub fn drag_window_relative_sync(
             let _ = conn.flush();
             std::thread::sleep(Duration::from_millis(8));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let _ = conn.sync();
+        std::thread::sleep(Duration::from_millis(25));
         record_synthetic_pointer(ex, ey, 350);
         let rel = conn.xtest_fake_input(
             BUTTON_RELEASE_EVENT,
@@ -1191,5 +1197,14 @@ mod tests {
         );
         // Bare uppercase letter without Ctrl/Alt/Win stays uppercase so Shift types 'A'.
         assert_eq!(parse_chord("A", &[]), ("A".to_string(), vec![]));
+    }
+
+    #[test]
+    fn adaptive_drag_steps_scales_smoothly_and_clamps() {
+        assert_eq!(adaptive_drag_steps(100, 100, 150, 100), 10);
+        assert_eq!(adaptive_drag_steps(100, 200, 580, 200), 15);
+        assert_eq!(adaptive_drag_steps(100, 200, 1000, 200), 24);
+        // Diagonal 3-4-5 triangle: dist = 500px -> 500 / 32 = 15.625 -> 16
+        assert_eq!(adaptive_drag_steps(0, 0, 300, 400), 16);
     }
 }
