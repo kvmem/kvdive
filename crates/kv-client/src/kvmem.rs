@@ -1402,7 +1402,7 @@ impl KvMemClient {
         model: &str,
         sys_prompt: &str,
         tools: Value,
-        compacted_history: Vec<Value>,
+        mut compacted_history: Vec<Value>,
         cancel: CancellationToken,
     ) -> Result<PrefillResult> {
         if cancel.is_cancelled() {
@@ -1457,6 +1457,23 @@ impl KvMemClient {
             "agent" => LANE_AGENT,
             other => other,
         };
+        // When the trailing message is `assistant` (or history is empty), KVMem's
+        // frontend takes the continuation branch (`kvmem_query = (0, 0)`) and skips
+        // the `query_begin` checkpoint, leaving only a tail checkpoint past the ChatML
+        // generation header (`<|im_start|>assistant\n<think>...`), which diverges from
+        // the next interactive user turn (`<|im_start|>user\n...`). Appending a local
+        // dummy `"waiting"` user message matches `prefill_screen_anchor` and
+        // `prefill_agent_anchor` so the checkpoint lands cleanly at the
+        // `assistant<|im_end|>\n<|im_start|>user\n` boundary without mutating the
+        // caller's committed session history.
+        if compacted_history
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(|r| r.as_str())
+            != Some("user")
+        {
+            compacted_history.push(json!({"role": "user", "content": "waiting"}));
+        }
         let msgs = self
             .anchored_messages("agent", sys_prompt, compacted_history)
             .await;
@@ -4969,13 +4986,15 @@ mod tests {
             );
             assert_eq!(prefill_req["tools"], tools);
             let msgs = prefill_req["messages"].as_array().unwrap();
-            assert_eq!(msgs.len(), 5);
+            assert_eq!(msgs.len(), 6);
             assert_eq!(msgs[0]["role"], "system");
             assert_eq!(msgs[0]["content"], "SYS_PROMPT");
             assert_eq!(msgs[1]["content"], AGENT_SEED_USER);
             assert_eq!(msgs[2]["content"], "Ready.");
             assert_eq!(msgs[3]["content"], "turn 1");
+            assert_eq!(msgs[4]["role"], "assistant");
             assert_eq!(msgs[4]["content"], "reply 1");
+            assert_eq!(msgs[5], json!({"role": "user", "content": "waiting"}));
         }
 
         // 2) "ok", "skipped_busy", and "preempted"
@@ -5090,6 +5109,151 @@ mod tests {
             .unwrap();
         assert_eq!(r_ant.status, "unsupported");
         assert!(!r_ant.is_ok());
+    }
+
+    #[tokio::test]
+    async fn prefill_compacted_agent_lane_appends_waiting_boundary_only_when_needed() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, _body, _idx| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({
+                    "codesign_version": 2,
+                    "features": ["priority_preempt", "prefill_only", "server_interrupt", "sparse_context_paging"],
+                    "max_context": 131072,
+                    "kvmem_sparse_paging": true
+                }),
+            ),
+            "/health" => (200, json!({"images": true})),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "kv_duplex": {
+                        "status": "prefilled",
+                        "prompt_tokens": 1000,
+                        "cached_tokens": 800,
+                        "prefill_ms": 10.0,
+                        "preempted": false
+                    }
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        {
+            let mut st = client.state.lock().await;
+            st.seeds.insert(
+                "agent".into(),
+                LaneSeed {
+                    sys_hash: "SYS_PROMPT".into(),
+                    seed_fingerprint: String::new(),
+                    seed_user: AGENT_SEED_USER.into(),
+                    seed_assistant: "Ready.".into(),
+                    warm_payload: json!({}),
+                },
+            );
+        }
+        let tools = json!([{"type": "function", "function": {"name": "list_windows"}}]);
+
+        // 1) Trailing assistant -> appends dummy "waiting" user message without mutating caller vec
+        let assistant_history = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "reply 1"}),
+        ];
+        let r1 = client
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                assistant_history.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(r1.is_ok());
+        assert_eq!(assistant_history.len(), 2);
+
+        // 2) Trailing user -> must NOT append a duplicate "waiting" user message
+        let user_history = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "reply 1"}),
+            json!({"role": "user", "content": "already waiting user"}),
+        ];
+        let r2 = client
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                user_history,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(r2.is_ok());
+
+        // 3) Empty compacted_history -> appends dummy "waiting" user message cleanly
+        let r3 = client
+            .prefill_compacted_agent_lane(
+                "agent-a",
+                "qwen4",
+                "SYS_PROMPT",
+                tools,
+                vec![],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(r3.is_ok());
+
+        server.abort();
+
+        let logged = calls.lock().unwrap();
+        let reqs: Vec<&Value> = logged
+            .iter()
+            .filter(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(reqs.len(), 3);
+
+        for req in &reqs {
+            assert_eq!(req["prefill_only"], Value::Bool(true));
+            assert_eq!(req["kv_priority"], "background");
+            assert!(
+                req.get("kv_pin").is_none(),
+                "compacted standby slots must never set kv_pin"
+            );
+        }
+
+        // Case 1: trailing assistant
+        let msgs_1 = reqs[0]["messages"].as_array().unwrap();
+        assert_eq!(msgs_1.len(), 6);
+        assert_eq!(msgs_1[4], json!({"role": "assistant", "content": "reply 1"}));
+        assert_eq!(msgs_1[5], json!({"role": "user", "content": "waiting"}));
+
+        // Case 2: trailing user
+        let msgs_2 = reqs[1]["messages"].as_array().unwrap();
+        assert_eq!(msgs_2.len(), 6);
+        assert_eq!(
+            msgs_2[5],
+            json!({"role": "user", "content": "already waiting user"})
+        );
+        assert!(
+            !msgs_2
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "waiting"),
+            "trailing user history must not receive a duplicate waiting user message"
+        );
+
+        // Case 3: empty compacted_history
+        let msgs_3 = reqs[2]["messages"].as_array().unwrap();
+        assert_eq!(msgs_3.len(), 4);
+        assert_eq!(msgs_3[0]["role"], "system");
+        assert_eq!(msgs_3[1]["content"], AGENT_SEED_USER);
+        assert_eq!(msgs_3[2]["content"], "Ready.");
+        assert_eq!(msgs_3[3], json!({"role": "user", "content": "waiting"}));
     }
 
     #[tokio::test]
