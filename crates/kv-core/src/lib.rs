@@ -119,6 +119,7 @@ mod integration_tests {
                     focused: false,
                     enabled: true,
                     value_writable: true,
+                    text_editable: false,
                     invoke_pattern: false,
                     select_pattern: false,
                     selected: false,

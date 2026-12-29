@@ -133,24 +133,33 @@ pub(super) fn has_substantive_controls_in_snap(snap: &UiaTreeSnapshot) -> bool {
             continue;
         }
         let n = clean_control_name(&el.name, el.inside_doc);
-        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(&n) {
+        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n) {
             continue;
         }
-        let is_ctrl = el.invoke_pattern
-            || el.select_pattern
-            || el.value_writable
-            || matches!(
-                el.kind.as_str(),
-                "Button"
-                    | "Hyperlink"
-                    | "Edit"
-                    | "Slider"
-                    | "Document"
-                    | "TabItem"
-                    | "MenuItem"
-                    | "CheckBox"
-                    | "RadioButton"
-            );
+        let is_fillable_doc = crate::grounding::surface::is_fillable_document(el);
+        if is_fillable_doc {
+            // A single fillable rich-text Document is itself a substantive interactive surface
+            // (matching Compact Planner's `has_substantive_controls`).
+            return true;
+        }
+        let is_ctrl = if el.kind == "Document" {
+            false
+        } else {
+            el.invoke_pattern
+                || el.select_pattern
+                || el.value_writable
+                || matches!(
+                    el.kind.as_str(),
+                    "Button"
+                        | "Hyperlink"
+                        | "Edit"
+                        | "Slider"
+                        | "TabItem"
+                        | "MenuItem"
+                        | "CheckBox"
+                        | "RadioButton"
+                )
+        };
         if is_ctrl && (!n.is_empty() || el.value_writable) {
             interactive += 1;
             if interactive >= 2 {
@@ -214,30 +223,34 @@ pub(crate) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, Strin
         if !el.enabled || el.password {
             continue;
         }
-        let is_interactive = el.invoke_pattern
-            || el.select_pattern
-            || el.value_writable
-            || matches!(
-                el.kind.as_str(),
-                "Button"
-                    | "Hyperlink"
-                    | "Edit"
-                    | "Slider"
-                    | "Document"
-                    | "TabItem"
-                    | "MenuItem"
-                    | "CheckBox"
-                    | "RadioButton"
-            );
+        let is_fillable_doc = crate::grounding::surface::is_fillable_document(el);
+        let is_interactive = if el.kind == "Document" {
+            is_fillable_doc
+        } else {
+            el.invoke_pattern
+                || el.select_pattern
+                || el.value_writable
+                || matches!(
+                    el.kind.as_str(),
+                    "Button"
+                        | "Hyperlink"
+                        | "Edit"
+                        | "Slider"
+                        | "TabItem"
+                        | "MenuItem"
+                        | "CheckBox"
+                        | "RadioButton"
+                )
+        };
         if !is_interactive {
             continue;
         }
         let n = clean_control_name(&el.name, el.inside_doc);
         let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
-        if n.is_empty() && v.is_empty() && !el.value_writable {
+        if n.is_empty() && v.is_empty() && !el.value_writable && !is_fillable_doc {
             continue;
         }
-        if !el.inside_doc && FRAME_CHROME_BTN_RE.is_match(&n) {
+        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n) {
             continue;
         }
         let mut tag = String::new();
@@ -713,6 +726,7 @@ mod tests {
             focused: selected,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: false,
             select_pattern: true,
             selected,
@@ -776,5 +790,73 @@ mod tests {
         ];
         let dups = detect_duplicate_tab_titles(&tabs);
         assert_eq!(dups, vec!["release_summary.txt".to_string()]);
+    }
+
+    #[test]
+    fn document_precedence_hides_readonly_action_doc_and_keeps_standalone_editable_doc_substantive() {
+        // 1. Read-only Document with invoke_pattern=true (e.g. AT-SPI n_act > 0) must NOT be
+        // advertised in visible controls or counted as a substantive interactive control.
+        let ro_action_doc = crate::types::UiaElement {
+            key: "ro_doc".into(),
+            kind: "Document".into(),
+            name: "Web Article".into(),
+            enabled: true,
+            invoke_pattern: true,
+            bounds: Some([0, 80, 1200, 760]),
+            ..Default::default()
+        };
+        let ro_snap = UiaTreeSnapshot {
+            window_id: "1".into(),
+            title: "Web Article".into(),
+            bounds: "0,0,1200,800".into(),
+            elements: vec![ro_action_doc],
+            truncated: false,
+        };
+        assert!(!has_substantive_controls_in_snap(&ro_snap));
+        assert!(project_control_rows(&ro_snap).is_empty());
+
+        // 2. Single standalone editable Document (even unnamed, no other controls) IS substantive
+        // and projected cleanly.
+        let solo_editor = crate::types::UiaElement {
+            key: "ed_doc".into(),
+            kind: "Document".into(),
+            name: String::new(),
+            enabled: true,
+            text_editable: true,
+            bounds: Some([0, 40, 900, 680]),
+            ..Default::default()
+        };
+        let editor_snap = UiaTreeSnapshot {
+            window_id: "2".into(),
+            title: "Untitled".into(),
+            bounds: "0,0,900,700".into(),
+            elements: vec![solo_editor],
+            truncated: false,
+        };
+        assert!(has_substantive_controls_in_snap(&editor_snap));
+        let rows = project_control_rows(&editor_snap);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "ed_doc");
+
+        // 3. Standalone fillable Document named "Close"/"System"/"Restore" must NOT be stripped
+        // by frame-chrome Button regex.
+        let named_editor = crate::types::UiaElement {
+            key: "doc_close".into(),
+            kind: "Document".into(),
+            name: "Close".into(),
+            enabled: true,
+            text_editable: true,
+            bounds: Some([0, 40, 900, 680]),
+            ..Default::default()
+        };
+        let named_snap = UiaTreeSnapshot {
+            window_id: "3".into(),
+            title: "Close.txt".into(),
+            bounds: "0,0,900,700".into(),
+            elements: vec![named_editor],
+            truncated: false,
+        };
+        assert!(has_substantive_controls_in_snap(&named_snap));
+        assert_eq!(project_control_rows(&named_snap).len(), 1);
     }
 }

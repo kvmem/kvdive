@@ -701,21 +701,25 @@ pub(super) async fn execute_agent_tool(
                         if el.password {
                             continue;
                         }
-                        let is_interactive = el.invoke_pattern
-                            || el.select_pattern
-                            || el.value_writable
-                            || matches!(
-                                el.kind.as_str(),
-                                "Button"
-                                    | "Hyperlink"
-                                    | "Edit"
-                                    | "Slider"
-                                    | "Document"
-                                    | "TabItem"
-                                    | "MenuItem"
-                                    | "CheckBox"
-                                    | "RadioButton"
-                            );
+                        let is_fillable_doc = crate::grounding::surface::is_fillable_document(el);
+                        let is_interactive = if el.kind == "Document" {
+                            is_fillable_doc
+                        } else {
+                            el.invoke_pattern
+                                || el.select_pattern
+                                || el.value_writable
+                                || matches!(
+                                    el.kind.as_str(),
+                                    "Button"
+                                        | "Hyperlink"
+                                        | "Edit"
+                                        | "Slider"
+                                        | "TabItem"
+                                        | "MenuItem"
+                                        | "CheckBox"
+                                        | "RadioButton"
+                                )
+                        };
                         let is_text = include_text
                             && matches!(
                                 el.kind.as_str(),
@@ -726,7 +730,7 @@ pub(super) async fn execute_agent_tool(
                         }
                         let n = clean_control_name(&el.name, el.inside_doc);
                         let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
-                        if n.is_empty() && v.is_empty() && !el.value_writable {
+                        if n.is_empty() && v.is_empty() && !el.value_writable && !is_fillable_doc {
                             continue;
                         }
                         if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n)
@@ -1047,6 +1051,41 @@ pub(super) async fn execute_agent_tool(
                         .get("submit")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let snap = match backend.read_uia(&w, 900, 46, false).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return (
+                                format!(
+                                    "error: failed to verify target control '{}' before filling in window '{}': {}",
+                                    key, before_win.title, e
+                                ),
+                                None,
+                                true,
+                            );
+                        }
+                    };
+                    let Some(target_el) = snap.elements.iter().find(|e| e.key == key) else {
+                        return (
+                            format!(
+                                "error: target control '{}' not found in window '{}' — call inspect_window first to get valid [key] IDs",
+                                key, before_win.title
+                            ),
+                            None,
+                            true,
+                        );
+                    };
+                    if let Err(reason) =
+                        crate::grounding::surface::validate_fillable_control(target_el)
+                    {
+                        return (
+                            format!(
+                                "error: {} ('{}' in window '{}')",
+                                reason, key, before_win.title
+                            ),
+                            None,
+                            true,
+                        );
+                    }
                     let (via_val, e1) =
                         unwrap_backend_bool(backend.set_value_uia(&w, key, text).await);
                     let typed = if via_val {
@@ -1509,21 +1548,56 @@ pub(super) async fn execute_agent_tool(
                 .as_deref()
                 .is_some_and(|c| !matches!(c, "ControlType.Edit" | "ControlType.Document"));
             if known_non_text_focus && !visual_only_window {
-                if let Ok(snap) = backend.read_uia(&w, 120, 12, false).await {
-                    if let Some(doc) = snap
-                        .elements
-                        .iter()
-                        .find(|e| e.enabled && e.kind == "Document" && e.value_writable)
-                        .or_else(|| {
-                            snap.elements
-                                .iter()
-                                .find(|e| e.enabled && e.kind == "Edit" && e.value_writable)
-                        })
-                    {
-                        let _ = backend.click_uia(&w, &doc.key).await;
-                        tokio::time::sleep(Duration::from_millis(60)).await;
+                let snap = match backend.read_uia(&w, 120, 12, false).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return (
+                            format!(
+                                "error: focus is on non-text control ({}) and reading editable controls failed: {}",
+                                w.control.as_deref().unwrap_or("unknown"),
+                                e
+                            ),
+                            None,
+                            true,
+                        );
                     }
+                };
+                let Some(doc) = snap
+                    .elements
+                    .iter()
+                    .find(|e| crate::grounding::surface::is_fillable_document(e))
+                    .or_else(|| {
+                        snap.elements.iter().find(|e| {
+                            e.enabled && !e.password && e.kind == "Edit" && e.value_writable
+                        })
+                    })
+                else {
+                    return (
+                        format!(
+                            "error: focus is on non-text control ({}) and no fillable Document or Edit was found in window '{}'; click or focus a text field first",
+                            w.control.as_deref().unwrap_or("unknown"),
+                            w.title
+                        ),
+                        None,
+                        true,
+                    );
+                };
+                let (clicked, click_err) =
+                    unwrap_backend_bool(backend.click_uia(&w, &doc.key).await);
+                if !clicked {
+                    return (
+                        format!(
+                            "error: failed to focus editable control '{}' before typing{}",
+                            doc.key,
+                            click_err
+                                .map(|e| format!(": {}", e))
+                                .unwrap_or_default()
+                        ),
+                        None,
+                        true,
+                    );
                 }
+                tokio::time::sleep(Duration::from_millis(60)).await;
             }
             // Pure visual/canvas windows (0 interactive UIA controls) often ignore clipboard Ctrl+V
             // while handling direct keystrokes reliably. Route short text directly via `\0lit:`;

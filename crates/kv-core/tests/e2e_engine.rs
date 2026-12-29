@@ -938,6 +938,7 @@ async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
                 focused: false,
                 enabled: true,
                 value_writable: true,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -954,6 +955,7 @@ async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: true,
                 selected: true,
@@ -970,6 +972,7 @@ async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: true,
                 selected: false,
@@ -986,6 +989,7 @@ async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: true,
                 selected: false,
@@ -1045,6 +1049,7 @@ async fn e2e_compact_open_site_waits_past_transient_titles_and_clicks_result_lin
             focused: false,
             enabled: true,
             value_writable: true,
+            text_editable: false,
             invoke_pattern: false,
             select_pattern: false,
             selected: false,
@@ -1069,6 +1074,7 @@ async fn e2e_compact_open_site_waits_past_transient_titles_and_clicks_result_lin
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -1124,6 +1130,7 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -1404,6 +1411,7 @@ async fn e2e_compact_execution_ledger_and_tab_indices_support_multi_tab_close() 
         focused: false,
         enabled: true,
         value_writable: false,
+        text_editable: false,
         invoke_pattern: false,
         select_pattern: true,
         selected: sel,
@@ -1524,6 +1532,7 @@ async fn e2e_compact_projects_2d_coordinates_and_supports_visual_escalation() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -1540,6 +1549,7 @@ async fn e2e_compact_projects_2d_coordinates_and_supports_visual_escalation() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -1803,6 +1813,7 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -1865,6 +1876,7 @@ async fn e2e_compact_to_agent_handoff_carries_executed_ledger_counts_and_keys() 
                 focused: *sel,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: true,
                 selected: *sel,
@@ -2163,6 +2175,7 @@ async fn e2e_unified_agent_receives_visible_controls_and_ui_diff_when_compact_di
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2179,6 +2192,7 @@ async fn e2e_unified_agent_receives_visible_controls_and_ui_diff_when_compact_di
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2203,6 +2217,7 @@ async fn e2e_unified_agent_receives_visible_controls_and_ui_diff_when_compact_di
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: true,
@@ -2219,6 +2234,7 @@ async fn e2e_unified_agent_receives_visible_controls_and_ui_diff_when_compact_di
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2357,6 +2373,7 @@ async fn e2e_compact_projects_checkbox_state_and_handles_multicontrol_form() {
                 focused: false,
                 enabled: true,
                 value_writable: true,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -2373,6 +2390,7 @@ async fn e2e_compact_projects_checkbox_state_and_handles_multicontrol_form() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2389,6 +2407,7 @@ async fn e2e_compact_projects_checkbox_state_and_handles_multicontrol_form() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2460,6 +2479,7 @@ async fn e2e_compact_delegate_carries_handoff_context_into_agent() {
                 focused: false,
                 enabled: true,
                 value_writable: true,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -2476,6 +2496,7 @@ async fn e2e_compact_delegate_carries_handoff_context_into_agent() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2646,6 +2667,7 @@ async fn e2e_codesign_agent_speech_start_prefill_when_compact_disabled() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -2814,6 +2836,7 @@ async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: true,
                 selected: false,
@@ -2830,6 +2853,7 @@ async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: true,
                 selected: true,
@@ -2950,6 +2974,7 @@ async fn e2e_act_control_checkbox_never_double_toggles_when_48x32_unchanged() {
                 focused: false,
                 enabled: true,
                 value_writable: true,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -2966,6 +2991,7 @@ async fn e2e_act_control_checkbox_never_double_toggles_when_48x32_unchanged() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: true,
                 selected: checked,
@@ -3033,6 +3059,7 @@ async fn e2e_send_keys_save_surfaces_modal_dialog_controls() {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: true,
             selected: true,
@@ -3055,6 +3082,7 @@ async fn e2e_send_keys_save_surfaces_modal_dialog_controls() {
             focused: true,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -3361,6 +3389,7 @@ async fn e2e_adaptive_short_thinking_and_focused_control_receipt() {
             focused: true,
             enabled: true,
             value_writable: true,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -3600,6 +3629,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_gui_click() {
                 invoke_pattern: true,
                 select_pattern: false,
                 value_writable: false,
+                text_editable: false,
                 inside_doc: true,
                 shallow: false,
                 bounds: Some([40, 100, 200, 132]),
@@ -3616,6 +3646,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_gui_click() {
                 invoke_pattern: true,
                 select_pattern: false,
                 value_writable: false,
+                text_editable: false,
                 inside_doc: true,
                 shallow: false,
                 bounds: Some([40, 300, 220, 332]),
@@ -3713,6 +3744,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
                 invoke_pattern: true,
                 select_pattern: false,
                 value_writable: false,
+                text_editable: false,
                 inside_doc: true,
                 shallow: false,
                 bounds: Some([40, 100, 200, 132]),
@@ -3729,6 +3761,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
                 invoke_pattern: true,
                 select_pattern: false,
                 value_writable: false,
+                text_editable: false,
                 inside_doc: true,
                 shallow: false,
                 bounds: Some([40, 300, 220, 332]),
@@ -3830,6 +3863,7 @@ fn visible_controls_preserves_80_plus_dense_toolbar_buttons() {
             invoke_pattern: true,
             select_pattern: false,
             value_writable: false,
+            text_editable: false,
             inside_doc: true,
             shallow: false,
             bounds: Some([
@@ -4006,6 +4040,7 @@ async fn e2e_window_close_on_unsaved_window_surfaces_untitled_modal_controls() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -4022,6 +4057,7 @@ async fn e2e_window_close_on_unsaved_window_surfaces_untitled_modal_controls() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -4084,6 +4120,7 @@ async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_hando
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -4100,6 +4137,7 @@ async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_hando
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -4116,6 +4154,7 @@ async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_hando
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -5021,6 +5060,7 @@ async fn e2e_lazy_chrome_only_viewport_auto_attaches_turn1_screenshot() {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: false,
             select_pattern: true,
             selected: true,
@@ -5037,6 +5077,7 @@ async fn e2e_lazy_chrome_only_viewport_auto_attaches_turn1_screenshot() {
             focused: false,
             enabled: true,
             value_writable: true,
+            text_editable: false,
             invoke_pattern: false,
             select_pattern: false,
             selected: false,
@@ -5053,6 +5094,7 @@ async fn e2e_lazy_chrome_only_viewport_auto_attaches_turn1_screenshot() {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -5906,6 +5948,7 @@ async fn e2e_draw_path_requires_screenshot_compiles_curves_and_auto_screenshots_
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -5922,6 +5965,7 @@ async fn e2e_draw_path_requires_screenshot_compiles_curves_and_auto_screenshots_
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -6106,6 +6150,7 @@ async fn e2e_final_verify_catches_unclicked_save_button_before_completion() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: true,
                 selected: false,
@@ -6122,6 +6167,7 @@ async fn e2e_final_verify_catches_unclicked_save_button_before_completion() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -7904,6 +7950,7 @@ async fn e2e_slim_mode_skips_compact_lane_and_speech_prefill_targets_agent_live(
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -8073,6 +8120,7 @@ fn substantive_uia_snap(window_id: &str, title: &str) -> UiaTreeSnapshot {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -8089,6 +8137,7 @@ fn substantive_uia_snap(window_id: &str, title: &str) -> UiaTreeSnapshot {
                 focused: true,
                 enabled: true,
                 value_writable: true,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -9679,6 +9728,489 @@ async fn e2e_drag_nearby_noop_nudges_for_drag_and_allows_save_recovery_before_st
         "expected stopped_by_repeat override nudge when Save was still uncommitted"
     );
 }
+
+#[tokio::test]
+async fn e2e_compact_fills_rich_text_document_and_aborts_paste_when_click_fails() {
+    // Part A: Rich-text editor Document without ValuePattern (value_writable=false, text_editable=true)
+    // remains projected and fillable in Compact Planner via click_uia + paste_text.
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(
+            r#"{"note":"fill editor document","fill":1,"text":"meeting notes","final":true}"#.into(),
+        ),
+    ])
+    .await;
+
+    let mut editor_win = browser_win("notes.txt - Editor");
+    editor_win.control = Some("ControlType.Document".into());
+    let editable_doc_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "notes.txt - Editor".into(),
+        bounds: "0,0,1000,700".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "doc_body".into(),
+            kind: "Document".into(),
+            name: "Text Editor".into(),
+            value: None,
+            focused: true,
+            enabled: true,
+            value_writable: false,
+            text_editable: true,
+            invoke_pattern: false,
+            select_pattern: false,
+            selected: false,
+            password: false,
+            inside_doc: false,
+            shallow: true,
+            bounds: Some([10, 60, 990, 690]),
+        }],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![editor_win.clone()],
+        uia_snapshots: VecDeque::from(vec![editable_doc_snap.clone()]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_full_fast_engine(backend.clone(), url, false);
+    let out = engine.run("type meeting notes").await;
+    assert_eq!(out.route, "controls");
+    assert_eq!(out.compact_calls, 1);
+    {
+        let st = backend.st.lock().unwrap();
+        assert!(
+            st.actions.iter().any(|a| a == "paste:100:meeting notes"),
+            "expected paste into editable Document, got {:?}",
+            st.actions
+        );
+    }
+    {
+        let reqs = rec.lock().unwrap();
+        let compact_screen = reqs[1].body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            compact_screen.contains("\"Document\""),
+            "rich-text Document with text_editable=true must be projected to Compact Planner: {compact_screen}"
+        );
+    }
+
+    // Part B: When click_uia fails (fail_uia_actions=true), Compact Planner MUST NOT paste blindly
+    let (url_fail, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content(
+            r#"{"note":"fill editor document","fill":1,"text":"meeting notes","final":true}"#.into(),
+        ),
+        MockReply::Content("Could not focus the document.".into()),
+    ])
+    .await;
+    let backend_fail = StatefulMockBackend::new(BackendState {
+        windows: vec![editor_win],
+        uia_snapshots: VecDeque::from(vec![editable_doc_snap]),
+        fail_uia_actions: true,
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine_fail = make_full_fast_engine(backend_fail.clone(), url_fail, false);
+    let out_fail = engine_fail.run("type meeting notes").await;
+    assert_eq!(out_fail.route, "controls->agent");
+    {
+        let st = backend_fail.st.lock().unwrap();
+        assert!(
+            !st.actions.iter().any(|a| a.starts_with("paste:")),
+            "failed click_uia must abort paste instead of typing into wrong focus: {:?}",
+            st.actions
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_agent_rejects_readonly_document_fill_and_never_auto_targets_password_edit() {
+    // Part A: Agent act_control(action="fill") targeting a read-only Document must be rejected
+    // BEFORE set_value_uia, click_uia, Ctrl+A, or paste_text.
+    let (url_ro, rec_ro) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"window_id": "100", "key": "ro_doc", "action": "fill", "text": "hello"}),
+        )]),
+        MockReply::Content("Cannot fill a read-only web page Document.".into()),
+    ])
+    .await;
+
+    let ro_doc_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Article - Browser".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "ro_doc".into(),
+                kind: "Document".into(),
+                name: "Article".into(),
+                value: Some("https://example.org".into()),
+                focused: true,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([0, 80, 1200, 760]),
+            },
+            UiaElement {
+                key: "btn_ok".into(),
+                kind: "Button".into(),
+                name: "Next".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([200, 300, 320, 340]),
+            },
+        ],
+    };
+    let backend_ro = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Article - Browser")],
+        uia_snapshots: VecDeque::from(vec![ro_doc_snap.clone(), ro_doc_snap.clone()]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine_ro = make_engine(backend_ro.clone(), url_ro, false);
+    let out_ro = engine_ro.run("type hello on page").await;
+    assert_eq!(out_ro.steps, vec!["act_control"]);
+    {
+        let st = backend_ro.st.lock().unwrap();
+        assert!(
+            !st.actions.iter().any(|a| {
+                a.starts_with("setval:")
+                    || a.starts_with("click_uia:")
+                    || a.starts_with("keys:")
+                    || a.starts_with("paste:")
+            }),
+            "read-only Document fill must never dispatch UIA mutation, Ctrl+A, or paste: {:?}",
+            st.actions
+        );
+    }
+    {
+        let reqs_ro = rec_ro.lock().unwrap();
+        let saw_ro_error = reqs_ro.iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("read-only Document"))
+                })
+            })
+        });
+        assert!(saw_ro_error, "expected read-only Document error in tool result");
+    }
+
+    // Part B: paste_text with known_non_text_focus on window containing a read-only Document
+    // and a writable password Edit must NEVER auto-click the password Edit; and when click_uia
+    // fails on an editable Document, paste_text must abort without pasting.
+    let (url_pwd, _) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "paste_text".into(),
+            json!({"window_id": "100", "text": "hello"}),
+        )]),
+        MockReply::Content("Done.".into()),
+    ])
+    .await;
+    let mut login_win = browser_win("Sign In");
+    login_win.control = Some("ControlType.Button".into());
+    let pwd_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Sign In".into(),
+        bounds: "0,0,1000,700".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "ro_doc".into(),
+                kind: "Document".into(),
+                name: "Sign In".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([0, 80, 1000, 680]),
+            },
+            UiaElement {
+                key: "pwd_edit".into(),
+                kind: "Edit".into(),
+                name: "Password".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: true,
+                text_editable: false,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: true,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 200, 400, 240]),
+            },
+            UiaElement {
+                key: "submit_btn".into(),
+                kind: "Button".into(),
+                name: "Sign In".into(),
+                value: None,
+                focused: true,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([100, 260, 240, 300]),
+            },
+            UiaElement {
+                key: "help_btn".into(),
+                kind: "Button".into(),
+                name: "Help".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: false,
+                bounds: Some([260, 260, 360, 300]),
+            },
+        ],
+    };
+    let backend_pwd = StatefulMockBackend::new(BackendState {
+        windows: vec![login_win],
+        uia_snapshots: VecDeque::from(vec![pwd_snap.clone(), pwd_snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine_pwd = make_engine(backend_pwd.clone(), url_pwd, false);
+    let out_pwd = engine_pwd.run("type hello").await;
+    assert_eq!(out_pwd.steps, vec!["paste_text"]);
+    {
+        let st = backend_pwd.st.lock().unwrap();
+        assert!(
+            !st.actions
+                .iter()
+                .any(|a| a.contains("pwd_edit") || a.contains("ro_doc") || a.starts_with("paste:")),
+            "paste_text must never auto-click read-only Document/password Edit or paste with no safe target: {:?}",
+            st.actions
+        );
+    }
+
+    // Part C: paste_text with known_non_text_focus and fail_uia_actions=true on an editable Document
+    // must abort cleanly without pasting into the wrong control.
+    let (url_abort, rec_abort) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "paste_text".into(),
+            json!({"window_id": "100", "text": "secret draft"}),
+        )]),
+        MockReply::Content("Could not focus editor.".into()),
+    ])
+    .await;
+    let mut ribbon_win = browser_win("Draft.docx");
+    ribbon_win.control = Some("ControlType.Button".into());
+    let editable_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Draft.docx".into(),
+        bounds: "0,0,1000,700".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "ribbon_btn".into(),
+                kind: "Button".into(),
+                name: "Bold".into(),
+                value: None,
+                focused: true,
+                enabled: true,
+                value_writable: false,
+                text_editable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([40, 20, 90, 50]),
+            },
+            UiaElement {
+                key: "doc_body".into(),
+                kind: "Document".into(),
+                name: "Page 1".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                text_editable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: true,
+                bounds: Some([20, 80, 980, 680]),
+            },
+        ],
+    };
+    let backend_abort = StatefulMockBackend::new(BackendState {
+        windows: vec![ribbon_win],
+        uia_snapshots: VecDeque::from(vec![editable_snap.clone(), editable_snap]),
+        fail_uia_actions: true,
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine_abort = make_engine(backend_abort.clone(), url_abort, false);
+    let out_abort = engine_abort.run("write secret draft").await;
+    assert_eq!(out_abort.steps, vec!["paste_text"]);
+    {
+        let st = backend_abort.st.lock().unwrap();
+        assert!(
+            st.actions.iter().any(|a| a == "click_uia:100:doc_body"),
+            "paste_text must attempt click_uia on editable Document: {:?}",
+            st.actions
+        );
+        assert!(
+            !st.actions.iter().any(|a| a.starts_with("paste:")),
+            "paste_text must abort without pasting when click_uia fails: {:?}",
+            st.actions
+        );
+    }
+    {
+        let reqs_abort = rec_abort.lock().unwrap();
+        let saw_focus_err = reqs_abort.iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("failed to focus editable control"))
+                })
+            })
+        });
+        assert!(
+            saw_focus_err,
+            "expected failed-to-focus error when click_uia fails in type_text"
+        );
+    }
+
+    // Part D: act_control(action="fill") rejects destructive non-input Button AND fails closed
+    // when the target key is missing from the snapshot (zero mutation dispatched).
+    let (url_guard, rec_guard) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":false,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"window_id": "100", "key": "btn_del", "action": "fill", "text": "x"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "act_control".into(),
+            json!({"window_id": "100", "key": "missing_key", "action": "fill", "text": "x"}),
+        )]),
+        MockReply::Content("Refused unsafe fills.".into()),
+    ])
+    .await;
+    let guard_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Settings".into(),
+        bounds: "0,0,1000,700".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "btn_del".into(),
+                kind: "Button".into(),
+                name: "Delete all".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([100, 100, 220, 140]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "btn_ok".into(),
+                kind: "Button".into(),
+                name: "Cancel".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([240, 100, 320, 140]),
+                ..Default::default()
+            },
+        ],
+    };
+    let backend_guard = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings")],
+        uia_snapshots: VecDeque::from(vec![guard_snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine_guard = make_engine(backend_guard.clone(), url_guard, false);
+    let out_guard = engine_guard.run("fill delete button").await;
+    assert_eq!(out_guard.steps, vec!["act_control", "act_control"]);
+    {
+        let st = backend_guard.st.lock().unwrap();
+        assert!(
+            !st.actions.iter().any(|a| {
+                a.starts_with("setval:")
+                    || a.starts_with("click_uia:")
+                    || a.starts_with("keys:")
+                    || a.starts_with("paste:")
+            }),
+            "unsafe Button fill and missing-key fill must never mutate: {:?}",
+            st.actions
+        );
+    }
+    {
+        let reqs_g = rec_guard.lock().unwrap();
+        let all_text: String = reqs_g
+            .iter()
+            .filter_map(|r| r.body["messages"].as_array())
+            .flatten()
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("not a fillable input control"),
+            "expected non-fillable Button error: {all_text}"
+        );
+        assert!(
+            all_text.contains("not found in window"),
+            "expected fail-closed missing-key error: {all_text}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn e2e_draw_path_tri_state_hint_early_nudge_and_no_false_confirmed_draw_visual() {
     use kv_core::agent::AgentSession;
