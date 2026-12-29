@@ -9679,3 +9679,1039 @@ async fn e2e_drag_nearby_noop_nudges_for_drag_and_allows_save_recovery_before_st
         "expected stopped_by_repeat override nudge when Save was still uncommitted"
     );
 }
+
+fn mock_results_table_snap(truncated: bool) -> UiaTreeSnapshot {
+    let mk = |key: &str, kind: &str, name: &str, bounds: [i32; 4]| UiaElement {
+        key: key.into(),
+        kind: kind.into(),
+        name: name.into(),
+        value: None,
+        focused: false,
+        enabled: true,
+        value_writable: false,
+        invoke_pattern: kind == "Hyperlink",
+        select_pattern: false,
+        selected: false,
+        password: false,
+        inside_doc: true,
+        shallow: false,
+        bounds: Some(bounds),
+    };
+    UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Results Table".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated,
+        elements: vec![
+            mk("d1", "HeaderItem", "Title", [80, 100, 640, 140]),
+            mk(
+                "d2",
+                "Hyperlink",
+                "Example Research Article",
+                [80, 180, 720, 220],
+            ),
+            mk("d3", "Text", "Author Name", [80, 230, 400, 260]),
+            mk("d4", "Text", "2025", [1100, 180, 1220, 220]),
+        ],
+    }
+}
+
+fn make_direct_agent_engine(
+    backend: Arc<dyn DesktopBackend>,
+    base_url: String,
+    visual_enabled: bool,
+) -> DesktopEngine {
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = base_url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_enabled = false;
+    cfg.compact_enabled = false;
+    cfg.visual_enabled = visual_enabled;
+    DesktopEngine::new(backend, cfg)
+}
+
+#[tokio::test]
+async fn e2e_inspect_window_distinct_keyword_searches_are_not_hard_stopped() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "i1".into(),
+            "inspect_window".into(),
+            json!({"filter": "2025", "include_text": true}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "i2".into(),
+            "inspect_window".into(),
+            json!({"filter": "Hyperlink", "include_text": true}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "i3".into(),
+            "inspect_window".into(),
+            json!({"filter": "Author", "include_text": true}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "i4".into(),
+            "inspect_window".into(),
+            json!({"include_text": true}),
+        )]),
+        MockReply::Content("Example Research Article by Author Name (2025).".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let engine = make_direct_agent_engine(backend, url, true);
+    let out = engine.run("Read the visible table contents.").await;
+    assert_eq!(out.route, "direct->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "inspect_window",
+            "inspect_window",
+            "inspect_window",
+            "inspect_window"
+        ]
+    );
+    assert!(out.reply.contains("Example Research Article"));
+
+    let reqs = rec.lock().unwrap();
+    let final_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let tool_outputs: Vec<&str> = final_msgs
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(tool_outputs.len(), 4);
+    assert!(tool_outputs[0].contains("filter_mode=element_substring"));
+    assert!(tool_outputs[0].contains("[d4] Text \"2025\""));
+    assert!(tool_outputs[0].contains("individual elements only"));
+    assert!(tool_outputs[1].contains("[d2] Hyperlink \"Example Research Article\""));
+    assert!(tool_outputs[2].contains("[d3] Text \"Author Name\""));
+    assert!(tool_outputs[3].contains(
+        "elements=4 doc_elements=4 matches=4 shown=4 tree_truncated=false output_truncated=false filter_mode=none include_text=true"
+    ));
+    assert!(tool_outputs[3].contains("[d1] HeaderItem \"Title\""));
+    assert!(tool_outputs[3].contains("[d2] Hyperlink \"Example Research Article\""));
+    assert!(tool_outputs[3].contains("[d3] Text \"Author Name\""));
+    assert!(tool_outputs[3].contains("[d4] Text \"2025\""));
+}
+
+#[tokio::test]
+async fn e2e_inspect_window_zero_match_filters_soft_nudge_without_hard_stop() {
+    // 5 distinct zero-match filters followed by unfiltered recovery must NEVER hard-stop
+    // and must emit exactly ONE dedicated soft nudge (zero misleading open_file nudges).
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "z1".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_1"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "z2".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_2"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "z3".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_3"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "z4".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_4"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "z5".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_5"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "u1".into(),
+            "inspect_window".into(),
+            json!({"include_text": true}),
+        )]),
+        MockReply::Content("Found Example Research Article (2025).".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let engine = make_direct_agent_engine(backend, url, true);
+    let out = engine.run("List the visible items in the table.").await;
+    assert_eq!(out.route, "direct->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "inspect_window",
+            "inspect_window",
+            "inspect_window",
+            "inspect_window",
+            "inspect_window",
+            "inspect_window"
+        ]
+    );
+    assert!(out.reply.contains("Example Research Article"));
+
+    let reqs = rec.lock().unwrap();
+    let final_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let zero_nudges: Vec<&str> = final_msgs
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|s| s.contains("Multiple filtered `inspect_window` queries returned `matches=0`"))
+        .collect();
+    assert_eq!(
+        zero_nudges.len(),
+        1,
+        "expected exactly one soft nudge across 5 distinct zero-match filters"
+    );
+    assert!(zero_nudges[0].contains("screenshot(full_screen=false)"));
+    let saw_generic_open_file_nudge = final_msgs.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("open_file"))
+    });
+    assert!(
+        !saw_generic_open_file_nudge,
+        "must not emit misleading generic open_file nudge for distinct inspect_window filters"
+    );
+}
+
+#[tokio::test]
+async fn e2e_inspect_window_distinct_filters_same_nonempty_rows_and_batch_and_bg_window() {
+    // Part A: 3 distinct filters matching the exact same nonempty Hyperlink row must NOT
+    // trigger any open_file or repeat nudge.
+    let (url_a, rec_a) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "m1".into(),
+            "inspect_window".into(),
+            json!({"filter": "Example"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "m2".into(),
+            "inspect_window".into(),
+            json!({"filter": "Research"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "m3".into(),
+            "inspect_window".into(),
+            json!({"filter": "Article"}),
+        )]),
+        MockReply::Content("Example Research Article.".into()),
+    ])
+    .await;
+    let backend_a = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_a = make_direct_agent_engine(backend_a, url_a, true)
+        .run("Read the article title.")
+        .await;
+    assert_eq!(out_a.steps.len(), 3);
+    let msgs_a = rec_a.lock().unwrap().last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        !msgs_a.iter().any(|m| m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("SYSTEM CHECK"))),
+        "distinct filters matching the same nonempty row must not trigger SYSTEM CHECK nudges"
+    );
+
+    // Part B: Same missing filter with include_text=false then include_text=true must NOT
+    // falsely trigger the different-filter nudge; and batched [A, B, B] emits ONLY the
+    // duplicate-call nudge (never double-nudged with open_file).
+    let (url_b, rec_b) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "s1".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_same", "include_text": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "s2".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_same", "include_text": true}),
+        )]),
+        MockReply::ToolCalls(vec![
+            ("b1".into(), "inspect_window".into(), json!({"filter": "batch_a"})),
+            ("b2".into(), "inspect_window".into(), json!({"filter": "batch_b"})),
+            ("b3".into(), "inspect_window".into(), json!({"filter": "batch_b"})),
+        ]),
+        MockReply::Content("Checked.".into()),
+    ])
+    .await;
+    let backend_b = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_b = make_direct_agent_engine(backend_b, url_b, true)
+        .run("Check table.")
+        .await;
+    assert_eq!(out_b.steps.len(), 5);
+    {
+        let reqs_b = rec_b.lock().unwrap();
+        // Before the batch (after s1 + s2 with same filter string), zero-match different-filter nudge must NOT fire!
+        let msgs_before_batch = reqs_b[2].body["messages"].as_array().unwrap();
+        assert!(
+            !msgs_before_batch.iter().any(|m| m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Multiple filtered `inspect_window`"))),
+            "same filter with include_text=false then true must not trigger different-filter nudge"
+        );
+        // After batch [A, B, B]: only duplicate-call nudge, ZERO open_file nudge!
+        let final_msgs_b = reqs_b.last().unwrap().body["messages"].as_array().unwrap();
+        let sys_checks_b: Vec<&str> = final_msgs_b
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .filter(|s| s.contains("SYSTEM CHECK"))
+            .collect();
+        assert_eq!(
+            sys_checks_b.len(),
+            1,
+            "batched [A, B, B] must emit only one nudge, got {:?}",
+            sys_checks_b
+        );
+        assert!(sys_checks_b[0].contains("identical calls to `inspect_window`"));
+        assert!(!sys_checks_b[0].contains("open_file"));
+    }
+
+    // Part C: Explicit background window_id with surrounding whitespace (" 200 ") resolves cleanly
+    // and preserves window_id="200" in both tool guidance and repeated zero-match soft nudge.
+    let mut bg_win = browser_win("Background Table");
+    bg_win.id = "200".into();
+    bg_win.pid = 200;
+    bg_win.active = false;
+    let mut bg_snap = mock_results_table_snap(false);
+    bg_snap.window_id = "200".into();
+    bg_snap.title = "Background Table".into();
+    let (url_c, rec_c) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "bg1".into(),
+            "inspect_window".into(),
+            json!({"window_id": " 200 ", "filter": "absent_1"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "bg2".into(),
+            "inspect_window".into(),
+            json!({"window_id": "200", "filter": "absent_2"}),
+        )]),
+        MockReply::Content("Background checked.".into()),
+    ])
+    .await;
+    let backend_c = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Foreground Window"), bg_win],
+        uia_snapshots: VecDeque::from(vec![bg_snap]),
+        ..Default::default()
+    });
+    let out_c = make_direct_agent_engine(backend_c, url_c, true)
+        .run("Inspect the secondary window.")
+        .await;
+    assert_eq!(out_c.steps, vec!["inspect_window", "inspect_window"]);
+    let final_msgs_c = rec_c.lock().unwrap().last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let bg_tool_out = final_msgs_c
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .unwrap();
+    assert!(bg_tool_out.contains("window_id=200"));
+    assert!(
+        bg_tool_out.contains("inspect_window(window_id=\"200\", include_text=true)"),
+        "bg_tool_out={}",
+        bg_tool_out
+    );
+    assert!(bg_tool_out.contains("screenshot(window_id=\"200\", full_screen=false)"));
+    let bg_nudge = final_msgs_c
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .find(|s| s.contains("Multiple filtered `inspect_window`"))
+        .expect("expected soft nudge for 2 distinct misses on background window 200");
+    assert!(bg_nudge.contains("inspect_window(window_id=\"200\", include_text=true)"));
+    assert!(bg_nudge.contains("screenshot(window_id=\"200\", full_screen=false)"));
+}
+
+#[tokio::test]
+async fn e2e_inspect_window_vision_disabled_never_suggests_screenshot() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "z1".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_one"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "z2".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing_two"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "u1".into(),
+            "inspect_window".into(),
+            json!({"include_text": true}),
+        )]),
+        MockReply::Content("Read Example Research Article (2025) in text-only mode.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(true)]),
+        ..Default::default()
+    });
+    let engine = make_direct_agent_engine(backend, url, false);
+
+    let out = engine.run("Read the visible table contents.").await;
+    assert_eq!(out.route, "direct->agent");
+    assert_eq!(
+        out.steps,
+        vec!["inspect_window", "inspect_window", "inspect_window"]
+    );
+
+    let reqs = rec.lock().unwrap();
+    let final_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    for m in final_msgs {
+        if m["role"] == "tool" {
+            let content = m["content"].as_str().unwrap_or("");
+            assert!(content.contains("tree_truncated=true"));
+            assert!(
+                !content.to_ascii_lowercase().contains("screenshot"),
+                "vision-disabled inspect_window output must never mention screenshot: {}",
+                content
+            );
+        }
+    }
+    let nudge = final_msgs
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .find(|s| s.contains("Multiple filtered `inspect_window` queries returned `matches=0`"))
+        .expect("expected single soft nudge after 2 distinct zero-match filters");
+    assert!(
+        !nudge.to_ascii_lowercase().contains("screenshot"),
+        "vision-disabled soft nudge must never mention screenshot: {}",
+        nudge
+    );
+}
+
+#[tokio::test]
+async fn e2e_inspect_window_normalized_duplicate_triggers_repeat_nudge() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "d1".into(),
+            "inspect_window".into(),
+            json!({"filter": "2025"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d2".into(),
+            "inspect_window".into(),
+            json!({"window_id": "100", "include_text": true, "filter": "  2025  "}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "u1".into(),
+            "inspect_window".into(),
+            json!({"include_text": true}),
+        )]),
+        MockReply::Content("Example Research Article (2025).".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let engine = make_direct_agent_engine(backend, url, true);
+    let out = engine.run("Read the visible table contents.").await;
+    assert_eq!(out.route, "direct->agent");
+    assert_eq!(
+        out.steps,
+        vec!["inspect_window", "inspect_window", "inspect_window"]
+    );
+
+    {
+        let reqs = rec.lock().unwrap();
+        let final_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+        let saw_repeat_nudge = final_msgs.iter().any(|m| {
+            m["role"] == "user"
+                && m["content"].as_str().is_some_and(|s| {
+                    s.contains("Your last two identical calls to `inspect_window` produced unchanged state")
+                })
+        });
+        assert!(
+            saw_repeat_nudge,
+            "semantically equivalent inspect_window args must be caught by repeat detection"
+        );
+    }
+
+    // Conversely, if the foreground window changes between two identical no-window_id calls,
+    // using the resolved snapshot window_id keeps their signatures distinct (no false repeat nudge).
+    let mut snap_100 = mock_results_table_snap(false);
+    snap_100.window_id = "100".into();
+    let mut snap_200 = mock_results_table_snap(false);
+    snap_200.window_id = "200".into();
+    let (url_fg, rec_fg) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "f1".into(),
+            "inspect_window".into(),
+            json!({"filter": "2025"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "f2".into(),
+            "inspect_window".into(),
+            json!({"filter": "2025"}),
+        )]),
+        MockReply::Content("Both windows inspected.".into()),
+    ])
+    .await;
+    let backend_fg = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        // Turn-start context prewarm reads UIA once before f1; supply [prewarm=100, f1=100, f2=200].
+        uia_snapshots: VecDeque::from(vec![snap_100.clone(), snap_100, snap_200]),
+        ..Default::default()
+    });
+    let out_fg = make_direct_agent_engine(backend_fg, url_fg, true)
+        .run("Inspect both windows.")
+        .await;
+    assert_eq!(out_fg.steps, vec!["inspect_window", "inspect_window"]);
+    let msgs_fg = rec_fg.lock().unwrap().last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let fg_tool_outs: Vec<&str> = msgs_fg
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(fg_tool_outs.len(), 2);
+    assert!(fg_tool_outs[0].starts_with("window_id=100 "));
+    assert!(fg_tool_outs[1].starts_with("window_id=200 "));
+    assert!(
+        !msgs_fg.iter().any(|m| m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("identical calls to `inspect_window`"))),
+        "resolved snapshot window change (100 -> 200) must not trigger false repeat nudge"
+    );
+}
+
+#[tokio::test]
+async fn e2e_inspect_window_repeat_oscillation_parallel_reset_and_live_focus_guard() {
+    // 1. Alternating foreground zero-match calls with and without explicit window_id ("100")
+    //    must produce identical outputs and trigger duplicate detection (nudge at 2nd, stop at 3rd).
+    let (url_dup, rec_dup) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "e1".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "e2".into(),
+            "inspect_window".into(),
+            json!({"window_id": "100", "filter": "missing"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "e3".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing"}),
+        )]),
+        MockReply::Content("Stopped after duplicate zero-match calls.".into()),
+    ])
+    .await;
+    let backend_dup = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_dup = make_direct_agent_engine(backend_dup, url_dup, true)
+        .run("Inspect foreground table.")
+        .await;
+    assert_eq!(
+        out_dup.steps,
+        vec!["inspect_window", "inspect_window", "inspect_window"]
+    );
+    {
+        let reqs = rec_dup.lock().unwrap();
+        let saw_dup_nudge = reqs.iter().any(|r| {
+            r.body["messages"].as_array().is_some_and(|ms| {
+                ms.iter().any(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("identical calls to `inspect_window`"))
+                })
+            })
+        });
+        assert!(
+            saw_dup_nudge,
+            "foreground zero-match calls with/without explicit window_id must trigger duplicate detection"
+        );
+        assert_eq!(
+            reqs.last().unwrap().body.get("tool_choice"),
+            Some(&json!("none")),
+            "3rd normalized duplicate inspect_window must hard-stop into forced summary"
+        );
+    }
+
+    // 1b. Same-batch duplicate recovery: after two normalized duplicates ("missing", "MISSING"),
+    //     a batch [inspect_window(filter=" missing "), inspect_window(include_text=true)] recovers
+    //     in-batch and must NOT latch stopped_by_repeat or force tool_choice="none".
+    let (url_dup_recov, rec_dup_recov) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "dr1".into(),
+            "inspect_window".into(),
+            json!({"filter": "missing"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "dr2".into(),
+            "inspect_window".into(),
+            json!({"filter": "MISSING"}),
+        )]),
+        MockReply::ToolCalls(vec![
+            (
+                "dr3".into(),
+                "inspect_window".into(),
+                json!({"filter": " missing "}),
+            ),
+            (
+                "dr4".into(),
+                "inspect_window".into(),
+                json!({"include_text": true}),
+            ),
+        ]),
+        MockReply::ToolCalls(vec![(
+            "dr5".into(),
+            "inspect_window".into(),
+            json!({"filter": "2025"}),
+        )]),
+        MockReply::Content("Recovered in batch after 3rd duplicate and verified 2025.".into()),
+    ])
+    .await;
+    let backend_dup_recov = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_dup_recov = make_direct_agent_engine(backend_dup_recov, url_dup_recov, true)
+        .run("Inspect table and recover in batch.")
+        .await;
+    assert_eq!(
+        out_dup_recov.steps.len(),
+        5,
+        "same-batch recovery [3rd dup, unfiltered] must allow subsequent tool calls, got {:?}",
+        out_dup_recov.steps
+    );
+    assert!(
+        rec_dup_recov
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .body
+            .get("tool_choice")
+            != Some(&json!("none")),
+        "same-batch duplicate recovery must not fall into forced summary"
+    );
+
+    // 2. Period-2 alternating filters A, B, A, B, A, B against unchanged outputs must stop cleanly
+    //    at 6 calls instead of burning all 28 iterations.
+    let (url_osc, _rec_osc) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![("o1".into(), "inspect_window".into(), json!({"filter": "alpha"}))]),
+        MockReply::ToolCalls(vec![("o2".into(), "inspect_window".into(), json!({"filter": "beta"}))]),
+        MockReply::ToolCalls(vec![("o3".into(), "inspect_window".into(), json!({"filter": "alpha"}))]),
+        MockReply::ToolCalls(vec![("o4".into(), "inspect_window".into(), json!({"filter": "beta"}))]),
+        MockReply::ToolCalls(vec![("o5".into(), "inspect_window".into(), json!({"filter": "alpha"}))]),
+        MockReply::ToolCalls(vec![("o6".into(), "inspect_window".into(), json!({"filter": "beta"}))]),
+        MockReply::ToolCalls(vec![("o7".into(), "inspect_window".into(), json!({"filter": "alpha"}))]),
+        MockReply::Content("Stopped oscillating filters.".into()),
+    ])
+    .await;
+    let backend_osc = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_osc = make_direct_agent_engine(backend_osc, url_osc, true)
+        .run("Search table.")
+        .await;
+    assert_eq!(
+        out_osc.steps.len(),
+        6,
+        "A,B,A,B,A,B oscillation against unchanged snapshot must stop at step 6, got {:?}",
+        out_osc.steps
+    );
+
+    // 2b. Same-batch recovery: after A,B,A,B, a batch [A, B, unfiltered] recovers on the
+    //     third call and must NOT be prematurely stopped mid-batch.
+    let (url_recov, rec_recov) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![("r1".into(), "inspect_window".into(), json!({"filter": "alpha"}))]),
+        MockReply::ToolCalls(vec![("r2".into(), "inspect_window".into(), json!({"filter": "beta"}))]),
+        MockReply::ToolCalls(vec![("r3".into(), "inspect_window".into(), json!({"filter": "alpha"}))]),
+        MockReply::ToolCalls(vec![("r4".into(), "inspect_window".into(), json!({"filter": "beta"}))]),
+        MockReply::ToolCalls(vec![
+            ("r5".into(), "inspect_window".into(), json!({"filter": "alpha"})),
+            ("r6".into(), "inspect_window".into(), json!({"filter": "beta"})),
+            ("r7".into(), "inspect_window".into(), json!({"include_text": true})),
+        ]),
+        MockReply::ToolCalls(vec![("r8".into(), "inspect_window".into(), json!({"filter": "2025"}))]),
+        MockReply::Content("Recovered in batch and verified 2025.".into()),
+    ])
+    .await;
+    let backend_recov = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_recov = make_direct_agent_engine(backend_recov, url_recov, true)
+        .run("Search table and recover.")
+        .await;
+    assert_eq!(
+        out_recov.steps.len(),
+        8,
+        "same-batch recovery [A, B, unfiltered] must allow subsequent tool calls, got {:?}",
+        out_recov.steps
+    );
+    assert!(
+        rec_recov
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .body
+            .get("tool_choice")
+            != Some(&json!("none")),
+        "same-batch recovery must not fall into forced summary"
+    );
+
+    // 2c. Period-4 unchanged filter cycle A, B, C, D, A, B, C, D against an unchanged snapshot
+    //     must stop cleanly at step 7 (3 consecutive repeated unchanged queries) via forced summary.
+    let mut quad_replies = Vec::new();
+    for i in 0..10usize {
+        let flt = ["alpha", "beta", "gamma", "delta"][i % 4];
+        quad_replies.push(MockReply::ToolCalls(vec![(
+            format!("q{i}"),
+            "inspect_window".into(),
+            json!({"filter": flt}),
+        )]));
+    }
+    quad_replies.push(MockReply::Content("Stopped 4-filter repeat cycle.".into()));
+    let (url_quad, rec_quad) = spawn_mock_kvmem(quad_replies).await;
+    let backend_quad = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_quad = make_direct_agent_engine(backend_quad, url_quad, true)
+        .run("Search table repeatedly.")
+        .await;
+    assert_eq!(
+        out_quad.steps.len(),
+        7,
+        "unchanged 4-filter cycle A,B,C,D,A,B,C must stop at step 7, got {:?}",
+        out_quad.steps
+    );
+    assert_eq!(
+        rec_quad.lock().unwrap().last().unwrap().body.get("tool_choice"),
+        Some(&json!("none")),
+        "unchanged 4-filter cycle must conclude via forced summary"
+    );
+
+    // 3. Intervening parallel readonly batch resets consecutive repeat state so later
+    //    identical inspect_window calls are not falsely flagged as duplicates.
+    let (url_par, rec_par) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![("p1".into(), "inspect_window".into(), json!({"filter": "2025"}))]),
+        MockReply::ToolCalls(vec![
+            ("r1".into(), "list_windows".into(), json!({})),
+            ("r2".into(), "list_windows".into(), json!({})),
+        ]),
+        MockReply::ToolCalls(vec![("p2".into(), "inspect_window".into(), json!({"filter": "2025"}))]),
+        MockReply::ToolCalls(vec![
+            ("r3".into(), "list_windows".into(), json!({})),
+            ("r4".into(), "list_windows".into(), json!({})),
+        ]),
+        MockReply::ToolCalls(vec![("p3".into(), "inspect_window".into(), json!({"filter": "2025"}))]),
+        MockReply::Content("All inspections completed after parallel reads.".into()),
+    ])
+    .await;
+    let backend_par = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_par = make_direct_agent_engine(backend_par, url_par, true)
+        .run("Inspect with parallel checks.")
+        .await;
+    assert_eq!(out_par.steps.len(), 7);
+    {
+        let msgs_par = rec_par.lock().unwrap().last().unwrap().body["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            !msgs_par.iter().any(|m| m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("identical calls to `inspect_window`"))),
+            "parallel readonly batch must clear stale consecutive inspect_window repeat state"
+        );
+    }
+
+    // 4. Empty snapshot window_id on two different explicit windows ("100" vs "200") must NOT
+    //    collapse into the same zero-match nudge bucket.
+    let mut bg_win = browser_win("Background Table");
+    bg_win.id = "200".into();
+    bg_win.pid = 200;
+    bg_win.active = false;
+    let mut empty_id_snap = mock_results_table_snap(false);
+    empty_id_snap.window_id = String::new();
+    let (url_eid, rec_eid) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "ew1".into(),
+            "inspect_window".into(),
+            json!({"window_id": "100", "filter": "absent_a"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "ew2".into(),
+            "inspect_window".into(),
+            json!({"window_id": "200", "filter": "absent_b"}),
+        )]),
+        MockReply::Content("Checked two windows.".into()),
+    ])
+    .await;
+    let backend_eid = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Foreground"), bg_win],
+        uia_snapshots: VecDeque::from(vec![empty_id_snap]),
+        ..Default::default()
+    });
+    let out_eid = make_direct_agent_engine(backend_eid, url_eid, true)
+        .run("Check both windows.")
+        .await;
+    assert_eq!(out_eid.steps, vec!["inspect_window", "inspect_window"]);
+    {
+        let msgs_eid = rec_eid.lock().unwrap().last().unwrap().body["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            !msgs_eid.iter().any(|m| m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Multiple filtered `inspect_window`"))),
+            "misses on distinct explicit windows must not share an empty-ID bucket"
+        );
+    }
+
+    // 5. Repeating PageDown -> inspect_window(filter="Author") -> inspect_window(filter="Year")
+    //    6 times where ONLY static Text nodes change (interactive controls stay identical so
+    //    post-action UI diff sees no change) must NOT falsely hard-stop via total_no_change_streak
+    //    or 3-step cycle detection.
+    let make_static_page_snap = |page: usize| {
+        let mut s = mock_results_table_snap(false);
+        s.elements[2].name = format!("Author Name {}", page);
+        s.elements[3].name = format!("Year 202{}", page);
+        s
+    };
+    let mut pg_replies = Vec::new();
+    let mut pg_snaps = VecDeque::from(vec![make_static_page_snap(0)]);
+    for page in 1..=6usize {
+        pg_replies.push(MockReply::ToolCalls(vec![(
+            format!("k{page}"),
+            "send_keys".into(),
+            json!({"chords": [{"key": "pagedown"}]}),
+        )]));
+        pg_replies.push(MockReply::ToolCalls(vec![(
+            format!("a{page}"),
+            "inspect_window".into(),
+            if page % 2 == 0 {
+                json!({"window_id": "100", "filter": "Author", "include_text": true})
+            } else {
+                json!({"filter": "Author"})
+            },
+        )]));
+        pg_replies.push(MockReply::ToolCalls(vec![(
+            format!("y{page}"),
+            "inspect_window".into(),
+            json!({"filter": "Year"}),
+        )]));
+        // 1 read for post-send_keys ui_diff + 2 reads for Author and Year inspect_window calls.
+        pg_snaps.push_back(make_static_page_snap(page));
+        pg_snaps.push_back(make_static_page_snap(page));
+        pg_snaps.push_back(make_static_page_snap(page));
+    }
+    pg_replies.push(MockReply::Content("Read all 6 static-text scrolled pages.".into()));
+    let (url_pg, _rec_pg) = spawn_mock_kvmem(pg_replies).await;
+    let backend_pg = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: pg_snaps,
+        ..Default::default()
+    });
+    let out_pg = make_direct_agent_engine(backend_pg, url_pg, true)
+        .run("Scroll through all 6 pages and read Author and Year.")
+        .await;
+    assert_eq!(
+        out_pg.steps.len(),
+        18,
+        "PageDown + alternating Author/Year inspect_window with changing static text must not stop early, got {:?}",
+        out_pg.steps
+    );
+    assert!(out_pg.reply.contains("6 static-text scrolled pages"));
+
+    // 5b. 6x scroll -> inspect_window (past the 10-step threshold) with changing static Text
+    //     contents must NOT be killed by the scroll-pair cycle check or forced-summary fallback.
+    let mut sc_replies = Vec::new();
+    let mut sc_snaps = VecDeque::from(vec![make_static_page_snap(0)]);
+    for page in 1..=6usize {
+        sc_replies.push(MockReply::ToolCalls(vec![(
+            format!("s{page}"),
+            "scroll".into(),
+            json!({"direction": "down", "lines": 4}),
+        )]));
+        sc_replies.push(MockReply::ToolCalls(vec![(
+            format!("si{page}"),
+            "inspect_window".into(),
+            json!({"include_text": true}),
+        )]));
+        sc_snaps.push_back(make_static_page_snap(page));
+        sc_snaps.push_back(make_static_page_snap(page));
+    }
+    sc_replies.push(MockReply::Content("Scrolled and read all 6 pages.".into()));
+    let (url_sc, rec_sc) = spawn_mock_kvmem(sc_replies).await;
+    let backend_sc = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: sc_snaps,
+        ..Default::default()
+    });
+    let out_sc = make_direct_agent_engine(backend_sc, url_sc, true)
+        .run("Scroll down 6 pages and read each page.")
+        .await;
+    assert_eq!(
+        out_sc.steps.len(),
+        12,
+        "6x scroll -> inspect_window with changing content must not be stopped by scroll-pair check, got {:?}",
+        out_sc.steps
+    );
+    assert!(out_sc.reply.contains("6 pages"));
+    assert!(
+        rec_sc.lock().unwrap().last().unwrap().body.get("tool_choice") != Some(&json!("none")),
+        "6x scroll -> inspect_window with changing content must conclude normally without forced summary"
+    );
+
+    // 5c. Repeating scroll -> inspect_window(filter=A/B/C) cyclically against an UNCHANGED
+    //     snapshot must stop at step 12 (forced summary) instead of exhausting the turn budget.
+    let mut tri_replies = Vec::new();
+    for cycle in 0..7usize {
+        let flt = ["alpha", "beta", "gamma"][cycle % 3];
+        tri_replies.push(MockReply::ToolCalls(vec![(
+            format!("ts{cycle}"),
+            "scroll".into(),
+            json!({"direction": "down", "lines": 4}),
+        )]));
+        tri_replies.push(MockReply::ToolCalls(vec![(
+            format!("ti{cycle}"),
+            "inspect_window".into(),
+            json!({"filter": flt}),
+        )]));
+    }
+    tri_replies.push(MockReply::Content("Stopped unchanged 3-filter scroll loop.".into()));
+    let (url_tri, rec_tri) = spawn_mock_kvmem(tri_replies).await;
+    let backend_tri = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table")],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        ..Default::default()
+    });
+    let out_tri = make_direct_agent_engine(backend_tri, url_tri, true)
+        .run("Scroll and inspect table.")
+        .await;
+    assert_eq!(
+        out_tri.steps.len(),
+        12,
+        "unchanged 3-filter scroll loop A,B,C,A,B,C must stop at step 12, got {:?}",
+        out_tri.steps
+    );
+    assert_eq!(
+        rec_tri.lock().unwrap().last().unwrap().body.get("tool_choice"),
+        Some(&json!("none")),
+        "unchanged 3-filter scroll loop must conclude via forced summary"
+    );
+
+    // 6. After screenshot(window_id="200") shifts live focus to window 200 without updating
+    //    cached last_active_win_id ("100"), two distinct missing filters against explicit
+    //    window_id="100" must preserve window_id="100" in BOTH tool output and zero-match nudge.
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+    let mut win200 = browser_win("Secondary Window");
+    win200.id = "200".into();
+    win200.pid = 200;
+    win200.active = false;
+    let mut png_buf2 = Vec::new();
+    RgbImage::from_pixel(64, 64, Rgb([50, 60, 70]))
+        .write_to(&mut Cursor::new(&mut png_buf2), ImageFormat::Png)
+        .unwrap();
+    let valid_png2 = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png_buf2)
+    );
+    let (url_bg2, rec_bg2) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "sh1".into(),
+            "screenshot".into(),
+            json!({"window_id": "200", "full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "bg_a".into(),
+            "inspect_window".into(),
+            json!({"window_id": "100", "filter": "absent_x"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "bg_b".into(),
+            "inspect_window".into(),
+            json!({"window_id": "100", "filter": "absent_y"}),
+        )]),
+        MockReply::Content("Inspected window 100 while window 200 was focused.".into()),
+    ])
+    .await;
+    let backend_bg2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Results Table"), win200],
+        uia_snapshots: VecDeque::from(vec![mock_results_table_snap(false)]),
+        capture_frames: VecDeque::from(vec![valid_png2]),
+        ..Default::default()
+    });
+    let out_bg2 = make_direct_agent_engine(backend_bg2, url_bg2, true)
+        .run("Compare both windows.")
+        .await;
+    assert_eq!(
+        out_bg2.steps,
+        vec!["screenshot", "inspect_window", "inspect_window"]
+    );
+    let msgs_bg2 = rec_bg2.lock().unwrap().last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let bg2_nudge = msgs_bg2
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .find(|s| s.contains("Multiple filtered `inspect_window`"))
+        .expect("expected soft nudge for 2 distinct misses on now-background window 100");
+    assert!(
+        bg2_nudge.contains("inspect_window(window_id=\"100\", include_text=true)")
+            && bg2_nudge.contains("screenshot(window_id=\"100\", full_screen=false)"),
+        "soft nudge must preserve live background window_id=100 even when cached last_active_win_id was 100: {}",
+        bg2_nudge
+    );
+}

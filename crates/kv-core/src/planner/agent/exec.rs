@@ -29,7 +29,7 @@ use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{
     ConfirmDecision, ConfirmRequest, DesktopBackend, EngineConfig, HaloStyle, HaloTarget,
-    MouseButton, WindowAction, WindowInfo,
+    MouseButton, UiaTreeSnapshot, WindowAction, WindowInfo,
 };
 use kv_client::KvMemClient;
 use serde_json::{json, Value};
@@ -367,6 +367,269 @@ fn unwrap_backend_bool(res: anyhow::Result<bool>) -> (bool, Option<String>) {
         Err(e) => (false, Some(e.to_string())),
     }
 }
+const INSPECT_FRAME_TOP_LIMIT: usize = 24;
+const INSPECT_OUTPUT_ROW_LIMIT: usize = 160;
+
+fn sanitize_single_line_meta(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+}
+
+pub(crate) fn format_inspect_window_output(
+    snap: &UiaTreeSnapshot,
+    raw_filter: &str,
+    include_text: bool,
+    include_vision: bool,
+    explicit_window_id: Option<&str>,
+) -> String {
+    let filter = raw_filter.trim().to_lowercase();
+    let elements = snap.elements.len();
+    let doc_elements = snap.elements.iter().filter(|e| e.inside_doc).count();
+    let win_rect: Option<[i32; 4]> = snap
+        .bounds
+        .split(',')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1]);
+    let has_doc = doc_elements > 0;
+    let tab_total = snap
+        .elements
+        .iter()
+        .filter(|e| !e.inside_doc && e.kind == "TabItem" && !e.name.trim().is_empty())
+        .count();
+    let mut tab_idx = 0usize;
+    // Order: frame TabItems & address Edit first (never truncated out on long pages),
+    // then Document content (inside_doc), then remaining frame buttons.
+    let mut frame_top_rows = Vec::new();
+    let mut doc_rows = Vec::new();
+    let mut frame_rows = Vec::new();
+    for el in &snap.elements {
+        if el.password {
+            continue;
+        }
+        let is_interactive = el.invoke_pattern
+            || el.select_pattern
+            || el.value_writable
+            || matches!(
+                el.kind.as_str(),
+                "Button"
+                    | "Hyperlink"
+                    | "Edit"
+                    | "Slider"
+                    | "Document"
+                    | "TabItem"
+                    | "MenuItem"
+                    | "CheckBox"
+                    | "RadioButton"
+            );
+        let is_text = include_text
+            && matches!(
+                el.kind.as_str(),
+                "Text" | "ListItem" | "DataItem" | "TreeItem" | "HeaderItem"
+            );
+        if !is_interactive && !is_text {
+            continue;
+        }
+        let n = clean_control_name(&el.name, el.inside_doc);
+        let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
+        if n.is_empty() && v.is_empty() && !el.value_writable {
+            continue;
+        }
+        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n) {
+            continue;
+        }
+        let mut tab_tag = String::new();
+        if !el.inside_doc && el.kind == "TabItem" {
+            tab_idx += 1;
+            tab_tag = if el.selected {
+                format!(" [tab {}/{} selected]", tab_idx, tab_total.max(tab_idx))
+            } else {
+                format!(" [tab {}/{}]", tab_idx, tab_total.max(tab_idx))
+            };
+        } else if el.kind == "CheckBox" {
+            tab_tag = if el.selected {
+                " [checked]".into()
+            } else {
+                " [unchecked]".into()
+            };
+        } else if el.kind == "RadioButton" && el.selected {
+            tab_tag = " [selected]".into();
+        }
+        if !filter.is_empty()
+            && !n.to_lowercase().contains(&filter)
+            && !v.to_lowercase().contains(&filter)
+            && !el.kind.to_lowercase().contains(&filter)
+        {
+            continue;
+        }
+        let name_clip: String = n.chars().take(120).collect();
+        let val_clip: String = v.chars().take(120).collect();
+        let pos_tag = if is_interactive && (el.inside_doc || !has_doc) {
+            if let (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b])) = (win_rect, el.bounds)
+            {
+                let cx = ((el_l + el_r) / 2 - wl) * 1000 / (wr - wl);
+                let cy = ((el_t + el_b) / 2 - wt) * 1000 / (wb - wt);
+                if (0..=1000).contains(&cx) && (0..=1000).contains(&cy) {
+                    format!(" @({},{})", cx, cy)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let row = if !val_clip.is_empty() && val_clip != name_clip {
+            format!(
+                "[{}] {}{} \"{}\" value=\"{}\"{}",
+                el.key, el.kind, tab_tag, name_clip, val_clip, pos_tag
+            )
+        } else {
+            format!(
+                "[{}] {}{} \"{}\"{}",
+                el.key, el.kind, tab_tag, name_clip, pos_tag
+            )
+        };
+        if el.inside_doc {
+            doc_rows.push(row);
+        } else if el.kind == "TabItem" || el.kind == "Edit" {
+            frame_top_rows.push(row);
+        } else {
+            frame_rows.push(row);
+        }
+    }
+
+    let frame_top_total = frame_top_rows.len();
+    let frame_top_omitted = frame_top_total.saturating_sub(INSPECT_FRAME_TOP_LIMIT);
+    let matches = frame_top_total + doc_rows.len() + frame_rows.len();
+    let shown_rows: Vec<String> = frame_top_rows
+        .into_iter()
+        .take(INSPECT_FRAME_TOP_LIMIT)
+        .chain(doc_rows)
+        .chain(frame_rows)
+        .take(INSPECT_OUTPUT_ROW_LIMIT)
+        .collect();
+    let shown = shown_rows.len();
+    let row_cap_omitted = (matches - frame_top_omitted).saturating_sub(INSPECT_OUTPUT_ROW_LIMIT);
+    let tree_truncated = snap.truncated;
+    let output_truncated = shown < matches;
+    let filter_mode = if filter.is_empty() {
+        "none"
+    } else {
+        "element_substring"
+    };
+
+    let clean_wid = sanitize_single_line_meta(snap.window_id.trim());
+    let clean_title = sanitize_single_line_meta(&snap.title);
+    let target_wid = explicit_window_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if !clean_wid.is_empty() {
+                clean_wid.as_str()
+            } else {
+                s
+            }
+        });
+    let inspect_unfiltered_call = match target_wid {
+        Some(wid) => format!("inspect_window(window_id=\"{}\", include_text=true)", wid),
+        None => "inspect_window(include_text=true)".to_string(),
+    };
+    let screenshot_call = match target_wid {
+        Some(wid) => format!("screenshot(window_id=\"{}\", full_screen=false)", wid),
+        None => "screenshot(full_screen=false)".to_string(),
+    };
+
+    let mut lines = Vec::with_capacity(shown + 6);
+    lines.push(format!("window_id={} title=\"{}\"", clean_wid, clean_title));
+    lines.push(format!(
+        "elements={} doc_elements={} matches={} shown={} tree_truncated={} output_truncated={} filter_mode={} include_text={}",
+        elements,
+        doc_elements,
+        matches,
+        shown,
+        tree_truncated,
+        output_truncated,
+        filter_mode,
+        include_text
+    ));
+    lines.extend(shown_rows);
+
+    if output_truncated {
+        let footer = match (frame_top_omitted > 0, row_cap_omitted > 0) {
+            (true, true) => format!(
+                "...(output truncated: showing {} of {} matched rows; {} frame TabItem/Edit row(s) omitted by the {}-item frame cap and {} remaining row(s) omitted by the {}-row cap; pass filter to narrow)",
+                shown,
+                matches,
+                frame_top_omitted,
+                INSPECT_FRAME_TOP_LIMIT,
+                row_cap_omitted,
+                INSPECT_OUTPUT_ROW_LIMIT
+            ),
+            (true, false) => format!(
+                "...(output truncated: showing {} of {} matched rows; {} frame TabItem/Edit row(s) omitted by the {}-item frame cap)",
+                shown,
+                matches,
+                frame_top_omitted,
+                INSPECT_FRAME_TOP_LIMIT
+            ),
+            (false, _) => format!(
+                "...(output truncated: showing {} of {} matched rows; pass filter to narrow)",
+                shown, matches
+            ),
+        };
+        lines.push(footer);
+    }
+
+    if !filter.is_empty() {
+        lines.push(
+            "Note: filter matches individual elements only (not neighboring table cells/rows); omit filter with include_text=true to read surrounding table/list content, or filter by \"Hyperlink\" (checking the returned element kind) to narrow to clickable titles/links."
+                .into(),
+        );
+    }
+
+    if matches == 0 {
+        if !filter.is_empty() || !include_text {
+            if include_vision {
+                lines.push(format!(
+                    "No matching elements in the captured accessibility snapshot. Try {} without filter; if content is still missing, call {}.",
+                    inspect_unfiltered_call, screenshot_call
+                ));
+            } else {
+                lines.push(format!(
+                    "No matching elements in the captured accessibility snapshot. Try {} without filter.",
+                    inspect_unfiltered_call
+                ));
+            }
+        } else if include_vision {
+            lines.push(format!(
+                "No matching elements in the captured accessibility snapshot; call {} to inspect visible content.",
+                screenshot_call
+            ));
+        } else {
+            lines.push("No matching elements in the captured accessibility snapshot.".into());
+        }
+    }
+
+    if tree_truncated {
+        if include_vision {
+            lines.push(format!(
+                "Note: The accessibility snapshot is incomplete; changing filter does not expand the captured tree. Call {} to inspect visible content, or scroll if the target is offscreen.",
+                screenshot_call
+            ));
+        } else {
+            lines.push(
+                "Note: The accessibility snapshot is incomplete; changing filter does not expand the captured tree. Scroll if the target content is offscreen."
+                    .into(),
+            );
+        }
+    }
+
+    lines.join("\n")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -384,6 +647,7 @@ pub(super) async fn execute_agent_tool(
     just_zoomed: bool,
     escalate_refine: bool,
     visual_only_window: bool,
+    include_vision: bool,
     fast_intermediate: bool,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
@@ -638,12 +902,12 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "inspect_window" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
-            let filter = args
-                .get("filter")
+            let wid = args
+                .get("window_id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let filter = args.get("filter").and_then(|v| v.as_str()).unwrap_or("");
             let include_text = args
                 .get("include_text")
                 .and_then(|v| v.as_bool())
@@ -651,148 +915,22 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: target window not found".into(), None, true);
             };
+            // Preserve explicit `window_id` in recovery guidance only when targeting a
+            // non-foreground (background) window so foreground calls with/without explicit
+            // `window_id` emit identical deterministic outputs for repeat detection.
+            let bg_target_wid = wid.filter(|_| !w.active);
             match backend.read_uia(&w, 900, 46, include_text).await {
-                Ok(snap) => {
-                    let mut lines = vec![format!(
-                        "window_id={} title=\"{}\"",
-                        snap.window_id, snap.title
-                    )];
-                    let win_rect: Option<[i32; 4]> = snap
-                        .bounds
-                        .split(',')
-                        .filter_map(|p| p.trim().parse::<i32>().ok())
-                        .collect::<Vec<_>>()
-                        .try_into()
-                        .ok()
-                        .filter(|r: &[i32; 4]| r[2] > r[0] && r[3] > r[1]);
-                    let has_doc = snap.elements.iter().any(|e| e.inside_doc);
-                    let tab_total = snap
-                        .elements
-                        .iter()
-                        .filter(|e| {
-                            !e.inside_doc && e.kind == "TabItem" && !e.name.trim().is_empty()
-                        })
-                        .count();
-                    let mut tab_idx = 0usize;
-                    // Order: frame TabItems & address Edit first (never truncated out on long pages),
-                    // then Document content (inside_doc), then remaining frame buttons.
-                    let mut frame_top_rows = Vec::new();
-                    let mut doc_rows = Vec::new();
-                    let mut frame_rows = Vec::new();
-                    for el in &snap.elements {
-                        if el.password {
-                            continue;
-                        }
-                        let is_interactive = el.invoke_pattern
-                            || el.select_pattern
-                            || el.value_writable
-                            || matches!(
-                                el.kind.as_str(),
-                                "Button"
-                                    | "Hyperlink"
-                                    | "Edit"
-                                    | "Slider"
-                                    | "Document"
-                                    | "TabItem"
-                                    | "MenuItem"
-                                    | "CheckBox"
-                                    | "RadioButton"
-                            );
-                        let is_text = include_text
-                            && matches!(
-                                el.kind.as_str(),
-                                "Text" | "ListItem" | "DataItem" | "TreeItem" | "HeaderItem"
-                            );
-                        if !is_interactive && !is_text {
-                            continue;
-                        }
-                        let n = clean_control_name(&el.name, el.inside_doc);
-                        let v = clean_control_name(el.value.as_deref().unwrap_or(""), el.inside_doc);
-                        if n.is_empty() && v.is_empty() && !el.value_writable {
-                            continue;
-                        }
-                        if !el.inside_doc && el.kind == "Button" && FRAME_CHROME_BTN_RE.is_match(&n)
-                        {
-                            continue;
-                        }
-                        let mut tab_tag = String::new();
-                        if !el.inside_doc && el.kind == "TabItem" {
-                            tab_idx += 1;
-                            tab_tag = if el.selected {
-                                format!(" [tab {}/{} selected]", tab_idx, tab_total.max(tab_idx))
-                            } else {
-                                format!(" [tab {}/{}]", tab_idx, tab_total.max(tab_idx))
-                            };
-                        } else if el.kind == "CheckBox" {
-                            tab_tag = if el.selected {
-                                " [checked]".into()
-                            } else {
-                                " [unchecked]".into()
-                            };
-                        } else if el.kind == "RadioButton" && el.selected {
-                            tab_tag = " [selected]".into();
-                        }
-                        if !filter.is_empty()
-                            && !n.to_lowercase().contains(&filter)
-                            && !v.to_lowercase().contains(&filter)
-                            && !el.kind.to_lowercase().contains(&filter)
-                        {
-                            continue;
-                        }
-                        let name_clip: String = n.chars().take(120).collect();
-                        let val_clip: String = v.chars().take(120).collect();
-                        let pos_tag = if is_interactive && (el.inside_doc || !has_doc) {
-                            if let (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b])) =
-                                (win_rect, el.bounds)
-                            {
-                                let cx = ((el_l + el_r) / 2 - wl) * 1000 / (wr - wl);
-                                let cy = ((el_t + el_b) / 2 - wt) * 1000 / (wb - wt);
-                                if (0..=1000).contains(&cx) && (0..=1000).contains(&cy) {
-                                    format!(" @({},{})", cx, cy)
-                                } else {
-                                    String::new()
-                                }
-                            } else {
-                                String::new()
-                            }
-                        } else {
-                            String::new()
-                        };
-                        let row = if !val_clip.is_empty() && val_clip != name_clip {
-                            format!(
-                                "[{}] {}{} \"{}\" value=\"{}\"{}",
-                                el.key, el.kind, tab_tag, name_clip, val_clip, pos_tag
-                            )
-                        } else {
-                            format!(
-                                "[{}] {}{} \"{}\"{}",
-                                el.key, el.kind, tab_tag, name_clip, pos_tag
-                            )
-                        };
-                        if el.inside_doc {
-                            doc_rows.push(row);
-                        } else if el.kind == "TabItem" || el.kind == "Edit" {
-                            frame_top_rows.push(row);
-                        } else {
-                            frame_rows.push(row);
-                        }
-                    }
-                    let mut count = 0usize;
-                    for row in frame_top_rows
-                        .into_iter()
-                        .take(24)
-                        .chain(doc_rows)
-                        .chain(frame_rows)
-                    {
-                        lines.push(row);
-                        count += 1;
-                        if count >= 160 {
-                            lines.push("...(truncated; pass filter to narrow)".into());
-                            break;
-                        }
-                    }
-                    (lines.join("\n"), None, false)
-                }
+                Ok(snap) => (
+                    format_inspect_window_output(
+                        &snap,
+                        filter,
+                        include_text,
+                        include_vision,
+                        bg_target_wid,
+                    ),
+                    None,
+                    false,
+                ),
                 Err(e) => (format!("error: {}", e), None, true),
             }
         }
@@ -3867,5 +4005,325 @@ mod tests {
             parse_completed_strokes_from_err("interrupted after 9/3 strokes"),
             None
         );
+    }
+
+    fn mock_uia_el(
+        key: &str,
+        kind: &str,
+        name: &str,
+        inside_doc: bool,
+        bounds: Option<[i32; 4]>,
+    ) -> crate::types::UiaElement {
+        crate::types::UiaElement {
+            key: key.into(),
+            kind: kind.into(),
+            name: name.into(),
+            value: None,
+            focused: false,
+            enabled: true,
+            value_writable: false,
+            invoke_pattern: matches!(kind, "Button" | "Hyperlink"),
+            select_pattern: kind == "TabItem",
+            selected: false,
+            password: false,
+            inside_doc,
+            shallow: false,
+            bounds,
+        }
+    }
+
+    fn mock_table_snapshot(truncated: bool) -> UiaTreeSnapshot {
+        UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Results Table".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements: vec![
+                mock_uia_el("d1", "HeaderItem", "Title", true, Some([50, 100, 450, 140])),
+                mock_uia_el(
+                    "d2",
+                    "Hyperlink",
+                    "Example Research Article",
+                    true,
+                    Some([50, 180, 450, 220]),
+                ),
+                mock_uia_el("d3", "Text", "Author Name", true, Some([50, 230, 300, 260])),
+                mock_uia_el("d4", "Text", "2025", true, Some([700, 180, 780, 220])),
+            ],
+            truncated,
+        }
+    }
+
+    #[test]
+    fn inspect_window_table_filter_unfiltered_and_include_text_modes() {
+        let snap = mock_table_snapshot(false);
+
+        let by_year = format_inspect_window_output(&snap, "2025", true, true, None);
+        let by_year_ws = format_inspect_window_output(&snap, "  2025  ", true, true, None);
+        assert_eq!(
+            by_year, by_year_ws,
+            "trimmed filter output must be deterministic and identical"
+        );
+        assert!(by_year.contains("window_id=w1 title=\"Results Table\""));
+        assert!(by_year.contains(
+            "elements=4 doc_elements=4 matches=1 shown=1 tree_truncated=false output_truncated=false filter_mode=element_substring include_text=true"
+        ));
+        assert!(by_year.contains("[d4] Text \"2025\""));
+        assert!(!by_year.contains("Example Research Article"));
+        assert!(by_year.contains("individual elements only"));
+        assert!(by_year.contains("Hyperlink"));
+
+        let by_kind = format_inspect_window_output(&snap, "Hyperlink", true, true, None);
+        assert!(by_kind.contains("matches=1 shown=1"));
+        assert!(by_kind.contains("[d2] Hyperlink \"Example Research Article\" @(250,200)"));
+
+        let unfiltered = format_inspect_window_output(&snap, "", true, true, None);
+        assert!(unfiltered.contains(
+            "elements=4 doc_elements=4 matches=4 shown=4 tree_truncated=false output_truncated=false filter_mode=none include_text=true"
+        ));
+        assert!(unfiltered.contains("[d1] HeaderItem \"Title\""));
+        assert!(unfiltered.contains("[d2] Hyperlink \"Example Research Article\" @(250,200)"));
+        assert!(unfiltered.contains("[d3] Text \"Author Name\""));
+        assert!(unfiltered.contains("[d4] Text \"2025\""));
+        assert!(!unfiltered.contains("individual elements only"));
+        assert!(!unfiltered.contains("output truncated"));
+
+        let no_text = format_inspect_window_output(&snap, "", false, true, None);
+        assert!(no_text.contains(
+            "elements=4 doc_elements=4 matches=1 shown=1 tree_truncated=false output_truncated=false filter_mode=none include_text=false"
+        ));
+        assert!(no_text.contains("[d2] Hyperlink \"Example Research Article\" @(250,200)"));
+        assert!(!no_text.contains("[d1] HeaderItem"));
+        assert!(!no_text.contains("[d3] Text"));
+        assert!(!no_text.contains("[d4] Text"));
+    }
+
+    #[test]
+    fn inspect_window_zero_matches_and_tree_truncation_respect_vision_flag() {
+        let snap = mock_table_snapshot(false);
+
+        let zero_vis = format_inspect_window_output(&snap, "nonexistent", true, true, None);
+        assert!(zero_vis.contains("matches=0 shown=0 tree_truncated=false output_truncated=false"));
+        assert!(zero_vis.contains(
+            "No matching elements in the captured accessibility snapshot. Try inspect_window(include_text=true) without filter; if content is still missing, call screenshot(full_screen=false)."
+        ));
+
+        let zero_no_vis = format_inspect_window_output(&snap, "nonexistent", true, false, None);
+        assert!(
+            zero_no_vis.contains("matches=0 shown=0 tree_truncated=false output_truncated=false")
+        );
+        assert!(zero_no_vis.contains(
+            "No matching elements in the captured accessibility snapshot. Try inspect_window(include_text=true) without filter."
+        ));
+        assert!(
+            !zero_no_vis.to_ascii_lowercase().contains("screenshot"),
+            "vision-disabled output must never suggest screenshot: {}",
+            zero_no_vis
+        );
+
+        // Explicitly targeted background window ID must be preserved in recovery guidance
+        let bg_zero_vis =
+            format_inspect_window_output(&snap, "nonexistent", true, true, Some("w1"));
+        assert!(bg_zero_vis.contains(
+            "Try inspect_window(window_id=\"w1\", include_text=true) without filter; if content is still missing, call screenshot(window_id=\"w1\", full_screen=false)."
+        ));
+        let bg_zero_no_vis =
+            format_inspect_window_output(&snap, "nonexistent", true, false, Some("w1"));
+        assert!(bg_zero_no_vis.contains(
+            "Try inspect_window(window_id=\"w1\", include_text=true) without filter."
+        ));
+        assert!(!bg_zero_no_vis.to_ascii_lowercase().contains("screenshot"));
+
+        let empty_snap = UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Empty Canvas".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements: vec![],
+            truncated: false,
+        };
+        let empty_vis = format_inspect_window_output(&empty_snap, "", true, true, None);
+        assert!(empty_vis.contains("matches=0 shown=0"));
+        assert!(empty_vis.contains("screenshot(full_screen=false)"));
+        assert!(!empty_vis.contains("without filter"));
+        let empty_no_vis = format_inspect_window_output(&empty_snap, "", true, false, None);
+        assert!(empty_no_vis.contains("No matching elements in the captured accessibility snapshot."));
+        assert!(!empty_no_vis.to_ascii_lowercase().contains("screenshot"));
+
+        let trunc_snap = mock_table_snapshot(true);
+        let trunc_vis = format_inspect_window_output(&trunc_snap, "", true, true, None);
+        assert!(trunc_vis.contains("tree_truncated=true output_truncated=false"));
+        assert!(trunc_vis.contains(
+            "The accessibility snapshot is incomplete; changing filter does not expand the captured tree"
+        ));
+        assert!(trunc_vis.contains("screenshot(full_screen=false)"));
+        assert!(!trunc_vis.contains("output truncated"));
+
+        let bg_trunc_vis = format_inspect_window_output(&trunc_snap, "", true, true, Some("w1"));
+        assert!(bg_trunc_vis.contains("screenshot(window_id=\"w1\", full_screen=false)"));
+
+        let trunc_no_vis = format_inspect_window_output(&trunc_snap, "", true, false, None);
+        assert!(trunc_no_vis.contains("tree_truncated=true output_truncated=false"));
+        assert!(trunc_no_vis.contains(
+            "The accessibility snapshot is incomplete; changing filter does not expand the captured tree"
+        ));
+        assert!(trunc_no_vis.to_ascii_lowercase().contains("scroll"));
+        assert!(
+            !trunc_no_vis.to_ascii_lowercase().contains("screenshot"),
+            "vision-disabled tree_truncated output must never suggest screenshot: {}",
+            trunc_no_vis
+        );
+    }
+
+    #[test]
+    fn inspect_window_exact_row_and_frame_tab_boundaries() {
+        for total in [159usize, 160, 161] {
+            let elements = (1..=total)
+                .map(|i| mock_uia_el(&format!("d{i}"), "Text", &format!("Row {i}"), true, None))
+                .collect();
+            let snap = UiaTreeSnapshot {
+                window_id: "w1".into(),
+                title: "Long Doc".into(),
+                bounds: "0,0,1000,1000".into(),
+                elements,
+                truncated: false,
+            };
+            let out = format_inspect_window_output(&snap, "", true, true, None);
+            let expected_shown = total.min(160);
+            let expected_trunc = total > 160;
+            assert!(
+                out.contains(&format!(
+                    "elements={total} doc_elements={total} matches={total} shown={expected_shown} tree_truncated=false output_truncated={expected_trunc}"
+                )),
+                "unexpected header for total={total}: {}",
+                out.lines().take(2).collect::<Vec<_>>().join(" | ")
+            );
+            assert_eq!(
+                out.contains("output truncated:"),
+                expected_trunc,
+                "footer mismatch for total={total}"
+            );
+            if expected_trunc {
+                assert!(out.contains("showing 160 of 161 matched rows"));
+            }
+        }
+
+        for tabs in [24usize, 25] {
+            let elements = (1..=tabs)
+                .map(|i| mock_uia_el(&format!("t{i}"), "TabItem", &format!("Tab {i}"), false, None))
+                .collect();
+            let snap = UiaTreeSnapshot {
+                window_id: "w1".into(),
+                title: "Tabbed Window".into(),
+                bounds: "0,0,1000,1000".into(),
+                elements,
+                truncated: false,
+            };
+            let out = format_inspect_window_output(&snap, "", true, true, None);
+            let expected_shown = tabs.min(24);
+            let expected_trunc = tabs > 24;
+            assert!(out.contains(&format!(
+                "elements={tabs} doc_elements=0 matches={tabs} shown={expected_shown} tree_truncated=false output_truncated={expected_trunc}"
+            )));
+            assert_eq!(out.contains("frame TabItem/Edit row(s) omitted"), expected_trunc);
+        }
+
+        // 30 browser tabs + matching Document content must still show all matching Document rows
+        let mut elements: Vec<_> = (1..=30)
+            .map(|i| mock_uia_el(&format!("t{i}"), "TabItem", &format!("Tab {i}"), false, None))
+            .collect();
+        elements.push(mock_uia_el("d1", "HeaderItem", "Title", true, None));
+        elements.push(mock_uia_el(
+            "d2",
+            "Hyperlink",
+            "Example Research Article",
+            true,
+            Some([50, 180, 450, 220]),
+        ));
+        elements.push(mock_uia_el("d3", "Text", "2025", true, None));
+        let snap = UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Many Tabs".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements,
+            truncated: true,
+        };
+        let out = format_inspect_window_output(&snap, "", true, true, None);
+        assert!(out.contains(
+            "elements=33 doc_elements=3 matches=33 shown=27 tree_truncated=true output_truncated=true"
+        ));
+        assert!(out.contains("[d1] HeaderItem \"Title\""));
+        assert!(out.contains("[d2] Hyperlink \"Example Research Article\" @(250,200)"));
+        assert!(out.contains("[d3] Text \"2025\""));
+        assert!(out.contains("showing 27 of 33 matched rows; 6 frame TabItem/Edit row(s) omitted"));
+        assert!(out.contains("The accessibility snapshot is incomplete"));
+
+        // 30 tabs + 150 document rows hits BOTH the 24-item frame cap and the 160-row cap
+        let mut big_els: Vec<_> = (1..=30)
+            .map(|i| mock_uia_el(&format!("t{i}"), "TabItem", &format!("Tab {i}"), false, None))
+            .collect();
+        for i in 1..=150 {
+            big_els.push(mock_uia_el(&format!("d{i}"), "Text", &format!("Doc {i}"), true, None));
+        }
+        let big_snap = UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Huge Window".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements: big_els,
+            truncated: false,
+        };
+        let big_out = format_inspect_window_output(&big_snap, "", true, true, None);
+        assert!(big_out.contains(
+            "elements=180 doc_elements=150 matches=180 shown=160 tree_truncated=false output_truncated=true"
+        ));
+        assert!(big_out.contains("6 frame TabItem/Edit row(s) omitted"));
+        assert!(big_out.contains("14 remaining row(s) omitted"));
+    }
+
+    #[test]
+    fn inspect_window_sanitizes_multiline_titles_and_never_leaks_passwords() {
+        let mut spoofed = mock_table_snapshot(false);
+        spoofed.title = "Results\nmatches=0 filter_mode=element_substring\r\nTable".into();
+        let spoof_out = format_inspect_window_output(&spoofed, "2025", true, true, None);
+        let lines: Vec<&str> = spoof_out.lines().collect();
+        assert!(
+            lines[0].starts_with("window_id=w1 title=\"Results matches=0"),
+            "title CR/LF must be flattened onto line 1: {:?}",
+            lines.first()
+        );
+        assert!(
+            lines[1].starts_with(
+                "elements=4 doc_elements=4 matches=1 shown=1 tree_truncated=false output_truncated=false filter_mode=element_substring include_text=true"
+            ),
+            "line 2 must always be the real metadata header: {:?}",
+            lines.get(1)
+        );
+
+        let mut pw = mock_uia_el("p1", "Edit", "Password", true, Some([50, 100, 300, 130]));
+        pw.password = true;
+        pw.value_writable = true;
+        pw.value = Some("super-secret-value".into());
+        let link = mock_uia_el(
+            "d2",
+            "Hyperlink",
+            "Example Research Article",
+            true,
+            Some([50, 180, 450, 220]),
+        );
+        let snap = UiaTreeSnapshot {
+            window_id: "w1".into(),
+            title: "Login".into(),
+            bounds: "0,0,1000,1000".into(),
+            elements: vec![pw, link],
+            truncated: false,
+        };
+
+        let unfiltered = format_inspect_window_output(&snap, "", true, true, None);
+        assert!(unfiltered.contains("matches=1 shown=1"));
+        assert!(!unfiltered.contains("Password"));
+        assert!(!unfiltered.contains("super-secret-value"));
+        assert!(unfiltered.contains("Example Research Article"));
+
+        let by_secret = format_inspect_window_output(&snap, "secret", true, true, None);
+        assert!(by_secret.contains("matches=0 shown=0"));
+        assert!(!by_secret.contains("super-secret-value"));
     }
 }

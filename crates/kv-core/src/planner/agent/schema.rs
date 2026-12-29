@@ -29,7 +29,7 @@ Efficiency rules:
      - Execute **ONE `drag_point(target="...", move_plan="...", from_x, from_y, to_x, to_y)`** moving the misaligned item straight onto the target coordinate (DOWN = LARGER `to_y`, UP = SMALLER `to_y`, LEFT = SMALLER `to_x`, RIGHT = LARGER `to_x`; `(to_x, to_y)` MUST differ from `(from_x, from_y)`!). Verify ONCE with a screenshot — once within `<= 12` units of the target center/baseline, STOP IMMEDIATELY and reply! NEVER perform tiny `< 10` unit micro-drags or experimental "test drags" on an already-aligned element.
   4. **NO REDUNDANT PRE-CLICKS & NO OVER-REFINEMENT**: Do NOT click-then-arrow-nudge repeatedly when `drag_point` moves the element directly in ONE step (`drag_point` grabs on mouse-down). Pass `target` in `click_point`/`drag_point` ONLY for concrete visible icons/boxes/text; pass `refine=false` for blank space, relative placement spots ("below icon", "aligned with neighbor"), or exact `inspect_dom` coordinates. NEVER retry the same empty coordinates with `refine=false` after `target_missing_in_crop: true`.
   5. After `drag_point` moves an object (`visual_changed=true` / `moved_to`), NEVER re-drag from its old pre-move coordinate — inspect ONLY the latest post-action screenshot. If `title_changed=true` or `visual_changed=true` and no further clicks or precision alignment checks are needed, conclude immediately without redundant screenshots.
-- When asked to read, list, or summarize visible page or window contents, call inspect_window ONCE first; if the requested information is already visible in inspect_window, answer immediately without repeatedly scrolling.
+- When asked to read, list, or summarize visible page or window contents (such as tables, lists, or search results), call unfiltered `inspect_window(include_text=true)` (or `filter="Hyperlink"`, checking the returned element kind, to narrow to clickable titles/links) ONCE first — `inspect_window`'s `filter` matches individual element name/value/kind only (querying a column header or year returns only that cell, not sibling titles/columns), and changing `filter` never expands a `tree_truncated=true` snapshot; if the requested information is already visible in `inspect_window`, answer immediately without repeatedly scrolling, or fall back to `screenshot(full_screen=false)` (when vision is available) if filtered lookups or a truncated snapshot do not reveal the content.
 - Never guess control keys: ALWAYS use keys shown in `[Visible controls]`, `[Handoff ...]`, or `inspect_window` before calling `act_control`.
 - To navigate to a URL or open a website in a browser, NEVER use launch_app for websites. Follow the Non-Destructive Browser Navigation invariant: check the focused browser window's active tab title first. If the current tab already displays live content (anything other than a blank/new-tab/start page such as "New Tab" / "新标签页" / empty browser start page) AND the user did NOT explicitly ask to replace/overwrite the current page (e.g. "在当前页打开" / "替换当前页"), open a NEW tab first via send_keys(chords=[{"key":"t","mods":["ctrl"]}]) (which automatically focuses the address bar), then call paste_text(text=url_or_query, submit=true) — NEVER overwrite an active user tab with Ctrl+L! Only press Ctrl+L on the current tab when it is already a blank/new tab or the user explicitly asked to navigate inside the current tab. Verify active_title actually reflects the target website before replying, and NEVER press "=" to submit a URL — use submit=true or chords=[{"key":"enter"}].
 - Distinguish direct Q&A from desktop execution: if the user asks a pure knowledge or math question without naming a desktop app AND no relevant tool window is active in front of them, answer concisely directly without launching any app. Conversely, if the user explicitly asks to use an app OR is continuing work inside the currently focused app, you MUST actually operate that app through tools and verify its displayed result before replying.
@@ -55,6 +55,11 @@ pub fn agent_tools_schema(
     include_vision: bool,
     include_shell: bool,
 ) -> Value {
+    let inspect_window_desc = if include_vision {
+        "Inspect UI Automation controls and visible text of the foreground or specified window. Returns key, kind, name, and value plus snapshot counts/truncation flags (`elements`, `doc_elements`, `matches`, `shown`, `tree_truncated`, `output_truncated`). Note: `filter` matches individual element name/value/kind only (querying a header or year returns only that cell, not sibling titles/columns), and changing `filter` does not expand a `tree_truncated=true` snapshot; omit `filter` with `include_text=true` to read surrounding tables, lists, or results (or use `filter=\"Hyperlink\"` and check the returned element kind to narrow to clickable titles/links), and fall back to `screenshot(full_screen=false)` if filtered lookups or a truncated snapshot do not reveal the content."
+    } else {
+        "Inspect UI Automation controls and visible text of the foreground or specified window. Returns key, kind, name, and value plus snapshot counts/truncation flags (`elements`, `doc_elements`, `matches`, `shown`, `tree_truncated`, `output_truncated`). Note: `filter` matches individual element name/value/kind only (querying a header or year returns only that cell, not sibling titles/columns), and changing `filter` does not expand a `tree_truncated=true` snapshot; omit `filter` with `include_text=true` to read surrounding tables, lists, or results (or use `filter=\"Hyperlink\"` and check the returned element kind to narrow to clickable titles/links)."
+    };
     let mut tools = vec![
         json!({
             "type": "function",
@@ -115,13 +120,13 @@ pub fn agent_tools_schema(
             "type": "function",
             "function": {
                 "name": "inspect_window",
-                "description": "Inspect UI Automation controls and visible text of the foreground or specified window. Returns key, kind, name, and value for interactive controls and readable text.",
+                "description": inspect_window_desc,
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "window_id": {"type": "string", "description": "Optional window id; defaults to active foreground window"},
-                        "filter": {"type": "string", "description": "Optional case-insensitive substring filter"},
-                        "include_text": {"type": "boolean", "description": "Include static Text/DataItem/ListItem nodes for reading page/app contents (default true)"}
+                        "filter": {"type": "string", "description": "Optional case-insensitive substring matched against each individual element's name, value, or kind only (does not return neighboring table cells or rows; omit filter with include_text=true to read full lists/tables, or use filter=\"Hyperlink\" and check the returned element kind to narrow to clickable titles/links)"},
+                        "include_text": {"type": "boolean", "description": "Include static Text/DataItem/ListItem/HeaderItem nodes for reading page/app contents (default true)"}
                     },
                     "required": []
                 }
