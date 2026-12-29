@@ -871,6 +871,21 @@
   .set-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 4px; }
   .set-saved-msg { font-size: 11.2px; color: var(--apple-green); margin-right: auto; }
   .icon-btn.active-tab { background: var(--surface-active); color: var(--text-strong); }
+  .hud-paused-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.8px;
+    font-weight: 550;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(255, 159, 10, 0.14);
+    border: 1px solid rgba(255, 159, 10, 0.34);
+    color: var(--apple-orange);
+    white-space: nowrap;
+    flex: 0 0 auto;
+    line-height: 1.35;
+  }
 </style>
 </head>
 <body class="platform-browser theme-dark">
@@ -1034,6 +1049,7 @@
     elapsed_ms: null, turn_active: false, recently_finished: false, audio_level: 0,
     steps: [], artifacts: [], history: [], worker: null, confirm: null,
     drawer_open: false, spotlight_open: false, spotlight_shortcut: "Alt+Space", sound_enabled: true,
+    hud_paused: false,
     settings: {
       kvmem_url: "http://127.0.0.1:18200", api_mode: "openai_compatible", model: "qwen4-35b-a3b", has_api_key: false,
       endpoint_ok: false, endpoint_detail: "检测中…", voice_available: false,
@@ -1054,11 +1070,94 @@
   let copyFlashTimer = null;
   let copyFlashed = false;
   let draftText = "";
-  let inputFocused = false;
+  let composerFocused = false;
+  let hudInteractive = false;
+  let pendingSseRender = false;
+  let isRendering = false;
   let lastSize = { w: 0, h: 0, centered: false };
   let lastRenderKey = "";
   let prevMode = "pill";
   let spotlightOpenedAt = 0;
+
+  function syncHudInteractiveState() {
+    const spotlightOpen = !!(snap.spotlight_open && !snap.confirm);
+    const settingsActive = !!(settingsOpen && snap.drawer_open && !snap.confirm && !snap.spotlight_open);
+    const composerActive = !!(composerFocused && snap.drawer_open && !settingsOpen && !snap.confirm && !snap.spotlight_open);
+    const interactive = settingsActive || spotlightOpen || composerActive;
+    if (interactive === hudInteractive) return;
+    hudInteractive = interactive;
+    postHost({ type: "set_focusable", value: interactive });
+    sendAction({ type: "hud_interacting", active: interactive });
+  }
+
+  function ensureHostFocusableForControl() {
+    if (!hudInteractive) {
+      syncHudInteractiveState();
+      return;
+    }
+    if (PLATFORM === "win" || !document.hasFocus()) {
+      postHost({ type: "set_focusable", value: true });
+    }
+  }
+
+  function computeSettingsStatusCopy(st) {
+    const voiceOk = !!st.voice_available;
+    const echoMode = st.echo_suppress || "aec";
+    const echoSub = echoMode === "off"
+      ? (st.media_paused ? "回声消除已关闭 · 外放峰值防误触暂停监听中" : "已关闭（戴耳机时可选）")
+      : (st.echo_bypass_headphones
+          ? "检测到耳机/耳麦 · 已自动旁路回声消除（零音色损耗）"
+          : (st.media_paused
+              ? "检测到外放播放 · 峰值防误触已暂停免手监听"
+              : (st.loopback_active
+                  ? (echoMode === "gate" ? "强抑制已开启 · 已接管系统外放参考流" : "自适应回声消除已生效 · 边放视频也可语音打断")
+                  : "等待系统外放参考流（无外放时自动直通）")));
+    const activeMicText = voiceOk
+      ? ((st.voice_backend || "本地语音") + (st.active_mic_name ? (" · " + st.active_mic_name) : ""))
+      : "未检测到语音模型或麦克风 · 按 " + (snap.spotlight_shortcut || "Alt+Space") + " 使用文字模式";
+    return { echoSub, activeMicText };
+  }
+
+  // Update live status readouts in-place while Settings is open so background SSE ticks
+  // never rebuild shellEl.innerHTML or disrupt open native <select> popups / text inputs.
+  function syncSettingsLiveStatus() {
+    if (!settingsOpen) return;
+    const st = snap.settings || {};
+    const epOk = !!st.endpoint_ok;
+    const voiceOk = !!st.voice_available;
+    const copy = computeSettingsStatusCopy(st);
+
+    const badge = document.getElementById("set-hud-paused-badge");
+    if (badge) {
+      badge.style.display = (voiceOk && (snap.hud_paused || settingsOpen)) ? "" : "none";
+    }
+    const epDot = document.getElementById("set-ep-dot");
+    if (epDot) epDot.className = "status-dot" + (epOk ? "" : " err");
+    const epModelLbl = document.getElementById("set-ep-model-lbl");
+    if (epModelLbl) epModelLbl.textContent = st.model || "模型端点";
+    const epDetail = document.getElementById("set-ep-detail");
+    if (epDetail) {
+      epDetail.textContent = st.endpoint_detail || (epOk ? "已连接" : "未连接");
+      epDetail.title = st.kvmem_url || "";
+    }
+    const voiceDot = document.getElementById("set-voice-dot");
+    if (voiceDot) voiceDot.className = "status-dot" + (voiceOk ? "" : " warn");
+    const micSub = document.getElementById("set-mic-active-sub");
+    if (micSub) micSub.textContent = copy.activeMicText;
+    const echoSub = document.getElementById("set-echo-sub");
+    if (echoSub) echoSub.textContent = copy.echoSub;
+    const micSel = document.getElementById("set-mic-select");
+    if (micSel && document.activeElement !== micSel && Array.isArray(st.available_mics)) {
+      const curVals = Array.from(micSel.options).map(o => o.value).join("\0");
+      const nextVals = [""].concat(st.available_mics).join("\0");
+      if (curVals !== nextVals) {
+        const curSel = st.input_device || "";
+        micSel.innerHTML =
+          '<option value=""' + (!curSel ? ' selected' : '') + '>跟随系统默认</option>' +
+          st.available_mics.map(m => '<option value="' + escHtml(m) + '"' + (curSel === m ? ' selected' : '') + '>' + escHtml(m) + '</option>').join('');
+      }
+    }
+  }
 
   const stageEl = document.getElementById("stage");
   const shellEl = document.getElementById("shell");
@@ -1207,8 +1306,8 @@
   function closeSpotlight() {
     if (!snap.spotlight_open) return;
     snap.spotlight_open = false;
-    inputFocused = false;
-    postHost({ type: "set_focusable", value: false });
+    composerFocused = false;
+    syncHudInteractiveState();
     sendAction({ type: "spotlight_changed", open: false });
     render();
   }
@@ -1262,6 +1361,8 @@
           '</div>' +
         '</div>';
     } else if (mode === "spotlight") {
+      const voiceOkSp = !!(snap.settings && snap.settings.voice_available);
+      const showSpPaused = voiceOkSp;
       const footLeft = snap.worker
         ? ("后台进行中：" + humanWorkerTitle(snap.worker) + " (" + snap.worker.elapsed_sec + "s)")
         : ((snap.history && snap.history[0] && snap.history[0].prompt)
@@ -1279,7 +1380,10 @@
         '</form>' +
         '<div class="spotlight-foot">' +
           '<span class="spotlight-foot-left">' + escHtml(footLeft) + '</span>' +
-          '<span class="spotlight-foot-right"><kbd>Enter</kbd> 执行 <kbd>Esc</kbd> 收起</span>' +
+          '<span class="spotlight-foot-right">' +
+            (showSpPaused ? '<span class="hud-paused-badge">HUD 操作中 · 监听已暂停</span>' : '') +
+            '<kbd>Enter</kbd> 执行 <kbd>Esc</kbd> 收起' +
+          '</span>' +
         '</div>';
     } else if (mode === "pill") {
       const histCount = (snap.history || []).length;
@@ -1362,23 +1466,15 @@
                 ? ("按住 " + pttKey + "（或 Alt+V）说话，松开执行")
                 : "按住 Alt+V 说话，松开执行")
             : "启动即持续监听，静音请按 Alt+Shift+M");
-      const echoSub = echoMode === "off"
-        ? (st.media_paused ? "回声消除已关闭 · 外放峰值防误触暂停监听中" : "已关闭（戴耳机时可选）")
-        : (st.echo_bypass_headphones
-            ? "检测到耳机/耳麦 · 已自动旁路回声消除（零音色损耗）"
-            : (st.media_paused
-                ? "检测到外放播放 · 峰值防误触已暂停免手监听"
-                : (st.loopback_active
-                    ? (echoMode === "gate" ? "强抑制已开启 · 已接管系统外放参考流" : "自适应回声消除已生效 · 边放视频也可语音打断")
-                    : "等待系统外放参考流（无外放时自动直通）")));
+      const statusCopy = computeSettingsStatusCopy(st);
+      const echoSub = statusCopy.echoSub;
       const mics = Array.isArray(st.available_mics) ? st.available_mics : [];
       const curMic = st.input_device || "";
       const micOptions = ['<option value=""' + (curMic === "" ? ' selected' : '') + '>系统默认麦克风</option>']
         .concat(mics.map(m => '<option value="' + escHtml(m) + '"' + (curMic === m ? ' selected' : '') + '>' + escHtml(m) + '</option>'))
         .join("");
-      const activeMicText = voiceOk
-        ? ((st.voice_backend || "本地语音") + (st.active_mic_name ? (" · " + st.active_mic_name) : ""))
-        : "未检测到语音模型或麦克风 · 按 " + (snap.spotlight_shortcut || "Alt+Space") + " 使用文字模式";
+      const activeMicText = statusCopy.activeMicText;
+      const showSettingsPausedBadge = !!(snap.hud_paused || (settingsOpen && voiceOk));
 
       const urlVal = endpointDraft.dirty ? endpointDraft.url : (st.kvmem_url || "http://127.0.0.1:18200");
       const apiModeVal = endpointDraft.dirty ? endpointDraft.apiMode : (st.api_mode || "openai_compatible");
@@ -1390,6 +1486,7 @@
         '<div class="header" data-drag="1">' +
           '<button class="icon-btn" data-act="close-settings" title="返回">' + ICONS.chevLeft + '</button>' +
           '<div class="header-title">偏好设置</div>' +
+          '<span id="set-hud-paused-badge" class="hud-paused-badge"' + (showSettingsPausedBadge ? '' : ' style="display:none;"') + '>HUD 操作中 · 监听已暂停</span>' +
           '<div class="header-controls">' +
             '<button class="icon-btn" data-act="theme" title="' + themeTitle + '">' + themeIcon + '</button>' +
             '<button class="icon-btn" data-act="close-drawer" title="收起">' + ICONS.chevUp + '</button>' +
@@ -1401,20 +1498,20 @@
             '<div class="set-group">' +
               '<div class="set-row">' +
                 '<div class="status-lead">' +
-                  '<span class="status-dot' + (epOk ? '' : ' err') + '"></span>' +
+                  '<span id="set-ep-dot" class="status-dot' + (epOk ? '' : ' err') + '"></span>' +
                   '<div class="set-label-wrap">' +
-                    '<div class="set-label">' + escHtml(st.model || "模型端点") + '</div>' +
-                    '<div class="set-sub" title="' + escHtml(st.kvmem_url || "") + '">' + escHtml(st.endpoint_detail || (epOk ? "已连接" : "未连接")) + '</div>' +
+                    '<div id="set-ep-model-lbl" class="set-label">' + escHtml(st.model || "模型端点") + '</div>' +
+                    '<div id="set-ep-detail" class="set-sub" title="' + escHtml(st.kvmem_url || "") + '">' + escHtml(st.endpoint_detail || (epOk ? "已连接" : "未连接")) + '</div>' +
                   '</div>' +
                 '</div>' +
                 '<button class="pill-btn" data-act="probe-health">' + ICONS.refresh + '重连</button>' +
               '</div>' +
               '<div class="set-row">' +
                 '<div class="status-lead">' +
-                  '<span class="status-dot' + (voiceOk ? '' : ' warn') + '"></span>' +
+                  '<span id="set-voice-dot" class="status-dot' + (voiceOk ? '' : ' warn') + '"></span>' +
                   '<div class="set-label-wrap">' +
                     '<div class="set-label">本地语音</div>' +
-                    '<div class="set-sub">' + escHtml(activeMicText) + '</div>' +
+                    '<div id="set-mic-active-sub" class="set-sub">' + escHtml(activeMicText) + '</div>' +
                   '</div>' +
                 '</div>' +
               '</div>' +
@@ -1439,7 +1536,7 @@
                 '<div class="set-row">' +
                   '<div class="set-label-wrap">' +
                     '<div class="set-label">外放防误触</div>' +
-                    '<div class="set-sub">' + escHtml(echoSub) + '</div>' +
+                    '<div id="set-echo-sub" class="set-sub">' + escHtml(echoSub) + '</div>' +
                   '</div>' +
                   '<div class="seg">' +
                     '<button data-set-echo="aec" class="' + (echoMode === 'aec' ? 'active' : '') + '">回声消除</button>' +
@@ -1529,7 +1626,7 @@
                     '<input id="set-ep-key" class="mac-input" type="password" autocomplete="off" placeholder="' + escHtml(keyPlaceholder) + '" value="' + escHtml(keyVal) + '" />' +
                   '</div>' +
                   '<div class="set-form-actions">' +
-                    (settingsSavedMsg ? '<span class="set-saved-msg">' + escHtml(settingsSavedMsg) + '</span>' : '') +
+                    '<span id="set-saved-msg" class="set-saved-msg">' + escHtml(settingsSavedMsg) + '</span>' +
                     (st.has_api_key ? '<button type="button" class="pill-btn danger" data-act="clear-api-key">清除密钥</button>' : '') +
                     '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.8px;">保存并重连</button>' +
                   '</div>' +
@@ -1614,6 +1711,9 @@
         '<div class="toolbar">' +
           leftBar +
           '<div class="toolbar-right">' +
+            (snap.hud_paused && snap.settings && snap.settings.voice_available
+              ? '<span class="hud-paused-badge">HUD 操作中 · 监听已暂停</span>'
+              : '') +
             (copyText || copyFlashed
               ? '<button class="pill-btn' + (copyFlashed ? ' success' : '') + '" data-act="copy">' + (copyFlashed ? ICONS.check + '已复制' : ICONS.copy + '复制') + '</button>'
               : '') +
@@ -1634,13 +1734,16 @@
     }
 
     if (html !== lastRenderKey) {
-      const wasFocused = inputFocused;
+      const wasComposerFocused = composerFocused;
+      const wasSpFocused = !!(document.activeElement && document.activeElement.id === "spotlight-input");
       const enteredSpotlight = mode === "spotlight" && prevMode !== "spotlight";
       const leftSpotlight = prevMode === "spotlight" && mode !== "spotlight";
       if (enteredSpotlight) spotlightOpenedAt = Date.now();
       prevMode = mode;
 
+      isRendering = true;
       shellEl.innerHTML = html;
+      isRendering = false;
       lastRenderKey = html;
       const newBody = shellEl.querySelector(".body");
       if (newBody && prevScroll > 0) newBody.scrollTop = prevScroll;
@@ -1658,13 +1761,18 @@
             closeSpotlight();
           }
         });
-        if (enteredSpotlight || wasFocused) {
-          inputFocused = true;
+        if (enteredSpotlight) {
+          syncHudInteractiveState();
+          // Always re-assert host focusability when entering Spotlight even if hudInteractive
+          // was already true (e.g. Settings had been open, then user clicked an external app).
           postHost({ type: "set_focusable", value: true });
           requestAnimationFrame(() => {
             spInp.focus();
             spInp.setSelectionRange(spInp.value.length, spInp.value.length);
           });
+        } else if (wasSpFocused) {
+          spInp.focus();
+          spInp.setSelectionRange(spInp.value.length, spInp.value.length);
         }
       }
       const spForm = document.getElementById("spotlight-form");
@@ -1674,9 +1782,9 @@
           const txt = draftText.trim();
           if (!txt) return;
           draftText = "";
-          inputFocused = false;
+          composerFocused = false;
           snap.spotlight_open = false;
-          postHost({ type: "set_focusable", value: false });
+          syncHudInteractiveState();
           sendAction({ type: "submit_prompt", text: txt });
           render();
         });
@@ -1685,22 +1793,24 @@
       const inp = document.getElementById("composer-input");
       if (inp) {
         inp.addEventListener("pointerdown", () => {
-          inputFocused = true;
-          postHost({ type: "set_focusable", value: true });
+          composerFocused = true;
+          syncHudInteractiveState();
+          ensureHostFocusableForControl();
         });
         inp.addEventListener("focus", () => {
-          inputFocused = true;
-          postHost({ type: "set_focusable", value: true });
+          composerFocused = true;
+          syncHudInteractiveState();
         });
         inp.addEventListener("blur", () => {
-          inputFocused = false;
-          postHost({ type: "set_focusable", value: false });
+          if (isRendering) return;
+          composerFocused = false;
+          syncHudInteractiveState();
         });
         inp.addEventListener("keydown", (ev) => {
           if (ev.key === "Escape") {
             inp.blur();
-            inputFocused = false;
-            postHost({ type: "set_focusable", value: false });
+            composerFocused = false;
+            syncHudInteractiveState();
           }
         });
         inp.addEventListener("input", () => {
@@ -1708,7 +1818,7 @@
           const sb = shellEl.querySelector(".send-btn");
           if (sb) sb.disabled = !draftText.trim();
         });
-        if (wasFocused && !leftSpotlight) {
+        if (wasComposerFocused && !leftSpotlight) {
           inp.focus();
           inp.setSelectionRange(inp.value.length, inp.value.length);
         }
@@ -1722,8 +1832,8 @@
           draftText = "";
           const iEl = document.getElementById("composer-input");
           if (iEl) { iEl.value = ""; iEl.blur(); }
-          inputFocused = false;
-          postHost({ type: "set_focusable", value: false });
+          composerFocused = false;
+          syncHudInteractiveState();
           sendAction({ type: "submit_prompt", text: txt });
         });
       }
@@ -1731,26 +1841,18 @@
       const micSel = document.getElementById("set-mic-select");
       if (micSel) {
         micSel.addEventListener("pointerdown", () => {
-          postHost({ type: "set_focusable", value: true });
-        });
-        micSel.addEventListener("blur", () => {
-          postHost({ type: "set_focusable", value: false });
+          ensureHostFocusableForControl();
         });
         micSel.addEventListener("change", () => {
           const val = micSel.value;
           if (snap.settings) snap.settings.input_device = val;
           sendAction({ type: "update_settings", input_device: val });
-          micSel.blur();
-          postHost({ type: "set_focusable", value: false });
         });
       }
       const idleSel = document.getElementById("set-idle-select");
       if (idleSel) {
         idleSel.addEventListener("pointerdown", () => {
-          postHost({ type: "set_focusable", value: true });
-        });
-        idleSel.addEventListener("blur", () => {
-          postHost({ type: "set_focusable", value: false });
+          ensureHostFocusableForControl();
         });
         idleSel.addEventListener("change", () => {
           const val = parseInt(idleSel.value, 10);
@@ -1758,8 +1860,6 @@
             if (snap.settings) snap.settings.voice_idle_sec = val;
             sendAction({ type: "update_settings", voice_idle_sec: val });
           }
-          idleSel.blur();
-          postHost({ type: "set_focusable", value: false });
         });
       }
       const epForm = document.getElementById("endpoint-form");
@@ -1779,20 +1879,14 @@
         };
         if (modeEl) {
           modeEl.addEventListener("pointerdown", () => {
-            inputFocused = true;
-            postHost({ type: "set_focusable", value: true });
+            ensureHostFocusableForControl();
           });
           modeEl.addEventListener("change", syncDraft);
         }
         for (const el of [uEl, mEl, kEl]) {
           if (!el) continue;
           el.addEventListener("pointerdown", () => {
-            inputFocused = true;
-            postHost({ type: "set_focusable", value: true });
-          });
-          el.addEventListener("focus", () => {
-            inputFocused = true;
-            postHost({ type: "set_focusable", value: true });
+            ensureHostFocusableForControl();
           });
           el.addEventListener("input", syncDraft);
         }
@@ -1808,19 +1902,21 @@
           if (model) patch.model = model;
           if (key) patch.api_key = key;
           endpointDraft = { url, apiMode: apiMode || "openai_compatible", model, apiKey: "", dirty: false };
-          inputFocused = false;
-          postHost({ type: "set_focusable", value: false });
           sendAction(patch);
           settingsSavedMsg = "已保存并重连";
           clearTimeout(settingsSavedTimer);
           render();
-          settingsSavedTimer = setTimeout(() => { settingsSavedMsg = ""; render(); }, 2200);
+          settingsSavedTimer = setTimeout(() => {
+            settingsSavedMsg = "";
+            const msgEl = document.getElementById("set-saved-msg");
+            if (msgEl) msgEl.textContent = "";
+          }, 2200);
         });
       }
 
       if (leftSpotlight) {
-        inputFocused = false;
-        postHost({ type: "set_focusable", value: false });
+        composerFocused = false;
+        syncHudInteractiveState();
       }
       syncWindowSize();
     }
@@ -1962,30 +2058,32 @@
       endpointDraft.dirty = false;
       selectedHistIdx = null;
       stepsExpanded = false;
-      inputFocused = false;
-      postHost({ type: "set_focusable", value: false });
+      composerFocused = false;
+      pendingSseRender = false;
+      syncHudInteractiveState();
       sendAction({ type: "drawer_changed", open: false });
       render();
     } else if (act === "open-settings") {
       settingsOpen = true;
       endpointDraft.dirty = false;
+      composerFocused = false;
       if (snap.settings && snap.settings.endpoint_ok === false) endpointOpen = true;
+      syncHudInteractiveState();
       render();
     } else if (act === "close-settings") {
       settingsOpen = false;
       endpointDraft.dirty = false;
-      inputFocused = false;
-      postHost({ type: "set_focusable", value: false });
+      composerFocused = false;
+      syncHudInteractiveState();
+      if (pendingSseRender) pendingSseRender = false;
       render();
     } else if (act === "toggle-endpoint") {
       endpointOpen = !endpointOpen;
-      if (!endpointOpen) {
-        inputFocused = false;
-        postHost({ type: "set_focusable", value: false });
-      }
       render();
     } else if (act === "probe-health") {
+      if (snap.settings) snap.settings.endpoint_detail = "正在重连…";
       sendAction({ type: "probe_health" });
+      render();
     } else if (act === "toggle-confirm") {
       const next = !(snap.settings && snap.settings.confirm_destructive);
       if (snap.settings) snap.settings.confirm_destructive = next;
@@ -2003,7 +2101,11 @@
       settingsSavedMsg = "已清除 API Key";
       clearTimeout(settingsSavedTimer);
       render();
-      settingsSavedTimer = setTimeout(() => { settingsSavedMsg = ""; render(); }, 2200);
+      settingsSavedTimer = setTimeout(() => {
+        settingsSavedMsg = "";
+        const msgEl = document.getElementById("set-saved-msg");
+        if (msgEl) msgEl.textContent = "";
+      }, 2200);
     } else if (act === "toggle-steps") {
       stepsExpanded = !stepsExpanded;
       render();
@@ -2055,6 +2157,11 @@
 
   function connectSse() {
     const es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
+    es.onopen = () => {
+      if (hudInteractive) {
+        sendAction({ type: "hud_interacting", active: true });
+      }
+    };
     es.onmessage = (ev) => {
       try {
         const next = JSON.parse(ev.data);
@@ -2064,8 +2171,21 @@
           selectedHistIdx = null;
           stepsExpanded = false;
         }
-        // Avoid tearing down an active Endpoint text input mid-keystroke on background SSE ticks.
-        if (settingsOpen && endpointOpen && inputFocused) return;
+        // Freeze full DOM rebuilds while Settings is open so background SSE ticks never
+        // destroy open native <select> popups or active inputs; flush cleanly on close.
+        if (settingsOpen) {
+          if (!snap.drawer_open || snap.confirm || snap.spotlight_open) {
+            settingsOpen = false;
+            endpointDraft.dirty = false;
+            pendingSseRender = false;
+          } else {
+            pendingSseRender = true;
+            syncSettingsLiveStatus();
+            syncHudInteractiveState();
+            return;
+          }
+        }
+        syncHudInteractiveState();
         render();
       } catch (_) {}
     };
