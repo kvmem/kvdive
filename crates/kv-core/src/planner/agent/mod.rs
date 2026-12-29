@@ -257,8 +257,11 @@ impl AgentSession {
         lines.join("\n")
     }
 
+    /// Warm the dedicated read-only static agent anchor (`dive-agent-anchor`, `kv_pin: true`)
+    /// so interactive `dive-agent` turns fork cleanly from the pinned `[System + Tools, seed]`
+    /// prefix even after `sanitize_history()` or `reset()`.
     pub async fn warm(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
-        let include_vision = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        let include_vision = cfg.visual_enabled && kv.probe_capabilities().await.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
         let _ = kv
             .warm_lane(
