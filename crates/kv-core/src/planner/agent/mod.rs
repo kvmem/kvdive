@@ -24,7 +24,10 @@ use crate::grounding::overlay::annotate_region_ruler_0_to_1000;
 use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
-use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
+use crate::types::{
+    DesktopBackend, EngineConfig, ThinkingMode, ThinkingSettings, UiaTreeSnapshot, WindowInfo,
+    MAX_THINKING_BUDGET,
+};
 use exec::execute_agent_tool;
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, AGENT_SEED_USER};
@@ -55,6 +58,125 @@ static GENUINE_DANGER_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const FALSE_REFUSAL_THINK_BUDGET: u32 = 256;
+const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
+const THINKING_OUTPUT_HEADROOM: u32 = 1024;
+const UNBOUNDED_THINKING_MIN_MAX_TOKENS: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepThinkingPlan {
+    pub enable_thinking: Option<bool>,
+    pub reasoning_budget_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    pub max_tokens: u32,
+    pub consumed_adaptive_slot: bool,
+    pub thinking_active: bool,
+}
+
+pub(crate) fn resolve_step_thinking(
+    settings: &ThinkingSettings,
+    base_max_toks: u32,
+    think_reason_now: Option<&'static str>,
+    think_steps_used: usize,
+    calls: usize,
+    last_think_call: Option<usize>,
+) -> StepThinkingPlan {
+    let normalized = settings.clone().normalized();
+    match normalized.mode {
+        ThinkingMode::Adaptive => {
+            let cooldown_ok = last_think_call
+                .map(|prev| calls.saturating_sub(prev) >= 2)
+                .unwrap_or(true);
+            let bypass_cooldown = matches!(
+                think_reason_now,
+                Some("zoom_inspect" | "tool_error" | "false_refusal_retry" | "stuck_recovery")
+            );
+            let think_budget_now = if think_reason_now == Some("false_refusal_retry") {
+                if normalized.budget > 0 {
+                    normalized.budget
+                } else {
+                    FALSE_REFUSAL_THINK_BUDGET
+                }
+            } else {
+                normalized.budget
+            };
+            let use_short_think = think_budget_now > 0
+                && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
+                && think_reason_now.is_some()
+                && (cooldown_ok || bypass_cooldown);
+            if use_short_think {
+                let max_tokens = base_max_toks
+                    .max(think_budget_now.saturating_add(THINKING_OUTPUT_HEADROOM))
+                    .min(MAX_THINKING_BUDGET);
+                StepThinkingPlan {
+                    enable_thinking: Some(true),
+                    reasoning_budget_tokens: Some(think_budget_now),
+                    reasoning_effort: normalized.effort,
+                    max_tokens,
+                    consumed_adaptive_slot: true,
+                    thinking_active: true,
+                }
+            } else {
+                StepThinkingPlan {
+                    enable_thinking: Some(false),
+                    reasoning_budget_tokens: None,
+                    reasoning_effort: None,
+                    max_tokens: base_max_toks,
+                    consumed_adaptive_slot: false,
+                    thinking_active: false,
+                }
+            }
+        }
+        ThinkingMode::On => {
+            let (reasoning_budget_tokens, max_tokens) = if normalized.budget > 0 {
+                (
+                    Some(normalized.budget),
+                    base_max_toks
+                        .max(normalized.budget.saturating_add(THINKING_OUTPUT_HEADROOM))
+                        .min(MAX_THINKING_BUDGET),
+                )
+            } else {
+                (None, base_max_toks.max(UNBOUNDED_THINKING_MIN_MAX_TOKENS))
+            };
+            StepThinkingPlan {
+                enable_thinking: Some(true),
+                reasoning_budget_tokens,
+                reasoning_effort: normalized.effort,
+                max_tokens,
+                consumed_adaptive_slot: false,
+                thinking_active: true,
+            }
+        }
+        ThinkingMode::Off => StepThinkingPlan {
+            enable_thinking: Some(false),
+            reasoning_budget_tokens: None,
+            reasoning_effort: None,
+            max_tokens: base_max_toks,
+            consumed_adaptive_slot: false,
+            thinking_active: false,
+        },
+        ThinkingMode::Server => StepThinkingPlan {
+            enable_thinking: None,
+            reasoning_budget_tokens: None,
+            reasoning_effort: None,
+            max_tokens: base_max_toks.max(UNBOUNDED_THINKING_MIN_MAX_TOKENS),
+            consumed_adaptive_slot: false,
+            thinking_active: false,
+        },
+    }
+}
+
+pub(crate) fn apply_step_thinking_to_payload(payload: &mut Value, plan: &StepThinkingPlan) {
+    payload["max_tokens"] = json!(plan.max_tokens);
+    if let Some(enable) = plan.enable_thinking {
+        payload["chat_template_kwargs"] = json!({"enable_thinking": enable});
+    }
+    if let Some(budget) = plan.reasoning_budget_tokens {
+        payload["reasoning_budget_tokens"] = json!(budget);
+    }
+    if let Some(ref effort) = plan.reasoning_effort {
+        payload["reasoning_effort"] = Value::String(effort.clone());
+    }
+}
 
 fn looks_like_bare_false_refusal(reply: &str) -> bool {
     let trimmed = reply.trim();
@@ -343,6 +465,7 @@ impl AgentSession {
         is_steer: bool,
         workers: &Arc<BackgroundWorkerManager>,
         async_worker_enabled: bool,
+        live_thinking: Option<&Arc<std::sync::RwLock<ThinkingSettings>>>,
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
@@ -712,7 +835,6 @@ impl AgentSession {
         let mut commit_action_performed = false;
         let mut last_visual_unlabeled_click = false;
         let mut final_verify_nudged = false;
-        const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
         let caps = kv.capabilities().await;
         let max_ctx = caps.effective_max_context();
@@ -749,66 +871,58 @@ impl AgentSession {
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
             let think_reason_now = adaptive_think_reason.take();
-            let cooldown_ok = last_think_call
-                .map(|prev| calls.saturating_sub(prev) >= 2)
-                .unwrap_or(true);
-            let bypass_cooldown = matches!(
-                think_reason_now,
-                Some("zoom_inspect")
-                    | Some("tool_error")
-                    | Some("false_refusal_retry")
-                    | Some("stuck_recovery")
-            );
-            let think_budget_now = if think_reason_now == Some("false_refusal_retry") {
-                if cfg.adaptive_think_budget > 0 {
-                    cfg.adaptive_think_budget
-                } else {
-                    FALSE_REFUSAL_THINK_BUDGET
-                }
-            } else {
-                cfg.adaptive_think_budget
-            };
-            let use_short_think = think_budget_now > 0
-                && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
-                && think_reason_now.is_some()
-                && (cooldown_ok || bypass_cooldown);
-            let max_toks = if !cfg.shell_actions {
-                if use_short_think {
-                    1536 + think_budget_now
-                } else {
-                    1536
-                }
+            let thinking_now = live_thinking
+                .and_then(|lk| lk.read().ok().map(|g| g.clone()))
+                .unwrap_or_else(|| cfg.thinking_settings())
+                .normalized();
+            let base_max_toks: u32 = if !cfg.shell_actions {
+                1536
             } else if est_chars > shrink_max_tok_chars {
                 2048
             } else {
                 4096
             };
-            if use_short_think {
+            let think_plan = resolve_step_thinking(
+                &thinking_now,
+                base_max_toks,
+                think_reason_now,
+                think_steps_used,
+                calls,
+                last_think_call,
+            );
+            if think_plan.consumed_adaptive_slot {
                 think_steps_used += 1;
                 last_think_call = Some(calls);
                 if think_reason_now == Some("stuck_recovery") {
                     no_change_streak = 0;
                 }
                 tracing::info!(
-                    "agent adaptive short-thinking (reason={}, budget={}, used={}/{})",
+                    "agent adaptive short-thinking (reason={}, budget={:?}, effort={:?}, max_tokens={}, used={}/{})",
                     think_reason_now.unwrap_or("unknown"),
-                    think_budget_now,
+                    think_plan.reasoning_budget_tokens,
+                    think_plan.reasoning_effort,
+                    think_plan.max_tokens,
                     think_steps_used,
                     ADAPTIVE_THINK_MAX_STEPS
+                );
+            } else if think_plan.thinking_active {
+                tracing::info!(
+                    "agent thinking active (mode={}, budget={:?}, effort={:?}, max_tokens={})",
+                    thinking_now.mode.as_str(),
+                    think_plan.reasoning_budget_tokens,
+                    think_plan.reasoning_effort,
+                    think_plan.max_tokens
                 );
             }
             let temp_now = retry_temperature.take().unwrap_or(0.0);
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": temp_now,
-                "max_tokens": max_toks,
+                "max_tokens": think_plan.max_tokens,
                 "tools": tools,
-                "chat_template_kwargs": {"enable_thinking": use_short_think},
                 "messages": messages,
             });
-            if use_short_think {
-                payload["reasoning_budget_tokens"] = json!(think_budget_now);
-            }
+            apply_step_thinking_to_payload(&mut payload, &think_plan);
             let cache_lane = if use_live_agent_anchor && calls == 0 {
                 "agent-live"
             } else {
@@ -818,11 +932,14 @@ impl AgentSession {
                 payload["prompt_cache_key"] = Value::String(k);
             }
 
-            if use_short_think {
+            if think_plan.consumed_adaptive_slot {
                 telemetry.thinking(format!("第 {} 步短思考排障…", calls + 1));
+            } else if think_plan.thinking_active {
+                telemetry.thinking(format!("第 {} 步深度思考中…", calls + 1));
             } else {
                 telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
             }
+            let is_adaptive_short_step = think_plan.consumed_adaptive_slot;
             let res = match kv
                 .complete_stream_with_progress(
                     &payload,
@@ -840,7 +957,11 @@ impl AgentSession {
                         } else if prog.content_bytes >= 60 {
                             telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
                         } else if prog.reasoning_bytes >= 80 && prog.tool_name.is_empty() {
-                            telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
+                            if is_adaptive_short_step {
+                                telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
+                            } else {
+                                telemetry.thinking(format!("深度思考中 ({:.1}s)…", secs));
+                            }
                         }
                     },
                 )
@@ -3154,15 +3275,21 @@ impl AgentSession {
                 "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success."
             }));
             let messages = kv.anchored_messages("agent", &sys, sum_hist.clone()).await;
+            let thinking_now = live_thinking
+                .and_then(|lk| lk.read().ok().map(|g| g.clone()))
+                .unwrap_or_else(|| cfg.thinking_settings())
+                .normalized();
+            let sum_plan =
+                resolve_step_thinking(&thinking_now, 512, None, think_steps_used, calls, last_think_call);
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
-                "max_tokens": 512,
+                "max_tokens": sum_plan.max_tokens,
                 "tools": tools,
                 "tool_choice": "none",
-                "chat_template_kwargs": {"enable_thinking": false},
                 "messages": messages,
             });
+            apply_step_thinking_to_payload(&mut payload, &sum_plan);
             if let Some(k) = kv.lane_key("agent").await {
                 payload["prompt_cache_key"] = Value::String(k);
             }
@@ -4819,5 +4946,119 @@ mod tests {
             resolve_adaptive_followup_edge(None, 1280, true, false, 0, true, 8_000),
             768
         );
+    }
+
+    #[test]
+    fn resolve_step_thinking_handles_all_modes_and_max_tokens_headroom() {
+        // 1) Adaptive default: routine step is thinking-free; troubleshooting triggers bounded think
+        let adaptive = ThinkingSettings::default();
+        let p_normal = resolve_step_thinking(&adaptive, 1536, None, 0, 0, None);
+        assert_eq!(p_normal.enable_thinking, Some(false));
+        assert_eq!(p_normal.reasoning_budget_tokens, None);
+        assert_eq!(p_normal.reasoning_effort, None);
+        assert_eq!(p_normal.max_tokens, 1536);
+        assert!(!p_normal.consumed_adaptive_slot);
+
+        let p_zoom = resolve_step_thinking(&adaptive, 1536, Some("zoom_inspect"), 0, 1, None);
+        assert_eq!(p_zoom.enable_thinking, Some(true));
+        assert_eq!(p_zoom.reasoning_budget_tokens, Some(256));
+        assert_eq!(p_zoom.max_tokens, 1536);
+        assert!(p_zoom.consumed_adaptive_slot);
+
+        // Adaptive with large budget adds >=1024 headroom above budget
+        let adaptive_big = ThinkingSettings {
+            mode: ThinkingMode::Adaptive,
+            effort: Some("high".into()),
+            budget: 4096,
+        };
+        let p_big = resolve_step_thinking(&adaptive_big, 1536, Some("tool_error"), 0, 1, None);
+        assert_eq!(p_big.enable_thinking, Some(true));
+        assert_eq!(p_big.reasoning_budget_tokens, Some(4096));
+        assert_eq!(p_big.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(p_big.max_tokens, 5120);
+
+        // Adaptive respects ADAPTIVE_THINK_MAX_STEPS
+        let p_capped = resolve_step_thinking(
+            &adaptive,
+            1536,
+            Some("tool_error"),
+            ADAPTIVE_THINK_MAX_STEPS,
+            5,
+            Some(4),
+        );
+        assert_eq!(p_capped.enable_thinking, Some(false));
+        assert_eq!(p_capped.reasoning_budget_tokens, None);
+
+        // 2) On mode with explicit budget + effort
+        let on_budget = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some("medium".into()),
+            budget: 2048,
+        };
+        let p_on = resolve_step_thinking(&on_budget, 1536, None, 0, 0, None);
+        assert_eq!(p_on.enable_thinking, Some(true));
+        assert_eq!(p_on.reasoning_budget_tokens, Some(2048));
+        assert_eq!(p_on.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(p_on.max_tokens, 3072);
+        assert!(p_on.thinking_active);
+        assert!(!p_on.consumed_adaptive_slot);
+
+        // On mode with budget=32768 caps max_tokens at 32768 cleanly
+        let on_max = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: None,
+            budget: 32_768,
+        };
+        assert_eq!(resolve_step_thinking(&on_max, 1536, None, 0, 0, None).max_tokens, 32_768);
+
+        // On mode with budget=0 (unlimited) omits budget and guarantees max_tokens >= 4096
+        let on_unlimited = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some("xhigh".into()),
+            budget: 0,
+        };
+        let p_unlim = resolve_step_thinking(&on_unlimited, 512, None, 0, 0, None);
+        assert_eq!(p_unlim.enable_thinking, Some(true));
+        assert_eq!(p_unlim.reasoning_budget_tokens, None);
+        assert_eq!(p_unlim.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(p_unlim.max_tokens, 4096);
+
+        // 3) Off mode: always disabled, skips even false_refusal_retry / tool_error
+        let off = ThinkingSettings {
+            mode: ThinkingMode::Off,
+            effort: Some("high".into()),
+            budget: 4096,
+        };
+        let p_off = resolve_step_thinking(&off, 1536, Some("false_refusal_retry"), 0, 0, None);
+        assert_eq!(p_off.enable_thinking, Some(false));
+        assert_eq!(p_off.reasoning_budget_tokens, None);
+        assert_eq!(p_off.reasoning_effort, None);
+        assert_eq!(p_off.max_tokens, 1536);
+
+        // 4) Server mode: omits chat_template_kwargs / budget / effort and guarantees max_tokens >= 4096
+        let server = ThinkingSettings {
+            mode: ThinkingMode::Server,
+            effort: Some("high".into()),
+            budget: 1024,
+        };
+        let p_srv = resolve_step_thinking(&server, 512, Some("tool_error"), 0, 0, None);
+        assert_eq!(p_srv.enable_thinking, None);
+        assert_eq!(p_srv.reasoning_budget_tokens, None);
+        assert_eq!(p_srv.reasoning_effort, None);
+        assert_eq!(p_srv.max_tokens, 4096);
+
+        let mut payload = json!({"model": "qwen4"});
+        apply_step_thinking_to_payload(&mut payload, &p_srv);
+        assert!(payload.get("chat_template_kwargs").is_none());
+        assert!(payload.get("reasoning_budget_tokens").is_none());
+        assert!(payload.get("reasoning_effort").is_none());
+        assert_eq!(payload["max_tokens"], json!(4096));
+
+        let mut payload_on = json!({"model": "qwen4"});
+        apply_step_thinking_to_payload(&mut payload_on, &p_on);
+        assert_eq!(payload_on["chat_template_kwargs"]["enable_thinking"], json!(true));
+        assert_eq!(payload_on["reasoning_budget_tokens"], json!(2048));
+        assert_eq!(payload_on["reasoning_effort"], json!("medium"));
+        assert_eq!(payload_on["max_tokens"], json!(3072));
     }
 }

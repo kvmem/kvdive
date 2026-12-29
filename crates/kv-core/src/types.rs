@@ -325,7 +325,112 @@ pub struct WorkerConfig {
     pub proxy_port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub const DEFAULT_THINKING_BUDGET: u32 = 256;
+pub const MAX_THINKING_BUDGET: u32 = 32_768;
+
+fn default_thinking_budget() -> u32 {
+    DEFAULT_THINKING_BUDGET
+}
+
+/// Live reasoning/thinking control mode for agent inference steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingMode {
+    /// Default backward-compatible mode: routine steps stay thinking-free while
+    /// troubleshooting steps (`zoom_inspect`, `tool_error`, `false_refusal_retry`,
+    /// `stuck_recovery`, `final_verify`) engage bounded short thinking.
+    #[default]
+    Adaptive,
+    /// Enable thinking on every agent step, applying optional effort and budget (`0` = unlimited).
+    On,
+    /// Disable thinking on every agent step and skip adaptive short-thinking triggers.
+    Off,
+    /// Omit thinking/reasoning overrides so the LLM server / PolyStrata CLI defaults apply.
+    Server,
+}
+
+impl ThinkingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "adaptive" | "auto" | "short" => Some(Self::Adaptive),
+            "on" | "always" | "enabled" | "true" | "1" => Some(Self::On),
+            "off" | "never" | "disabled" | "false" | "0" => Some(Self::Off),
+            "server" | "passthrough" | "server_default" | "server-default" => Some(Self::Server),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or_default()
+    }
+}
+
+/// Normalize optional reasoning effort (`"low" | "medium" | "high" | "xhigh"`).
+/// Empty strings, `"default"`, `"auto"`, `"none"`, or unrecognized values map to `None`.
+pub fn normalize_thinking_effort(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "low" => Some("low".to_string()),
+        "medium" => Some("medium".to_string()),
+        "high" => Some("high".to_string()),
+        "xhigh" => Some("xhigh".to_string()),
+        _ => None,
+    }
+}
+
+/// Clamp thinking token budget into the valid `0..=32768` range.
+pub fn clamp_thinking_budget(budget: u32) -> u32 {
+    budget.min(MAX_THINKING_BUDGET)
+}
+
+/// Parse a thinking token budget string (default `256`, clamped to `0..=32768`).
+pub fn parse_thinking_budget(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_THINKING_BUDGET)
+        .min(MAX_THINKING_BUDGET)
+}
+
+/// Live thinking controls snapshot hot-reloaded on every agent step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinkingSettings {
+    #[serde(default)]
+    pub mode: ThinkingMode,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default = "default_thinking_budget")]
+    pub budget: u32,
+}
+
+impl Default for ThinkingSettings {
+    fn default() -> Self {
+        Self {
+            mode: ThinkingMode::Adaptive,
+            effort: None,
+            budget: DEFAULT_THINKING_BUDGET,
+        }
+    }
+}
+
+impl ThinkingSettings {
+    pub fn normalized(self) -> Self {
+        Self {
+            mode: self.mode,
+            effort: normalize_thinking_effort(self.effort.as_deref()),
+            budget: clamp_thinking_budget(self.budget),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model: String,
     pub kvmem_url: String,
@@ -351,11 +456,47 @@ pub struct EngineConfig {
     pub visual_max_edge: u32,
     pub overlay_max_edge: u32,
     #[serde(default)]
-    pub adaptive_think_budget: u32,
+    pub thinking_mode: ThinkingMode,
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
+    #[serde(default = "default_thinking_budget", alias = "adaptive_think_budget")]
+    pub thinking_budget: u32,
     #[serde(default)]
     pub worker: Option<WorkerConfig>,
     #[serde(default)]
     pub async_worker: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            kvmem_url: String::new(),
+            api_mode: LlmApiMode::default(),
+            api_key: None,
+            defaults: HashMap::new(),
+            allow_apps: false,
+            allow_system_input: false,
+            folder_actions: false,
+            overlay_actions: false,
+            shell_actions: false,
+            fast_enabled: false,
+            compact_enabled: false,
+            visual_enabled: false,
+            window_visual_refine: false,
+            verify_enabled: false,
+            kvcache_enabled: false,
+            screen_prewarm: false,
+            confirm_destructive: false,
+            visual_max_edge: 0,
+            overlay_max_edge: 0,
+            thinking_mode: ThinkingMode::default(),
+            thinking_effort: None,
+            thinking_budget: DEFAULT_THINKING_BUDGET,
+            worker: None,
+            async_worker: false,
+        }
+    }
 }
 
 impl EngineConfig {
@@ -396,9 +537,22 @@ impl EngineConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024);
-        let adaptive_think_budget = parse_adaptive_think_budget(
-            std::env::var("DIVE_ADAPTIVE_THINK_BUDGET").ok().as_deref(),
-        );
+        let thinking_mode = std::env::var("DIVE_THINK_MODE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| ThinkingMode::from_str_lossy(&s))
+            .unwrap_or_default();
+        let thinking_effort =
+            normalize_thinking_effort(std::env::var("DIVE_THINK_EFFORT").ok().as_deref());
+        let raw_budget = std::env::var("DIVE_THINK_BUDGET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DIVE_ADAPTIVE_THINK_BUDGET")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let thinking_budget = parse_thinking_budget(raw_budget.as_deref());
         let env_worker = std::env::var("KVDIVE_WORKER_CMD")
             .ok()
             .map(|s| s.trim().to_string())
@@ -452,7 +606,9 @@ impl EngineConfig {
             confirm_destructive: env_on("DIVE_CONFIRM_GATE"),
             visual_max_edge,
             overlay_max_edge,
-            adaptive_think_budget,
+            thinking_mode,
+            thinking_effort,
+            thinking_budget,
             worker: env_worker,
             async_worker: std::env::var("DIVE_ASYNC_WORKER")
                 .map(|v| v == "1")
@@ -490,6 +646,15 @@ impl EngineConfig {
             w.show_terminal = enabled;
         }
         self
+    }
+
+    pub fn thinking_settings(&self) -> ThinkingSettings {
+        ThinkingSettings {
+            mode: self.thinking_mode,
+            effort: self.thinking_effort.clone(),
+            budget: self.thinking_budget,
+        }
+        .normalized()
     }
 }
 
@@ -895,10 +1060,9 @@ impl<T: DesktopBackend + ?Sized> ConfirmGate for T {
 }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_adaptive_think_budget(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(256)
-        .min(1024)
+    parse_thinking_budget(raw)
 }
 
 #[cfg(test)]
@@ -913,6 +1077,64 @@ mod tests {
         assert_eq!(parse_adaptive_think_budget(Some("0")), 0);
         assert_eq!(parse_adaptive_think_budget(Some(" 0 ")), 0);
         assert_eq!(parse_adaptive_think_budget(Some("384")), 384);
-        assert_eq!(parse_adaptive_think_budget(Some("4096")), 1024);
+        assert_eq!(parse_adaptive_think_budget(Some("4096")), 4096);
+        assert_eq!(parse_adaptive_think_budget(Some("32768")), 32_768);
+        assert_eq!(parse_adaptive_think_budget(Some("65536")), 32_768);
+    }
+
+    #[test]
+    fn thinking_mode_serde_and_lossy_parsing() {
+        assert_eq!(ThinkingMode::default(), ThinkingMode::Adaptive);
+        for (raw, expected) in [
+            ("adaptive", ThinkingMode::Adaptive),
+            (" AUTO ", ThinkingMode::Adaptive),
+            ("on", ThinkingMode::On),
+            ("Always", ThinkingMode::On),
+            ("off", ThinkingMode::Off),
+            ("FALSE", ThinkingMode::Off),
+            ("server", ThinkingMode::Server),
+            ("passthrough", ThinkingMode::Server),
+            ("unknown", ThinkingMode::Adaptive),
+            ("", ThinkingMode::Adaptive),
+        ] {
+            assert_eq!(ThinkingMode::from_str_lossy(raw), expected, "raw={:?}", raw);
+        }
+        assert_eq!(ThinkingMode::parse_strict("bogus"), None);
+
+        for (mode, wire) in [
+            (ThinkingMode::Adaptive, "\"adaptive\""),
+            (ThinkingMode::On, "\"on\""),
+            (ThinkingMode::Off, "\"off\""),
+            (ThinkingMode::Server, "\"server\""),
+        ] {
+            let s = serde_json::to_string(&mode).unwrap();
+            assert_eq!(s, wire);
+            let rt: ThinkingMode = serde_json::from_str(&s).unwrap();
+            assert_eq!(rt, mode);
+        }
+    }
+
+    #[test]
+    fn thinking_effort_and_settings_normalize_cleanly() {
+        assert_eq!(normalize_thinking_effort(None), None);
+        assert_eq!(normalize_thinking_effort(Some("")), None);
+        assert_eq!(normalize_thinking_effort(Some("   ")), None);
+        assert_eq!(normalize_thinking_effort(Some("default")), None);
+        assert_eq!(normalize_thinking_effort(Some("AUTO")), None);
+        assert_eq!(normalize_thinking_effort(Some("bogus")), None);
+        assert_eq!(normalize_thinking_effort(Some(" Low ")).as_deref(), Some("low"));
+        assert_eq!(normalize_thinking_effort(Some("MEDIUM")).as_deref(), Some("medium"));
+        assert_eq!(normalize_thinking_effort(Some("High")).as_deref(), Some("high"));
+        assert_eq!(normalize_thinking_effort(Some(" XHigh ")).as_deref(), Some("xhigh"));
+
+        let s = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some(" HIGH ".into()),
+            budget: 99_999,
+        }
+        .normalized();
+        assert_eq!(s.mode, ThinkingMode::On);
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        assert_eq!(s.budget, MAX_THINKING_BUDGET);
     }
 }

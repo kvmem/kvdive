@@ -1,4 +1,6 @@
-use crate::types::{DefaultApp, WorkerConfig};
+use crate::types::{
+    clamp_thinking_budget, normalize_thinking_effort, DefaultApp, ThinkingMode, WorkerConfig,
+};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -20,6 +22,9 @@ pub struct Preferences {
     pub api_mode: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    pub thinking_mode: Option<String>,
+    pub thinking_effort: Option<String>,
+    pub thinking_budget: Option<u32>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
     /// Populated when a settings file exists on disk but failed JSON deserialization.
@@ -40,6 +45,9 @@ pub struct PreferencesPatch {
     pub api_mode: Option<String>,
     pub model: Option<String>,
     pub api_key: Option<Option<String>>,
+    pub thinking_mode: Option<String>,
+    pub thinking_effort: Option<Option<String>>,
+    pub thinking_budget: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +80,12 @@ struct RawSettings {
     model: Option<String>,
     #[serde(default, rename = "apiKey")]
     api_key: Option<String>,
+    #[serde(default, rename = "thinkingMode", alias = "thinking_mode")]
+    thinking_mode: Option<String>,
+    #[serde(default, rename = "thinkingEffort", alias = "thinking_effort")]
+    thinking_effort: Option<String>,
+    #[serde(default, rename = "thinkingBudget", alias = "thinking_budget")]
+    thinking_budget: Option<u32>,
 }
 
 fn default_settings_dirs() -> Vec<PathBuf> {
@@ -257,6 +271,32 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
             }
         }
     }
+    if let Some(ref mode) = patch.thinking_mode {
+        let norm = ThinkingMode::from_str_lossy(mode).as_str();
+        obj.insert(
+            "thinkingMode".into(),
+            serde_json::Value::String(norm.into()),
+        );
+    }
+    if let Some(ref effort_opt) = patch.thinking_effort {
+        match normalize_thinking_effort(effort_opt.as_deref()) {
+            Some(effort) => {
+                obj.insert(
+                    "thinkingEffort".into(),
+                    serde_json::Value::String(effort),
+                );
+            }
+            None => {
+                obj.remove("thinkingEffort");
+            }
+        }
+    }
+    if let Some(budget) = patch.thinking_budget {
+        obj.insert(
+            "thinkingBudget".into(),
+            serde_json::Value::Number(clamp_thinking_budget(budget).into()),
+        );
+    }
 
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -330,6 +370,14 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         .api_key
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
+                    let thinking_mode = parsed
+                        .thinking_mode
+                        .as_deref()
+                        .and_then(ThinkingMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
+                    let thinking_effort =
+                        normalize_thinking_effort(parsed.thinking_effort.as_deref());
+                    let thinking_budget = parsed.thinking_budget.map(clamp_thinking_budget);
                     let mut hints = Vec::new();
                     for (role, app) in &parsed.default_apps {
                         hints.push(format!(
@@ -353,6 +401,9 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         api_mode,
                         model,
                         api_key,
+                        thinking_mode,
+                        thinking_effort,
+                        thinking_budget,
                         prompt_hint: hints.join(" "),
                         source_path: Some(path),
                         parse_error: None,
@@ -442,6 +493,9 @@ mod tests {
                 api_mode: Some("anthropic_messages".into()),
                 model: Some("demo-vl".into()),
                 api_key: Some(Some("dpapi:abc".into())),
+                thinking_mode: Some("on".into()),
+                thinking_effort: Some(Some("HIGH".into())),
+                thinking_budget: Some(4096),
             },
         )
         .expect("save patch");
@@ -464,13 +518,20 @@ mod tests {
         assert_eq!(loaded.api_mode.as_deref(), Some("anthropic_messages"));
         assert_eq!(loaded.model.as_deref(), Some("demo-vl"));
         assert_eq!(loaded.api_key.as_deref(), Some("dpapi:abc"));
+        assert_eq!(loaded.thinking_mode.as_deref(), Some("on"));
+        assert_eq!(loaded.thinking_effort.as_deref(), Some("high"));
+        assert_eq!(loaded.thinking_budget, Some(4096));
 
-        // Clearing input_device and api_key removes them cleanly
+        // Clearing input_device, api_key, and thinking_effort removes them cleanly;
+        // explicit budget 0 roundtrips cleanly.
         save_preferences_patch(
             &path,
             &PreferencesPatch {
                 input_device: Some(None),
                 api_key: Some(None),
+                thinking_mode: Some("server".into()),
+                thinking_effort: Some(None),
+                thinking_budget: Some(0),
                 ..Default::default()
             },
         )
@@ -479,6 +540,21 @@ mod tests {
         assert!(loaded2.input_device.is_none());
         assert!(loaded2.api_key.is_none());
         assert_eq!(loaded2.voice_mode.as_deref(), Some("session"));
+        assert_eq!(loaded2.thinking_mode.as_deref(), Some("server"));
+        assert!(loaded2.thinking_effort.is_none());
+        assert_eq!(loaded2.thinking_budget, Some(0));
+
+        // Over-range budget clamps cleanly to 32768
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                thinking_budget: Some(99_999),
+                ..Default::default()
+            },
+        )
+        .expect("clamp patch");
+        let loaded3 = load_preferences(Some(&dir));
+        assert_eq!(loaded3.thinking_budget, Some(32_768));
         let _ = fs::remove_dir_all(&dir);
     }
 

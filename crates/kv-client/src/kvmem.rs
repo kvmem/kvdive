@@ -2026,7 +2026,10 @@ impl KvMemClient {
                     finish_reason = Some(fr.to_string());
                 }
                 let delta = &v["choices"][0]["delta"];
-                if let Some(rc) = delta["reasoning_content"].as_str() {
+                if let Some(rc) = delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str())
+                {
                     if !rc.is_empty() {
                         total_reasoning_bytes += rc.len();
                     }
@@ -3691,5 +3694,46 @@ mod tests {
             chain,
             msg
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_stream_request_preserves_or_omits_thinking_fields_across_modes() {
+        let client = KvMemClient::new("http://127.0.0.1:18200", false, false);
+        let payload_on = json!({
+            "model": "qwen4",
+            "max_tokens": 3072,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 2048,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (path_oa, bytes_oa) = client
+            .prepare_stream_request(LlmApiMode::OpenAiCompatible, &payload_on)
+            .await
+            .unwrap();
+        assert_eq!(path_oa, "/v1/chat/completions");
+        let parsed_oa: Value = serde_json::from_slice(&bytes_oa).unwrap();
+        assert_eq!(parsed_oa["chat_template_kwargs"]["enable_thinking"], json!(true));
+        assert_eq!(parsed_oa["reasoning_budget_tokens"], json!(2048));
+        assert_eq!(parsed_oa["reasoning_effort"], json!("high"));
+
+        // Server mode omits thinking fields cleanly across all 3 API modes
+        let payload_srv = json!({
+            "model": "qwen4",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        for mode in [
+            LlmApiMode::OpenAiCompatible,
+            LlmApiMode::OpenAiResponses,
+            LlmApiMode::AnthropicMessages,
+        ] {
+            let (_, bytes) = client.prepare_stream_request(mode, &payload_srv).await.unwrap();
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(parsed.get("chat_template_kwargs").is_none());
+            assert!(parsed.get("reasoning_budget_tokens").is_none());
+            assert!(parsed.get("reasoning_effort").is_none());
+            assert!(parsed.get("reasoning").is_none());
+        }
     }
 }

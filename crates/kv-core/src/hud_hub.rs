@@ -20,6 +20,14 @@ fn default_api_mode() -> String {
     "openai_compatible".into()
 }
 
+fn default_thinking_mode() -> String {
+    "adaptive".into()
+}
+
+fn default_thinking_budget() -> u32 {
+    crate::types::DEFAULT_THINKING_BUDGET
+}
+
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSettingsState {
@@ -30,6 +38,12 @@ pub struct HudSettingsState {
     pub has_api_key: bool,
     pub endpoint_ok: bool,
     pub endpoint_detail: String,
+    #[serde(default = "default_thinking_mode")]
+    pub thinking_mode: String,
+    #[serde(default)]
+    pub thinking_effort: String,
+    #[serde(default = "default_thinking_budget")]
+    pub thinking_budget: u32,
     pub voice_available: bool,
     pub voice_backend: String,
     pub voice_mode: String,
@@ -60,6 +74,9 @@ impl Default for HudSettingsState {
             has_api_key: false,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
+            thinking_mode: default_thinking_mode(),
+            thinking_effort: String::new(),
+            thinking_budget: default_thinking_budget(),
             voice_available: false,
             voice_backend: "文字模式".into(),
             voice_mode: "session".into(),
@@ -106,6 +123,12 @@ pub struct HudSettingsPatch {
     pub model: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub thinking_mode: Option<String>,
+    #[serde(default)]
+    pub thinking_effort: Option<String>,
+    #[serde(default)]
+    pub thinking_budget: Option<u32>,
 }
 
 /// Unified user/system HUD signal shared across Windows and Linux runtimes.
@@ -122,7 +145,7 @@ pub enum HudSignal {
     ToggleVoiceSession,
     PttState(bool),
     ToggleAutostart,
-    UpdateSettings(HudSettingsPatch),
+    UpdateSettings(Box<HudSettingsPatch>),
     ProbeHealth,
     PowerResume,
     Quit,
@@ -193,7 +216,7 @@ pub enum HudUiAction {
     ConfirmDecision { decision: String },
     DrawerChanged { open: bool },
     SpotlightChanged { open: bool },
-    UpdateSettings(HudSettingsPatch),
+    UpdateSettings(Box<HudSettingsPatch>),
     ProbeHealth,
     Quit,
 }
@@ -1073,7 +1096,10 @@ mod tests {
             .json(&serde_json::json!({
                 "type": "update_settings",
                 "voice_mode": "ptt",
-                "confirm_destructive": false
+                "confirm_destructive": false,
+                "thinking_mode": "on",
+                "thinking_effort": "high",
+                "thinking_budget": 2048
             }))
             .send()
             .await
@@ -1085,12 +1111,28 @@ mod tests {
             .unwrap();
         assert_eq!(
             sig2,
-            HudSignal::UpdateSettings(HudSettingsPatch {
+            HudSignal::UpdateSettings(Box::new(HudSettingsPatch {
                 voice_mode: Some("ptt".into()),
                 confirm_destructive: Some(false),
+                thinking_mode: Some("on".into()),
+                thinking_effort: Some("high".into()),
+                thinking_budget: Some(2048),
                 ..Default::default()
-            })
+            }))
         );
+
+        // Verify HudSettingsState defaults and round-trip serialization with thinking fields
+        let def_settings = HudSettingsState::default();
+        assert_eq!(def_settings.thinking_mode, "adaptive");
+        assert_eq!(def_settings.thinking_effort, "");
+        assert_eq!(def_settings.thinking_budget, 256);
+        let mut custom_settings = def_settings.clone();
+        custom_settings.thinking_mode = "server".into();
+        custom_settings.thinking_effort = "xhigh".into();
+        custom_settings.thinking_budget = 0;
+        let roundtrip: HudSettingsState =
+            serde_json::from_value(serde_json::to_value(&custom_settings).unwrap()).unwrap();
+        assert_eq!(roundtrip, custom_settings);
 
         let r_probe = client
             .post(format!(
