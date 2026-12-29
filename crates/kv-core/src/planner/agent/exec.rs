@@ -3601,6 +3601,7 @@ pub(super) async fn execute_agent_tool(
             };
             let proxy_url = workers.proxy_base_url().await;
             let mcp_bridge = workers.mcp_bridge().await;
+            let _fg_suspend = workers.suspend_foreground();
             let outcome = run_worker_with_proxy_and_mcp(
                 worker_cfg,
                 task,
