@@ -7,7 +7,7 @@ use crate::protocol::{
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -520,6 +520,7 @@ struct CacheState {
     seed_age: HashMap<String, u32>,
     needs_reseed: HashSet<String>,
     steering: bool,
+    reasoning_budget_unsupported: bool,
     bg_cancel: Option<CancellationToken>,
     caps: ServerCapabilities,
     turn_stats: TurnKvStats,
@@ -714,6 +715,7 @@ impl KvMemClient {
             ctrl.cancel_with_server_interrupt(false);
         }
         st.caps = ServerCapabilities::default();
+        st.reasoning_budget_unsupported = false;
         st.seeds.clear();
         st.seed_age.clear();
         st.needs_reseed.clear();
@@ -723,7 +725,16 @@ impl KvMemClient {
 
     /// Force the next `probe_capabilities()` call to re-query the server live.
     pub async fn reset_capabilities(&self) {
-        self.state.lock().await.caps = ServerCapabilities::default();
+        let mut st = self.state.lock().await;
+        st.caps = ServerCapabilities::default();
+        st.reasoning_budget_unsupported = false;
+    }
+
+    /// True once the current endpoint has rejected `reasoning_budget_tokens`
+    /// (for example because the server's chat template lacks thinking markers),
+    /// causing subsequent requests to omit the budget field proactively.
+    pub async fn reasoning_budget_unsupported(&self) -> bool {
+        self.state.lock().await.reasoning_budget_unsupported
     }
 
     /// Check whether either a local KVMem server (`/health` / `/metrics`) or a standard
@@ -1220,8 +1231,7 @@ impl KvMemClient {
             .unwrap_or(0);
         let cached_tokens = dp["cached_tokens"]
             .as_u64()
-            .or_else(|| body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .unwrap_or(0);
+            .unwrap_or_else(|| extract_cached_tokens(&body["usage"]));
         let prefill_ms = dp["prefill_ms"].as_f64().unwrap_or(0.0).round() as u64;
         let preempted = dp["preempted"].as_bool().unwrap_or(false);
 
@@ -1369,8 +1379,7 @@ impl KvMemClient {
             .unwrap_or(0);
         let cached_tokens = dp["cached_tokens"]
             .as_u64()
-            .or_else(|| body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .unwrap_or(0);
+            .unwrap_or_else(|| extract_cached_tokens(&body["usage"]));
         let prefill_ms = dp["prefill_ms"].as_f64().unwrap_or(0.0).round() as u64;
         let preempted = dp["preempted"].as_bool().unwrap_or(false);
 
@@ -1603,8 +1612,7 @@ impl KvMemClient {
             .unwrap_or(0);
         let cached_tokens = dp["cached_tokens"]
             .as_u64()
-            .or_else(|| body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
-            .unwrap_or(0);
+            .unwrap_or_else(|| extract_cached_tokens(&body["usage"]));
         let prefill_ms = dp["prefill_ms"].as_f64().unwrap_or(0.0).round() as u64;
         let raw_status = dp["status"].as_str().unwrap_or("");
         let dp_preempted = dp["preempted"].as_bool().unwrap_or(false);
@@ -2086,41 +2094,67 @@ impl KvMemClient {
         let mut request_payload = payload.clone();
         let base_url = self.base_url();
         omni::apply_omni_request_fields_for_endpoint(&mut request_payload, false, &base_url);
-        let codesign = self.state.lock().await.caps.has_codesign();
-        omni::strip_stock_extensions(&mut request_payload, codesign);
-        let t0 = Instant::now();
-        let req = self
-            .http_client()
-            .post(self.endpoint_url("/v1/chat/completions"))
-            .header("authorization", self.auth_header())
-            .header("content-type", "application/json")
-            .timeout(timeout)
-            .json(&request_payload)
-            .send();
-        let resp = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-            r = req => match r {
-                Ok(resp) => resp,
-                Err(e) => {
-                    let detail = format_error_chain(&e);
-                    return Err(anyhow::Error::new(e).context(format!(
-                        "KVMem HTTP error after {:.1}s: {}",
-                        t0.elapsed().as_secs_f64(),
-                        detail
-                    )));
-                }
-            },
+        let (codesign, budget_unsupported) = {
+            let st = self.state.lock().await;
+            (st.caps.has_codesign(), st.reasoning_budget_unsupported)
         };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "KVMem HTTP {}: {}",
-                status,
-                truncate_utf8(&body, 200)
-            ));
+        omni::strip_stock_extensions(&mut request_payload, codesign);
+        if budget_unsupported {
+            strip_reasoning_budget_fields(&mut request_payload);
         }
+        let t0 = Instant::now();
+        let resp = {
+            let mut attempt = 0u8;
+            loop {
+                let req = self
+                    .http_client()
+                    .post(self.endpoint_url("/v1/chat/completions"))
+                    .header("authorization", self.auth_header())
+                    .header("content-type", "application/json")
+                    .timeout(timeout)
+                    .json(&request_payload)
+                    .send();
+                let resp = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
+                    r = req => match r {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            let detail = format_error_chain(&e);
+                            return Err(anyhow::Error::new(e).context(format!(
+                                "KVMem HTTP error after {:.1}s: {}",
+                                t0.elapsed().as_secs_f64(),
+                                detail
+                            )));
+                        }
+                    },
+                };
+                if resp.status().is_success() {
+                    break resp;
+                }
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if attempt == 0
+                    && payload_has_reasoning_budget(&request_payload)
+                    && is_reasoning_budget_rejection(status, &body)
+                {
+                    attempt = 1;
+                    self.state.lock().await.reasoning_budget_unsupported = true;
+                    strip_reasoning_budget_fields(&mut request_payload);
+                    tracing::warn!(
+                        "endpoint rejected reasoning_budget_tokens (HTTP {}: {}); latching off and retrying once without budget field",
+                        status,
+                        truncate_utf8(body.trim(), 200)
+                    );
+                    continue;
+                }
+                return Err(anyhow!(
+                    "KVMem HTTP {}: {}",
+                    status,
+                    truncate_utf8(&body, 200)
+                ));
+            }
+        };
         let body: Value = tokio::select! {
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
             b = resp.json() => b.context("KVMem invalid JSON")?,
@@ -2138,7 +2172,8 @@ impl KvMemClient {
         let finish_reason = body["choices"][0]["finish_reason"]
             .as_str()
             .map(|s| s.to_string());
-        let usage = parse_usage(&body["usage"]);
+        let mut usage = parse_usage(&body["usage"]);
+        apply_timings_cache_fallback(&mut usage, body["timings"]["cache_n"].as_u64());
         if finish_reason.as_deref() == Some("error") && content.is_empty() && tool_calls.is_empty() {
             return Err(anyhow!("KVMem engine error (finish_reason=error)"));
         }
@@ -2256,10 +2291,7 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
-        let mode = self.api_mode();
-        let (path, body_bytes) = self.prepare_stream_request(mode, payload).await?;
-        let timeouts = StreamTimeouts::for_request(timeout, body_bytes.len());
-        self.complete_stream_prepared(mode, path, body_bytes, timeouts, cancel, on_progress)
+        self.complete_stream_with_optional_timeouts(payload, Some(timeout), None, cancel, on_progress)
             .await
     }
 
@@ -2275,10 +2307,74 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
-        let mode = self.api_mode();
-        let (path, body_bytes) = self.prepare_stream_request(mode, payload).await?;
-        self.complete_stream_prepared(mode, path, body_bytes, timeouts, cancel, on_progress)
+        self.complete_stream_with_optional_timeouts(payload, None, Some(timeouts), cancel, on_progress)
             .await
+    }
+
+    async fn complete_stream_with_optional_timeouts<F>(
+        &self,
+        payload: &Value,
+        idle_timeout: Option<Duration>,
+        explicit_timeouts: Option<StreamTimeouts>,
+        cancel: CancellationToken,
+        on_progress: F,
+    ) -> Result<ChatResult>
+    where
+        F: FnMut(StreamProgress) + Send,
+    {
+        let mode = self.api_mode();
+        let can_retry = mode == LlmApiMode::OpenAiCompatible
+            && payload_has_reasoning_budget(payload)
+            && !self.reasoning_budget_unsupported().await;
+        let (path, body_bytes) = self.prepare_stream_request(mode, payload).await?;
+        let timeouts = explicit_timeouts.unwrap_or_else(|| {
+            StreamTimeouts::for_request(
+                idle_timeout.unwrap_or(Duration::from_secs(60)),
+                body_bytes.len(),
+            )
+        });
+        let (resp, timing) = match self
+            .open_staged_stream(mode, path, body_bytes, timeouts, &cancel, can_retry)
+            .await?
+        {
+            StreamOpenOutcome::Ready(resp, timing) => (resp, timing),
+            StreamOpenOutcome::RetryWithoutReasoningBudget(reason) => {
+                self.state.lock().await.reasoning_budget_unsupported = true;
+                tracing::warn!(
+                    "endpoint rejected reasoning_budget_tokens ({}); latching off and retrying once without budget field",
+                    reason
+                );
+                let mut retry_payload = payload.clone();
+                strip_reasoning_budget_fields(&mut retry_payload);
+                let (retry_path, retry_bytes) =
+                    self.prepare_stream_request(mode, &retry_payload).await?;
+                let retry_timeouts = explicit_timeouts.unwrap_or_else(|| {
+                    StreamTimeouts::for_request(
+                        idle_timeout.unwrap_or(Duration::from_secs(60)),
+                        retry_bytes.len(),
+                    )
+                });
+                match self
+                    .open_staged_stream(mode, retry_path, retry_bytes, retry_timeouts, &cancel, false)
+                    .await?
+                {
+                    StreamOpenOutcome::Ready(resp, timing) => (resp, timing),
+                    StreamOpenOutcome::RetryWithoutReasoningBudget(_) => unreachable!(),
+                }
+            }
+        };
+        let t0 = timing.t0;
+        let reader = timing.into_reader(resp.bytes_stream());
+        match mode {
+            LlmApiMode::OpenAiCompatible => {
+                self.consume_stream_openai_compatible(reader, t0, cancel, on_progress)
+                    .await
+            }
+            mode => {
+                self.consume_stream_provider(mode, reader, t0, cancel, on_progress)
+                    .await
+            }
+        }
     }
 
     async fn prepare_stream_request(
@@ -2295,8 +2391,14 @@ impl KvMemClient {
                 self.enrich_codesign_fields(&mut p).await;
                 let base_url = self.base_url();
                 omni::apply_omni_request_fields_for_endpoint(&mut p, true, &base_url);
-                let codesign = self.state.lock().await.caps.has_codesign();
+                let (codesign, budget_unsupported) = {
+                    let st = self.state.lock().await;
+                    (st.caps.has_codesign(), st.reasoning_budget_unsupported)
+                };
                 omni::strip_stock_extensions(&mut p, codesign);
+                if budget_unsupported {
+                    strip_reasoning_budget_fields(&mut p);
+                }
                 let body = serde_json::to_vec(&p).context("KVMem serialize stream payload")?;
                 Ok(("/v1/chat/completions", body))
             }
@@ -2320,7 +2422,8 @@ impl KvMemClient {
         body_bytes: Vec<u8>,
         timeouts: StreamTimeouts,
         cancel: &CancellationToken,
-    ) -> Result<(reqwest::Response, StagedStreamTiming)> {
+        can_retry_reasoning_budget: bool,
+    ) -> Result<StreamOpenOutcome> {
         let label = if mode == LlmApiMode::OpenAiCompatible {
             "KVMem"
         } else {
@@ -2389,6 +2492,11 @@ impl KvMemClient {
                 }
             };
             let trimmed = body.trim();
+            if can_retry_reasoning_budget && is_reasoning_budget_rejection(status, trimmed) {
+                return Ok(StreamOpenOutcome::RetryWithoutReasoningBudget(
+                    truncate_utf8(trimmed, 200).to_string(),
+                ));
+            }
             if trimmed.is_empty() {
                 return Err(anyhow!("{} stream HTTP {}", timing.label, status));
             }
@@ -2405,36 +2513,7 @@ impl KvMemClient {
             ));
         }
 
-        Ok((resp, timing))
-    }
-
-    async fn complete_stream_prepared<F>(
-        &self,
-        mode: LlmApiMode,
-        path: &str,
-        body_bytes: Vec<u8>,
-        timeouts: StreamTimeouts,
-        cancel: CancellationToken,
-        on_progress: F,
-    ) -> Result<ChatResult>
-    where
-        F: FnMut(StreamProgress) + Send,
-    {
-        let (resp, timing) = self
-            .open_staged_stream(mode, path, body_bytes, timeouts, &cancel)
-            .await?;
-        let t0 = timing.t0;
-        let reader = timing.into_reader(resp.bytes_stream());
-        match mode {
-            LlmApiMode::OpenAiCompatible => {
-                self.consume_stream_openai_compatible(reader, t0, cancel, on_progress)
-                    .await
-            }
-            mode => {
-                self.consume_stream_provider(mode, reader, t0, cancel, on_progress)
-                    .await
-            }
-        }
+        Ok(StreamOpenOutcome::Ready(resp, timing))
     }
 
     async fn consume_stream_openai_compatible<S, B, F>(
@@ -2454,6 +2533,7 @@ impl KvMemClient {
         let mut audio_bytes = Vec::new();
         let mut audio_started = false;
         let mut usage = Usage::default();
+        let mut timings_cache_n: Option<u64> = None;
         let mut finish_reason: Option<String> = None;
         let mut stream_error: Option<String> = None;
         let mut ttft_ms = 0u64;
@@ -2489,6 +2569,9 @@ impl KvMemClient {
                 }
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     usage = parse_usage(u);
+                }
+                if let Some(cn) = v["timings"]["cache_n"].as_u64() {
+                    timings_cache_n = Some(cn);
                 }
                 if let Some(fr) = v["choices"][0]["finish_reason"]
                     .as_str()
@@ -2623,6 +2706,7 @@ impl KvMemClient {
                 }
             })
             .collect();
+        apply_timings_cache_fallback(&mut usage, timings_cache_n);
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         let final_ttft = if ttft_ms == 0 { elapsed_ms } else { ttft_ms };
         self.record_call_usage(&usage, final_ttft).await;
@@ -2768,13 +2852,83 @@ impl KvMemClient {
     }
 }
 
+enum StreamOpenOutcome {
+    Ready(reqwest::Response, StagedStreamTiming),
+    RetryWithoutReasoningBudget(String),
+}
+
+fn payload_has_reasoning_budget(payload: &Value) -> bool {
+    payload.get("reasoning_budget_tokens").is_some()
+        || payload.get("thinking_budget_tokens").is_some()
+}
+
+fn strip_reasoning_budget_fields(payload: &mut Value) -> bool {
+    let Some(obj) = payload.as_object_mut() else {
+        return false;
+    };
+    let r1 = obj.remove("reasoning_budget_tokens").is_some();
+    let r2 = obj.remove("thinking_budget_tokens").is_some();
+    r1 || r2
+}
+
+/// Detect HTTP 400/422 rejections specifically caused by sending
+/// `reasoning_budget_tokens` / `thinking_budget_tokens` to an OpenAI-compatible
+/// server or chat template that cannot enforce thinking budgets (for example
+/// `llama-kvmem-server` returning `"the current chat template has no usable
+/// thinking markers; cannot enforce reasoning_budget_tokens"`).
+fn is_reasoning_budget_rejection(status: StatusCode, body: &str) -> bool {
+    if status != StatusCode::BAD_REQUEST && status != StatusCode::UNPROCESSABLE_ENTITY {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("no usable thinking markers") {
+        return true;
+    }
+    let mentions_budget = lower.contains("reasoning_budget_tokens")
+        || lower.contains("thinking_budget_tokens");
+    if !mentions_budget {
+        return false;
+    }
+    [
+        "cannot enforce",
+        "unsupported",
+        "unknown",
+        "unrecognized",
+        "unexpected",
+        "extra inputs are not permitted",
+        "not allowed",
+        "not supported",
+        "invalid",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn extract_cached_tokens(usage: &Value) -> u64 {
+    usage["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())
+        .or_else(|| usage["cache_read_input_tokens"].as_u64())
+        .unwrap_or(0)
+}
+
+fn apply_timings_cache_fallback(usage: &mut Usage, timings_cache_n: Option<u64>) {
+    if usage.cached_tokens == 0 {
+        if let Some(cn) = timings_cache_n.filter(|&c| c > 0) {
+            usage.cached_tokens = if usage.prompt_tokens > 0 {
+                cn.min(usage.prompt_tokens)
+            } else {
+                cn
+            };
+        }
+    }
+}
+
 fn parse_usage(v: &Value) -> Usage {
     Usage {
         prompt_tokens: v["prompt_tokens"].as_u64().unwrap_or(0),
         completion_tokens: v["completion_tokens"].as_u64().unwrap_or(0),
-        cached_tokens: v["prompt_tokens_details"]["cached_tokens"]
-            .as_u64()
-            .unwrap_or(0),
+        cached_tokens: extract_cached_tokens(v),
     }
 }
 
@@ -5436,5 +5590,240 @@ mod tests {
             "non-KVMem servers must keep agent warmup on LANE_AGENT for same-key cache hits"
         );
         assert!(req.get("kv_pin").is_none());
+    }
+
+    #[test]
+    fn parse_usage_supports_prompt_cache_hit_tokens_and_timings_fallback() {
+        let u_openai = parse_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 800},
+            "prompt_cache_hit_tokens": 500
+        }));
+        assert_eq!(u_openai.cached_tokens, 800);
+
+        let u_llamacpp = parse_usage(&json!({
+            "prompt_tokens": 1200,
+            "completion_tokens": 64,
+            "prompt_cache_hit_tokens": 1150,
+            "prompt_cache_miss_tokens": 50
+        }));
+        assert_eq!(u_llamacpp.cached_tokens, 1150);
+
+        let u_anthropic = parse_usage(&json!({
+            "prompt_tokens": 900,
+            "completion_tokens": 20,
+            "cache_read_input_tokens": 700
+        }));
+        assert_eq!(u_anthropic.cached_tokens, 700);
+
+        let mut u_timings = parse_usage(&json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 30
+        }));
+        assert_eq!(u_timings.cached_tokens, 0);
+        apply_timings_cache_fallback(&mut u_timings, Some(1500));
+        assert_eq!(u_timings.cached_tokens, 1000, "cache_n must clamp to prompt_tokens");
+    }
+
+    #[tokio::test]
+    async fn stream_reads_prompt_cache_hit_tokens_and_timings_cache_n() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for call_idx in 0..2usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut sock).await;
+                let sse = if call_idx == 0 {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":5,\"prompt_cache_hit_tokens\":920,\"prompt_cache_miss_tokens\":80}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                } else {
+                    // Timings arrives before usage; usage omits cached_tokens entirely.
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok2\"},\"finish_reason\":\"stop\"}],\"timings\":{\"cache_n\":840}}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":4}}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "default",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let r1 = client
+            .complete_stream(&payload, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(r1.usage.prompt_tokens, 1000);
+        assert_eq!(r1.usage.cached_tokens, 920);
+
+        let r2 = client
+            .complete_stream(&payload, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(r2.usage.prompt_tokens, 900);
+        assert_eq!(r2.usage.cached_tokens, 840);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_retries_once_and_latches_on_reasoning_budget_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = seen_bodies.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (_head, body_bytes) = read_http_request(&mut sock).await;
+                let req: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                seen_bg.lock().unwrap().push(req.clone());
+                if req.get("reasoning_budget_tokens").is_some() {
+                    let err = r#"{"error":"the current chat template has no usable thinking markers; cannot enforce reasoning_budget_tokens"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err.len(),
+                        err
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":450}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        assert!(!client.reasoning_budget_unsupported().await);
+        let payload = json!({
+            "model": "default",
+            "max_tokens": 128,
+            "reasoning_budget_tokens": 256,
+            "messages": [{"role": "user", "content": "save file"}]
+        });
+
+        // First call: 400 rejection triggers latch and single retry without budget field.
+        let r1 = client
+            .complete_stream(&payload, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(r1.content, "done");
+        assert_eq!(r1.usage.cached_tokens, 450);
+        assert!(client.reasoning_budget_unsupported().await);
+        assert_eq!(seen_bodies.lock().unwrap().len(), 2);
+        assert!(seen_bodies.lock().unwrap()[0].get("reasoning_budget_tokens").is_some());
+        assert!(seen_bodies.lock().unwrap()[1].get("reasoning_budget_tokens").is_none());
+
+        // Second call: budget field is stripped proactively (only 1 HTTP request).
+        let r2 = client
+            .complete_stream(&payload, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(r2.content, "done");
+        assert_eq!(seen_bodies.lock().unwrap().len(), 3);
+        assert!(seen_bodies.lock().unwrap()[2].get("reasoning_budget_tokens").is_none());
+
+        // Switching endpoints resets the latch cleanly.
+        client.reconfigure(format!("http://{}", addr), None).await;
+        assert!(!client.reasoning_budget_unsupported().await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_does_not_retry_unrelated_http_400() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_bg = count.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let err = r#"{"error":"context length exceeded"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        let payload = json!({
+            "model": "default",
+            "max_tokens": 128,
+            "reasoning_budget_tokens": 256,
+            "messages": [{"role": "user", "content": "too long"}]
+        });
+        let err = client
+            .complete_stream(&payload, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("context length exceeded"));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!client.reasoning_budget_unsupported().await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn json_raw_retries_once_and_parses_prompt_cache_hit_tokens() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, body, _idx| match path {
+            "/v1/chat/completions" if body.get("reasoning_budget_tokens").is_some() => (
+                400,
+                json!({"error": "reasoning_budget_tokens: extra inputs are not permitted"}),
+            ),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 800, "completion_tokens": 4, "prompt_cache_hit_tokens": 760}
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let payload = json!({
+            "model": "default",
+            "max_tokens": 32,
+            "reasoning_budget_tokens": 256,
+            "messages": [{"role": "user", "content": "ping"}]
+        });
+        let res = client
+            .complete_json_raw(&payload, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(res.content, "ok");
+        assert_eq!(res.usage.cached_tokens, 760);
+        assert!(client.reasoning_budget_unsupported().await);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        server.abort();
     }
 }
