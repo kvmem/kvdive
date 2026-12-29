@@ -1289,6 +1289,7 @@ impl AgentSession {
         let mut visual_noop_nudged = false;
         let mut last_noop_click_pt: Option<(i32, i32)> = None;
         let mut last_noop_req_pt: Option<(i32, i32)> = None;
+        let mut last_noop_was_drag = false;
         let mut nearby_noop_streak = 0usize;
         let mut nearby_noop_nudged = false;
         let mut total_no_change_streak = 0usize;
@@ -1318,6 +1319,7 @@ impl AgentSession {
         let mut prev_call_had_prefix_hit = false;
         let mut last_clicked_control: Option<String> = None;
         let mut stopped_by_repeat = false;
+        let mut hard_block_repeat = false;
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
         let mut same_out_nudges_total = 0usize;
@@ -1350,7 +1352,6 @@ impl AgentSession {
         let mut saw_explicit_save_after_edit = false;
         let mut visual_mutations = 0usize;
         let mut commit_action_performed = false;
-        let mut last_visual_unlabeled_click = false;
         let mut final_verify_nudged = false;
 
         let max_ctx = caps.effective_max_context();
@@ -1660,8 +1661,7 @@ impl AgentSession {
                             saw_explicit_save_after_edit,
                             visual_only_window,
                             visual_mutations,
-                            commit_action_performed: commit_action_performed
-                                || (visual_only_window && last_visual_unlabeled_click),
+                            commit_action_performed,
                             took_screenshot_this_turn,
                             action_since_last_shot,
                             active_window_title: active_title_opt.as_deref(),
@@ -1985,7 +1985,7 @@ impl AgentSession {
                                         model_img = decorated;
                                         last_region = None;
                                         img_caption = format!(
-                                            "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            "[LIVE SCREENSHOT #{} — current window state; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY]",
                                             screenshot_seq
                                         );
                                     } else {
@@ -2186,6 +2186,7 @@ impl AgentSession {
                                 } else if blocked_worker_poll {
                                     worker_status_polls += 1;
                                     stopped_by_repeat = true;
+                                    hard_block_repeat = true;
                                     (
                                         json!({
                                             "ok": false,
@@ -2199,6 +2200,7 @@ impl AgentSession {
                                 } else if blocked_reload_spam {
                                     reload_key_attempts += 1;
                                     stopped_by_repeat = true;
+                                    hard_block_repeat = true;
                                     (
                                         json!({
                                             "ok": false,
@@ -2480,15 +2482,6 @@ impl AgentSession {
                             "click_point" | "drag_point" | "draw_path"
                         ) {
                             visual_mutations += 1;
-                            last_visual_unlabeled_click = tc.name == "click_point"
-                                && serde_json::from_str::<Value>(&tc.arguments)
-                                    .ok()
-                                    .and_then(|a| {
-                                        a.get("target")
-                                            .and_then(|v| v.as_str())
-                                            .map(|s| s.trim().is_empty())
-                                    })
-                                    .unwrap_or(true);
                         }
                         if matches!(tc.name.as_str(), "drag_point" | "send_keys")
                             && !out_text.contains("\"no_op\":true")
@@ -2835,7 +2828,7 @@ impl AgentSession {
                                     let som_line = format_som_table(&last_som_candidates);
                                     img_caption = if som_line.is_empty() {
                                         format!(
-                                            "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            "[LIVE SCREENSHOT #{} — current window state; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY]",
                                             screenshot_seq
                                         )
                                     } else {
@@ -2885,11 +2878,17 @@ impl AgentSession {
                                 .get("active_window_id")
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("");
-                            let switched_away = v.get("title_changed").and_then(|x| x.as_bool())
+                            let active_wid_changed = v
+                                .get("active_window_changed")
+                                .and_then(|x| x.as_bool())
                                 == Some(true)
                                 || (!active_wid.is_empty()
                                     && !clicked_wid.is_empty()
                                     && active_wid != clicked_wid);
+                            let title_changed_now =
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true);
+                            let in_window_nav = title_changed_now && !active_wid_changed;
+                            let switched_away = active_wid_changed;
                             if switched_away {
                                 last_visual = None;
                                 last_pointer = None;
@@ -2897,6 +2896,23 @@ impl AgentSession {
                                 last_som_candidates.clear();
                                 visual_only_window = false;
                                 skip_uia_diff_canvas = false;
+                            } else if in_window_nav {
+                                // Same window navigated to another tab/page: drop stale pixel frame
+                                // and crosshair from the previous tab, while preserving
+                                // `visual_only_window` when `last_ctrl_map` is empty (0-UIA window)
+                                // so post-navigation auto-screenshots remain enabled.
+                                if last_ctrl_map.is_empty() {
+                                    if last_visual.is_some() {
+                                        visual_only_window = true;
+                                    }
+                                } else {
+                                    visual_only_window = false;
+                                    skip_uia_diff_canvas = false;
+                                }
+                                last_visual = None;
+                                last_pointer = None;
+                                just_zoomed_win = None;
+                                last_som_candidates.clear();
                             } else if let (Some(wid), Some(arr)) = (
                                 v.get("window_id").and_then(|x| x.as_str()),
                                 v.get("clicked").and_then(|x| x.as_array()),
@@ -2947,6 +2963,10 @@ impl AgentSession {
                                 .get("button")
                                 .and_then(|x| x.as_str())
                                 .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
+                            let is_zero_uia_tab_nav = tc.name == "send_keys"
+                                && v.get("tab_nav_shortcut").and_then(|x| x.as_bool())
+                                    == Some(true)
+                                && (visual_only_window || last_ctrl_map.is_empty());
                             let send_keys_allows_auto = if tc.name == "send_keys" {
                                 let has_mod = v
                                     .get("has_modifier")
@@ -2971,14 +2991,16 @@ impl AgentSession {
                                                     .is_some_and(|s| s.contains("value="))
                                             })
                                         });
-                                (!has_mod || is_canvas_edit)
+                                ((!has_mod || is_canvas_edit)
                                     && (visual_only_window
-                                        || (last_visual.is_some() && !has_editable_ui_diff))
+                                        || (last_visual.is_some() && !has_editable_ui_diff)))
+                                    || is_zero_uia_tab_nav
                             } else {
                                 true
                             };
                             let force_canvas_auto_shot =
-                                matches!(tc.name.as_str(), "draw_path" | "drag_point");
+                                matches!(tc.name.as_str(), "draw_path" | "drag_point")
+                                    || is_zero_uia_tab_nav;
                             if is_last_in_batch
                                 && include_vision
                                 && img_opt.is_none()
@@ -3257,12 +3279,12 @@ impl AgentSession {
                                             };
                                             img_caption = if som_line.is_empty() {
                                                 format!(
-                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; inspect ONLY this latest image and proceed directly without calling screenshot() again]",
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY and proceed directly without calling screenshot() again]",
                                                     screenshot_seq
                                                 )
                                             } else {
                                                 format!(
-                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first]\n{}",
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; read normalized 0..1000 coordinates off the 100..900 border rulers (NEVER raw pixels), pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first]\n{}",
                                                     screenshot_seq, som_line
                                                 )
                                             };
@@ -3527,9 +3549,11 @@ impl AgentSession {
                             });
                             if near_clicked || near_req {
                                 nearby_noop_streak += 1;
+                                last_noop_was_drag = tc.name == "drag_point";
                             } else if clicked_pt.is_some() || req_pt.is_some() {
                                 last_noop_click_pt = clicked_pt;
                                 last_noop_req_pt = req_pt;
+                                last_noop_was_drag = tc.name == "drag_point";
                                 nearby_noop_streak = 1;
                                 nearby_noop_nudged = false;
                             }
@@ -3540,6 +3564,7 @@ impl AgentSession {
                         visual_noop_nudged = false;
                         last_noop_click_pt = None;
                         last_noop_req_pt = None;
+                        last_noop_was_drag = false;
                         nearby_noop_streak = 0;
                         nearby_noop_nudged = false;
                     }
@@ -3913,12 +3938,20 @@ impl AgentSession {
                 let (nx, ny) = last_noop_click_pt
                     .or(last_noop_req_pt)
                     .unwrap_or((0, 0));
-                self.history.push(json!({
-                    "role": "user",
-                    "content": format!(
+                let nudge = if last_noop_was_drag {
+                    format!(
+                        "SYSTEM CHECK: Your last 2 `drag_point` calls starting near ({}, {}) both produced `visual_changed=false`. Do NOT assume a popup is blocking input — compare the red start crosshair `({},{})` on the latest screenshot against the 100..900 border rulers (red dashed lines = 500,500; NEVER use raw pixel coords) and shift `(from_x, from_y)` directly onto the draggable knob/item center (or, for a slider track, call `click_point(x, y, refine=false)` directly at the desired position along the track instead of dragging).",
+                        nx, ny, nx, ny
+                    )
+                } else {
+                    format!(
                         "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or pick a distinct Set-of-Mark `#id` / different target cell instead of nudging nearby again.",
                         nx, ny
                     )
+                };
+                self.history.push(json!({
+                    "role": "user",
+                    "content": nudge
                 }));
             } else if total_no_change_streak == 3
                 && !total_no_change_nudged
@@ -3978,6 +4011,51 @@ impl AgentSession {
             }
 
             if stopped_by_repeat {
+                let pending_verify_nudge = if !final_verify_nudged && !hard_block_repeat {
+                    final_verify::check_uncommitted_ui_action(
+                        prompt,
+                        "",
+                        &last_ctrl_map,
+                        visual_only_window,
+                        visual_mutations,
+                        commit_action_performed,
+                    )
+                    .or_else(|| {
+                        final_verify::check_multi_subgoal_visual_checklist(
+                            prompt,
+                            "",
+                            visual_only_window,
+                            visual_mutations,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(nudge) = pending_verify_nudge {
+                    tracing::warn!(
+                        "agent granting one final verification nudge turn before stopped_by_repeat exit: {}",
+                        nudge.chars().take(120).collect::<String>()
+                    );
+                    final_verify_nudged = true;
+                    stopped_by_repeat = false;
+                    repeat_count = 0;
+                    exact_sig_streak = 0;
+                    visual_noop_streak = 0;
+                    nearby_noop_streak = 0;
+                    total_no_change_streak = 0;
+                    no_change_streak = 0;
+                    recent_idempotent_sigs.clear();
+                    adaptive_think_reason = Some("stuck_recovery");
+                    retry_temperature = Some(0.2);
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "SYSTEM CHECK: Repeated attempts on `{}` stopped making progress — move ON from that stuck gesture immediately. {}",
+                            last_tool_name, nudge
+                        )
+                    }));
+                    continue 'agent_loop;
+                }
                 tracing::info!(
                     "agent detected repeated identical call '{}' with unchanged state; synthesizing grounded reply",
                     last_tool_name
@@ -3994,7 +4072,7 @@ impl AgentSession {
                     self.history.push(json!({
                         "role": "user",
                         "content": format!(
-                            "SYSTEM CHECK: You have alternated between the same two GUI actions (`{}` <-> `{}`) twice in a row without breaking the pattern. A prerequisite tool, card, or mode may need to be re-selected before each action, or those two targets may not be responding as expected. Inspect the latest screenshot carefully and change your sequence instead of alternating between those two spots again.",
+                            "SYSTEM CHECK: You have alternated between the same two GUI actions (`{}` <-> `{}`) twice in a row without breaking the pattern. A prerequisite tool, card, or mode may need to be re-selected before each action, or two nearby coordinates may be accidentally hitting the SAME control (check the red crosshair against the 100..900 border rulers: DOWN = LARGER y, UP = SMALLER y). Inspect the latest screenshot carefully and change your coordinates/sequence instead of alternating between those two spots again.",
                             la, lb
                         )
                     }));

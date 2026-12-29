@@ -128,6 +128,8 @@ static MULTI_STEP_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+static ARROW_MAPPING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:→|->)").unwrap());
+
 static VISUAL_SUBGOAL_CATS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     [
         Regex::new(r"(?i)(?:\bcolor\b|\brecolor\b|\bswatch\b|颜色|改色|配色|变绿|变蓝|变红|红色|绿色|蓝色|黄色|橙色)").unwrap(),
@@ -715,6 +717,9 @@ pub fn prompt_requires_multi_subgoal_visual_audit(prompt: &str) -> bool {
     if numbered_count >= 3 {
         return true;
     }
+    if ARROW_MAPPING_RE.find_iter(prompt).count() >= 2 {
+        return true;
+    }
     let matched_cats = VISUAL_SUBGOAL_CATS
         .iter()
         .filter(|re| re.is_match(prompt))
@@ -743,7 +748,7 @@ pub fn check_multi_subgoal_visual_checklist(
         return None;
     }
     Some(
-        "SYSTEM VERIFY: Before concluding this multi-step visual task, carefully inspect the LATEST screenshot item-by-item against EVERY requirement in the user's request (each object's exact color and label, every requested connection/arrow, slider readouts, toggle states, and final apply/save/export status). If EVERY requirement is visually confirmed in the latest screenshot, reply concisely now; if ANY single item is missing, wrong color, unconnected, or out of range, fix it immediately before replying."
+        "SYSTEM VERIFY: Before concluding this multi-step visual task, carefully inspect the LATEST screenshot item-by-item against EVERY requirement in the user's request (each object's exact color, label, and column/position, every requested connection/arrow, slider readouts, toggle states, and final apply/save/export status). If EVERY requirement is visually confirmed in the latest screenshot, reply concisely now; if ANY single item is missing, misplaced, wrong color, unconnected, or out of range, fix it immediately before replying."
             .to_string(),
     )
 }
@@ -1084,11 +1089,17 @@ mod tests {
         let w1_t1 = "First, fix the existing 'Gateway' node's color from Red to Green. Then switch to 'Add Box', select Amber, click the slot, and type 'Cache' then press Enter.";
         let w1_t2 = "Now finish the diagram: switch to 'Connect' tool and add both missing directed arrows (Gateway -> Cache, and Cache -> DB). Finally, click 'Align Row' and then click 'Export'.";
         let t5 = "Adjust the calibration panel: set Brightness to 75, set Contrast to 30, turn HDR ON and Denoise OFF, and click Save Preset.";
+        let multi_arrow_unicode = "Drag Card A → In Progress and Card B → Done.";
+        let multi_arrow_ascii = "Move Alpha -> Review, Beta -> Done.";
+        let single_arrow = "Drag Card A -> Done.";
         let simple = "Click the green Start button.";
 
         assert!(prompt_requires_multi_subgoal_visual_audit(w1_t1));
         assert!(prompt_requires_multi_subgoal_visual_audit(w1_t2));
         assert!(prompt_requires_multi_subgoal_visual_audit(t5));
+        assert!(prompt_requires_multi_subgoal_visual_audit(multi_arrow_unicode));
+        assert!(prompt_requires_multi_subgoal_visual_audit(multi_arrow_ascii));
+        assert!(!prompt_requires_multi_subgoal_visual_audit(single_arrow));
         assert!(!prompt_requires_multi_subgoal_visual_audit(simple));
 
         assert!(check_multi_subgoal_visual_checklist(w1_t2, "Done.", true, 5).is_some());

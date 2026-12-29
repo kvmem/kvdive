@@ -133,26 +133,157 @@ pub(crate) fn is_canvas_edit_shortcut(chords: &[(String, Vec<String>)]) -> bool 
     })
 }
 
+/// True when `send_keys` executes in-window tab-navigation chords (`Ctrl+W`, `Ctrl+F4`,
+/// `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown`, `Ctrl+1..9`), so 0-UIA
+/// windows can immediately attach a post-key auto-screenshot showing the updated tab strip.
+pub(crate) fn is_tab_nav_shortcut(chords: &[(String, Vec<String>)]) -> bool {
+    if chords.is_empty() {
+        return false;
+    }
+    chords.iter().any(|(k, m)| {
+        if !is_ctrl_mod(m) || m.iter().any(|x| x.eq_ignore_ascii_case("alt")) {
+            return false;
+        }
+        let has_shift = m.iter().any(|x| x.eq_ignore_ascii_case("shift"));
+        let kl = k.to_ascii_lowercase();
+        match kl.as_str() {
+            "tab" | "pageup" | "pagedown" | "pgup" | "pgdn" => true,
+            "w" | "f4" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => !has_shift,
+            _ => false,
+        }
+    })
+}
+
+fn is_slider_drag_target(target: &str) -> bool {
+    let t = target.to_ascii_lowercase();
+    [
+        "slider",
+        "knob",
+        "thumb",
+        "track",
+        "range",
+        "scrubber",
+        "seek",
+        "volume",
+        "brightness",
+        "contrast",
+        "exposure",
+        "opacity",
+        "saturation",
+        "zoom",
+        "gain",
+        "rate",
+        "滑块",
+        "滑条",
+        "进度条",
+        "音量",
+        "亮度",
+        "曝光",
+        "对比度",
+        "饱和度",
+        "透明度",
+        "缩放",
+    ]
+    .iter()
+    .any(|kw| t.contains(kw))
+}
+
+/// Adjust drag endpoint `(end_x, end_y)` after 1:1 start-point refinement shifts `(orig_fx, orig_fy)`
+/// to `(rx, ry)`. On horizontal drags, ONLY re-anchor `end_x = rx + scaled_dx` when refinement
+/// inverted or collapsed the drag direction (`(orig_tx - rx).signum() != signed_dx.signum()`),
+/// never merely because `(orig_tx - rx).abs() < req_dx / 2` (which would push a card drop past
+/// its intended column boundary).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adjust_drag_end_after_start_refine(
+    orig_fx: i32,
+    orig_fy: i32,
+    orig_tx: i32,
+    orig_ty: i32,
+    rx: i32,
+    ry: i32,
+    win_w: f64,
+    win_h: f64,
+) -> (i32, i32) {
+    let mut end_x = orig_tx;
+    let mut end_y = orig_ty;
+    let signed_dx = orig_tx - orig_fx;
+    let signed_dy = orig_ty - orig_fy;
+    let req_dx = signed_dx.abs();
+    let req_dy = signed_dy.abs();
+    if req_dy <= 10 && req_dx > req_dy {
+        end_y = (orig_ty + (ry - orig_fy)).clamp(2, 998);
+        if (orig_tx - rx).signum() != signed_dx.signum() {
+            let scale_x = if win_h > win_w && orig_fx >= 40 && rx > orig_fx + 30 {
+                let aspect = win_h / win_w;
+                let r = rx as f64 / orig_fx as f64;
+                if (r - aspect).abs() <= 0.35 * aspect {
+                    r
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            end_x = (rx + ((signed_dx as f64) * scale_x).round() as i32).clamp(2, 998);
+        }
+    } else if req_dx <= 10 && req_dy > req_dx {
+        end_x = (orig_tx + (rx - orig_fx)).clamp(2, 998);
+        if (orig_ty - ry).signum() != signed_dy.signum()
+            || (orig_ty - ry).abs() < (req_dy / 2)
+            || (ry - orig_fy).abs() > 12
+        {
+            let scale_y = if win_w > win_h && orig_fy >= 40 && ry > orig_fy + 30 {
+                let aspect = win_w / win_h;
+                let r = ry as f64 / orig_fy as f64;
+                if (r - aspect).abs() <= 0.35 * aspect {
+                    r
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            end_y = (ry + ((signed_dy as f64) * scale_y).round() as i32).clamp(2, 998);
+        }
+    } else if win_w > win_h && orig_fy >= 40 && ry > orig_fy + 30 {
+        let aspect = win_w / win_h;
+        let ratio = ry as f64 / orig_fy as f64;
+        let max_compressed_y = (1000.0 / aspect).round() as i32 + 45;
+        if orig_ty <= max_compressed_y && (ratio - aspect).abs() <= 0.35 * aspect {
+            end_y = ((orig_ty as f64) * ratio).round().clamp(2.0, 998.0) as i32;
+        }
+    } else if win_h > win_w && orig_fx >= 40 && rx > orig_fx + 30 {
+        let aspect = win_h / win_w;
+        let ratio = rx as f64 / orig_fx as f64;
+        let max_compressed_x = (1000.0 / aspect).round() as i32 + 45;
+        if orig_tx <= max_compressed_x && (ratio - aspect).abs() <= 0.35 * aspect {
+            end_x = ((orig_tx as f64) * ratio).round().clamp(2.0, 998.0) as i32;
+        }
+    }
+    (end_x, end_y)
+}
+
 /// Build an actionable closed-loop hint when `drag_point` produced no visible pixel change.
 pub(crate) fn build_drag_feedback_hint(
     start_x: i32,
     start_y: i32,
     end_x: i32,
     end_y: i32,
+    target: &str,
     visual_changed: bool,
 ) -> Option<String> {
     if visual_changed {
         return None;
     }
     let is_axis_drag = (end_y - start_y).abs() <= 18 || (end_x - start_x).abs() <= 18;
-    if is_axis_drag {
+    if is_axis_drag && is_slider_drag_target(target) {
         Some(format!(
-            "visual_changed=false: drag ({},{})->({},{}) did not move the control (the start point is marked with a red crosshair on the screenshot). Check if the red crosshair missed the knob/track center vertically or horizontally on the 4-edge rulers; for horizontal/vertical sliders, you can also click directly on the track at the desired target position via click_point(refine=false) instead of dragging.",
+            "visual_changed=false: drag ({},{})->({},{}) did not move the slider control (the red crosshair marks your start point on the screenshot; DOWN = LARGER y, UP = SMALLER y, RIGHT = LARGER x, LEFT = SMALLER x). Check whether the red crosshair sits above/below/beside the knob or track on the 100..900 border rulers; for sliders, you can also click directly on the track at the exact track Y via click_point(refine=false) instead of dragging.",
             start_x, start_y, end_x, end_y
         ))
     } else {
         Some(format!(
-            "visual_changed=false: drag ({},{})->({},{}) produced no visible change (the start point is marked with a red crosshair on the screenshot). Check whether an obstructing popup is blocking input or re-read exact start coordinates from the 4-edge rulers before retrying.",
+            "visual_changed=false: drag ({},{})->({},{}) produced no visible change (the red crosshair marks your start point on the screenshot; DOWN = LARGER y, UP = SMALLER y, RIGHT = LARGER x, LEFT = SMALLER x). Check if the red crosshair missed the draggable item/handle or if an obstructing popup is blocking input, then re-read exact start coordinates from the border rulers before retrying drag_point.",
             start_x, start_y, end_x, end_y
         ))
     }
@@ -1068,6 +1199,7 @@ pub(super) async fn execute_agent_tool(
             }
             let has_modifier = chords.iter().any(|(_, m)| !m.is_empty());
             let canvas_edit_shortcut = visual_only_window && is_canvas_edit_shortcut(&chords);
+            let tab_nav_shortcut = is_tab_nav_shortcut(&chords);
             let is_save = chords.iter().any(|(k, m)| {
                 k.eq_ignore_ascii_case("s") && m.iter().any(|x| x.eq_ignore_ascii_case("ctrl"))
             });
@@ -1283,9 +1415,19 @@ pub(super) async fn execute_agent_tool(
                         }
                     }
                     if is_tab_close {
-                        // Browser tab-strip close animation lags window-title updates by ~150ms on
-                        // Windows; wait briefly so attach_ui_diff reads the post-close TabItem list.
+                        // Browser tab-strip close animation lags window-title updates by ~150ms;
+                        // wait briefly and re-read active title/window once so the receipt reports
+                        // the actual post-close active tab instead of the stale pre-close title.
                         tokio::time::sleep(Duration::from_millis(160)).await;
+                        if let Some(aw) = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active))
+                        {
+                            after_title = aw.title;
+                            after_wid = aw.id;
+                        }
                     }
                 }
             }
@@ -1304,6 +1446,9 @@ pub(super) async fn execute_agent_tool(
             });
             if canvas_edit_shortcut {
                 receipt["canvas_edit_shortcut"] = json!(true);
+            }
+            if tab_nav_shortcut {
+                receipt["tab_nav_shortcut"] = json!(true);
             }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
@@ -1657,7 +1802,7 @@ pub(super) async fn execute_agent_tool(
                             "ok": true,
                             "window_id": w.id,
                             "title": w.title,
-                            "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the top X and left Y rulers; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
+                            "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the bottom X and left/right Y rulers; top edge has 4px ticks so tab bars stay unobstructed; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
                         });
                         if let Some(wb) = parse_window_bounds(&w) {
                             let ww = (wb[2] - wb[0]).max(1);
@@ -2425,95 +2570,13 @@ pub(super) async fn execute_agent_tool(
                                     .round()
                                     .clamp(2.0, 998.0)
                                     as i32;
-                                // Preserve pure horizontal or vertical drag axis AND requested drag
-                                // direction when 1:1 start-point refinement shifts (orig_fx, orig_fy)
-                                // to (rx, ry). In particular, if the model emitted aspect-compressed
-                                // Y coordinates (e.g. from_y=430 -> to_y=450 DOWN on a 16:10 window,
-                                // while 1:1 refine finds the real object at ry=574), NEVER leave
-                                // end_y=450 (which would invert a +20 DOWN drag into a -124 UP drag!)
-                                // — instead scale and preserve the requested directional delta from ry.
-                                let signed_dx = orig_tx - orig_fx;
-                                let signed_dy = orig_ty - orig_fy;
-                                let req_dx = signed_dx.abs();
-                                let req_dy = signed_dy.abs();
                                 let win_w = (wb[2] - wb[0]).max(1) as f64;
                                 let win_h = (wb[3] - wb[1]).max(1) as f64;
-                                if req_dy <= 10 && req_dx > req_dy {
-                                    end_y = (orig_ty + (ry - orig_fy)).clamp(2, 998);
-                                    if (orig_tx - rx).signum() != signed_dx.signum()
-                                        || (orig_tx - rx).abs() < (req_dx / 2)
-                                    {
-                                        let scale_x = if win_h > win_w
-                                            && orig_fx >= 40
-                                            && rx > orig_fx + 30
-                                        {
-                                            let aspect = win_h / win_w;
-                                            let r = rx as f64 / orig_fx as f64;
-                                            if (r - aspect).abs() <= 0.35 * aspect {
-                                                r
-                                            } else {
-                                                1.0
-                                            }
-                                        } else {
-                                            1.0
-                                        };
-                                        end_x = (rx
-                                            + ((signed_dx as f64) * scale_x).round() as i32)
-                                            .clamp(2, 998);
-                                    }
-                                } else if req_dx <= 10 && req_dy > req_dx {
-                                    end_x = (orig_tx + (rx - orig_fx)).clamp(2, 998);
-                                    if (orig_ty - ry).signum() != signed_dy.signum()
-                                        || (orig_ty - ry).abs() < (req_dy / 2)
-                                        || (ry - orig_fy).abs() > 12
-                                    {
-                                        let scale_y = if win_w > win_h
-                                            && orig_fy >= 40
-                                            && ry > orig_fy + 30
-                                        {
-                                            let aspect = win_w / win_h;
-                                            let r = ry as f64 / orig_fy as f64;
-                                            if (r - aspect).abs() <= 0.35 * aspect {
-                                                r
-                                            } else {
-                                                1.0
-                                            }
-                                        } else {
-                                            1.0
-                                        };
-                                        end_y = (ry
-                                            + ((signed_dy as f64) * scale_y).round() as i32)
-                                            .clamp(2, 998);
-                                    }
-                                } else {
-                                    if win_w > win_h && orig_fy >= 40 && ry > orig_fy + 30 {
-                                        let aspect = win_w / win_h;
-                                        let ratio = ry as f64 / orig_fy as f64;
-                                        let max_compressed_y =
-                                            (1000.0 / aspect).round() as i32 + 45;
-                                        if orig_ty <= max_compressed_y
-                                            && (ratio - aspect).abs() <= 0.35 * aspect
-                                        {
-                                            end_y = ((orig_ty as f64) * ratio)
-                                                .round()
-                                                .clamp(2.0, 998.0)
-                                                as i32;
-                                        }
-                                    } else if win_h > win_w && orig_fx >= 40 && rx > orig_fx + 30 {
-                                        let aspect = win_h / win_w;
-                                        let ratio = rx as f64 / orig_fx as f64;
-                                        let max_compressed_x =
-                                            (1000.0 / aspect).round() as i32 + 45;
-                                        if orig_tx <= max_compressed_x
-                                            && (ratio - aspect).abs() <= 0.35 * aspect
-                                        {
-                                            end_x = ((orig_tx as f64) * ratio)
-                                                .round()
-                                                .clamp(2.0, 998.0)
-                                                as i32;
-                                        }
-                                    }
-                                }
+                                let (adj_ex, adj_ey) = adjust_drag_end_after_start_refine(
+                                    orig_fx, orig_fy, orig_tx, orig_ty, rx, ry, win_w, win_h,
+                                );
+                                end_x = adj_ex;
+                                end_y = adj_ey;
                                 refined_json = Some(json!({
                                     "coarse": [orig_fx, orig_fy],
                                     "refined": [rx, ry],
@@ -2543,7 +2606,7 @@ pub(super) async fn execute_agent_tool(
                                             "target_missing_in_crop": true,
                                             "coarse": [orig_fx, orig_fy],
                                             "target": target_desc,
-                                            "hint": "Draggable target was NOT visible near (from_x, from_y) in the 1:1 zoomed crop. Re-read X from the top 100..900 ruler and Y from the left 100..900 ruler of the screenshot and retry drag_point."
+                                            "hint": "Draggable target was NOT visible near (from_x, from_y) in the 1:1 zoomed crop. Re-read X from the bottom 100..900 ruler (and top ticks) and Y from the left/right 100..900 rulers of the screenshot and retry drag_point."
                                         })
                                         .to_string(),
                                         None,
@@ -2751,8 +2814,13 @@ pub(super) async fn execute_agent_tool(
                 receipt["moved_to"] = json!([end_x, end_y]);
                 receipt["delta"] = json!([end_x - start_x, end_y - start_y]);
             } else if ok {
+                let drag_hint_target = if is_slider_drag_target(target_desc) {
+                    target_desc
+                } else {
+                    refined_label.as_str()
+                };
                 if let Some(hint) =
-                    build_drag_feedback_hint(start_x, start_y, end_x, end_y, false)
+                    build_drag_feedback_hint(start_x, start_y, end_x, end_y, drag_hint_target, false)
                 {
                     receipt["hint"] = json!(hint);
                 }
@@ -3720,11 +3788,60 @@ mod tests {
         assert!(!is_canvas_edit_shortcut(&[("w".into(), vec!["ctrl".into()])]));
         assert!(!is_canvas_edit_shortcut(&[("s".into(), vec!["ctrl".into()])]));
 
-        assert!(build_drag_feedback_hint(600, 360, 520, 360, true).is_none());
-        let slider_hint = build_drag_feedback_hint(600, 360, 520, 360, false)
-            .expect("axis noop drag must guide slider adjustment");
+        assert!(is_tab_nav_shortcut(&[("w".into(), vec!["ctrl".into()])]));
+        assert!(is_tab_nav_shortcut(&[("tab".into(), vec!["ctrl".into()])]));
+        assert!(is_tab_nav_shortcut(&[(
+            "tab".into(),
+            vec!["ctrl".into(), "shift".into()]
+        )]));
+        assert!(is_tab_nav_shortcut(&[("3".into(), vec!["ctrl".into()])]));
+        assert!(!is_tab_nav_shortcut(&[(
+            "w".into(),
+            vec!["ctrl".into(), "shift".into()]
+        )]));
+        assert!(!is_tab_nav_shortcut(&[("s".into(), vec!["ctrl".into()])]));
+        assert!(!is_tab_nav_shortcut(&[("tab".into(), vec!["alt".into()])]));
+        assert!(!is_tab_nav_shortcut(&[("3".into(), vec![])]));
+
+        assert!(
+            build_drag_feedback_hint(600, 360, 520, 360, "Brightness slider", true).is_none()
+        );
+        let slider_hint =
+            build_drag_feedback_hint(600, 360, 520, 360, "Brightness slider", false)
+                .expect("axis noop drag on slider must guide slider adjustment");
         assert!(slider_hint.contains("red crosshair"));
         assert!(slider_hint.contains("click_point"));
+        let zh_slider_hint = build_drag_feedback_hint(600, 360, 520, 360, "曝光滑块", false)
+            .expect("zh slider target must guide slider click");
+        assert!(zh_slider_hint.contains("click_point"));
+        let card_hint = build_drag_feedback_hint(200, 360, 500, 360, "Task card", false)
+            .expect("non-slider horizontal card drag must return drag guidance");
+        assert!(card_hint.contains("red crosshair"));
+        assert!(card_hint.contains("drag_point"));
+        assert!(
+            !card_hint.contains("click_point"),
+            "non-slider card drag must not tell model to click_point a slider track: {}",
+            card_hint
+        );
+    }
+
+    #[test]
+    fn horizontal_drag_start_refine_preserves_target_column_unless_sign_inverts() {
+        // Card dragged horizontally from x=200 -> x=500 (req_dx=300); 1:1 refine shifts start
+        // right to rx=360 so (orig_tx - rx) = +140 (< req_dx/2) but SAME positive direction.
+        // Must keep end_x=500 instead of overshooting to 360+300=660!
+        let (ex, ey) =
+            adjust_drag_end_after_start_refine(200, 350, 500, 350, 360, 356, 1280.0, 720.0);
+        assert_eq!(ex, 500);
+        assert_eq!(ey, 356);
+
+        // If 1:1 refine passes or reaches orig_tx (sign inversion or collapse), preserve delta.
+        let (ex_inv, _) =
+            adjust_drag_end_after_start_refine(200, 350, 500, 350, 520, 350, 1280.0, 720.0);
+        assert_eq!(ex_inv, 820);
+        let (ex_zero, _) =
+            adjust_drag_end_after_start_refine(200, 350, 500, 350, 500, 350, 1280.0, 720.0);
+        assert_eq!(ex_zero, 800);
     }
 
     #[test]
