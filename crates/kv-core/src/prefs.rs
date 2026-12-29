@@ -66,7 +66,7 @@ struct RawSettings {
     worker: Option<WorkerConfig>,
     #[serde(default, rename = "confirmDestructive")]
     confirm_destructive: Option<bool>,
-    #[serde(default, rename = "fastRouteMode")]
+    #[serde(default, rename = "fastRouteMode", alias = "fast_route_mode")]
     fast_route_mode: Option<String>,
     #[serde(default, rename = "soundEnabled")]
     sound_enabled: Option<bool>,
@@ -212,6 +212,7 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     }
     if let Some(ref fm) = patch.fast_route_mode {
         if let Some(parsed) = crate::types::FastRouteMode::parse_strict(fm) {
+            obj.remove("fast_route_mode");
             obj.insert(
                 "fastRouteMode".into(),
                 serde_json::Value::String(parsed.as_str().into()),
@@ -579,6 +580,27 @@ mod tests {
         .expect("clamp patch");
         let loaded3 = load_preferences(Some(&dir));
         assert_eq!(loaded3.thinking_budget, Some(32_768));
+
+        // Legacy snake_case fast_route_mode alias loads and is normalized on save
+        fs::write(
+            &path,
+            r#"{"allowDesktopApps":true,"allowSystemInput":true,"fast_route_mode":"full"}"#,
+        )
+        .unwrap();
+        let loaded_snake = load_preferences(Some(&dir));
+        assert_eq!(loaded_snake.fast_route_mode.as_deref(), Some("full"));
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                fast_route_mode: Some("slim".into()),
+                ..Default::default()
+            },
+        )
+        .expect("normalize fast_route_mode");
+        let raw_norm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw_norm["fastRouteMode"], "slim");
+        assert!(raw_norm.get("fast_route_mode").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

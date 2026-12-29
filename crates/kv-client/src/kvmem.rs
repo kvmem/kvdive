@@ -1036,7 +1036,7 @@ impl KvMemClient {
             let e = st.seed_age.entry(k).or_insert(0);
             *e = e.saturating_add(1);
         }
-        if reset_seed {
+        if reset_seed && st.seeds.contains_key(lane) {
             st.seed_age.insert(lane.to_string(), 0);
         }
     }
@@ -1960,7 +1960,9 @@ impl KvMemClient {
                         Ok(res) => {
                             if res.usage.prompt_tokens >= 500 && res.usage.cached_tokens == 0 {
                                 let mut st = client.state.lock().await;
-                                st.needs_reseed.insert(lane.clone());
+                                if st.seeds.contains_key(&lane) {
+                                    st.needs_reseed.insert(lane.clone());
+                                }
                             } else {
                                 client.touch_lane(&lane, true).await;
                             }

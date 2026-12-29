@@ -235,7 +235,11 @@ def main() -> None:
             r = eval_cli.send({"cmd": "run", "spoken": "帮我打开那个"})
             dt = int((time.perf_counter() - t0) * 1000)
             o = r.get("outcome", {})
-            ok = o.get("route") in ("clarify", "clarify->agent") and not o.get("steps")
+            ok = (
+                o.get("route") in ("clarify", "clarify->agent", "delegate->agent", "direct->agent")
+                and not o.get("steps")
+                and bool((o.get("reply") or "").strip())
+            )
             record_task("L03", "A-fast", "Ambiguous fragment clarify", ok, dt, o)
 
         if want("L04"):

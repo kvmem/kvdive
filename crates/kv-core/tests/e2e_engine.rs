@@ -4710,6 +4710,15 @@ async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_
     let agent_t8_user = agent_t8_msg
         .as_str()
         .map(str::to_string)
+        .or_else(|| {
+            agent_t8_msg.as_array().map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        })
         .unwrap_or_else(|| agent_t8_msg.to_string());
     assert!(
         agent_t8_user.contains("[Session memory]")
@@ -7994,5 +8003,831 @@ async fn e2e_live_fast_route_mode_hot_switch_refreshes_fast_policy_and_preserves
     assert_eq!(
         warm_agent_sys, slim_agent_sys,
         "Agent system prompt must remain byte-for-byte invariant across Full/Slim"
+    );
+}
+
+fn make_solid_png_data_url(width: u32, height: u32, rgb: [u8; 3]) -> String {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(width, height, Rgb(rgb))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    )
+}
+
+fn substantive_uia_snap(window_id: &str, title: &str) -> UiaTreeSnapshot {
+    UiaTreeSnapshot {
+        window_id: window_id.into(),
+        title: title.into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "btn_ok".into(),
+                kind: "Button".into(),
+                name: "Apply".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([100, 300, 240, 350]),
+            },
+            UiaElement {
+                key: "edit_main".into(),
+                kind: "Edit".into(),
+                name: "Input".into(),
+                value: Some("initial".into()),
+                focused: true,
+                enabled: true,
+                value_writable: true,
+                invoke_pattern: false,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: false,
+                shallow: false,
+                bounds: Some([100, 220, 460, 260]),
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn visual_dirty_lock_free_engine_mark_priority_and_drain() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let (url, _rec) = spawn_mock_kvmem(vec![]).await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+
+    assert_eq!(engine.pending_visual_dirty(), None);
+    assert_eq!(engine.take_pending_visual_dirty(), None);
+
+    // Lock-free write + priority preservation (InterruptedOrTakeover never downgraded).
+    engine.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::MutatedAfterVisual)
+    );
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::ExternalScreenChange)
+    );
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    assert_eq!(
+        engine.take_pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    // reset_session clears pending visual_dirty too.
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    engine.reset_session().await;
+    assert_eq!(engine.pending_visual_dirty(), None);
+    assert_eq!(engine.agent_visual_dirty().await, None);
+}
+
+#[tokio::test]
+async fn visual_dirty_set_by_mutating_tool_and_cleared_by_same_turn_screenshot() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png1 = make_solid_png_data_url(200, 140, [40, 80, 140]);
+    let png2 = make_solid_png_data_url(200, 140, [90, 180, 100]);
+
+    // Case 1: mutating tool without a subsequent screenshot leaves visual_dirty set.
+    let (url1, _rec1) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        MockReply::Content("Clicked Apply.".into()),
+    ])
+    .await;
+    let backend1 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Settings"),
+            substantive_uia_snap("100", "Settings"),
+        ]),
+        capture_frames: VecDeque::from(vec![png1.clone()]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine1 = make_engine(backend1, url1, false);
+    let out1 = engine1.run("点击应用按钮").await;
+    assert_eq!(out1.route, "delegate->agent");
+    assert_eq!(out1.steps, vec!["act_control"]);
+    assert_eq!(
+        engine1.agent_visual_dirty().await,
+        Some(VisualDirtyReason::MutatedAfterVisual)
+    );
+
+    // Case 2: mutating tool followed by screenshot in the same turn clears visual_dirty.
+    let (url2, _rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Clicked Apply and verified fresh screenshot.".into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Settings")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Settings"),
+            substantive_uia_snap("100", "Settings"),
+        ]),
+        capture_frames: VecDeque::from(vec![png2]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine2 = make_engine(backend2, url2, false);
+    let out2 = engine2.run("点击应用按钮并截图确认").await;
+    assert_eq!(out2.route, "delegate->agent");
+    assert_eq!(out2.steps, vec!["act_control", "screenshot"]);
+    assert_eq!(engine2.agent_visual_dirty().await, None);
+}
+
+#[tokio::test]
+async fn visual_dirty_interrupted_turn_refreshes_append_only_and_updates_last_visual() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png_before = make_solid_png_data_url(240, 160, [40, 40, 40]);
+    let png_after = make_solid_png_data_url(240, 160, [200, 200, 200]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1 (long prompt bypasses fast router):
+        // Step 1: screenshot (stores image #1 in history)
+        MockReply::ToolCalls(vec![(
+            "tc_shot".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        // Step 2: mutating tool (act_control — no auto-screenshot)
+        MockReply::ToolCalls(vec![(
+            "tc_act".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        // Step 3: slow LLM reply cancelled mid-flight by interrupt/takeover
+        MockReply::DelayedStream {
+            delay_ms: 4_000,
+            content: "never delivered".into(),
+        },
+        // Turn 2 (steer after interrupt — bypasses fast router via active_agent_followup >28 chars):
+        // Step 1: receives fresh screenshot #2 + STATE NOTICE, clicks point on unchanged png_after
+        // to verify `last_visual` was updated to png_after (so visual_changed == false, not true!).
+        MockReply::ToolCalls(vec![(
+            "tc_click".into(),
+            "click_point".into(),
+            json!({"x": 500, "y": 500, "refine": false}),
+        )]),
+        // Step 2: conclude cleanly
+        MockReply::Content("Checked fresh screen after takeover.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Control Panel")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Control Panel"), // Turn 1 initial UIA
+            substantive_uia_snap("100", "Control Panel"), // Turn 1 post-act_control UIA diff
+            substantive_uia_snap("100", "Control Panel"), // Turn 2 initial UIA
+            substantive_uia_snap("100", "Control Panel"), // Turn 2 post-click UIA diff
+        ]),
+        capture_frames: VecDeque::from(vec![
+            png_before,        // Turn 1 explicit screenshot
+            png_after.clone(), // Turn 2 automatic visual_dirty fresh capture
+            png_after.clone(), // Turn 2 click_point iter 0 diff capture (same as png_after!)
+            png_after.clone(), // Turn 2 click_point iter 1 diff capture (same as png_after!)
+            png_after,         // Turn 2 auto_screenshot post-click capture (same as png_after!)
+        ]),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = Arc::new(make_engine(backend.clone(), url, false));
+
+    // Spawn Turn 1 and wait until Step 3 (post-screenshot + post-mutating tool) reaches the LLM,
+    // then trigger an external interrupt/takeover while Turn 1 holds the session lock.
+    let eng_bg = engine.clone();
+    let t1_handle = tokio::spawn(async move {
+        eng_bg
+            .run(
+                "Please inspect the current control panel window visually, click the first toolbar button, and inspect what changed on screen.",
+            )
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let agent_count = rec
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .count();
+        if agent_count >= 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Turn 1 step 3"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Lock-free mark + interrupt simulates physical takeover / barge-in.
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    let _ = engine.interrupt("manual_takeover").await;
+    let out1 = t1_handle.await.unwrap();
+    assert!(out1.cancelled, "Turn 1 must report cancelled");
+    assert_eq!(
+        engine.agent_visual_dirty().await,
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+
+    let caps_before_turn2 = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(caps_before_turn2, 1, "Turn 1 should capture once");
+
+    // Snapshot Turn 1's last LLM request messages (all prior history messages up through Turn 1).
+    let turn1_msgs: Vec<Value> = rec
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .nth(2)
+        .unwrap()
+        .body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+
+    // Turn 2 runs after interruption.
+    let out2 = engine
+        .run("Now check the updated screen state after my manual takeover and click center if needed.")
+        .await;
+    assert!(!out2.cancelled);
+    assert_eq!(out2.route, "delegate->agent");
+    assert!(
+        out2.reply.contains("Checked fresh screen"),
+        "unexpected out2: reply={:?}, route={:?}, steps={:?}, calls={}",
+        out2.reply,
+        out2.route,
+        out2.steps,
+        out2.agent_calls
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert!(
+        agent_reqs.len() >= 5,
+        "expected Turn 1 (3 calls) + Turn 2 (2 calls), got {}",
+        agent_reqs.len()
+    );
+
+    let turn2_step1_msgs = agent_reqs[3].body["messages"].as_array().unwrap();
+    assert!(
+        turn2_step1_msgs.len() > turn1_msgs.len(),
+        "Turn 2 must append new messages after Turn 1 history"
+    );
+
+    // CRITICAL KV-CACHE INVARIANT: every prior message from Turn 1 (including Turn 1's earlier
+    // screenshot image_url) MUST remain byte-for-byte unchanged!
+    assert_eq!(
+        &turn2_step1_msgs[..turn1_msgs.len()],
+        &turn1_msgs[..],
+        "prior history messages must be preserved byte-for-byte (append-only KV-cache safe)"
+    );
+
+    // The new trailing user message must carry BOTH the fresh screenshot image_url AND the
+    // stale-history STATE NOTICE.
+    let trailing = turn2_step1_msgs.last().unwrap();
+    assert_eq!(trailing["role"], "user");
+    let parts = trailing["content"]
+        .as_array()
+        .expect("trailing user message must be multimodal array with fresh screenshot");
+    let fresh_img_url = parts
+        .iter()
+        .find(|p| p["type"] == "image_url")
+        .and_then(|p| p["image_url"]["url"].as_str())
+        .expect("fresh screenshot image_url must be attached on trailing user message");
+    let turn1_img_url = turn1_msgs
+        .iter()
+        .find_map(|m| {
+            m["content"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|p| p["type"] == "image_url")
+                    .and_then(|p| p["image_url"]["url"].as_str())
+            })
+        })
+        .expect("Turn 1 must have prior screenshot in history");
+    assert_ne!(
+        fresh_img_url, turn1_img_url,
+        "Turn 2 fresh screenshot must differ from stale Turn 1 screenshot"
+    );
+    let trailing_text = parts
+        .iter()
+        .find(|p| p["type"] == "text")
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        trailing_text.contains("[STATE NOTICE:") && trailing_text.contains("STALE"),
+        "trailing user message must include generic stale-history notice, got: {}",
+        trailing_text
+    );
+
+    // Verify `last_visual` was updated to png_after: Turn 2 Step 1 clicked on unchanged png_after,
+    // so the click_point tool receipt sent into Turn 2 Step 2 must report visual_changed=false
+    // (comparing png_after vs png_after, NOT stale png_before vs png_after).
+    let turn2_step2_msgs = agent_reqs[4].body["messages"].as_array().unwrap();
+    let click_receipt_str = turn2_step2_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .expect("expected click_point tool receipt in Turn 2 step 2");
+    let click_receipt: Value = serde_json::from_str(click_receipt_str).unwrap();
+    assert_eq!(
+        click_receipt["visual_changed"].as_bool(),
+        Some(false),
+        "expected visual_changed=false proving last_visual updated to png_after, got: {}",
+        click_receipt_str
+    );
+}
+
+#[tokio::test]
+async fn visual_dirty_pure_text_history_skips_unnecessary_screenshot_capture() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: pure text / UIA tool call (no screenshot in history) -> sets MutatedAfterVisual
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "btn_ok", "action": "invoke"}),
+        )]),
+        MockReply::Content("Applied setting.".into()),
+        // Turn 2: MutatedAfterVisual with pure text history -> NO capture, NO stale-screenshot notice
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Second pure-text reply.".into()),
+        // Turn 3: InterruptedOrTakeover with pure text history -> STILL NO capture, DOES emit notice
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Third pure-text reply after takeover.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Calculator")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Calculator"),
+            substantive_uia_snap("100", "Calculator"),
+            substantive_uia_snap("100", "Calculator"),
+            substantive_uia_snap("100", "Calculator"),
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let r1 = engine.run("点击应用按钮").await;
+    assert_eq!(r1.route, "delegate->agent");
+    assert_eq!(
+        engine.agent_visual_dirty().await,
+        Some(VisualDirtyReason::MutatedAfterVisual)
+    );
+
+    let r2 = engine.run("再告诉我当前结果").await;
+    assert_eq!(r2.route, "delegate->agent");
+
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    let r3 = engine.run("现在继续算一下").await;
+    assert_eq!(r3.route, "delegate->agent");
+
+    // Pure text history MUST NOT force any screenshot capture!
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        cap_count, 0,
+        "pure text history must NOT trigger unnecessary screenshot capture"
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+
+    // Turn 2 (index 2): pure text + MutatedAfterVisual -> string content, no image, no notice.
+    let t2_last = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert!(t2_last["content"].is_string());
+    assert!(!t2_last["content"]
+        .as_str()
+        .unwrap()
+        .contains("[STATE NOTICE:"));
+
+    // Turn 3 (index 3): pure text + InterruptedOrTakeover -> string content (no image), WITH notice.
+    let t3_last = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert!(t3_last["content"].is_string());
+    assert!(t3_last["content"]
+        .as_str()
+        .unwrap()
+        .contains("[STATE NOTICE:"));
+}
+
+#[tokio::test]
+async fn visual_dirty_external_fast_route_and_takeover_signal_auto_refresh_agent() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png1 = make_solid_png_data_url(200, 140, [30, 60, 120]);
+    let png2 = make_solid_png_data_url(200, 140, [180, 70, 50]);
+    let png3 = make_solid_png_data_url(200, 140, [50, 190, 90]);
+    let png4 = make_solid_png_data_url(200, 140, [190, 180, 40]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: agent takes a screenshot and finishes cleanly (visual_dirty = None).
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_s1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Saw initial screen.".into()),
+        // Turn 2: fast-lane `keys` route mutates screen externally -> sets pending_visual_dirty.
+        MockReply::Content(r#"{"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        // Turn 3: next agent turn automatically captures fresh screenshot png2 + STATE NOTICE.
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Saw refreshed screen after keys.".into()),
+        // Turn 4: fast-lane `window` route mutates screen externally -> sets pending_visual_dirty.
+        MockReply::Content(r#"{"op":"window","ref":"w0","action":"maximize"}"#.into()),
+        // Turn 5: next agent turn automatically captures fresh screenshot png3 + STATE NOTICE.
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Saw refreshed screen after window maximize.".into()),
+        // Turn 6: after external takeover signal (`mark_visual_dirty`), next agent turn captures png4.
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Saw refreshed screen after takeover signal.".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Document Viewer");
+    win.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Document Viewer"),
+            substantive_uia_snap("100", "Document Viewer"),
+            substantive_uia_snap("100", "Document Viewer"),
+            substantive_uia_snap("100", "Document Viewer"),
+        ]),
+        capture_frames: VecDeque::from(vec![png1, png2, png3, png4]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_full_fast_engine(backend.clone(), url, false);
+
+    // Turn 1: screenshot captured, visual_dirty clean.
+    let r1 = engine.run("看一下屏幕").await;
+    assert_eq!(r1.route, "delegate->agent");
+    assert_eq!(engine.agent_visual_dirty().await, None);
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    // Turn 2: fast-lane keys route -> marks ExternalScreenChange on engine.
+    let r2 = engine.run("全选并复制").await;
+    assert_eq!(r2.route, "keys");
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::ExternalScreenChange)
+    );
+
+    // Turn 3: next agent turn drains ExternalScreenChange and auto-refreshes with png2.
+    let r3 = engine.run("现在页面内容是什么").await;
+    assert_eq!(r3.route, "delegate->agent");
+    assert_eq!(engine.pending_visual_dirty(), None);
+    assert_eq!(engine.agent_visual_dirty().await, None);
+
+    // Turn 4: fast-lane window route -> marks ExternalScreenChange on engine.
+    let r4 = engine.run("最大化窗口").await;
+    assert_eq!(r4.route, "window");
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::ExternalScreenChange)
+    );
+
+    // Turn 5: next agent turn drains ExternalScreenChange and auto-refreshes with png3.
+    let r5 = engine.run("看看最大化后的布局").await;
+    assert_eq!(r5.route, "delegate->agent");
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    // External takeover signal marks pending_visual_dirty lock-free -> Turn 6 auto-refreshes png4.
+    engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+    assert_eq!(
+        engine.pending_visual_dirty(),
+        Some(VisualDirtyReason::InterruptedOrTakeover)
+    );
+    let r6 = engine.run("再确认一下当前界面").await;
+    assert_eq!(r6.route, "delegate->agent");
+    assert_eq!(engine.pending_visual_dirty(), None);
+
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        cap_count, 4,
+        "expected 1 explicit screenshot + 3 automatic dirty refreshes, got {}",
+        cap_count
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 5);
+
+    for (idx, label) in [
+        (2usize, "Turn 3 (fast keys)"),
+        (3usize, "Turn 5 (fast window)"),
+        (4usize, "Turn 6 (takeover)"),
+    ] {
+        let last = agent_reqs[idx].body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap();
+        let parts = last["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label} must attach fresh multimodal screenshot"));
+        assert!(
+            parts.iter().any(|p| p["type"] == "image_url"),
+            "{label} missing image_url"
+        );
+        let text = parts
+            .iter()
+            .find(|p| p["type"] == "text")
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or("");
+        assert!(
+            text.contains("[STATE NOTICE:") && text.contains("STALE"),
+            "{label} missing stale-history notice: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn visual_dirty_vision_disabled_still_emits_stale_history_notice() {
+    use kv_core::engine::VisualDirtyReason;
+
+    let png1 = make_solid_png_data_url(200, 140, [40, 80, 120]);
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: agent captures screenshot
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_s1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Saw screen.".into()),
+        // Turn 2: capture_window returns empty string (simulated capture failure) -> still warns!
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("Will re-check.".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Editor")],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Editor"),
+            substantive_uia_snap("100", "Editor"),
+        ]),
+        // First capture succeeds; second capture returns empty string (simulating capture failure).
+        capture_frames: VecDeque::from(vec![png1, String::new()]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+
+    let r1 = engine.run("看一下窗口").await;
+    assert_eq!(r1.route, "delegate->agent");
+    engine.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    let r2 = engine.run("检查一下内容").await;
+    assert_eq!(r2.route, "delegate->agent");
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    let last = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let txt = last["content"].as_str().expect("fallback string user message");
+    assert!(
+        txt.contains("[STATE NOTICE:") && txt.contains("STALE"),
+        "must still emit stale-history notice when fresh capture fails: {txt}"
+    );
+}
+
+#[tokio::test]
+async fn visual_dirty_reuses_provided_handoff_image_without_double_capture() {
+    use kv_core::agent::{AgentSession, VisualDirtyReason};
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::loop_engine::PrewarmedVisual;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png1 = make_solid_png_data_url(200, 140, [40, 80, 120]);
+    let png_handoff = make_solid_png_data_url(200, 140, [210, 90, 40]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: explicit screenshot
+        MockReply::ToolCalls(vec![(
+            "tc_s1".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Turn 1 observed.".into()),
+        // Turn 2: dirty turn with fresh handoff_image already provided
+        MockReply::Content("Turn 2 reused handoff image.".into()),
+    ])
+    .await;
+
+    let win = browser_win("Canvas App");
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Canvas App"),
+            substantive_uia_snap("100", "Canvas App"),
+        ]),
+        capture_frames: VecDeque::from(vec![png1]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url.clone();
+    cfg.kvcache_enabled = false;
+    let kv = KvMemClient::new(&url, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess = AgentSession::new();
+
+    let r1 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "Inspect the screen",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r1.steps, vec!["screenshot"]);
+    assert_eq!(sess.visual_dirty(), None);
+
+    sess.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+    let r2 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "Check updated state",
+            Some("[Handoff from compact]"),
+            Some(PrewarmedVisual {
+                data_url: png_handoff.clone(),
+                gray: None,
+            }),
+            Some(&win),
+            &[],
+            None,
+            None,
+            true,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(r2.reply.contains("reused handoff image"));
+    assert_eq!(sess.visual_dirty(), None);
+
+    // Only Turn 1's explicit screenshot should have called capture_window — Turn 2 reused handoff_image.
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        cap_count, 1,
+        "must reuse provided handoff_image without double-capturing"
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    let last = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let parts = last["content"].as_array().unwrap();
+    assert_eq!(
+        parts
+            .iter()
+            .find(|p| p["type"] == "image_url")
+            .and_then(|p| p["image_url"]["url"].as_str()),
+        Some(png_handoff.as_str())
+    );
+    let txt = parts
+        .iter()
+        .find(|p| p["type"] == "text")
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        txt.contains("[STATE NOTICE:") && txt.contains("STALE"),
+        "reused handoff_image turn must still include stale-history notice: {txt}"
     );
 }

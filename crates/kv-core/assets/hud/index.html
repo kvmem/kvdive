@@ -1380,7 +1380,7 @@
     shellEl.dataset.state = activeState;
     shellEl.className = "shell mode-" + mode + (snap.worker ? " has-worker" : "");
 
-    const bodyElBefore = shellEl.querySelector(".body");
+    const bodyElBefore = shellEl.querySelector(".body, .settings-body");
     const prevScroll = bodyElBefore ? bodyElBefore.scrollTop : 0;
     const themeIcon = currentTheme === "dark" ? ICONS.sun : ICONS.moon;
     const themeTitle = currentTheme === "dark" ? "切换浅色磨砂主题" : "切换深色玻璃主题";
@@ -1912,7 +1912,7 @@
       shellEl.innerHTML = html;
       isRendering = false;
       lastRenderKey = html;
-      const newBody = shellEl.querySelector(".body");
+      const newBody = shellEl.querySelector(".body, .settings-body");
       if (newBody && prevScroll > 0) newBody.scrollTop = prevScroll;
 
       const spInp = document.getElementById("spotlight-input");
