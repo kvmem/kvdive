@@ -7,6 +7,7 @@ use super::guardrails::{
     parse_send_keys_chord_value, parse_window_bounds, point_matches_ctrl_map,
     should_refine_target, visual_click_confirm_label,
 };
+use super::{window_bounds_size, SavedWindowShot};
 use super::reanchor::{
     decode_data_url_to_gray, frame_visual_diff_mad, reanchor_point, resize_gray_if_needed,
     roi_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH,
@@ -289,6 +290,21 @@ pub(crate) fn build_drag_feedback_hint(
     }
 }
 
+/// Build a generic closed-loop hint when `draw_path` succeeded at input dispatch
+/// but pixel verification detected no visible strokes inside the intended bounds.
+pub(crate) fn build_draw_feedback_hint(bounds: [i32; 4], ui_or_title_changed: bool) -> String {
+    let [x1, y1, x2, y2] = bounds;
+    let ui_note = if ui_or_title_changed {
+        " Window UI or title changed, but no drawn strokes were confirmed in that region."
+    } else {
+        ""
+    };
+    format!(
+        "visual_changed=false: no visible strokes were detected in [{},{},{},{}].{} Check the latest view to verify that these coordinates fall inside the active editable surface and that the currently active tool mode supports drawing; do not layer more strokes in the same region before inspecting the latest view.",
+        x1, y1, x2, y2, ui_note
+    )
+}
+
 fn snapshot_dir(dir: &str) -> std::collections::BTreeMap<String, (bool, u64, u128)> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -379,12 +395,14 @@ pub(super) async fn execute_agent_tool(
     open_doc_paths: &[String],
     last_ctrl_map: &std::collections::BTreeMap<String, String>,
     last_visual: Option<&LastVisualFrame>,
+    saved_draw_shot: Option<&SavedWindowShot>,
     last_pointer: Option<(&str, i32, i32)>,
     require_fresh_screenshot: bool,
     just_zoomed: bool,
     escalate_refine: bool,
     visual_only_window: bool,
     fast_intermediate: bool,
+    captured_window_out: Option<&mut Option<WindowInfo>>,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -1889,6 +1907,9 @@ pub(super) async fn execute_agent_tool(
                                 ar
                             ));
                         }
+                        if let Some(slot) = captured_window_out {
+                            *slot = (!url.is_empty() && !w.min && !w.is_self_window()).then_some(w);
+                        }
                         (receipt.to_string(), Some(url), false)
                     }
                     Err(e) => (format!("error: {}", e), None, true),
@@ -2912,7 +2933,13 @@ pub(super) async fn execute_agent_tool(
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
-            if last_visual.is_none() {
+            let has_current_turn_visual = last_visual.is_some_and(|f| f.window_id == w.id);
+            let has_saved_draw_visual = saved_draw_shot.is_some_and(|s| {
+                !w.min
+                    && w.same_identity(&s.window)
+                    && window_bounds_size(&w) == Some(s.window_size)
+            });
+            if !has_current_turn_visual && !has_saved_draw_visual {
                 return (
                     "error: capture a live screenshot of the drawing window first (call screenshot(full_screen=false)) so you can see the exact blank canvas boundaries below any top toolbar/ribbon before calling draw_path.".into(),
                     None,
@@ -2933,6 +2960,19 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
+            if !has_current_turn_visual
+                && !saved_draw_shot.is_some_and(|s| {
+                    !before_win.min
+                        && before_win.same_identity(&s.window)
+                        && window_bounds_size(&before_win) == Some(s.window_size)
+                })
+            {
+                return (
+                    "error: capture a live screenshot of the drawing window first (call screenshot(full_screen=false)) so you can see the exact blank canvas boundaries below any top toolbar/ribbon before calling draw_path.".into(),
+                    None,
+                    true,
+                );
+            }
             let wb_opt = parse_window_bounds(&before_win);
             let aspect = wb_opt
                 .map(|wb| ((wb[2] - wb[0]).max(1) as f64) / ((wb[3] - wb[1]).max(1) as f64))
@@ -3000,9 +3040,20 @@ pub(super) async fn execute_agent_tool(
                     });
                 }
             }
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (1000i32, 1000i32, 0i32, 0i32);
+            for s in &compiled {
+                for p in s {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+            }
+            let stroke_bounds = [min_x, min_y, max_x, max_y];
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
-            let mut visual_changed = false;
+            let mut assess_confirmed = false;
+            let mut stroke_changed: Option<bool> = None;
             let mut changed_px = 0usize;
             if ok {
                 for delay_ms in [40u64, 65] {
@@ -3014,9 +3065,9 @@ pub(super) async fn execute_agent_tool(
                         .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
                     {
                         after_title = cur.title.clone();
-                        let v_changed =
-                            assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
-                        visual_changed = visual_changed || v_changed;
+                        if assess_change(&before_win, &cur).verdict == Verdict::Confirmed {
+                            assess_confirmed = true;
+                        }
                         after_win = Some(cur);
                     }
                     if let Some((bw, bh, ref bgray)) = before_gray {
@@ -3024,18 +3075,24 @@ pub(super) async fn execute_agent_tool(
                             capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
                         {
                             if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
-                                let (hi_changed, px) = super::reanchor::detect_stroke_visual_change(
-                                    bw, bh, bgray, &aligned,
-                                );
+                                let (hi_changed, px) =
+                                    super::reanchor::detect_stroke_visual_change_in_bounds(
+                                        bw,
+                                        bh,
+                                        bgray,
+                                        &aligned,
+                                        stroke_bounds,
+                                    );
                                 changed_px = px;
                                 if hi_changed {
-                                    visual_changed = true;
+                                    stroke_changed = Some(true);
                                     break;
+                                } else {
+                                    stroke_changed = Some(false);
                                 }
                             }
                         }
-                    }
-                    if visual_changed {
+                    } else if assess_confirmed {
                         break;
                     }
                 }
@@ -3046,22 +3103,35 @@ pub(super) async fn execute_agent_tool(
                 .unwrap_or_else(|| before_win.id.clone());
             let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
             let title_changed = after_title != before_win.title;
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (1000i32, 1000i32, 0i32, 0i32);
-            for s in &compiled {
-                for p in s {
-                    min_x = min_x.min(p[0]);
-                    min_y = min_y.min(p[1]);
-                    max_x = max_x.max(p[0]);
-                    max_y = max_y.max(p[1]);
+            let window_or_meta_changed = active_window_changed || title_changed || assess_confirmed;
+            let visual_changed = stroke_changed == Some(true);
+            let screen_changed = visual_changed || window_or_meta_changed;
+            let verify_str = match stroke_changed {
+                Some(true) => format!("confirmed/draw_visual({}px)", changed_px),
+                Some(false) => {
+                    if window_or_meta_changed {
+                        "confirmed/window_change".to_string()
+                    } else {
+                        "unchanged/draw_visual".to_string()
+                    }
                 }
-            }
+                None => {
+                    if !cfg.verify_enabled {
+                        "uncertain/verify_disabled".to_string()
+                    } else if window_or_meta_changed {
+                        "confirmed/window_change".to_string()
+                    } else {
+                        "uncertain/no_capture".to_string()
+                    }
+                }
+            };
             let mut receipt = json!({
                 "ok": ok,
                 "window_id": w.id,
                 "strokes_drawn": strokes_drawn,
                 "strokes_requested": strokes_n,
                 "total_points": total_pts,
-                "stroke_bounds": [min_x, min_y, max_x, max_y],
+                "stroke_bounds": stroke_bounds,
                 "aspect_ratio": (aspect * 100.0).round() / 100.0,
                 "before_title": before_win.title,
                 "active_title": after_title,
@@ -3069,13 +3139,15 @@ pub(super) async fn execute_agent_tool(
                 "active_window_changed": active_window_changed,
                 "title_changed": title_changed,
                 "visual_changed": visual_changed,
-                "screen_changed": visual_changed,
-                "verify": if visual_changed {
-                    format!("confirmed/draw_visual({}px)", changed_px)
-                } else {
-                    "unchanged/none".into()
-                },
+                "screen_changed": screen_changed,
+                "verify": verify_str,
             });
+            if ok && cfg.verify_enabled && stroke_changed == Some(false) && !active_window_changed {
+                receipt["hint"] = json!(build_draw_feedback_hint(
+                    stroke_bounds,
+                    title_changed || assess_confirmed,
+                ));
+            }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
             }
@@ -3771,6 +3843,49 @@ mod tests {
             parse_send_keys_chord_value(&json!("ctrl+s")),
             vec![("s".into(), vec!["ctrl".into()])]
         );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!({"key": "a", "modifiers": ["ctrl"]})),
+            vec![("a".into(), vec!["ctrl".into()])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!({"key": "s", "mods": "ctrl"})),
+            vec![("s".into(), vec!["ctrl".into()])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!({"key": "Ctrl+Shift+S"})),
+            vec![("S".into(), vec!["ctrl".into(), "shift".into()])]
+        );
+        assert_eq!(
+            parse_send_keys_chord_value(&json!("ctrl++")),
+            vec![("+".into(), vec!["ctrl".into()])]
+        );
+        assert_eq!(
+            assemble_send_keys_chords(
+                Some("User"),
+                vec![("enter".into(), vec![]), ("escape".into(), vec![])],
+            ),
+            vec![
+                ("enter".into(), vec![]),
+                ("\0lit:User".into(), vec![]),
+                ("escape".into(), vec![]),
+            ]
+        );
+        assert_eq!(
+            assemble_send_keys_chords(
+                Some("1800"),
+                vec![
+                    ("f2".into(), vec![]),
+                    ("a".into(), vec!["ctrl".into()]),
+                    ("enter".into(), vec![]),
+                ],
+            ),
+            vec![
+                ("f2".into(), vec![]),
+                ("a".into(), vec!["ctrl".into()]),
+                ("\0lit:1800".into(), vec![]),
+                ("enter".into(), vec![]),
+            ]
+        );
     }
 
     #[test]
@@ -3941,5 +4056,20 @@ mod tests {
             parse_completed_strokes_from_err("interrupted after 9/3 strokes"),
             None
         );
+    }
+
+    #[test]
+    fn build_draw_feedback_hint_is_generic_and_reports_bounds_and_ui_note() {
+        let plain = build_draw_feedback_hint([120, 240, 680, 720], false);
+        assert!(plain.contains("[120,240,680,720]"));
+        assert!(plain.contains("editable surface"));
+        assert!(plain.contains("tool mode"));
+        assert!(!plain.contains("UI or title changed"));
+        assert!(!plain.to_ascii_lowercase().contains("paint"));
+
+        let with_ui = build_draw_feedback_hint([120, 240, 680, 720], true);
+        assert!(with_ui.contains("[120,240,680,720]"));
+        assert!(with_ui.contains("UI or title changed"));
+        assert!(!with_ui.to_ascii_lowercase().contains("paint"));
     }
 }
