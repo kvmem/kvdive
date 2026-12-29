@@ -1064,10 +1064,9 @@ pub async fn run_chat_mode(
                     HudSignal::SubmitPrompt(text) => {
                         let _ = input_tx.send(ChatEvent::HudPrompt(text));
                     }
-                    HudSignal::ToggleVoiceSession | HudSignal::PttState(_) => {}
-                    HudSignal::HudInteracting(active) => {
-                        hud.set_hud_paused(active);
-                    }
+                    HudSignal::ToggleVoiceSession
+                    | HudSignal::PttState(_)
+                    | HudSignal::HudInteracting(_) => {}
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
                         if let Err(e) = platform_set_autostart_enabled(next) {
@@ -1636,13 +1635,18 @@ pub async fn run_mic_mode(
                         }
                     }
                     HudSignal::HudInteracting(active) => {
+                        let has_voice = voice.is_some();
                         if let Some(ref v) = voice {
                             v.set_hud_paused(active);
+                        }
+                        if active && in_speech_ui {
+                            in_speech_ui = false;
+                            engine.clear_speech_active();
                         }
                         if !active {
                             last_voice_activity = std::time::Instant::now();
                         }
-                        hud.set_hud_paused(active);
+                        hud.set_hud_paused(active && has_voice);
                     }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
@@ -2025,11 +2029,9 @@ pub async fn run_mcp_mode(
                 HudSignal::OpenFile(path) => {
                     let _ = kv_core::planner::worker::open_workspace_file(None, &path);
                 }
-                HudSignal::HudInteracting(active) => {
-                    hud_sig.set_hud_paused(active);
-                }
                 HudSignal::SubmitPrompt(_)
                 | HudSignal::ToggleVoiceSession
+                | HudSignal::HudInteracting(_)
                 | HudSignal::Mute
                 | HudSignal::ToggleSound
                 | HudSignal::PttState(_)

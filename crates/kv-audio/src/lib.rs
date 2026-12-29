@@ -425,6 +425,7 @@ impl VoicePipeline {
             let mut last_level_emit = std::time::Instant::now()
                 .checked_sub(std::time::Duration::from_millis(200))
                 .unwrap_or_else(std::time::Instant::now);
+            let mut was_hud_paused = false;
 
             loop {
                 let chunk = tokio::select! {
@@ -448,6 +449,8 @@ impl VoicePipeline {
                 let is_hud_paused = hud_paused_bg.load(Ordering::Relaxed);
 
                 if is_hud_paused {
+                    let entered_hud_pause = !was_hud_paused;
+                    was_hud_paused = true;
                     // Soft-pause voice capture while user interacts with the HUD (Settings /
                     // Spotlight / Composer): reset any active speech or PTT capture and feed
                     // silence into VAD while keeping loopback drained in lockstep, WITHOUT
@@ -467,11 +470,16 @@ impl VoicePipeline {
                         detector.flush_silence_reset();
                         let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                         let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                    } else if entered_hud_pause {
+                        // Also flush pre-SpeechStart rolling frames on the rising edge so brief
+                        // HUD opens cannot leak partial ambient audio into the next utterance.
+                        detector.flush_silence_reset();
                     }
                     let silence = vec![0u8; chunk.len()];
                     let _ = detector.feed(&silence);
                     continue;
                 }
+                was_hud_paused = false;
 
                 if should_use_direct_ptt_capture(
                     mode,

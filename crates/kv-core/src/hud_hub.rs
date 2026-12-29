@@ -714,7 +714,9 @@ impl HudHub {
 
     pub fn set_hud_paused(&self, paused: bool) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.hud_interacting_requested = paused;
+        if paused {
+            g.hud_interacting_requested = true;
+        }
         if g.hud_paused != paused {
             g.hud_paused = paused;
             self.bump(&mut g);

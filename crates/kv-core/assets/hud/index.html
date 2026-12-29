@@ -1129,7 +1129,7 @@
 
     const badge = document.getElementById("set-hud-paused-badge");
     if (badge) {
-      badge.style.display = (snap.hud_paused || (settingsOpen && voiceOk)) ? "" : "none";
+      badge.style.display = (voiceOk && (snap.hud_paused || settingsOpen)) ? "" : "none";
     }
     const epDot = document.getElementById("set-ep-dot");
     if (epDot) epDot.className = "status-dot" + (epOk ? "" : " err");
@@ -1146,6 +1146,17 @@
     if (micSub) micSub.textContent = copy.activeMicText;
     const echoSub = document.getElementById("set-echo-sub");
     if (echoSub) echoSub.textContent = copy.echoSub;
+    const micSel = document.getElementById("set-mic-select");
+    if (micSel && document.activeElement !== micSel && Array.isArray(st.available_mics)) {
+      const curVals = Array.from(micSel.options).map(o => o.value).join("\0");
+      const nextVals = [""].concat(st.available_mics).join("\0");
+      if (curVals !== nextVals) {
+        const curSel = st.input_device || "";
+        micSel.innerHTML =
+          '<option value=""' + (!curSel ? ' selected' : '') + '>跟随系统默认</option>' +
+          st.available_mics.map(m => '<option value="' + escHtml(m) + '"' + (curSel === m ? ' selected' : '') + '>' + escHtml(m) + '</option>').join('');
+      }
+    }
   }
 
   const stageEl = document.getElementById("stage");
@@ -1351,7 +1362,7 @@
         '</div>';
     } else if (mode === "spotlight") {
       const voiceOkSp = !!(snap.settings && snap.settings.voice_available);
-      const showSpPaused = !!(snap.hud_paused || voiceOkSp);
+      const showSpPaused = voiceOkSp;
       const footLeft = snap.worker
         ? ("后台进行中：" + humanWorkerTitle(snap.worker) + " (" + snap.worker.elapsed_sec + "s)")
         : ((snap.history && snap.history[0] && snap.history[0].prompt)
@@ -1700,7 +1711,7 @@
         '<div class="toolbar">' +
           leftBar +
           '<div class="toolbar-right">' +
-            (snap.hud_paused
+            (snap.hud_paused && snap.settings && snap.settings.voice_available
               ? '<span class="hud-paused-badge">HUD 操作中 · 监听已暂停</span>'
               : '') +
             (copyText || copyFlashed
@@ -1724,6 +1735,7 @@
 
     if (html !== lastRenderKey) {
       const wasComposerFocused = composerFocused;
+      const wasSpFocused = !!(document.activeElement && document.activeElement.id === "spotlight-input");
       const enteredSpotlight = mode === "spotlight" && prevMode !== "spotlight";
       const leftSpotlight = prevMode === "spotlight" && mode !== "spotlight";
       if (enteredSpotlight) spotlightOpenedAt = Date.now();
@@ -1751,10 +1763,16 @@
         });
         if (enteredSpotlight) {
           syncHudInteractiveState();
+          // Always re-assert host focusability when entering Spotlight even if hudInteractive
+          // was already true (e.g. Settings had been open, then user clicked an external app).
+          postHost({ type: "set_focusable", value: true });
           requestAnimationFrame(() => {
             spInp.focus();
             spInp.setSelectionRange(spInp.value.length, spInp.value.length);
           });
+        } else if (wasSpFocused) {
+          spInp.focus();
+          spInp.setSelectionRange(spInp.value.length, spInp.value.length);
         }
       }
       const spForm = document.getElementById("spotlight-form");
