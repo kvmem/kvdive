@@ -1,3 +1,4 @@
+use crate::types::{event_settle_enabled, EVENT_SETTLE_QUIET_MS};
 use crate::grounding::overlay::{
     annotate_crop_anchor_ticks, map_point, needs_crop_refinement, query_vision_hit,
     query_vision_point, WINDOW_REFINE_POLICY, WINDOW_VISUAL_POLICY,
@@ -823,6 +824,11 @@ pub async fn run_compact_loop(
         let mut uia_confirmed_after_action = false;
         let mut uia_confirmed_win: Option<WindowInfo> = None;
 
+        let compact_watch_tok = if event_settle_enabled() {
+            backend.begin_visual_watch(Some(&before_win)).await
+        } else {
+            None
+        };
         let dispatched = match &action {
             CompactAction::Invoke { ref_id, final_step } => {
                 is_final = *final_step;
@@ -1139,7 +1145,24 @@ pub async fn run_compact_loop(
                         };
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(if is_web_doc { 180 } else { 70 })).await;
+                let fallback_ms = if is_web_doc { 180 } else { 70 };
+                if let Some(tok) = compact_watch_tok {
+                    if backend
+                        .wait_for_visual_settle(
+                            Some(&before_win),
+                            tok,
+                            EVENT_SETTLE_QUIET_MS,
+                            fallback_ms,
+                            if is_web_doc { 95 } else { 65 },
+                        )
+                        .await
+                        .is_none()
+                    {
+                        tokio::time::sleep(Duration::from_millis(fallback_ms)).await;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(fallback_ms)).await;
+                }
                 if let Some(after_win) = backend
                     .list_windows(true, cfg.verify_enabled)
                     .await
@@ -1298,7 +1321,24 @@ pub async fn run_compact_loop(
                 tokio::time::sleep(Duration::from_millis(dom_settle_ms)).await;
             }
         } else {
-            tokio::time::sleep(Duration::from_millis(if is_web_doc { 200 } else { 75 })).await;
+            let fallback_ms = if is_web_doc { 200 } else { 75 };
+            if let Some(tok) = compact_watch_tok {
+                if backend
+                    .wait_for_visual_settle(
+                        Some(&before_win),
+                        tok,
+                        EVENT_SETTLE_QUIET_MS,
+                        fallback_ms,
+                        if is_web_doc { 95 } else { 65 },
+                    )
+                    .await
+                    .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(fallback_ms)).await;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(fallback_ms)).await;
+            }
         }
 
         let after_win = backend
@@ -1688,6 +1728,11 @@ async fn try_window_visual(
             backend.emit_halo(&preview);
         }
     }
+    let vclick_watch_tok = if event_settle_enabled() {
+        backend.begin_visual_watch(Some(&before)).await
+    } else {
+        None
+    };
     if !backend
         .click_window_relative(&before, final_pt[0], final_pt[1])
         .await
@@ -1713,19 +1758,35 @@ async fn try_window_visual(
     // Adaptive early-exit settle: native apps repaint/retitle in <80ms; keep full 500ms budget
     // before falling through to browser navigation polling.
     let mut after: Option<WindowInfo> = None;
-    for delay_ms in [80u64, 100, 140, 180] {
-        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        if let Some(cur) = backend
+    let settled_by_event = if let Some(tok) = vclick_watch_tok {
+        backend
+            .wait_for_visual_settle(Some(&before), tok, EVENT_SETTLE_QUIET_MS, 220, 95)
+            .await
+            .is_some()
+    } else {
+        false
+    };
+    if settled_by_event {
+        after = backend
             .list_windows(true, cfg.verify_enabled)
             .await
             .ok()
-            .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
-        {
-            let confirmed = assess_change(&before, &cur).verdict == Verdict::Confirmed
-                && !is_transient_title(&cur.title);
-            after = Some(cur);
-            if confirmed {
-                break;
+            .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
+    } else {
+        for delay_ms in [80u64, 100, 140, 180] {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if let Some(cur) = backend
+                .list_windows(true, cfg.verify_enabled)
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find(|w| w.active && !w.min))
+            {
+                let confirmed = assess_change(&before, &cur).verdict == Verdict::Confirmed
+                    && !is_transient_title(&cur.title);
+                after = Some(cur);
+                if confirmed {
+                    break;
+                }
             }
         }
     }

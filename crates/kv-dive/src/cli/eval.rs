@@ -132,6 +132,27 @@ impl DesktopBackend for EvalBackendWrapper {
     ) -> Result<Option<(u32, u32, Vec<u8>)>> {
         self.inner.capture_window_rgb(target, max_edge).await
     }
+    async fn begin_visual_watch(&self, target: Option<&WindowInfo>) -> Option<u64> {
+        self.inner.begin_visual_watch(target).await
+    }
+    async fn wait_for_visual_settle(
+        &self,
+        target: Option<&WindowInfo>,
+        watch_token: u64,
+        quiet_ms: u64,
+        max_wait_ms: u64,
+        no_change_timeout_ms: u64,
+    ) -> Option<kv_core::types::VisualSettleOutcome> {
+        self.inner
+            .wait_for_visual_settle(
+                target,
+                watch_token,
+                quiet_ms,
+                max_wait_ms,
+                no_change_timeout_ms,
+            )
+            .await
+    }
     async fn capture_window_region(
         &self,
         target: &WindowInfo,

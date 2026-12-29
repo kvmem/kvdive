@@ -13,6 +13,8 @@ mod a11y_linux;
 #[cfg(target_os = "linux")]
 pub mod capture_linux;
 #[cfg(target_os = "linux")]
+pub mod damage_linux;
+#[cfg(target_os = "linux")]
 pub mod input_linux;
 #[cfg(target_os = "linux")]
 pub mod instance_lock;
@@ -298,8 +300,13 @@ mod linux_impl {
 
         async fn window_action(&self, target: &WindowInfo, action: WindowAction) -> Result<bool> {
             let t = target.clone();
-            tokio::task::spawn_blocking(move || windows_linux::window_action_sync(&t, action))
-                .await?
+            let res = tokio::task::spawn_blocking(move || {
+                damage_linux::invalidate_shadow_cache();
+                windows_linux::window_action_sync(&t, action)
+            })
+            .await?;
+            damage_linux::invalidate_shadow_cache();
+            res
         }
 
         async fn send_keys(
@@ -464,6 +471,37 @@ mod linux_impl {
             })
             .await?
             .map(Some)
+        }
+
+        async fn begin_visual_watch(&self, target: Option<&WindowInfo>) -> Option<u64> {
+            let t = target.cloned();
+            tokio::task::spawn_blocking(move || damage_linux::begin_visual_watch_sync(t.as_ref()))
+                .await
+                .ok()
+                .flatten()
+        }
+
+        async fn wait_for_visual_settle(
+            &self,
+            target: Option<&WindowInfo>,
+            watch_token: u64,
+            quiet_ms: u64,
+            max_wait_ms: u64,
+            no_change_timeout_ms: u64,
+        ) -> Option<kv_core::types::VisualSettleOutcome> {
+            let t = target.cloned();
+            tokio::task::spawn_blocking(move || {
+                damage_linux::wait_for_visual_settle_sync(
+                    t.as_ref(),
+                    watch_token,
+                    quiet_ms,
+                    max_wait_ms,
+                    no_change_timeout_ms,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
         }
 
         async fn capture_window_region(

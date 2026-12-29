@@ -466,8 +466,219 @@ fn grab_window_composite_rgb(
     res
 }
 
+fn grab_drawable_raw_bgra(
+    conn: &RustConnection,
+    drawable: Window,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let cell = SHM_BUF.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        if let Some(buf) = ensure_shm_buf(&mut guard, conn, expected) {
+            if let Ok(cookie) = conn.shm_get_image(
+                drawable,
+                x as i16,
+                y as i16,
+                w as u16,
+                h as u16,
+                !0u32,
+                ImageFormat::Z_PIXMAP.into(),
+                buf.seg,
+                0,
+            ) {
+                if let Ok(rep) = cookie.reply() {
+                    let byte_len = (rep.size as usize).min(buf.cap);
+                    if byte_len >= expected {
+                        let slice = unsafe { std::slice::from_raw_parts(buf.ptr, expected) };
+                        return Some(slice.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    let reply = conn
+        .get_image(
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+            drawable,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            !0u32,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.data.len() >= expected {
+        Some(reply.data[..expected].to_vec())
+    } else {
+        None
+    }
+}
+
+fn unpack_raw_bgra_to_rgb_resized(
+    raw: &[u8],
+    w: u32,
+    h: u32,
+    masks: (u32, u32, u32),
+    max_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let expected_4 = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if raw.len() < expected_4 {
+        return None;
+    }
+    let (rm, gm, bm) = masks;
+    let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    if rm == 0x00ff_0000 && gm == 0x0000_ff00 && bm == 0x0000_00ff {
+        for (dst, src) in rgb.chunks_exact_mut(3).zip(raw.chunks_exact(4)) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+        }
+    } else {
+        let rs = mask_shift(rm);
+        let gs = mask_shift(gm);
+        let bs = mask_shift(bm);
+        for (dst, src) in rgb.chunks_exact_mut(3).zip(raw.chunks_exact(4)) {
+            let px = u32::from_ne_bytes([src[0], src[1], src[2], src[3]]);
+            dst[0] = ((px & rm) >> rs) as u8;
+            dst[1] = ((px & gm) >> gs) as u8;
+            dst[2] = ((px & bm) >> bs) as u8;
+        }
+    }
+    let img = RgbImage::from_raw(w, h, rgb)?;
+    if max_edge > 0 && w.max(h) > max_edge {
+        let scale = max_edge as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        let resized = image::imageops::resize(&img, nw, nh, FilterType::Triangle);
+        Some((nw, nh, resized.into_raw()))
+    } else {
+        Some((w, h, img.into_raw()))
+    }
+}
+
+struct WindowCaptureGeom {
+    root_rect: [i32; 4],
+    comp_off_x: i32,
+    comp_off_y: i32,
+    use_composite: bool,
+    masks: (u32, u32, u32),
+}
+
+fn probe_window_capture_geom(win: Window, focus_first: bool) -> Result<WindowCaptureGeom> {
+    with_x11(|conn, screen_num, root, sw, sh, atoms| {
+        if focus_first {
+            let _ = focus_window_x11(conn, atoms, root, win);
+        }
+        let r =
+            window_rect_root(conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;
+        let l = r.left.max(0);
+        let t = r.top.max(0);
+        let rr = r.right.min(sw);
+        let bb = r.bottom.min(sh);
+        if rr <= l || bb <= t {
+            return Err(anyhow!("Window outside screen bounds"));
+        }
+        let comp_off_x = l - r.left;
+        let comp_off_y = t - r.top;
+        let mut use_composite = false;
+        if comp_off_x >= 0 && comp_off_y >= 0 {
+            if let Ok(pixmap) = conn.generate_id() {
+                if conn.composite_name_window_pixmap(win, pixmap).is_ok() {
+                    if let Ok(Ok(geom)) = conn.get_geometry(pixmap).map(|c| c.reply()) {
+                        if (geom.width as i32) >= comp_off_x + (rr - l)
+                            && (geom.height as i32) >= comp_off_y + (bb - t)
+                        {
+                            use_composite = true;
+                        }
+                    }
+                    let _ = conn.free_pixmap(pixmap);
+                }
+            }
+        }
+        let masks = find_root_rgb_masks(conn, screen_num);
+        Ok(WindowCaptureGeom {
+            root_rect: [l, t, rr, bb],
+            comp_off_x,
+            comp_off_y,
+            use_composite,
+            masks,
+        })
+    })
+}
+
+fn grab_window_subrect_raw_bgra(
+    win: Window,
+    geom: &WindowCaptureGeom,
+    dx: i32,
+    dy: i32,
+    dw: i32,
+    dh: i32,
+) -> Option<Vec<u8>> {
+    with_x11(|conn, _screen_num, root, _sw, _sh, _atoms| {
+        if geom.use_composite {
+            if let Ok(pixmap) = conn.generate_id() {
+                if conn.composite_name_window_pixmap(win, pixmap).is_ok() {
+                    let res = grab_drawable_raw_bgra(
+                        conn,
+                        pixmap,
+                        geom.comp_off_x + dx,
+                        geom.comp_off_y + dy,
+                        dw,
+                        dh,
+                    );
+                    let _ = conn.free_pixmap(pixmap);
+                    if let Some(buf) = res {
+                        return Ok(buf);
+                    }
+                }
+            }
+        }
+        grab_drawable_raw_bgra(
+            conn,
+            root,
+            geom.root_rect[0] + dx,
+            geom.root_rect[1] + dy,
+            dw,
+            dh,
+        )
+        .ok_or_else(|| anyhow!("raw BGRA grab failed"))
+    })
+    .ok()
+}
+
 fn grab_window_rgb_resized(target: &WindowInfo, max_edge: u32) -> Result<RgbImage> {
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
+    if crate::damage_linux::damage_enabled() {
+        if let Ok(geom) = probe_window_capture_geom(win, true) {
+            if let Some(Some((rw, rh, raw_rgb))) = crate::damage_linux::with_window_shadow_bgra(
+                win,
+                geom.root_rect,
+                geom.use_composite,
+                geom.masks,
+                |dx, dy, dw, dh| grab_window_subrect_raw_bgra(win, &geom, dx, dy, dw, dh),
+                |sf, _mutated| {
+                    crate::damage_linux::shadow_get_or_build_rgb(
+                        sf,
+                        max_edge,
+                        unpack_raw_bgra_to_rgb_resized,
+                    )
+                },
+            ) {
+                if let Some(img) = RgbImage::from_raw(rw, rh, raw_rgb) {
+                    return Ok(img);
+                }
+            }
+        }
+    }
     let img = with_x11(|conn, screen_num, root, sw, sh, atoms| {
         let _ = focus_window_x11(conn, atoms, root, win);
         let r =
@@ -542,6 +753,30 @@ pub fn capture_window_gray_sync(
     max_edge: u32,
 ) -> Result<(u32, u32, Vec<u8>)> {
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
+    if crate::damage_linux::damage_enabled() {
+        if let Ok(geom) = probe_window_capture_geom(win, false) {
+            if let Some(Some((dw, dh, gray))) = crate::damage_linux::with_window_shadow_bgra(
+                win,
+                geom.root_rect,
+                geom.use_composite,
+                geom.masks,
+                |dx, dy, dw, dh| grab_window_subrect_raw_bgra(win, &geom, dx, dy, dw, dh),
+                |sf, _mutated| {
+                    crate::damage_linux::shadow_get_or_build_gray(
+                        sf,
+                        max_edge,
+                        |raw, w, h, masks, me| {
+                            crate::unpack_x11_pixels_to_gray_downscaled(raw, w, h, me, masks)
+                        },
+                    )
+                },
+            ) {
+                if dw >= 32 && dh >= 32 {
+                    return Ok((dw, dh, gray));
+                }
+            }
+        }
+    }
     let (dw, dh, gray) = with_x11(|conn, screen_num, root, sw, sh, _atoms| {
         let r =
             window_rect_root(conn, root, win).ok_or_else(|| anyhow!("Window geometry failed"))?;

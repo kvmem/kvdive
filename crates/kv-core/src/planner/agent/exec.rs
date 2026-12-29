@@ -1,3 +1,4 @@
+use crate::types::{event_settle_enabled, EVENT_SETTLE_QUIET_MS};
 use super::guardrails::{
     assemble_literal_char_chords, assemble_send_keys_chords, extract_at_coords,
     extract_quoted_control_label, has_gui_lock_file, is_destructive_gui_target,
@@ -1367,11 +1368,28 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed;
             let mut ok;
             let mut backend_err: Option<String>;
+            let mut event_settled_type = false;
+            let type_watch_tok = if event_settle_enabled() {
+                backend.begin_visual_watch(Some(&w)).await
+            } else {
+                None
+            };
             if should_route_paste_via_literal_keys(visual_only_window, text) {
                 let lit = vec![(format!("\0lit:{}", text), vec![])];
                 (ok, backend_err) = unwrap_backend_bool(backend.send_keys(&w, &lit).await);
                 fallback_typed = ok;
                 visual_changed = ok;
+                if ok {
+                    if let Some(tok) = type_watch_tok {
+                        if let Some(out) = backend
+                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 55)
+                            .await
+                        {
+                            event_settled_type = true;
+                            visual_changed = out.observed_change() || ok;
+                        }
+                    }
+                }
             } else {
                 let probe_visual_paste =
                     last_visual.is_some_and(|f| f.window_id == w.id) || w.control.is_none();
@@ -1383,7 +1401,19 @@ pub(super) async fn execute_agent_tool(
                 (ok, backend_err) = unwrap_backend_bool(backend.paste_text(&w, text).await);
                 visual_changed = ok;
                 if let Some((bw, bh, ref bgray)) = before_paste_gray {
-                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    if let Some(tok) = type_watch_tok {
+                        if backend
+                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 55)
+                            .await
+                            .is_some()
+                        {
+                            event_settled_type = true;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(55)).await;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(55)).await;
+                    }
                     let paste_changed = if let Some((aw, ah, agray)) =
                         capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
                     {
@@ -1464,7 +1494,19 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             } else if ok {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                if !event_settled_type {
+                    if let Some(tok) = type_watch_tok {
+                        if backend
+                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 60)
+                            .await
+                            .is_none()
+                        {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                    }
+                }
                 after_title = backend
                     .list_windows(true, false)
                     .await
@@ -1504,10 +1546,25 @@ pub(super) async fn execute_agent_tool(
                 return (err, None, true);
             }
             let delta = if dir == "up" { lines } else { -lines };
+            let scroll_watch_tok = if event_settle_enabled() {
+                backend.begin_visual_watch(Some(&w)).await
+            } else {
+                None
+            };
             let (ok, backend_err) = unwrap_backend_bool(backend.scroll_window(&w, delta).await);
             let mut visual_changed = ok;
             if ok {
-                tokio::time::sleep(Duration::from_millis(90)).await;
+                if let Some(tok) = scroll_watch_tok {
+                    if backend
+                        .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 220, 90)
+                        .await
+                        .is_none()
+                    {
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
                 if let Some(ref_frame) = last_visual.filter(|f| f.window_id == w.id) {
                     if let Some((cw, ch, cgray)) =
                         capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
@@ -1975,6 +2032,14 @@ pub(super) async fn execute_agent_tool(
                 });
             }
 
+            let click_watch_tok = if !fast_intermediate
+                && button != MouseButton::Hover
+                && event_settle_enabled()
+            {
+                backend.begin_visual_watch(Some(&w)).await
+            } else {
+                None
+            };
             let (ok, backend_err) = unwrap_backend_bool(
                 backend
                     .click_window_relative_button(&w, click_x, click_y, button)
@@ -2026,21 +2091,20 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed = typed_ok;
             if ok {
                 if fast_intermediate && button != MouseButton::Hover && compound_text.is_none() {
-                    // Intermediate click inside a multi-action batch: let the UI process the
-                    // click cleanly without spending 230 ms on redundant per-click verification
-                    // loops; the final action in the batch performs full settle + screenshot.
+                    // Preserve 60 ms inter-click pacing inside batched clicks so consecutive
+                    // clicks on shifting/identical coordinates are never coalesced by toolkit
+                    // double-click or tab-reflow timers.
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     visual_changed = true;
                 } else {
-                    // Fast adaptive settle: detect whole-window OR local-ROI pixel changes in 35ms
-                    // (~2 frames at 60 Hz) instead of sleeping 500ms on small icon/toggle updates.
-                    let waits: &[u64] = if button == MouseButton::Hover {
-                        &[120u64, 120]
+                    let event_outcome = if let Some(tok) = click_watch_tok {
+                        backend
+                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 180, 95)
+                            .await
                     } else {
-                        &[35u64, 65, 95]
+                        None
                     };
-                    for (iter_idx, &delay_ms) in waits.iter().enumerate() {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if let Some(outcome) = event_outcome {
                         if let Some(cur) = backend
                             .list_windows(true, cfg.verify_enabled)
                             .await
@@ -2048,10 +2112,9 @@ pub(super) async fn execute_agent_tool(
                             .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
                         {
                             after_title = cur.title.clone();
-                            let t_changed = after_title != before_win.title;
                             let mut v_changed =
                                 assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
-                            if !v_changed && iter_idx <= 1 {
+                            if !v_changed {
                                 if let Some(ref_frame) =
                                     last_visual.filter(|f| f.window_id == w.id)
                                 {
@@ -2066,12 +2129,54 @@ pub(super) async fn execute_agent_tool(
                                             v_changed = true;
                                         }
                                     }
+                                } else if outcome.observed_change() {
+                                    v_changed = true;
                                 }
                             }
                             visual_changed = visual_changed || v_changed;
                             after_win = Some(cur);
-                            if (t_changed && !is_transient_nav_title(&after_title)) || v_changed {
-                                break;
+                        }
+                    } else {
+                        let waits: &[u64] = if button == MouseButton::Hover {
+                            &[120u64, 120]
+                        } else {
+                            &[35u64, 65, 95]
+                        };
+                        for (iter_idx, &delay_ms) in waits.iter().enumerate() {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            if let Some(cur) = backend
+                                .list_windows(true, cfg.verify_enabled)
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
+                            {
+                                after_title = cur.title.clone();
+                                let t_changed = after_title != before_win.title;
+                                let mut v_changed =
+                                    assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                                if !v_changed && iter_idx <= 1 {
+                                    if let Some(ref_frame) =
+                                        last_visual.filter(|f| f.window_id == w.id)
+                                    {
+                                        if let Some((cw, ch, cgray)) =
+                                            capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH)
+                                                .await
+                                        {
+                                            let roi_mad = roi_visual_diff_mad(
+                                                ref_frame, &cgray, cw, ch, click_x, click_y,
+                                            );
+                                            if roi_mad >= 3.5 {
+                                                v_changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                visual_changed = visual_changed || v_changed;
+                                after_win = Some(cur);
+                                if (t_changed && !is_transient_nav_title(&after_title)) || v_changed
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2465,6 +2570,11 @@ pub(super) async fn execute_agent_tool(
                 None
             };
 
+            let drag_watch_tok = if event_settle_enabled() {
+                backend.begin_visual_watch(Some(&w)).await
+            } else {
+                None
+            };
             let (ok, backend_err) = unwrap_backend_bool(
                 backend
                     .drag_window_relative(&w, start_x, start_y, end_x, end_y)
@@ -2495,8 +2605,14 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed = false;
             let mut drag_visual_px = 0usize;
             if ok {
-                for delay_ms in [40u64, 65, 95] {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let drag_event_outcome = if let Some(tok) = drag_watch_tok {
+                    backend
+                        .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 180, 95)
+                        .await
+                } else {
+                    None
+                };
+                if drag_event_outcome.is_some() {
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)
                         .await
@@ -2504,27 +2620,64 @@ pub(super) async fn execute_agent_tool(
                         .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
                     {
                         after_title = cur.title.clone();
-                        let t_changed = after_title != before_win.title;
                         let v_changed =
                             assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
                         visual_changed = visual_changed || v_changed;
                         after_win = Some(cur);
-                        if t_changed || v_changed {
-                            break;
+                    }
+                    if !visual_changed {
+                        if let Some((bw, bh, ref bgray)) = before_drag_gray {
+                            if let Some((aw, ah, agray)) =
+                                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                            {
+                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                {
+                                    let (hi_changed, px) =
+                                        super::reanchor::detect_drag_visual_change(
+                                            bw, bh, bgray, &aligned,
+                                        );
+                                    drag_visual_px = px;
+                                    if hi_changed {
+                                        visual_changed = true;
+                                    }
+                                }
+                            }
                         }
                     }
-                    if let Some((bw, bh, ref bgray)) = before_drag_gray {
-                        if let Some((aw, ah, agray)) =
-                            capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                } else {
+                    for delay_ms in [40u64, 65, 95] {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if let Some(cur) = backend
+                            .list_windows(true, cfg.verify_enabled)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.min))
                         {
-                            if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
-                                let (hi_changed, px) = super::reanchor::detect_drag_visual_change(
-                                    bw, bh, bgray, &aligned,
-                                );
-                                drag_visual_px = px;
-                                if hi_changed {
-                                    visual_changed = true;
-                                    break;
+                            after_title = cur.title.clone();
+                            let t_changed = after_title != before_win.title;
+                            let v_changed =
+                                assess_change(&before_win, &cur).verdict == Verdict::Confirmed;
+                            visual_changed = visual_changed || v_changed;
+                            after_win = Some(cur);
+                            if t_changed || v_changed {
+                                break;
+                            }
+                        }
+                        if let Some((bw, bh, ref bgray)) = before_drag_gray {
+                            if let Some((aw, ah, agray)) =
+                                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                            {
+                                if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                {
+                                    let (hi_changed, px) =
+                                        super::reanchor::detect_drag_visual_change(
+                                            bw, bh, bgray, &aligned,
+                                        );
+                                    drag_visual_px = px;
+                                    if hi_changed {
+                                        visual_changed = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
