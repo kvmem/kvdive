@@ -496,6 +496,75 @@ impl VisualDirtyReason {
 
 const VISUAL_DIRTY_STATE_NOTICE: &str = "[STATE NOTICE: The screen changed or the previous turn was interrupted/taken over after an earlier screenshot. Treat earlier screenshots in conversation history as STALE — judge the current UI strictly from the newest screenshot or take a fresh screenshot before claiming the current state.]";
 
+pub(crate) const SAVED_WINDOW_SHOT_SOFT_TTL: Duration = Duration::from_secs(60);
+
+/// Isolated cross-turn metadata for the latest clean **full-window** screenshot still live in
+/// `AgentSession::history`. Used strictly to authorize `draw_path` on a subsequent clean turn
+/// for the exact same window & raw window size without leaking into turn-local `last_visual`,
+/// `took_screenshot_this_turn`, `require_fresh_screenshot`, or click/key/drag/scroll tools.
+#[derive(Debug, Clone)]
+pub(crate) struct SavedWindowShot {
+    pub(crate) window: WindowInfo,
+    pub(crate) window_size: (i32, i32),
+    pub(crate) history_image: (usize, usize),
+    pub(crate) captured_at: Instant,
+}
+
+pub(crate) fn window_bounds_size(w: &WindowInfo) -> Option<(i32, i32)> {
+    let wb = parse_window_bounds(w)?;
+    Some((wb[2] - wb[0], wb[3] - wb[1]))
+}
+
+pub(crate) fn history_has_live_image_at(
+    history: &[Value],
+    (msg_idx, part_idx): (usize, usize),
+) -> bool {
+    let Some(part) = history
+        .get(msg_idx)
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.get(part_idx))
+    else {
+        return false;
+    };
+    part.get("type").and_then(|t| t.as_str()) == Some("image_url")
+        && part
+            .get("image_url")
+            .and_then(|iu| iu.get("url"))
+            .and_then(|u| u.as_str())
+            .is_some_and(|u| !u.is_empty())
+}
+
+fn draw_path_failed_with_partial_mutation(
+    parsed_receipt: Option<&Value>,
+    cancel_is_cancelled: bool,
+) -> bool {
+    if cancel_is_cancelled {
+        return true;
+    }
+    let Some(v) = parsed_receipt else {
+        return false;
+    };
+    if v.get("strokes_drawn")
+        .and_then(|x| x.as_u64())
+        .is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    // Mid-stroke interruption/takeover/cancellation (including partway through stroke 0
+    // after mouse-down, where `strokes_drawn` may still be 0).
+    v.get("error").and_then(|x| x.as_str()).is_some_and(|err| {
+        let low = err.to_ascii_lowercase();
+        low.contains("interrupted") || low.contains("takeover") || low.contains("cancel")
+    })
+}
+
+struct PendingImage {
+    url: String,
+    caption: String,
+    full_window: Option<(WindowInfo, (i32, i32), Instant)>,
+}
+
 pub struct AgentSession {
     history: Vec<Value>,
     compacted_up_to: usize,
@@ -504,6 +573,8 @@ pub struct AgentSession {
     bg_compact_attempted_seq: Option<u64>,
     watermark_overrides: Option<CompactionEnvOverrides>,
     visual_dirty: Option<VisualDirtyReason>,
+    saved_window_shot: Option<SavedWindowShot>,
+    saved_window_shot_soft_ttl_override: Option<Duration>,
 }
 
 impl Default for AgentSession {
@@ -522,6 +593,8 @@ impl AgentSession {
             bg_compact_attempted_seq: None,
             watermark_overrides: None,
             visual_dirty: None,
+            saved_window_shot: None,
+            saved_window_shot_soft_ttl_override: None,
         }
     }
 
@@ -532,6 +605,25 @@ impl AgentSession {
         self.active_lane = AgentSlot::A;
         self.bg_compact_attempted_seq = None;
         self.visual_dirty = None;
+        self.saved_window_shot = None;
+    }
+
+    pub fn has_saved_window_shot(&self) -> bool {
+        self.saved_window_shot.is_some()
+    }
+
+    pub fn set_saved_window_shot_soft_ttl(&mut self, ttl: Duration) {
+        self.saved_window_shot_soft_ttl_override = Some(ttl);
+    }
+
+    fn saved_window_shot_soft_ttl(&self) -> Duration {
+        self.saved_window_shot_soft_ttl_override
+            .unwrap_or(SAVED_WINDOW_SHOT_SOFT_TTL)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_window_shot(&self) -> Option<&SavedWindowShot> {
+        self.saved_window_shot.as_ref()
     }
 
     pub fn has_history(&self) -> bool {
@@ -601,6 +693,7 @@ impl AgentSession {
         self.history = compacted_history;
         self.compacted_up_to = 0;
         self.active_lane = standby_lane;
+        self.saved_window_shot = None;
         true
     }
 
@@ -841,6 +934,13 @@ impl AgentSession {
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
+        // Take-at-entry: `self.saved_window_shot` is cleared BEFORE any `.await` so every early
+        // return, cancel, interrupt, LLM error, circuit-breaker, or `reset()` leaves zero stale
+        // cross-turn visual state. Only a clean exit commits a verified live shot back.
+        let mut prior_shot = self.saved_window_shot.take();
+        let mut latest_turn_shot: Option<SavedWindowShot> = None;
+        let mut turn_mutated_since_shot = false;
+        let mut used_saved_draw_shot = false;
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.repair_interrupted_history();
         let had_prior_image = history_has_image(&self.history);
@@ -1137,6 +1237,79 @@ impl AgentSession {
             }
         }
 
+        // Turn-entry eligibility check for the isolated cross-turn `SavedWindowShot` (strictly for
+        // `draw_path`; NEVER leaks into `last_visual`, `took_screenshot_this_turn`, or other tools).
+        // If all clean/identity/size/live-history checks pass except soft-TTL expiry (>60s),
+        // discard the old shot and proactively capture one fresh lightweight screenshot into
+        // `turn1_visual` before the model wastes tokens generating `draw_path` JSON.
+        let mut ttl_fresh_captured = false;
+        let soft_ttl = self.saved_window_shot_soft_ttl();
+        if let Some(shot) = prior_shot.take() {
+            let focused_matches = focused.is_some_and(|win| {
+                !win.id.is_empty()
+                    && !win.min
+                    && !win.is_self_window()
+                    && win.same_identity(&shot.window)
+                    && window_bounds_size(win) == Some(shot.window_size)
+            });
+            let base_eligible = include_vision
+                && dirty_reason.is_none()
+                && !is_steer
+                && turn1_visual.is_none()
+                && history_has_live_image_at(&self.history, shot.history_image)
+                && focused_matches;
+            if base_eligible {
+                let expired = soft_ttl.is_zero() || shot.captured_at.elapsed() > soft_ttl;
+                if !expired {
+                    prior_shot = Some(shot);
+                } else if !cancel.is_cancelled() {
+                    if let Some(win) = focused {
+                        telemetry.observe("画面已静置超时，自动刷新当前窗口画面…");
+                        let refresh_edge = resolve_adaptive_followup_edge(
+                            env_followup_edge_override(),
+                            cfg.visual_max_edge,
+                            visual_only_window,
+                            false,
+                            0,
+                            caps.tight_vram_moe,
+                            estimate_history_budget_chars(&self.history),
+                        );
+                        if let Some((ruled_url, gray_opt, _, _, _)) =
+                            capture_and_process_window_with_som(
+                                backend,
+                                win,
+                                refresh_edge,
+                                None,
+                                REANCHOR_WORK_WIDTH,
+                                false,
+                            )
+                            .await
+                        {
+                            if caps.vision_preencode && !cancel.is_cancelled() {
+                                let kv_bg = kv.clone();
+                                let img_bg = ruled_url.clone();
+                                let cancel_bg = cancel.clone();
+                                tokio::spawn(async move {
+                                    let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
+                                });
+                            }
+                            turn1_visual = Some(PrewarmedVisual {
+                                data_url: ruled_url,
+                                gray: gray_opt,
+                            });
+                            ttl_fresh_captured = true;
+                        }
+                        tracing::info!(
+                            "agent saved_window_shot soft-TTL expired (elapsed_ms={}, ttl_ms={}, fresh_captured={})",
+                            shot.captured_at.elapsed().as_millis(),
+                            soft_ttl.as_millis(),
+                            ttl_fresh_captured
+                        );
+                    }
+                }
+            }
+        }
+
         let mut task_parts = Vec::new();
         if let Some(bg_line) = workers.context_summary().await {
             task_parts.push(bg_line);
@@ -1208,7 +1381,7 @@ impl AgentSession {
             }
         }
         if turn1_visual.is_some() {
-            if dirty_fresh_captured && !visual_only_window {
+            if (dirty_fresh_captured || ttl_fresh_captured) && !visual_only_window {
                 task_parts.push("[LIVE SCREENSHOT #1 — refreshed live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders. Use this fresh image as your current visual reference; you may still use inspect_window/act_control for named UI controls or click_point/drag_point/scroll/send_keys for visual elements.]".to_string());
             } else if !unread_input_files.is_empty() {
                 task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; after reading the referenced local input file(s) first, interact directly with the window via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first.]".to_string());
@@ -1222,6 +1395,7 @@ impl AgentSession {
         let mut took_screenshot_this_turn = turn1_visual.is_some();
         let had_prior_tool_obs =
             self.history.iter().any(|m| m["role"] == "tool") || turn1_visual.is_some();
+        let turn1_visual_pushed = turn1_visual.is_some();
         let task_content: Value = if let Some(pv) = turn1_visual {
             if let (Some(wid), Some((w, h, gray))) = (
                 focused.map(|w| w.id.clone()).filter(|s| !s.is_empty()),
@@ -1287,6 +1461,23 @@ impl AgentSession {
                 .push(json!({"role": "user", "content": user_msg}));
         }
 
+        if turn1_visual_pushed {
+            if let Some(win) =
+                focused.filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window())
+            {
+                if let Some(win_size) = window_bounds_size(win) {
+                    let img_pos = (self.history.len().saturating_sub(1), 1);
+                    if history_has_live_image_at(&self.history, img_pos) {
+                        latest_turn_shot = Some(SavedWindowShot {
+                            window: win.clone(),
+                            window_size: win_size,
+                            history_image: img_pos,
+                            captured_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
         let mut calls = 0usize;
         let mut steps = Vec::new();
         let mut cycle_records: Vec<CycleStepRecord> = Vec::new();
@@ -1671,6 +1862,7 @@ impl AgentSession {
                             visual_mutations,
                             commit_action_performed,
                             took_screenshot_this_turn,
+                            used_saved_draw_shot,
                             action_since_last_shot,
                             active_window_title: active_title_opt.as_deref(),
                             ctrl_map: &last_ctrl_map,
@@ -1716,7 +1908,7 @@ impl AgentSession {
                 "tool_calls": tc_json,
             }));
 
-            let mut pending_images: Vec<(String, String)> = Vec::new();
+            let mut pending_images: Vec<PendingImage> = Vec::new();
             let mut shot_taken_after_last_action = false;
             let mut draw_unchanged_in_batch = false;
             let mut exact_sig_nudge_now: Option<(usize, String, Option<String>)> = None;
@@ -1768,12 +1960,14 @@ impl AgentSession {
                                     open_docs,
                                     ctrl_map_ref,
                                     visual_ref,
+                                    None,
                                     ptr_ref,
                                     need_fresh_shot,
                                     false,
                                     false,
                                     visual_only_window,
                                     false,
+                                    None,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
@@ -2027,7 +2221,11 @@ impl AgentSession {
                         if img_caption.starts_with("[LIVE ") {
                             shot_taken_after_last_action = true;
                         }
-                        pending_images.push((model_img, img_caption));
+                        pending_images.push(PendingImage {
+                            url: model_img,
+                            caption: img_caption,
+                            full_window: None,
+                        });
                     }
                     let rec_wid = resolve_cycle_window_id(
                         parsed_args.as_ref(),
@@ -2108,6 +2306,8 @@ impl AgentSession {
                     let sig = format!("{}:{}", tc.name, tc.arguments);
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
+                    let mut captured_window: Option<WindowInfo> = None;
+                    let mut draw_used_saved_shot = false;
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
                         && ((worker_deliverables_done && !final_verify_nudged)
                             || worker_attempts >= if final_verify_nudged { 3 } else { 2 })
@@ -2320,6 +2520,19 @@ impl AgentSession {
                                             }
                                         }
                                     }
+                                    let saved_draw_shot_ref = if tc.name == "draw_path" {
+                                        prior_shot.as_ref().filter(|s| {
+                                            history_has_live_image_at(
+                                                &self.history,
+                                                s.history_image,
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    draw_used_saved_shot = tc.name == "draw_path"
+                                        && last_visual.is_none()
+                                        && saved_draw_shot_ref.is_some();
                                     execute_agent_tool(
                                         backend,
                                         kv,
@@ -2331,6 +2544,7 @@ impl AgentSession {
                                         &open_doc_paths,
                                         &last_ctrl_map,
                                         last_visual.as_ref(),
+                                        saved_draw_shot_ref,
                                         ptr_ref,
                                         (had_prior_turn_history || handoff.is_some())
                                             && !took_screenshot_this_turn,
@@ -2338,6 +2552,7 @@ impl AgentSession {
                                         escalate_refine_now,
                                         visual_only_window || last_visual.is_some(),
                                         tc_idx + 1 < batch_len,
+                                        Some(&mut captured_window),
                                         workers,
                                         async_worker_enabled,
                                         telemetry,
@@ -2496,6 +2711,9 @@ impl AgentSession {
                         action_since_last_shot = true;
                         shot_taken_after_last_action = false;
                         last_missing_crop_pt = None;
+                        if draw_used_saved_shot {
+                            used_saved_draw_shot = true;
+                        }
                         if let Ok(parsed_args) = serde_json::from_str::<Value>(&tc.arguments) {
                             if final_verify::is_commit_tool_call(
                                 &tc.name,
@@ -2603,6 +2821,8 @@ impl AgentSession {
                                 last_active_win_id = wid;
                                 last_ctrl_map.clear();
                                 last_visual = None;
+                                prior_shot = None;
+                                latest_turn_shot = None;
                                 latest_state_digest = None;
                                 last_pointer = None;
                                 failure_guard.reset();
@@ -2778,6 +2998,7 @@ impl AgentSession {
                         }
                     }
                     let mut img_opt = img_opt;
+                    let mut full_window_meta: Option<(WindowInfo, (i32, i32), Instant)> = None;
                     let mut img_caption =
                         "Here is the captured screenshot from the tool call above.".to_string();
                     if tc.name == "screenshot" && !is_err {
@@ -2901,6 +3122,14 @@ impl AgentSession {
                                             let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
                                         });
                                     }
+                                    if !decorated.is_empty() {
+                                        if let Some(cw) = captured_window.take() {
+                                            if let Some(win_size) = window_bounds_size(&cw) {
+                                                full_window_meta =
+                                                    Some((cw, win_size, Instant::now()));
+                                            }
+                                        }
+                                    }
                                     img_opt = Some(decorated);
                                 } else {
                                     last_region = None;
@@ -2947,6 +3176,8 @@ impl AgentSession {
                             let switched_away = active_wid_changed;
                             if switched_away {
                                 last_visual = None;
+                                prior_shot = None;
+                                latest_turn_shot = None;
                                 latest_state_digest = None;
                                 last_pointer = None;
                                 just_zoomed_win = None;
@@ -3355,6 +3586,15 @@ impl AgentSession {
                                                     screenshot_seq, som_line
                                                 )
                                             };
+                                            if !aw.min && !aw.is_self_window() {
+                                                if let Some(win_size) = window_bounds_size(&aw) {
+                                                    full_window_meta = Some((
+                                                        aw.clone(),
+                                                        win_size,
+                                                        Instant::now(),
+                                                    ));
+                                                }
+                                            }
                                             img_opt = Some(decorated);
                                         }
                                     }
@@ -3471,6 +3711,16 @@ impl AgentSession {
                                                     "[LIVE SCREENSHOT #{} — UPDATED post-dialog view; visually verify whether the edit actually took effect on the canvas before replying]",
                                                     screenshot_seq
                                                 );
+                                                if !aw.min && !aw.is_self_window() {
+                                                    if let Some(win_size) = window_bounds_size(&aw)
+                                                    {
+                                                        full_window_meta = Some((
+                                                            aw.clone(),
+                                                            win_size,
+                                                            Instant::now(),
+                                                        ));
+                                                    }
+                                                }
                                                 img_opt = Some(decorated);
                                             }
                                         }
@@ -3837,6 +4087,8 @@ impl AgentSession {
                         stopped_by_repeat = true;
                     }
                     if active_win_changed || title_changed {
+                        prior_shot = None;
+                        latest_turn_shot = None;
                         failure_guard.reset();
                         failure_guard_break_now = None;
                         failure_guard_nudge_now = None;
@@ -3919,6 +4171,33 @@ impl AgentSession {
                     }
                     if !is_err && !cancelled_gate && is_visual_mutating_tool(&tc.name) {
                         self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+                        turn_mutated_since_shot = true;
+                        latest_turn_shot = None;
+                        for p in &mut pending_images {
+                            p.full_window = None;
+                        }
+                        if full_window_meta.is_none()
+                            && matches!(
+                                tc.name.as_str(),
+                                "draw_path" | "window_action" | "launch_app"
+                            )
+                        {
+                            prior_shot = None;
+                        }
+                    } else if tc.name == "draw_path"
+                        && is_err
+                        && draw_path_failed_with_partial_mutation(
+                            parsed_receipt.as_ref(),
+                            cancel.is_cancelled(),
+                        )
+                    {
+                        self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+                        turn_mutated_since_shot = true;
+                        prior_shot = None;
+                        latest_turn_shot = None;
+                        for p in &mut pending_images {
+                            p.full_window = None;
+                        }
                     }
                     if !is_err
                         && img_opt.is_some()
@@ -3980,7 +4259,11 @@ impl AgentSession {
                             took_screenshot_this_turn = true;
                             failure_guard.reset();
                         }
-                        pending_images.push((img, img_caption));
+                        pending_images.push(PendingImage {
+                            url: img,
+                            caption: img_caption,
+                            full_window: full_window_meta,
+                        });
                     }
                     if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
                         tracing::warn!(
@@ -4014,7 +4297,7 @@ impl AgentSession {
             if !pending_images.is_empty() {
                 let has_live_screenshot = pending_images
                     .iter()
-                    .any(|(_, cap)| cap.starts_with("[LIVE "));
+                    .any(|item| item.caption.starts_with("[LIVE "));
                 if has_live_screenshot {
                     // KV-cache-preserving append-only vision window: mutating an earlier image
                     // invalidates KVMem prefix reuse (`own/continuation`) and forces thousands of
@@ -4037,14 +4320,32 @@ impl AgentSession {
                         action_since_last_shot = false;
                     }
                 }
+                let msg_idx = self.history.len();
                 let mut parts: Vec<Value> = Vec::with_capacity(pending_images.len() * 2);
                 let mut captions: Vec<String> = Vec::with_capacity(pending_images.len());
-                for (url, cap) in pending_images {
-                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                    captions.push(cap);
+                let mut pushed_full_shot: Option<SavedWindowShot> = None;
+                for item in pending_images {
+                    let part_idx = parts.len();
+                    parts.push(json!({"type": "image_url", "image_url": {"url": item.url}}));
+                    captions.push(item.caption);
+                    if let Some((window, window_size, captured_at)) = item.full_window {
+                        pushed_full_shot = Some(SavedWindowShot {
+                            window,
+                            window_size,
+                            history_image: (msg_idx, part_idx),
+                            captured_at,
+                        });
+                    }
                 }
                 parts.push(json!({"type": "text", "text": captions.join("\n")}));
                 self.history.push(json!({"role": "user", "content": parts}));
+                if let Some(shot) = pushed_full_shot {
+                    if history_has_live_image_at(&self.history, shot.history_image) {
+                        latest_turn_shot = Some(shot);
+                        prior_shot = None;
+                        turn_mutated_since_shot = false;
+                    }
+                }
             }
 
             if clear_ignored_streak >= 1 && !clear_ignored_nudged && !stopped_by_repeat {
@@ -4411,6 +4712,16 @@ impl AgentSession {
                 final_reply = "已达到本轮桌面工具调用上限，请确认当前状态。".into();
             }
             self.reset();
+        } else if !cancel.is_cancelled() && self.visual_dirty.is_none() && !turn_mutated_since_shot
+        {
+            // Single-point commit at clean exit: keep the latest verified live full-window shot
+            // (or carry forward `prior_shot` on a clean non-mutating turn) only while its exact
+            // `(msg_idx, part_idx)` slot in `self.history` still holds a live `image_url`.
+            if let Some(cand) = latest_turn_shot.or(prior_shot) {
+                if history_has_live_image_at(&self.history, cand.history_image) {
+                    self.saved_window_shot = Some(cand);
+                }
+            }
         }
         kv.schedule_keepalive(cfg.model.clone(), 450);
         AgentRunResult {
@@ -8105,6 +8416,173 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    fn saved_window_shot_helpers_bounds_live_slot_and_partial_draw_mutation() {
+        // 1. Raw window bounds size catches proportional resize (800x600 vs 1600x1200)
+        //    while remaining invariant to pure window translation.
+        let mut w = WindowInfo {
+            id: "100".into(),
+            pid: 42,
+            start: "1".into(),
+            exe: "paint.exe".into(),
+            bounds: Some("0,0,800,600".into()),
+            ..Default::default()
+        };
+        assert_eq!(window_bounds_size(&w), Some((800, 600)));
+        w.bounds = Some("120,80,920,680".into());
+        assert_eq!(window_bounds_size(&w), Some((800, 600)));
+        w.bounds = Some("0,0,1600,1200".into());
+        assert_eq!(window_bounds_size(&w), Some((1600, 1200)));
+        w.bounds = Some("100,100,100,200".into());
+        assert_eq!(window_bounds_size(&w), None);
+        w.bounds = None;
+        assert_eq!(window_bounds_size(&w), None);
+
+        // 2. history_has_live_image_at checks the exact (msg_idx, part_idx) live image_url slot
+        //    and rejects placeholders, empty URLs, and post-compaction/pruned history.
+        let mut hist = vec![
+            json!({"role": "user", "content": "Draw a star"}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,LIVE"}},
+                    {"type": "text", "text": "[LIVE SCREENSHOT #1 — current window state]"}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ""}},
+                    {"type": "text", "text": "[LIVE SCREENSHOT #2 — empty url]"}
+                ]
+            }),
+        ];
+        assert!(history_has_live_image_at(&hist, (1, 0)));
+        assert!(!history_has_live_image_at(&hist, (1, 1)));
+        assert!(!history_has_live_image_at(&hist, (0, 0)));
+        assert!(!history_has_live_image_at(&hist, (2, 0)));
+        assert!(!history_has_live_image_at(&hist, (9, 0)));
+
+        // Pruning / compacting / sanitizing immediately invalidates the recorded slot.
+        let mut pruned = hist.clone();
+        prune_stale_screenshots(&mut pruned, 0);
+        assert!(!history_has_live_image_at(&pruned, (1, 0)));
+
+        let mut compacted = hist.clone();
+        compact_older_turn_payloads(&mut compacted, 0);
+        assert!(!history_has_live_image_at(&compacted, (1, 0)));
+
+        sanitize_history_vec(&mut hist);
+        assert!(!history_has_live_image_at(&hist, (1, 0)));
+
+        // 3. Partial draw_path failure & mid-stroke cancellation classifier.
+        let partial_strokes = json!({
+            "ok": false,
+            "strokes_drawn": 2,
+            "strokes_requested": 5,
+            "error": "target window lost foreground focus after 2/5 strokes"
+        });
+        assert!(draw_path_failed_with_partial_mutation(
+            Some(&partial_strokes),
+            false
+        ));
+
+        let mid_stroke_cancel = json!({
+            "ok": false,
+            "strokes_drawn": 0,
+            "strokes_requested": 2,
+            "error": "interrupted by user takeover/stop after 0/2 strokes"
+        });
+        assert!(draw_path_failed_with_partial_mutation(
+            Some(&mid_stroke_cancel),
+            false
+        ));
+
+        let hud_blocked_zero = json!({
+            "ok": false,
+            "strokes_drawn": 0,
+            "strokes_requested": 3,
+            "error": "blocked by protected HUD/overlay area at norm [850, 40]"
+        });
+        assert!(!draw_path_failed_with_partial_mutation(
+            Some(&hud_blocked_zero),
+            false
+        ));
+        assert!(draw_path_failed_with_partial_mutation(
+            Some(&hud_blocked_zero),
+            true
+        ));
+        assert!(!draw_path_failed_with_partial_mutation(None, false));
+    }
+
+    #[test]
+    fn saved_window_shot_bg_compaction_cas_preserves_on_failure_and_clears_on_success_and_reset() {
+        let mut session = AgentSession::new();
+        assert!(!session.has_saved_window_shot());
+
+        let win = WindowInfo {
+            id: "100".into(),
+            pid: 100,
+            start: "1".into(),
+            exe: "paint.exe".into(),
+            bounds: Some("0,0,1200,800".into()),
+            ..Default::default()
+        };
+        session.turn_seq = 3;
+        session.history.push(json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "[LIVE SCREENSHOT #1]"}
+            ]
+        }));
+        session.saved_window_shot = Some(SavedWindowShot {
+            window: win.clone(),
+            window_size: (1200, 800),
+            history_image: (0, 0),
+            captured_at: Instant::now(),
+        });
+        assert!(session.has_saved_window_shot());
+        assert_eq!(
+            session.saved_window_shot().map(|s| s.window_size),
+            Some((1200, 800))
+        );
+
+        // Stale CAS failure (turn_seq mismatch) MUST preserve active saved_window_shot.
+        assert!(!session.commit_post_turn_bg_compaction(
+            2,
+            AgentSlot::B,
+            vec![json!({"role": "user", "content": "stale"})]
+        ));
+        assert!(session.has_saved_window_shot());
+        assert_eq!(
+            session.saved_window_shot().map(|s| s.history_image),
+            Some((0, 0))
+        );
+
+        // Matching CAS success replaces history and MUST clear saved_window_shot.
+        assert!(session.commit_post_turn_bg_compaction(
+            3,
+            AgentSlot::B,
+            vec![json!({"role": "user", "content": "[Prior turn screenshot omitted]"})]
+        ));
+        assert!(!session.has_saved_window_shot());
+        assert!(session.saved_window_shot().is_none());
+
+        // reset() clears saved_window_shot while preserving configured soft TTL override.
+        session.set_saved_window_shot_soft_ttl(Duration::from_secs(15));
+        session.saved_window_shot = Some(SavedWindowShot {
+            window: win,
+            window_size: (1200, 800),
+            history_image: (0, 0),
+            captured_at: Instant::now(),
+        });
+        assert!(session.has_saved_window_shot());
+        session.reset();
+        assert!(!session.has_saved_window_shot());
+        assert_eq!(session.saved_window_shot_soft_ttl(), Duration::from_secs(15));
     }
 
     #[test]

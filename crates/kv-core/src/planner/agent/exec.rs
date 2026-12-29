@@ -7,6 +7,7 @@ use super::guardrails::{
     parse_send_keys_chord_value, parse_window_bounds, point_matches_ctrl_map,
     should_refine_target, visual_click_confirm_label,
 };
+use super::{window_bounds_size, SavedWindowShot};
 use super::reanchor::{
     decode_data_url_to_gray, frame_visual_diff_mad, reanchor_point, resize_gray_if_needed,
     roi_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH,
@@ -394,12 +395,14 @@ pub(super) async fn execute_agent_tool(
     open_doc_paths: &[String],
     last_ctrl_map: &std::collections::BTreeMap<String, String>,
     last_visual: Option<&LastVisualFrame>,
+    saved_draw_shot: Option<&SavedWindowShot>,
     last_pointer: Option<(&str, i32, i32)>,
     require_fresh_screenshot: bool,
     just_zoomed: bool,
     escalate_refine: bool,
     visual_only_window: bool,
     fast_intermediate: bool,
+    captured_window_out: Option<&mut Option<WindowInfo>>,
     workers: &Arc<BackgroundWorkerManager>,
     async_worker_enabled: bool,
     telemetry: &TurnTelemetry,
@@ -1830,6 +1833,9 @@ pub(super) async fn execute_agent_tool(
                                 ar
                             ));
                         }
+                        if let Some(slot) = captured_window_out {
+                            *slot = (!url.is_empty() && !w.min && !w.is_self_window()).then_some(w);
+                        }
                         (receipt.to_string(), Some(url), false)
                     }
                     Err(e) => (format!("error: {}", e), None, true),
@@ -2853,7 +2859,13 @@ pub(super) async fn execute_agent_tool(
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
-            if last_visual.is_none() {
+            let has_current_turn_visual = last_visual.is_some_and(|f| f.window_id == w.id);
+            let has_saved_draw_visual = saved_draw_shot.is_some_and(|s| {
+                !w.min
+                    && w.same_identity(&s.window)
+                    && window_bounds_size(&w) == Some(s.window_size)
+            });
+            if !has_current_turn_visual && !has_saved_draw_visual {
                 return (
                     "error: capture a live screenshot of the drawing window first (call screenshot(full_screen=false)) so you can see the exact blank canvas boundaries below any top toolbar/ribbon before calling draw_path.".into(),
                     None,
@@ -2874,6 +2886,19 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
+            if !has_current_turn_visual
+                && !saved_draw_shot.is_some_and(|s| {
+                    !before_win.min
+                        && before_win.same_identity(&s.window)
+                        && window_bounds_size(&before_win) == Some(s.window_size)
+                })
+            {
+                return (
+                    "error: capture a live screenshot of the drawing window first (call screenshot(full_screen=false)) so you can see the exact blank canvas boundaries below any top toolbar/ribbon before calling draw_path.".into(),
+                    None,
+                    true,
+                );
+            }
             let wb_opt = parse_window_bounds(&before_win);
             let aspect = wb_opt
                 .map(|wb| ((wb[2] - wb[0]).max(1) as f64) / ((wb[3] - wb[1]).max(1) as f64))
