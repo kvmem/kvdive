@@ -790,6 +790,49 @@ impl AgentSession {
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
+        self.run_turn_with_audio(
+            backend,
+            kv,
+            cfg,
+            prompt,
+            None,
+            handoff,
+            handoff_image,
+            focused,
+            others,
+            prewarm,
+            recent_turns,
+            is_steer,
+            workers,
+            async_worker_enabled,
+            live_thinking,
+            telemetry,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_audio(
+        &mut self,
+        backend: &dyn DesktopBackend,
+        kv: &KvMemClient,
+        cfg: &EngineConfig,
+        prompt: &str,
+        audio_data_url: Option<&str>,
+        handoff: Option<&str>,
+        handoff_image: Option<PrewarmedVisual>,
+        focused: Option<&WindowInfo>,
+        others: &[WindowInfo],
+        prewarm: Option<PrewarmedScreen>,
+        recent_turns: Option<&str>,
+        is_steer: bool,
+        workers: &Arc<BackgroundWorkerManager>,
+        async_worker_enabled: bool,
+        live_thinking: Option<&Arc<std::sync::RwLock<ThinkingSettings>>>,
+        telemetry: &TurnTelemetry,
+        cancel: CancellationToken,
+    ) -> AgentRunResult {
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.repair_interrupted_history();
         let had_prior_image = history_has_image(&self.history);
@@ -1106,9 +1149,18 @@ impl AgentSession {
                     captured_at: Instant::now(),
                 });
             }
+            let mut parts = vec![
+                json!({"type": "text", "text": task_msg}),
+                json!({"type": "image_url", "image_url": {"url": pv.data_url}}),
+            ];
+            if let Some(audio_url) = audio_data_url.filter(|u| !u.is_empty()) {
+                parts.push(json!({"type": "input_audio", "input_audio": {"data": audio_url, "format": "wav"}}));
+            }
+            Value::Array(parts)
+        } else if let Some(audio_url) = audio_data_url.filter(|u| !u.is_empty()) {
             json!([
                 {"type": "text", "text": task_msg},
-                {"type": "image_url", "image_url": {"url": pv.data_url}}
+                {"type": "input_audio", "input_audio": {"data": audio_url, "format": "wav"}}
             ])
         } else {
             Value::String(task_msg.clone())
@@ -3918,7 +3970,9 @@ pub(crate) fn sanitize_history_vec(history: &mut Vec<Value>) {
             }
         } else if m["role"] == "user" {
             if let Some(arr) = m["content"].as_array() {
-                if arr.iter().any(|p| p["type"] == "image_url") {
+                let has_image = arr.iter().any(|p| p["type"] == "image_url");
+                let has_audio = arr.iter().any(|p| p["type"] == "input_audio");
+                if has_image || has_audio {
                     let kept_text: Vec<&str> = arr
                         .iter()
                         .filter(|p| p["type"] == "text")
@@ -3929,10 +3983,16 @@ pub(crate) fn sanitize_history_vec(history: &mut Vec<Value>) {
                                 && *t != "Here is the captured screenshot from the tool call above."
                         })
                         .collect();
+                    let omitted = match (has_image, has_audio) {
+                        (true, true) => "[Prior turn screenshot and audio omitted]",
+                        (true, false) => "[Prior turn screenshot omitted]",
+                        (false, true) => "[Prior turn audio omitted]",
+                        (false, false) => "[Prior turn multimodal input omitted]",
+                    };
                     let replacement = if kept_text.is_empty() {
-                        "[Prior turn screenshot omitted]".to_string()
+                        omitted.to_string()
                     } else {
-                        format!("{}\n[Prior turn screenshot omitted]", kept_text.join("\n"))
+                        format!("{}\n{}", kept_text.join("\n"), omitted)
                     };
                     m["content"] = Value::String(replacement);
                 }
@@ -3996,7 +4056,10 @@ fn estimate_message_budget_chars(m: &Value) -> usize {
             total += s.len();
         } else if let Some(arr) = c.as_array() {
             for part in arr {
-                if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                if matches!(
+                    part.get("type").and_then(|v| v.as_str()),
+                    Some("image_url") | Some("input_audio")
+                ) {
                     total += IMAGE_BUDGET_EQUIV_CHARS;
                 } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                     total += t.len();
@@ -4467,6 +4530,7 @@ fn is_visual_mutating_tool(name: &str) -> bool {
 
 fn contains_compacted_image_placeholder(s: &str) -> bool {
     s.contains("[Prior turn screenshot omitted]")
+        || s.contains("[Prior turn screenshot and audio omitted]")
         || s.contains("[Earlier screenshot omitted")
         || s.contains("[Earlier preview image compacted]")
 }

@@ -60,6 +60,7 @@ See [docs/architecture.md](docs/architecture.md) for detailed crate boundaries a
 - **Rust toolchain** (when building from source): Rust 1.85+ (`cargo build --release`).
 - **Local LLM server**: An OpenAI-compatible multimodal endpoint at `http://127.0.0.1:18200` (tested with KVMem running `Qwen4-35B-A3B` with `--retained-sessions 8` and vision enabled; override via `KVMEM_URL` and `KVMEM_MODEL`). Works with both stock OpenAI-compatible servers and co-designed KVMem servers (`integrations/kvmem/`).
 - **Remote LLM APIs**: Set `DIVE_API_MODE=openai_responses` for an OpenAI Responses endpoint or `DIVE_API_MODE=anthropic_messages` for an Anthropic Messages endpoint. Set `KVMEM_URL` to the provider base URL, such as `https://api.openai.com` or `https://api.anthropic.com`, and provide the matching API key. The planner keeps one internal chat and tool-call representation while the client translates requests and streaming responses for each protocol.
+- **Optional Qwen-Omni cloud mode**: KV-Dive can send microphone segments directly to a Qwen-Omni endpoint through the OpenAI-compatible Chat Completions API. This is an opt-in path for models whose name contains `omni`, or for any compatible model when `DIVE_OMNI=1` is set. Text-only output remains the default. Set `DIVE_OMNI_OUTPUT=text+audio` to request streamed speech and play each returned audio fragment as it arrives. Existing text, vision, local-ASR, OpenAI Responses, Anthropic, and KVMem modes keep their current behavior.
 - **Local voice assets** (required only for `--mic` / `--test-audio`; not bundled in Git; place under `./audio/` or set `DIVE_AUDIO_DIR`):
   - `audio/silero_vad.onnx`
   - `sherpa-onnx` C-API shared library + matching ONNX Runtime (`libsherpa-onnx-c-api.so` + `libonnxruntime.so` on Linux, `sherpa-onnx-c-api.dll` + `onnxruntime.dll` on Windows)
@@ -116,6 +117,25 @@ Or copy [KV-Dive.settings.example.json](KV-Dive.settings.example.json) manually 
 | **Single command** | `kv-dive --run "open calculator" --warm` | Execute one natural-language desktop command and print JSON outcome |
 | **Eval server** | `kv-dive --eval-server` | Line-delimited JSON protocol used by benchmark suites |
 
+### Optional Qwen-Omni Cloud Audio
+
+Run the Omni model on a GPU host or use a compatible hosted API, then point KV-Dive at that endpoint from the desktop machine. The client does not download or load the Omni model locally.
+
+```bash
+# Example vLLM Omni server on a separate GPU host
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --host 0.0.0.0 --port 8091
+
+# On the KV-Dive desktop machine
+export KVMEM_URL="http://GPU_HOST:8091"
+export KVMEM_MODEL="Qwen/Qwen3-Omni-30B-A3B-Instruct"
+export DIVE_API_MODE="openai_compatible"
+export DIVE_OMNI="1"
+export DIVE_OMNI_OUTPUT="text+audio"   # omit for text-only responses
+./target/release/kv-dive --mic
+```
+
+`--mic` still uses the existing local VAD and microphone capture. In Omni mode local ASR is optional because the final 16 kHz WAV segment is sent as an `input_audio` content part. When `DIVE_OMNI_OUTPUT=text+audio` is enabled, streamed audio deltas are forwarded to the platform audio device immediately. The existing local KVMem and text-only lanes remain the default when Omni is not selected.
+
 On Windows, you can also launch `KV-Dive.cmd` (supports `init`, `doctor`, `--dump-config`, `--mic`, `--chat`, `--mcp`, `--run`, `--check`, `--list-inputs`, `--test-audio`, `--eval-server`, `--version`, and `--help`).
 
 ### Using KV-Dive as an MCP Server
@@ -159,6 +179,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `KVMEM_MODEL` | `qwen4-35b-a3b` | Model ID sent in chat completion requests (`DIVE_MODEL` also accepted) |
 | `DIVE_API_MODE` | `openai_compatible` | LLM wire protocol (`openai_compatible`, `openai_responses`, or `anthropic_messages`; also configurable via `apiMode` in `settings.json` or the HUD `⚙` drawer; aliases: `KVMEM_API_MODE`, `DIVE_LLM_API_MODE`) |
 | `KVMEM_API_KEY` | _(unset)_ | API key for the selected LLM endpoint (falls back to `OPENAI_API_KEY` in OpenAI modes or `ANTHROPIC_API_KEY` in `anthropic_messages` mode) |
+| `DIVE_OMNI` | auto | Enable or disable the optional Omni request path (`1`/`0`). Automatic detection uses the model name and matches `omni` case-insensitively |
+| `DIVE_OMNI_OUTPUT` | text | Omni response modality. Use `text+audio` or `audio` to request streamed audio output and local playback |
+| `DIVE_OMNI_SPEAKER` | _(unset)_ | Optional speaker/voice identifier forwarded to an Omni endpoint when audio output is enabled |
 | `DIVE_AUDIO_DIR` | `./audio` | Directory holding Silero VAD, Sherpa shared libs, and SenseVoice / `gg/` ASR assets |
 | `DIVE_ASR_BACKEND` | auto | Force ASR backend: `sensevoice` (in-process CPU ONNX) or `qwen3` (`llama-server`) |
 | `DIVE_ASR_LANG` | `auto` | Language hint passed to SenseVoice-Small (`auto`, `zh`, `en`, `ja`, `ko`, `yue`) |

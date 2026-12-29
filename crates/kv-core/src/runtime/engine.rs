@@ -19,6 +19,7 @@ use crate::types::{
     ThinkingSettings,
     WindowAction, WindowInfo,
 };
+use base64::Engine as _;
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -1170,8 +1171,25 @@ impl DesktopEngine {
     }
 
     pub async fn run(&self, spoken: &str) -> TurnOutcome {
+        self.run_inner(spoken, None).await
+    }
+
+    /// Run one foreground turn with a microphone WAV attached directly to the
+    /// OpenAI-compatible Omni request. The ordinary text-only entry point above
+    /// remains unchanged for every existing model and caller.
+    pub async fn run_with_audio(&self, spoken: &str, wav: &[u8]) -> TurnOutcome {
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(wav);
+        self.run_inner(spoken, Some(raw_b64)).await
+    }
+
+    async fn run_inner(&self, spoken: &str, audio_data_url: Option<String>) -> TurnOutcome {
         let t0 = Instant::now();
-        let raw = spoken.trim();
+        let audio_prompt = "Follow the user's instruction in the attached microphone audio.";
+        let raw = if spoken.trim().is_empty() && audio_data_url.is_some() {
+            audio_prompt
+        } else {
+            spoken.trim()
+        };
         if raw.is_empty() {
             return TurnOutcome {
                 reply: String::new(),
@@ -1353,6 +1371,7 @@ impl DesktopEngine {
                 fast_text,
                 cached_rows,
                 fast_memory.as_ref(),
+                audio_data_url.as_deref(),
                 &telemetry,
                 cancel.clone(),
             )
@@ -1427,6 +1446,7 @@ impl DesktopEngine {
                     compact_task,
                     prewarmed,
                     compact_memory.as_deref(),
+                    audio_data_url.as_deref(),
                     &telemetry,
                     cancel.clone(),
                 )
@@ -1495,11 +1515,12 @@ impl DesktopEngine {
                             agent.mark_visual_dirty(reason);
                         }
                         let ares = agent
-                            .run_turn(
+                            .run_turn_with_audio(
                                 self.backend.as_ref(),
                                 &self.kv,
                                 &cfg,
                                 &classified.prompt,
+                                audio_data_url.as_deref(),
                                 handoff.as_deref(),
                                 handoff_image,
                                 focused.as_ref(),
@@ -1567,11 +1588,12 @@ impl DesktopEngine {
                     agent.mark_visual_dirty(reason);
                 }
                 let ares = agent
-                    .run_turn(
+                    .run_turn_with_audio(
                         self.backend.as_ref(),
                         &self.kv,
                         &cfg,
                         &classified.prompt,
+                        audio_data_url.as_deref(),
                         None,
                         None,
                         focused.as_ref(),

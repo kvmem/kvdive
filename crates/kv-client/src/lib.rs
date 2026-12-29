@@ -3,6 +3,7 @@
 //! co-design protocol layer.
 
 mod anthropic;
+pub mod omni;
 pub mod kvmem;
 mod openai_responses;
 pub mod protocol;
@@ -16,3 +17,4 @@ pub use kvmem::{
     LANE_STEER, LANE_VISION,
 };
 pub use protocol::{is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode};
+pub use omni::AudioChunk;
