@@ -1,10 +1,11 @@
 use crate::types::{event_settle_enabled, EVENT_SETTLE_QUIET_MS};
 use super::guardrails::{
     assemble_literal_char_chords, assemble_send_keys_chords, extract_at_coords,
-    extract_quoted_control_label, has_gui_lock_file, is_destructive_gui_target,
-    is_file_write_locked, is_transient_nav_title, normalize_control_key,
-    parse_bare_nav_key_for_visual, parse_braced_special_keys, parse_send_keys_chord_value,
-    parse_window_bounds, point_matches_ctrl_map, should_refine_target,
+    extract_quoted_control_label, find_ctrl_row_at_point, has_gui_lock_file,
+    is_destructive_gui_target, is_file_write_locked, is_transient_nav_title,
+    normalize_control_key, parse_bare_nav_key_for_visual, parse_braced_special_keys,
+    parse_send_keys_chord_value, parse_window_bounds, point_matches_ctrl_map,
+    should_refine_target, visual_click_confirm_label,
 };
 use super::reanchor::{
     decode_data_url_to_gray, frame_visual_diff_mad, reanchor_point, resize_gray_if_needed,
@@ -1957,16 +1958,28 @@ pub(super) async fn execute_agent_tool(
             // Local Confirm gate for destructive visual clicks + pre-click target highlight box
             let screen_pt =
                 parse_window_bounds(&before_win).map(|wb| map_point([click_x, click_y], wb));
-            if cfg.confirm_destructive
-                && button != MouseButton::Hover
-                && (is_destructive_gui_target(&refined_label)
-                    || is_destructive_gui_target(target_desc))
-            {
-                let lbl = if !refined_label.is_empty() {
-                    refined_label.clone()
-                } else {
-                    target_desc.to_string()
-                };
+            let matched_ctrl_row = find_ctrl_row_at_point(last_ctrl_map, click_x, click_y);
+            let has_non_submit_text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+                && !args
+                    .get("press_enter")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            let confirm_lbl = if cfg.confirm_destructive {
+                visual_click_confirm_label(
+                    &refined_label,
+                    target_desc,
+                    matched_ctrl_row,
+                    spoken,
+                    button,
+                    has_non_submit_text,
+                )
+            } else {
+                None
+            };
+            if let Some(lbl) = confirm_lbl {
                 let target_halo = screen_pt.map(|(hx, hy)| HaloTarget {
                     x: hx,
                     y: hy,
