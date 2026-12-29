@@ -19,6 +19,8 @@ pub const LANE_COMPACT: &str = "dive-compact";
 pub const LANE_COMPACT_LIVE: &str = "dive-compact-live";
 pub const LANE_AGENT: &str = "dive-agent";
 pub const LANE_AGENT_ANCHOR: &str = "dive-agent-anchor";
+pub const LANE_AGENT_A: &str = "dive-agent-a";
+pub const LANE_AGENT_B: &str = "dive-agent-b";
 pub const LANE_AGENT_LIVE: &str = "dive-agent-live";
 pub const LANE_REVIEW: &str = "dive-review";
 pub const LANE_SPEC: &str = "dive-spec";
@@ -128,6 +130,13 @@ pub struct PrefillResult {
     pub cached_tokens: u64,
     pub prefill_ms: u64,
     pub preempted: bool,
+}
+
+impl PrefillResult {
+    /// True only when the server confirmed a completed, non-preempted zero-decode prefill.
+    pub fn is_ok(&self) -> bool {
+        !self.preempted && matches!(self.status.as_str(), "ok" | "prefilled")
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -470,6 +479,35 @@ struct LaneSeed {
     warm_payload: Value,
 }
 
+#[derive(Debug, Clone)]
+struct BgCompactControl {
+    token: CancellationToken,
+    /// True when cancelled by a foreground turn/interrupt (safe to notify server);
+    /// false when superseded by another background task (e.g. SpeechStart prefill)
+    /// so the dying task never broadcasts `scope="background"` and kills the newer prefill.
+    interrupt_server_on_cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BgCompactControl {
+    fn new() -> Self {
+        Self {
+            token: CancellationToken::new(),
+            interrupt_server_on_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn cancel_with_server_interrupt(&self, notify_server: bool) {
+        self.interrupt_server_on_cancel
+            .store(notify_server, std::sync::atomic::Ordering::Release);
+        self.token.cancel();
+    }
+
+    fn should_notify_server(&self) -> bool {
+        self.interrupt_server_on_cancel
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[derive(Debug, Default)]
 struct CacheState {
     seeds: HashMap<String, LaneSeed>,
@@ -481,6 +519,7 @@ struct CacheState {
     turn_stats: TurnKvStats,
     screen_anchor: Option<ScreenAnchorInfo>,
     agent_anchor: Option<AgentAnchorInfo>,
+    bg_compact_cancel: Option<BgCompactControl>,
 }
 
 #[derive(Clone)]
@@ -645,6 +684,12 @@ impl KvMemClient {
             }
         }
         let mut st = self.state.lock().await;
+        if let Some(tok) = st.bg_cancel.take() {
+            tok.cancel();
+        }
+        if let Some(ctrl) = st.bg_compact_cancel.take() {
+            ctrl.cancel_with_server_interrupt(false);
+        }
         st.caps = ServerCapabilities::default();
         st.seeds.clear();
         st.seed_age.clear();
@@ -906,13 +951,27 @@ impl KvMemClient {
         if let Some(tok) = st.bg_cancel.take() {
             tok.cancel();
         }
+        if let Some(ctrl) = st.bg_compact_cancel.take() {
+            ctrl.cancel_with_server_interrupt(true);
+        }
     }
 
-    /// Issue a millisecond server-side interrupt (`POST /v1/kv/interrupt`) when
-    /// running against co-designed KVMem, in addition to cancelling local tasks.
-    pub async fn interrupt_server(&self, scope: &str, reason: &str) -> u64 {
+    /// Register a fresh cancellation token for a post-turn background compaction task.
+    /// Cancels any previous background compaction task silently (without interrupting newer
+    /// server background prefills); `cancel_background()` cancels this token immediately when
+    /// a new foreground turn or interrupt arrives, while idle keepalive does not disturb it.
+    pub async fn begin_bg_compact(&self) -> CancellationToken {
+        let ctrl = BgCompactControl::new();
+        let token = ctrl.token.clone();
+        let mut st = self.state.lock().await;
+        if let Some(old) = st.bg_compact_cancel.replace(ctrl) {
+            old.cancel_with_server_interrupt(false);
+        }
+        token
+    }
+
+    async fn send_server_interrupt_http(&self, scope: &str, reason: &str) -> u64 {
         let t0 = Instant::now();
-        self.cancel_background().await;
         let has_interrupt = self.api_mode().supports_kvmem_extensions()
             && self.state.lock().await.caps.server_interrupt;
         if has_interrupt {
@@ -928,6 +987,15 @@ impl KvMemClient {
         t0.elapsed().as_millis() as u64
     }
 
+    /// Issue a millisecond server-side interrupt (`POST /v1/kv/interrupt`) when
+    /// running against co-designed KVMem, in addition to cancelling local tasks.
+    pub async fn interrupt_server(&self, scope: &str, reason: &str) -> u64 {
+        let t0 = Instant::now();
+        self.cancel_background().await;
+        let _ = self.send_server_interrupt_http(scope, reason).await;
+        t0.elapsed().as_millis() as u64
+    }
+
     pub async fn lane_key(&self, lane: &str) -> Option<String> {
         if !self.enabled {
             return None;
@@ -937,7 +1005,7 @@ impl KvMemClient {
         // `kv_priority: "interrupt"` so the shared system+screen prefix is reused.
         let resolved = if st.steering
             && !st.caps.has_codesign()
-            && matches!(lane, "fast" | "compact" | "agent")
+            && matches!(lane, "fast" | "compact" | "agent" | "agent-a" | "agent-b")
         {
             "steer"
         } else {
@@ -949,6 +1017,8 @@ impl KvMemClient {
             "compact-live" => LANE_COMPACT_LIVE,
             "agent" => LANE_AGENT,
             "agent-anchor" => LANE_AGENT_ANCHOR,
+            "agent-a" => LANE_AGENT_A,
+            "agent-b" => LANE_AGENT_B,
             "agent-live" => LANE_AGENT_LIVE,
             "review" => LANE_REVIEW,
             "spec" => LANE_SPEC,
@@ -1057,6 +1127,11 @@ impl KvMemClient {
             let mut st = self.state.lock().await;
             if let Some(old) = st.bg_cancel.replace(token.clone()) {
                 old.cancel();
+            }
+            if let Some(old) = st.bg_compact_cancel.take() {
+                // Superseded by a SpeechStart background prefill: stop local compaction silently
+                // so it never sends `scope="background"` and kills this new SpeechStart prefill.
+                old.cancel_with_server_interrupt(false);
             }
         }
         let payload = json!({
@@ -1196,6 +1271,11 @@ impl KvMemClient {
             if let Some(old) = st.bg_cancel.replace(token.clone()) {
                 old.cancel();
             }
+            if let Some(old) = st.bg_compact_cancel.take() {
+                // Superseded by a SpeechStart background prefill: stop local compaction silently
+                // so it never sends `scope="background"` and kills this new SpeechStart prefill.
+                old.cancel_with_server_interrupt(false);
+            }
         }
         let msgs = self
             .anchored_messages(
@@ -1309,6 +1389,198 @@ impl KvMemClient {
 
     pub async fn clear_agent_anchor(&self) {
         self.state.lock().await.agent_anchor = None;
+    }
+
+    /// Background zero-decode prefill (`kv_priority: "background"`, `prefill_only: true`)
+    /// that warms a compacted agent conversation history into the standby alternate agent
+    /// lane (`dive-agent-a` or `dive-agent-b`) without touching the active hot lane and
+    /// without pinning (`kv_pin` is omitted).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prefill_compacted_agent_lane(
+        &self,
+        target_lane: &str,
+        model: &str,
+        sys_prompt: &str,
+        tools: Value,
+        compacted_history: Vec<Value>,
+        cancel: CancellationToken,
+    ) -> Result<PrefillResult> {
+        if cancel.is_cancelled() {
+            return Ok(PrefillResult {
+                status: "cancelled".into(),
+                preempted: true,
+                ..Default::default()
+            });
+        }
+        if !self.api_mode().supports_kvmem_extensions() || !self.enabled {
+            return Ok(PrefillResult {
+                status: "unsupported".into(),
+                ..Default::default()
+            });
+        }
+        let caps = self.probe_capabilities().await;
+        if !caps.prefill_only {
+            return Ok(PrefillResult {
+                status: "unsupported".into(),
+                ..Default::default()
+            });
+        }
+        if cancel.is_cancelled() {
+            return Ok(PrefillResult {
+                status: "cancelled".into(),
+                preempted: true,
+                ..Default::default()
+            });
+        }
+        let kv_bg_ctrl = {
+            let mut st = self.state.lock().await;
+            if cancel.is_cancelled() {
+                return Ok(PrefillResult {
+                    status: "cancelled".into(),
+                    preempted: true,
+                    ..Default::default()
+                });
+            }
+            match st.bg_compact_cancel.as_ref() {
+                Some(existing) if !existing.token.is_cancelled() => existing.clone(),
+                _ => {
+                    let fresh = BgCompactControl::new();
+                    st.bg_compact_cancel = Some(fresh.clone());
+                    fresh
+                }
+            }
+        };
+        let kv_bg_tok = kv_bg_ctrl.token.clone();
+        let cache_key = match target_lane {
+            "agent-a" => LANE_AGENT_A,
+            "agent-b" => LANE_AGENT_B,
+            "agent" => LANE_AGENT,
+            other => other,
+        };
+        let msgs = self
+            .anchored_messages("agent", sys_prompt, compacted_history)
+            .await;
+        let payload = json!({
+            "model": model,
+            "stream": false,
+            "max_tokens": 0,
+            "temperature": 0,
+            "tools": tools,
+            "prompt_cache_key": cache_key,
+            "kv_priority": KvPriority::Background.as_str(),
+            "prefill_only": true,
+            "kv_reason": "post_turn_bg_compact",
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": msgs,
+        });
+        let req = self
+            .http_client()
+            .post(self.endpoint_url("/v1/chat/completions"))
+            .header("authorization", self.auth_header())
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(30))
+            .json(&payload)
+            .send();
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if caps.server_interrupt && kv_bg_ctrl.should_notify_server() {
+                    let _ = self.send_server_interrupt_http("background", "bg_compact_preempt").await;
+                }
+                return Ok(PrefillResult {
+                    status: "cancelled".into(),
+                    preempted: true,
+                    ..Default::default()
+                });
+            }
+            _ = kv_bg_tok.cancelled() => {
+                if caps.server_interrupt && kv_bg_ctrl.should_notify_server() {
+                    let _ = self.send_server_interrupt_http("background", "bg_compact_preempt").await;
+                }
+                return Ok(PrefillResult {
+                    status: "cancelled".into(),
+                    preempted: true,
+                    ..Default::default()
+                });
+            }
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if e.is_timeout() && caps.server_interrupt {
+                        let _ = self.send_server_interrupt_http("background", "bg_compact_preempt").await;
+                    }
+                    return Err(e).context("KVMem compacted agent prefill_only HTTP error");
+                }
+            },
+        };
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "KVMem compacted agent prefill_only HTTP {}",
+                resp.status()
+            ));
+        }
+        let body: Value = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if caps.server_interrupt && kv_bg_ctrl.should_notify_server() {
+                    let _ = self.send_server_interrupt_http("background", "bg_compact_preempt").await;
+                }
+                return Ok(PrefillResult {
+                    status: "cancelled".into(),
+                    preempted: true,
+                    ..Default::default()
+                });
+            }
+            _ = kv_bg_tok.cancelled() => {
+                if caps.server_interrupt && kv_bg_ctrl.should_notify_server() {
+                    let _ = self.send_server_interrupt_http("background", "bg_compact_preempt").await;
+                }
+                return Ok(PrefillResult {
+                    status: "cancelled".into(),
+                    preempted: true,
+                    ..Default::default()
+                });
+            }
+            b = resp.json() => b.context("KVMem compacted agent prefill_only JSON")?,
+        };
+        if let Some(err_msg) = extract_error_message(&body) {
+            return Err(anyhow!("KVMem engine error: {}", err_msg));
+        }
+        let dp = &body["kv_duplex"];
+        let prompt_tokens = dp["prompt_tokens"]
+            .as_u64()
+            .or_else(|| body["usage"]["prompt_tokens"].as_u64())
+            .unwrap_or(0);
+        let cached_tokens = dp["cached_tokens"]
+            .as_u64()
+            .or_else(|| body["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64())
+            .unwrap_or(0);
+        let prefill_ms = dp["prefill_ms"].as_f64().unwrap_or(0.0).round() as u64;
+        let raw_status = dp["status"].as_str().unwrap_or("");
+        let dp_preempted = dp["preempted"].as_bool().unwrap_or(false);
+        let (status, preempted) = if dp_preempted || raw_status.eq_ignore_ascii_case("preempted") {
+            ("preempted".to_string(), true)
+        } else if raw_status.eq_ignore_ascii_case("skipped_busy") {
+            ("skipped_busy".to_string(), false)
+        } else if raw_status.eq_ignore_ascii_case("cancelled") {
+            ("cancelled".to_string(), true)
+        } else if raw_status.eq_ignore_ascii_case("ok")
+            || raw_status.eq_ignore_ascii_case("prefilled")
+            || (raw_status.is_empty() && dp.is_null() && prompt_tokens > 0)
+        {
+            ("ok".to_string(), false)
+        } else if raw_status.is_empty() {
+            ("error".to_string(), false)
+        } else {
+            (raw_status.to_string(), false)
+        };
+        Ok(PrefillResult {
+            status,
+            prompt_tokens,
+            cached_tokens,
+            prefill_ms,
+            preempted,
+        })
     }
 
     /// Speculatively pre-encode a screenshot into KVMem VisionShm during SpeechStart
@@ -4523,6 +4795,301 @@ mod tests {
             chain,
             msg
         );
+    }
+
+    #[tokio::test]
+    async fn alternating_agent_lanes_resolve_and_preserve_legacy_lane() {
+        assert_eq!(LANE_AGENT, "dive-agent");
+        assert_eq!(LANE_AGENT_A, "dive-agent-a");
+        assert_eq!(LANE_AGENT_B, "dive-agent-b");
+
+        let client = KvMemClient::new("http://127.0.0.1:18200", true, false);
+        assert_eq!(client.lane_key("agent").await.as_deref(), Some("dive-agent"));
+        assert_eq!(
+            client.lane_key("agent-a").await.as_deref(),
+            Some("dive-agent-a")
+        );
+        assert_eq!(
+            client.lane_key("agent-b").await.as_deref(),
+            Some("dive-agent-b")
+        );
+
+        // Without codesign, steering maps interactive agent slots onto LANE_STEER.
+        client.set_steering(true).await;
+        assert_eq!(
+            client.lane_key("agent-a").await.as_deref(),
+            Some(LANE_STEER)
+        );
+        assert_eq!(
+            client.lane_key("agent-b").await.as_deref(),
+            Some(LANE_STEER)
+        );
+
+        // With codesign enabled, steering preserves the active alternating lane.
+        client.state.lock().await.caps.codesign_version = 2;
+        assert_eq!(
+            client.lane_key("agent-a").await.as_deref(),
+            Some("dive-agent-a")
+        );
+        assert_eq!(
+            client.lane_key("agent-b").await.as_deref(),
+            Some("dive-agent-b")
+        );
+    }
+
+    #[tokio::test]
+    async fn prefill_compacted_agent_lane_wire_contract_statuses_and_cancel() {
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+        let rec_srv = recorded.clone();
+        let replies = Arc::new(StdMutex::new(std::collections::VecDeque::from(vec![
+            (0u64, json!({"kv_duplex": {"status": "prefilled", "prompt_tokens": 1200, "cached_tokens": 900, "prefill_ms": 18.4, "preempted": false}})),
+            (0u64, json!({"kv_duplex": {"status": "ok", "prompt_tokens": 1100, "cached_tokens": 880, "prefill_ms": 12.0, "preempted": false}})),
+            (0u64, json!({"kv_duplex": {"status": "skipped_busy", "prompt_tokens": 1100, "cached_tokens": 0, "prefill_ms": 0.5, "preempted": false}})),
+            (0u64, json!({"kv_duplex": {"status": "preempted", "prompt_tokens": 1100, "cached_tokens": 0, "prefill_ms": 4.2, "preempted": true}})),
+            (1500u64, json!({"kv_duplex": {"status": "prefilled", "prompt_tokens": 1100, "cached_tokens": 880, "prefill_ms": 1500.0, "preempted": false}})),
+        ])));
+        let replies_srv = replies.clone();
+        let slow_started = Arc::new(tokio::sync::Notify::new());
+        let slow_started_srv = slow_started.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = rec_srv.clone();
+                let q = replies_srv.clone();
+                let started = slow_started_srv.clone();
+                tokio::spawn(async move {
+                    let (hdr, body_bytes) = read_http_request(&mut sock).await;
+                    let first_line = hdr.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                    let body_json: Value =
+                        serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    rec.lock().unwrap().push((path.to_string(), body_json));
+                    let resp_body = if path == "/v1/kv/capabilities" {
+                        json!({
+                            "codesign_version": 2,
+                            "features": ["priority_preempt", "prefill_only", "server_interrupt", "sparse_context_paging"],
+                            "max_context": 131072,
+                            "kvmem_sparse_paging": true
+                        })
+                        .to_string()
+                    } else if path == "/health" {
+                        json!({"images": true}).to_string()
+                    } else if path == "/metrics" {
+                        json!({"live": {"state": "idle", "queued": 0}}).to_string()
+                    } else if path == "/v1/kv/interrupt" {
+                        json!({"ok": true}).to_string()
+                    } else {
+                        let (delay_ms, payload) = q.lock().unwrap().pop_front().unwrap_or((
+                            0,
+                            json!({"kv_duplex": {"status": "ok"}}),
+                        ));
+                        if delay_ms > 0 {
+                            started.notify_one();
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        payload.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = KvMemClient::new(format!("http://{}", addr), true, false);
+        // Seed the agent anchor so anchored_messages("agent", ...) includes [system, seed_u, seed_a].
+        {
+            let mut st = client.state.lock().await;
+            st.seeds.insert(
+                "agent".into(),
+                LaneSeed {
+                    sys_hash: "SYS_PROMPT".into(),
+                    seed_fingerprint: String::new(),
+                    seed_user: AGENT_SEED_USER.into(),
+                    seed_assistant: "Ready.".into(),
+                    warm_payload: json!({}),
+                },
+            );
+        }
+
+        let tools = json!([{"type": "function", "function": {"name": "list_windows"}}]);
+        let history = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "reply 1"}),
+        ];
+
+        // 1) "prefilled" normalizes to ok + verifies strict unpinned wire payload
+        let r1 = client
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                history.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status, "ok");
+        assert!(r1.is_ok());
+        assert!(!r1.preempted);
+        assert_eq!(r1.prompt_tokens, 1200);
+        assert_eq!(r1.cached_tokens, 900);
+
+        {
+            let reqs = recorded.lock().unwrap();
+            let prefill_req = reqs
+                .iter()
+                .find(|(p, _)| p == "/v1/chat/completions")
+                .map(|(_, b)| b)
+                .expect("expected prefill request");
+            assert_eq!(prefill_req["prompt_cache_key"], LANE_AGENT_B);
+            assert_eq!(prefill_req["kv_priority"], "background");
+            assert_eq!(prefill_req["prefill_only"], Value::Bool(true));
+            assert!(
+                prefill_req.get("kv_pin").is_none(),
+                "compacted standby slots must NEVER set kv_pin"
+            );
+            assert_eq!(prefill_req["kv_reason"], "post_turn_bg_compact");
+            assert_eq!(prefill_req["max_tokens"], 0);
+            assert_eq!(prefill_req["temperature"], 0);
+            assert_eq!(
+                prefill_req["chat_template_kwargs"]["enable_thinking"],
+                Value::Bool(false)
+            );
+            assert_eq!(prefill_req["tools"], tools);
+            let msgs = prefill_req["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 5);
+            assert_eq!(msgs[0]["role"], "system");
+            assert_eq!(msgs[0]["content"], "SYS_PROMPT");
+            assert_eq!(msgs[1]["content"], AGENT_SEED_USER);
+            assert_eq!(msgs[2]["content"], "Ready.");
+            assert_eq!(msgs[3]["content"], "turn 1");
+            assert_eq!(msgs[4]["content"], "reply 1");
+        }
+
+        // 2) "ok", "skipped_busy", and "preempted"
+        let r2 = client
+            .prefill_compacted_agent_lane(
+                "agent-a",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                history.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status, "ok");
+        assert!(r2.is_ok());
+
+        let r3 = client
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                history.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status, "skipped_busy");
+        assert!(!r3.is_ok());
+        assert!(!r3.preempted);
+
+        let r4 = client
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                history.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status, "preempted");
+        assert!(!r4.is_ok());
+        assert!(r4.preempted);
+
+        // 3) Mid-flight cancel via cancel_background() returns cancelled & sends /v1/kv/interrupt
+        let bg_tok = client.begin_bg_compact().await;
+        let client_bg = client.clone();
+        let tools_bg = tools.clone();
+        let hist_bg = history.clone();
+        let fut = tokio::spawn(async move {
+            client_bg
+                .prefill_compacted_agent_lane(
+                    "agent-b",
+                    "qwen4",
+                    "SYS_PROMPT",
+                    tools_bg,
+                    hist_bg,
+                    bg_tok,
+                )
+                .await
+        });
+        slow_started.notified().await;
+        client.cancel_background().await;
+        let r5 = fut.await.unwrap().unwrap();
+        assert_eq!(r5.status, "cancelled");
+        assert!(!r5.is_ok());
+        assert!(r5.preempted);
+        assert!(
+            recorded.lock().unwrap().iter().any(|(p, b)| {
+                p == "/v1/kv/interrupt"
+                    && b["scope"] == "background"
+                    && b["reason"] == "bg_compact_preempt"
+            }),
+            "cancelling in-flight compacted prefill must interrupt server background scope"
+        );
+
+        // 4) Unsupported backends return "unsupported" without HTTP errors
+        let disabled = KvMemClient::new(format!("http://{}", addr), false, false);
+        let r_dis = disabled
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "qwen4",
+                "SYS_PROMPT",
+                tools.clone(),
+                history.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_dis.status, "unsupported");
+        assert!(!r_dis.is_ok());
+
+        let anthropic = KvMemClient::new_with_api_mode(
+            format!("http://{}", addr),
+            true,
+            false,
+            LlmApiMode::AnthropicMessages,
+        );
+        let r_ant = anthropic
+            .prefill_compacted_agent_lane(
+                "agent-b",
+                "claude",
+                "SYS_PROMPT",
+                tools,
+                history,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_ant.status, "unsupported");
+        assert!(!r_ant.is_ok());
     }
 
     #[tokio::test]

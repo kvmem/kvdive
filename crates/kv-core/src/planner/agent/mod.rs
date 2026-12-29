@@ -31,7 +31,7 @@ use crate::types::{
 };
 use exec::execute_agent_tool;
 use futures_util::future::join_all;
-use kv_client::{KvMemClient, AGENT_SEED_USER};
+use kv_client::{KvMemClient, ServerCapabilities, AGENT_SEED_USER, LANE_AGENT_A, LANE_AGENT_B};
 use reanchor::LastVisualFrame;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -234,9 +234,219 @@ pub struct AgentRunResult {
     pub steps: Vec<String>,
 }
 
+/// Alternating interactive agent KV cache slots (`dive-agent-a` / `dive-agent-b`).
+/// While one slot serves the live append-only conversation, post-turn background
+/// compaction prefills the standby alternate slot without touching the active hot slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentSlot {
+    #[default]
+    A,
+    B,
+}
+
+impl AgentSlot {
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
+    pub fn lane_name(self) -> &'static str {
+        match self {
+            Self::A => "agent-a",
+            Self::B => "agent-b",
+        }
+    }
+
+    pub fn cache_key(self) -> &'static str {
+        match self {
+            Self::A => LANE_AGENT_A,
+            Self::B => LANE_AGENT_B,
+        }
+    }
+}
+
+/// Optional explicit overrides for dual-watermark compaction thresholds (defaults read
+/// `DIVE_COMPACT_*` environment variables when omitted).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionEnvOverrides {
+    pub soft_tokens: Option<usize>,
+    pub soft_images: Option<usize>,
+    pub soft_messages: Option<usize>,
+    pub hard_tokens: Option<usize>,
+    pub hard_images: Option<usize>,
+    pub hard_messages: Option<usize>,
+}
+
+impl CompactionEnvOverrides {
+    fn parse_env(name: &str) -> Option<usize> {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    }
+
+    pub fn from_env() -> Self {
+        Self {
+            soft_tokens: Self::parse_env("DIVE_COMPACT_SOFT_TOKENS"),
+            soft_images: Self::parse_env("DIVE_COMPACT_SOFT_IMAGES"),
+            soft_messages: Self::parse_env("DIVE_COMPACT_SOFT_MESSAGES"),
+            hard_tokens: Self::parse_env("DIVE_COMPACT_HARD_TOKENS"),
+            hard_images: Self::parse_env("DIVE_COMPACT_HARD_IMAGES"),
+            hard_messages: Self::parse_env("DIVE_COMPACT_HARD_MESSAGES"),
+        }
+    }
+}
+
+/// Measured footprint of an agent conversation history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryStats {
+    pub est_tokens: usize,
+    pub live_images: usize,
+    pub messages: usize,
+}
+
+impl HistoryStats {
+    pub fn measure(history: &[Value]) -> Self {
+        Self {
+            est_tokens: estimate_history_tokens(history),
+            live_images: count_any_images(history),
+            messages: history.len(),
+        }
+    }
+}
+
+/// Dual-watermark thresholds governing post-turn background compaction (soft) vs
+/// synchronous turn-boundary compaction fallback (hard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionWatermarks {
+    pub soft_tokens: usize,
+    pub soft_images: usize,
+    pub soft_messages: usize,
+    pub hard_tokens: usize,
+    pub hard_images: usize,
+    pub hard_messages: usize,
+}
+
+impl CompactionWatermarks {
+    pub fn from_caps(caps: &ServerCapabilities) -> Self {
+        Self::resolve(caps, CompactionEnvOverrides::from_env())
+    }
+
+    pub fn resolve(caps: &ServerCapabilities, env: CompactionEnvOverrides) -> Self {
+        let is_kvmem_sparse = caps.kvmem_sparse_paging || caps.max_context >= 65_536;
+        if is_kvmem_sparse {
+            let max_ctx = caps.max_context as usize;
+            let default_soft_tokens = if max_ctx > 0 {
+                56_000usize.min(max_ctx.saturating_mul(50) / 100).max(1)
+            } else {
+                56_000
+            };
+            let soft_tokens = env.soft_tokens.unwrap_or(default_soft_tokens);
+            let soft_images = env.soft_images.unwrap_or(12);
+            let soft_messages = env.soft_messages.unwrap_or(32);
+            let hard_tokens = match env.hard_tokens {
+                Some(h) => h.max(soft_tokens),
+                None => {
+                    if max_ctx > 0 {
+                        // Scale safely below max_context on 32K/64K servers while preserving
+                        // generous 128K/256K sparse watermarks.
+                        let cap_pct = if max_ctx >= 128_000 { 65 } else { 70 };
+                        let raw = (max_ctx.saturating_mul(cap_pct) / 100).min(144_000);
+                        let with_gap = if max_ctx >= 128_000 {
+                            raw.max(soft_tokens.saturating_add(16_000))
+                        } else {
+                            raw
+                        };
+                        with_gap.max(soft_tokens)
+                    } else {
+                        144_000usize.max(soft_tokens.saturating_add(16_000))
+                    }
+                }
+            };
+            let hard_images = env.hard_images.unwrap_or(28).max(soft_images);
+            let hard_messages = env.hard_messages.unwrap_or(64).max(soft_messages);
+            Self {
+                soft_tokens,
+                soft_images,
+                soft_messages,
+                hard_tokens,
+                hard_images,
+                hard_messages,
+            }
+        } else {
+            let max_ctx = caps.max_context as usize;
+            let default_soft_tokens = if max_ctx > 0 {
+                20_000usize.min(max_ctx.saturating_mul(35) / 100).max(1)
+            } else {
+                20_000
+            };
+            let default_hard_tokens = if max_ctx > 0 {
+                48_000usize.min(max_ctx.saturating_mul(65) / 100).max(1)
+            } else {
+                48_000
+            };
+            let soft_tokens = env.soft_tokens.unwrap_or(default_soft_tokens);
+            let soft_images = env.soft_images.unwrap_or(4);
+            let soft_messages = env.soft_messages.unwrap_or(16);
+            let hard_tokens = env
+                .hard_tokens
+                .unwrap_or(default_hard_tokens)
+                .max(soft_tokens);
+            let hard_images = env.hard_images.unwrap_or(10).max(soft_images);
+            let hard_messages = env.hard_messages.unwrap_or(28).max(soft_messages);
+            Self {
+                soft_tokens,
+                soft_images,
+                soft_messages,
+                hard_tokens,
+                hard_images,
+                hard_messages,
+            }
+        }
+    }
+
+    pub fn exceeds_soft(&self, stats: HistoryStats) -> bool {
+        if stats.messages == 0 {
+            return false;
+        }
+        stats.est_tokens >= self.soft_tokens
+            || stats.live_images >= self.soft_images
+            || stats.messages >= self.soft_messages
+    }
+
+    pub fn exceeds_hard(&self, stats: HistoryStats) -> bool {
+        if stats.messages == 0 {
+            return false;
+        }
+        stats.est_tokens >= self.hard_tokens
+            || stats.live_images >= self.hard_images
+            || stats.messages >= self.hard_messages
+    }
+
+    pub fn hard_budget_chars(&self) -> usize {
+        self.hard_tokens.saturating_mul(CHARS_PER_EST_TOKEN)
+    }
+}
+
+/// Snapshot produced under a brief `AgentSession` lock so compaction and
+/// `prefill_only` HTTP work execute completely lock-free before CAS commit.
+#[derive(Debug, Clone)]
+pub(crate) struct BgCompactionPlan {
+    pub captured_seq: u64,
+    pub standby_lane: AgentSlot,
+    pub raw_history: Vec<Value>,
+    pub before_stats: HistoryStats,
+}
+
 pub struct AgentSession {
     history: Vec<Value>,
     compacted_up_to: usize,
+    turn_seq: u64,
+    active_lane: AgentSlot,
+    bg_compact_attempted_seq: Option<u64>,
+    watermark_overrides: Option<CompactionEnvOverrides>,
 }
 
 impl Default for AgentSession {
@@ -250,16 +460,89 @@ impl AgentSession {
         Self {
             history: Vec::new(),
             compacted_up_to: 0,
+            turn_seq: 0,
+            active_lane: AgentSlot::A,
+            bg_compact_attempted_seq: None,
+            watermark_overrides: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.history.clear();
         self.compacted_up_to = 0;
+        self.turn_seq = self.turn_seq.wrapping_add(1);
+        self.active_lane = AgentSlot::A;
+        self.bg_compact_attempted_seq = None;
     }
 
     pub fn has_history(&self) -> bool {
         !self.history.is_empty()
+    }
+
+    pub fn active_lane(&self) -> AgentSlot {
+        self.active_lane
+    }
+
+    pub fn turn_seq(&self) -> u64 {
+        self.turn_seq
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn set_compaction_overrides(&mut self, overrides: CompactionEnvOverrides) {
+        self.watermark_overrides = Some(overrides);
+    }
+
+    fn resolve_watermarks(&self, caps: &ServerCapabilities) -> CompactionWatermarks {
+        match self.watermark_overrides {
+            Some(ov) => CompactionWatermarks::resolve(caps, ov),
+            None => CompactionWatermarks::from_caps(caps),
+        }
+    }
+
+    /// Evaluate Soft Watermark and anti-spin guard under the session lock, returning
+    /// an owned history snapshot if a post-turn background compaction should proceed.
+    pub(crate) fn prepare_post_turn_bg_compaction(
+        &mut self,
+        caps: &ServerCapabilities,
+    ) -> Option<BgCompactionPlan> {
+        if self.history.is_empty() {
+            return None;
+        }
+        if self.bg_compact_attempted_seq == Some(self.turn_seq) {
+            return None;
+        }
+        let watermarks = self.resolve_watermarks(caps);
+        let stats = HistoryStats::measure(&self.history);
+        if !watermarks.exceeds_soft(stats) {
+            return None;
+        }
+        self.bg_compact_attempted_seq = Some(self.turn_seq);
+        Some(BgCompactionPlan {
+            captured_seq: self.turn_seq,
+            standby_lane: self.active_lane.other(),
+            raw_history: self.history.clone(),
+            before_stats: stats,
+        })
+    }
+
+    /// CAS atomic commit for post-turn background compaction: succeeds ONLY if no
+    /// new turn or reset incremented `turn_seq` while `prefill_only` was in flight.
+    pub(crate) fn commit_post_turn_bg_compaction(
+        &mut self,
+        captured_seq: u64,
+        standby_lane: AgentSlot,
+        compacted_history: Vec<Value>,
+    ) -> bool {
+        if self.turn_seq != captured_seq {
+            return false;
+        }
+        self.history = compacted_history;
+        self.compacted_up_to = 0;
+        self.active_lane = standby_lane;
+        true
     }
 
     /// Repair conversation history after a mid-turn interrupt / steer so all completed
@@ -412,49 +695,7 @@ impl AgentSession {
     /// compact and KVMem prefix reuse stays high while preserving non-image user text.
     fn sanitize_history(&mut self) {
         self.compacted_up_to = 0;
-        if self.history.len() > 16 {
-            let keep_from = self.history.len() - 16;
-            let start = self.history[keep_from..]
-                .iter()
-                .position(|m| m["role"] == "user" && m["content"].is_string())
-                .map(|p| keep_from + p)
-                .unwrap_or(self.history.len());
-            self.history.drain(..start);
-        }
-        for m in &mut self.history {
-            if m["role"] == "tool" {
-                if let Some(s) = m["content"].as_str() {
-                    if s.chars().count() > 350 {
-                        let clipped: String = s.chars().take(350).collect();
-                        m["content"] = Value::String(format!(
-                            "{}\n...[Prior turn observation truncated]",
-                            clipped
-                        ));
-                    }
-                }
-            } else if m["role"] == "user" {
-                if let Some(arr) = m["content"].as_array() {
-                    if arr.iter().any(|p| p["type"] == "image_url") {
-                        let kept_text: Vec<&str> = arr
-                            .iter()
-                            .filter(|p| p["type"] == "text")
-                            .filter_map(|p| p["text"].as_str())
-                            .filter(|t| {
-                                !t.trim().is_empty()
-                                    && *t != "Screenshot attached."
-                                    && *t != "Here is the captured screenshot from the tool call above."
-                            })
-                            .collect();
-                        let replacement = if kept_text.is_empty() {
-                            "[Prior turn screenshot omitted]".to_string()
-                        } else {
-                            format!("{}\n[Prior turn screenshot omitted]", kept_text.join("\n"))
-                        };
-                        m["content"] = Value::String(replacement);
-                    }
-                }
-            }
-        }
+        sanitize_history_vec(&mut self.history);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,12 +718,25 @@ impl AgentSession {
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
+        self.turn_seq = self.turn_seq.wrapping_add(1);
+        self.repair_interrupted_history();
+        let caps = kv.probe_capabilities().await;
+        let watermarks = self.resolve_watermarks(&caps);
         if !is_steer {
-            self.sanitize_history();
-        } else {
-            self.repair_interrupted_history();
+            let stats = HistoryStats::measure(&self.history);
+            if watermarks.exceeds_hard(stats) {
+                tracing::info!(
+                    "agent history exceeded hard watermark (est_tokens={}/{}, images={}/{}, msgs={}/{}); running synchronous turn-boundary compaction",
+                    stats.est_tokens,
+                    watermarks.hard_tokens,
+                    stats.live_images,
+                    watermarks.hard_images,
+                    stats.messages,
+                    watermarks.hard_messages,
+                );
+                self.sanitize_history();
+            }
         }
-        let caps = kv.capabilities().await;
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
         let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
@@ -845,15 +1099,8 @@ impl AgentSession {
         let mut last_visual_unlabeled_click = false;
         let mut final_verify_nudged = false;
 
-        let caps = kv.capabilities().await;
         let max_ctx = caps.effective_max_context();
-        let compact_budget_chars: usize = if max_ctx >= 60_000 {
-            165_000
-        } else if max_ctx >= 48_000 {
-            120_000
-        } else {
-            96_000
-        };
+        let compact_budget_chars: usize = watermarks.hard_budget_chars();
         let shrink_max_tok_chars: usize = compact_budget_chars.saturating_sub(8_000);
         let default_vision_window_max: usize = if max_ctx >= 60_000 { 56 } else { 28 };
 
@@ -935,7 +1182,7 @@ impl AgentSession {
             let cache_lane = if use_live_agent_anchor && calls == 0 {
                 "agent-live"
             } else {
-                "agent"
+                self.active_lane.lane_name()
             };
             if let Some(k) = kv.lane_key(cache_lane).await {
                 payload["prompt_cache_key"] = Value::String(k);
@@ -1050,7 +1297,12 @@ impl AgentSession {
                 }
                 kv.clear_agent_anchor().await;
             }
-            kv.touch_lane(cache_lane, res.usage.cached_tokens > 0).await;
+            let seed_lane = if use_live_agent_anchor && calls == 0 {
+                "agent-live"
+            } else {
+                "agent"
+            };
+            kv.touch_lane(seed_lane, res.usage.cached_tokens > 0).await;
             if !(use_live_agent_anchor && calls == 0) {
                 kv.observe_usage("agent", &res.usage).await;
             }
@@ -3434,7 +3686,7 @@ impl AgentSession {
                 "tool_choice": "none",
                 "messages": messages,
             });
-            if let Some(k) = kv.lane_key("agent").await {
+            if let Some(k) = kv.lane_key(self.active_lane.lane_name()).await {
                 payload["prompt_cache_key"] = Value::String(k);
             }
             let sum_res = match kv
@@ -3485,6 +3737,112 @@ impl AgentSession {
 }
 
 const IMAGE_BUDGET_EQUIV_CHARS: usize = 1_800;
+const CHARS_PER_EST_TOKEN: usize = 3;
+
+/// Compact an agent history vector in place: keep at most the last 16 messages
+/// anchored on a user turn boundary, truncate verbose tool outputs, strip prior-turn
+/// screenshots while keeping non-image user text, and shrink oversized tool arguments.
+pub(crate) fn sanitize_history_vec(history: &mut Vec<Value>) {
+    if history.len() > 16 {
+        let keep_from = history.len() - 16;
+        let start = history[keep_from..]
+            .iter()
+            .position(|m| m["role"] == "user" && m["content"].is_string())
+            .or_else(|| history[keep_from..].iter().position(|m| m["role"] == "user"))
+            .map(|p| keep_from + p)
+            .or_else(|| {
+                history[..keep_from]
+                    .iter()
+                    .rposition(|m| m["role"] == "user")
+            })
+            .unwrap_or(0);
+        if start > 0 {
+            history.drain(..start);
+        }
+    }
+    for m in history.iter_mut() {
+        if m["role"] == "tool" {
+            if let Some(s) = m["content"].as_str() {
+                if s.chars().count() > 350 {
+                    let clipped: String = s.chars().take(350).collect();
+                    m["content"] = Value::String(format!(
+                        "{}\n...[Prior turn observation truncated]",
+                        clipped
+                    ));
+                }
+            }
+        } else if m["role"] == "user" {
+            if let Some(arr) = m["content"].as_array() {
+                if arr.iter().any(|p| p["type"] == "image_url") {
+                    let kept_text: Vec<&str> = arr
+                        .iter()
+                        .filter(|p| p["type"] == "text")
+                        .filter_map(|p| p["text"].as_str())
+                        .filter(|t| {
+                            !t.trim().is_empty()
+                                && *t != "Screenshot attached."
+                                && *t != "Here is the captured screenshot from the tool call above."
+                        })
+                        .collect();
+                    let replacement = if kept_text.is_empty() {
+                        "[Prior turn screenshot omitted]".to_string()
+                    } else {
+                        format!("{}\n[Prior turn screenshot omitted]", kept_text.join("\n"))
+                    };
+                    m["content"] = Value::String(replacement);
+                }
+            }
+        } else if m["role"] == "assistant" {
+            if let Some(tcs) = m.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                for tc in tcs {
+                    if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                        if args.chars().count() > 1_000 {
+                            let head: String = args.chars().take(240).collect();
+                            if let Some(fobj) =
+                                tc.get_mut("function").and_then(|v| v.as_object_mut())
+                            {
+                                fobj.insert(
+                                    "arguments".into(),
+                                    Value::String(json!({"_compacted": head}).to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn count_any_images(history: &[Value]) -> usize {
+    history
+        .iter()
+        .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+        .map(|arr| {
+            arr.iter()
+                .filter(|p| p.get("type").and_then(|v| v.as_str()) == Some("image_url"))
+                .count()
+        })
+        .sum()
+}
+
+/// Returns true only when `sanitize_history_vec` produced a meaningful shrinkage
+/// (dropped messages, stripped images, or saved >= 256 est. tokens / >= 15% budget).
+pub(crate) fn compaction_has_meaningful_reduction(before: &[Value], after: &[Value]) -> bool {
+    if after == before {
+        return false;
+    }
+    let dropped_msgs = after.len() < before.len();
+    let stripped_imgs = count_any_images(after) < count_any_images(before);
+    let before_chars = estimate_history_budget_chars(before);
+    let after_chars = estimate_history_budget_chars(after);
+    let saved_chars = before_chars.saturating_sub(after_chars);
+    let saved_pct = saved_chars
+        .saturating_mul(100)
+        .checked_div(before_chars)
+        .unwrap_or(0);
+    dropped_msgs || stripped_imgs || saved_chars >= 768 || saved_pct >= 15
+}
 
 fn estimate_message_budget_chars(m: &Value) -> usize {
     let mut total = 32usize;
@@ -3516,6 +3874,10 @@ fn estimate_message_budget_chars(m: &Value) -> usize {
 
 fn estimate_history_budget_chars(history: &[Value]) -> usize {
     history.iter().map(estimate_message_budget_chars).sum()
+}
+
+pub fn estimate_history_tokens(history: &[Value]) -> usize {
+    estimate_history_budget_chars(history) / CHARS_PER_EST_TOKEN
 }
 
 fn civil_from_unix_days(days: i64) -> String {
@@ -5342,6 +5704,188 @@ mod tests {
             resolve_adaptive_followup_edge(None, 1280, true, false, 0, true, 8_000),
             768
         );
+    }
+
+    #[test]
+    fn compaction_watermarks_resolve_kvmem_sparse_standard_and_env_overrides() {
+        // 1) KVMem sparse-paging 256K backend
+        let mut caps_256k = ServerCapabilities {
+            probed: true,
+            kvmem_sparse_paging: true,
+            max_context: 262_144,
+            ..Default::default()
+        };
+        let wm_256k = CompactionWatermarks::resolve(&caps_256k, CompactionEnvOverrides::default());
+        assert_eq!(wm_256k.soft_tokens, 56_000);
+        assert_eq!(wm_256k.soft_images, 12);
+        assert_eq!(wm_256k.soft_messages, 32);
+        assert_eq!(wm_256k.hard_tokens, 144_000);
+        assert_eq!(wm_256k.hard_images, 28);
+        assert_eq!(wm_256k.hard_messages, 64);
+
+        // 2) KVMem sparse-paging 128K backend: hard_tokens = 131072 * 65 / 100 = 85196
+        caps_256k.max_context = 131_072;
+        let wm_128k = CompactionWatermarks::resolve(&caps_256k, CompactionEnvOverrides::default());
+        assert_eq!(wm_128k.soft_tokens, 56_000);
+        assert_eq!(wm_128k.hard_tokens, 85_196);
+
+        // 3) KVMem 64K backend: scales safely below 65536 (50% soft = 32768, 70% hard = 45875)
+        let caps_64k = ServerCapabilities {
+            probed: true,
+            max_context: 65_536,
+            ..Default::default()
+        };
+        let wm_64k = CompactionWatermarks::resolve(&caps_64k, CompactionEnvOverrides::default());
+        assert_eq!(wm_64k.soft_tokens, 32_768);
+        assert_eq!(wm_64k.hard_tokens, 45_875);
+        assert!(wm_64k.hard_tokens < 65_536);
+
+        // 3b) KVMem 32K sparse backend also stays strictly below max_context
+        let caps_32k_sparse = ServerCapabilities {
+            probed: true,
+            kvmem_sparse_paging: true,
+            max_context: 32_768,
+            ..Default::default()
+        };
+        let wm_32k_sparse =
+            CompactionWatermarks::resolve(&caps_32k_sparse, CompactionEnvOverrides::default());
+        assert_eq!(wm_32k_sparse.soft_tokens, 16_384);
+        assert_eq!(wm_32k_sparse.hard_tokens, 22_937);
+        assert!(wm_32k_sparse.hard_tokens < 32_768);
+
+        // 4) Standard / non-KVMem backend with unknown context
+        let caps_std = ServerCapabilities::default();
+        let wm_std = CompactionWatermarks::resolve(&caps_std, CompactionEnvOverrides::default());
+        assert_eq!(wm_std.soft_tokens, 20_000);
+        assert_eq!(wm_std.soft_images, 4);
+        assert_eq!(wm_std.soft_messages, 16);
+        assert_eq!(wm_std.hard_tokens, 48_000);
+        assert_eq!(wm_std.hard_images, 10);
+        assert_eq!(wm_std.hard_messages, 28);
+
+        // 5) Standard 32K backend clamps defaults to 35% / 65% of max_context
+        let caps_32k = ServerCapabilities {
+            probed: true,
+            max_context: 32_768,
+            ..Default::default()
+        };
+        let wm_32k = CompactionWatermarks::resolve(&caps_32k, CompactionEnvOverrides::default());
+        assert_eq!(wm_32k.soft_tokens, 11_468);
+        assert_eq!(wm_32k.hard_tokens, 21_299);
+
+        // 6) Explicit env overrides win and enforce hard >= soft invariant
+        let wm_ov = CompactionWatermarks::resolve(
+            &caps_std,
+            CompactionEnvOverrides {
+                soft_tokens: Some(60_000),
+                soft_images: Some(15),
+                soft_messages: Some(40),
+                hard_tokens: Some(30_000),
+                hard_images: Some(8),
+                hard_messages: Some(20),
+            },
+        );
+        assert_eq!(wm_ov.soft_tokens, 60_000);
+        assert_eq!(wm_ov.hard_tokens, 60_000);
+        assert_eq!(wm_ov.soft_images, 15);
+        assert_eq!(wm_ov.hard_images, 15);
+        assert_eq!(wm_ov.soft_messages, 40);
+        assert_eq!(wm_ov.hard_messages, 40);
+
+        // Empty history never triggers soft or hard watermark
+        assert!(!wm_std.exceeds_soft(HistoryStats::default()));
+        assert!(!wm_std.exceeds_hard(HistoryStats::default()));
+        assert!(wm_std.exceeds_soft(HistoryStats {
+            est_tokens: 100,
+            live_images: 4,
+            messages: 2,
+        }));
+        assert!(!wm_std.exceeds_hard(HistoryStats {
+            est_tokens: 100,
+            live_images: 4,
+            messages: 2,
+        }));
+        assert!(wm_std.exceeds_hard(HistoryStats {
+            est_tokens: 100,
+            live_images: 10,
+            messages: 2,
+        }));
+    }
+
+    #[test]
+    fn estimate_tokens_and_bg_compaction_anti_spin_and_cas_invariants() {
+        // Token estimator uses ~3 chars/token + ~600 tokens per image
+        let img_msg = json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                {"type": "text", "text": "[LIVE SCREENSHOT #1] check"}
+            ]
+        });
+        let tok_one_img = estimate_history_tokens(std::slice::from_ref(&img_msg));
+        assert!(
+            (600..=640).contains(&tok_one_img),
+            "expected ~600 tokens for 1 image + short caption, got {}",
+            tok_one_img
+        );
+
+        // Compaction meaningful reduction gate skips unchanged short history
+        let short_hist = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "hello"}),
+        ];
+        let mut short_draft = short_hist.clone();
+        sanitize_history_vec(&mut short_draft);
+        assert!(!compaction_has_meaningful_reduction(&short_hist, &short_draft));
+
+        // Stripping a screenshot counts as meaningful reduction
+        let mut img_hist = vec![img_msg.clone(), json!({"role": "assistant", "content": "ok"})];
+        let mut img_draft = img_hist.clone();
+        sanitize_history_vec(&mut img_draft);
+        assert!(compaction_has_meaningful_reduction(&img_hist, &img_draft));
+
+        // Anti-spin + CAS atomic commit / abort on AgentSession
+        let mut session = AgentSession::new();
+        session.set_compaction_overrides(CompactionEnvOverrides {
+            soft_images: Some(1),
+            ..Default::default()
+        });
+        session.turn_seq = 3;
+        session.history.append(&mut img_hist);
+
+        let caps = ServerCapabilities {
+            probed: true,
+            prefill_only: true,
+            ..Default::default()
+        };
+        let plan = session
+            .prepare_post_turn_bg_compaction(&caps)
+            .expect("soft watermark exceeded should produce plan");
+        assert_eq!(plan.captured_seq, 3);
+        assert_eq!(plan.standby_lane, AgentSlot::B);
+
+        // Second call at same turn_seq MUST return None (anti-spin guard)
+        assert!(session.prepare_post_turn_bg_compaction(&caps).is_none());
+
+        // CAS commit succeeds when turn_seq matches
+        assert!(session.commit_post_turn_bg_compaction(3, AgentSlot::B, img_draft.clone()));
+        assert_eq!(session.active_lane(), AgentSlot::B);
+        assert_eq!(session.history, img_draft);
+
+        // Stale CAS commit after turn_seq change (or reset) MUST abort without mutating state
+        session.history.push(img_msg);
+        session.turn_seq = 4;
+        assert!(!session.commit_post_turn_bg_compaction(3, AgentSlot::A, vec![]));
+        assert_eq!(session.active_lane(), AgentSlot::B);
+        assert_eq!(session.history.len(), 3);
+
+        // reset() increments turn_seq and resets active_lane & history
+        session.reset();
+        assert_eq!(session.turn_seq(), 5);
+        assert_eq!(session.active_lane(), AgentSlot::A);
+        assert!(!session.has_history());
+        assert!(!session.commit_post_turn_bg_compaction(4, AgentSlot::A, vec![json!({"role":"user","content":"stale"})]));
+        assert!(!session.has_history());
     }
 
     #[test]
