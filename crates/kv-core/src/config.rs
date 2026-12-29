@@ -4,7 +4,7 @@
 //! so CLI subcommands (`--dump-config`, `doctor`, `init`) and runtime modules share a single
 //! source of truth instead of scattered ad-hoc `std::env::var` lookups.
 
-use crate::types::EngineConfig;
+use crate::types::{EngineConfig, ThinkingMode, MAX_THINKING_BUDGET};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +24,9 @@ pub struct RuntimeConfigSnapshot {
     pub visual_followup_edge: u32,
     pub overlay_max_edge: u32,
     pub vision_window_max: usize,
+    pub thinking_mode: String,
+    pub thinking_effort: Option<String>,
+    pub thinking_budget: u32,
     pub adaptive_think_budget: bool,
     pub hud_enabled: bool,
     pub hud_native: bool,
@@ -108,6 +111,20 @@ impl RuntimeConfigSnapshot {
             env_u32_clamped("DIVE_VISUAL_FOLLOWUP_EDGE", 896, 384, 1920, &mut warnings);
         let worker_concurrency =
             env_u32_clamped("DIVE_WORKER_CONCURRENCY", 1, 1, 8, &mut warnings) as usize;
+        let _ = env_u32_clamped(
+            "DIVE_THINK_BUDGET",
+            cfg.thinking_budget,
+            0,
+            MAX_THINKING_BUDGET,
+            &mut warnings,
+        );
+        let _ = env_u32_clamped(
+            "DIVE_ADAPTIVE_THINK_BUDGET",
+            cfg.thinking_budget,
+            0,
+            MAX_THINKING_BUDGET,
+            &mut warnings,
+        );
 
         if !cfg.kvmem_url.starts_with("http://127.0.0.1")
             && !cfg.kvmem_url.starts_with("http://localhost")
@@ -119,6 +136,7 @@ impl RuntimeConfigSnapshot {
             ));
         }
 
+        let thinking = cfg.thinking_settings();
         let trace_path = crate::runtime::trace::resolve_trace_path();
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -136,7 +154,10 @@ impl RuntimeConfigSnapshot {
             visual_followup_edge,
             overlay_max_edge: cfg.overlay_max_edge,
             vision_window_max,
-            adaptive_think_budget: env_bool("DIVE_ADAPTIVE_THINK_BUDGET", true),
+            thinking_mode: thinking.mode.as_str().to_string(),
+            thinking_effort: thinking.effort,
+            thinking_budget: thinking.budget,
+            adaptive_think_budget: thinking.mode == ThinkingMode::Adaptive && thinking.budget > 0,
             hud_enabled: env_bool("DIVE_HUD", true),
             hud_native: env_bool("DIVE_HUD_NATIVE", false),
             sound_enabled: env_bool("DIVE_SOUND", true),
@@ -182,6 +203,8 @@ mod tests {
         let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
         let json = serde_json::to_value(&snap).expect("serialize");
         assert_eq!(json["kvmem_url"], "http://127.0.0.1:18200");
+        assert_eq!(json["thinking_mode"], "adaptive");
+        assert_eq!(json["thinking_budget"], 256);
         assert!(json["hud_enabled"].is_boolean());
         assert!(json["vad_silence_ms"].as_u64().unwrap() >= 250);
     }

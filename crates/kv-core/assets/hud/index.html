@@ -866,7 +866,65 @@
   .mac-select option { background: #1e2028; color: #f8fafc; }
   body.theme-light .mac-select option { background: #ffffff; color: #1d1d1f; }
   .mac-select:focus, .mac-input:focus { border-color: var(--apple-blue); }
+  .mac-select:disabled, .mac-input:disabled { opacity: 0.45; cursor: not-allowed; }
   .mac-input::placeholder { color: var(--text-tertiary); }
+  .set-row.is-disabled, .set-row-col.is-disabled { opacity: 0.50; }
+  .set-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 3px 4px 3px;
+  }
+  .set-group-head .set-group-title { padding: 0; }
+  .set-group-hint {
+    font-size: 10.6px;
+    color: var(--text-tertiary);
+    white-space: nowrap;
+  }
+  .set-row-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .budget-input {
+    width: 92px;
+    height: 28px;
+    text-align: right;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    flex: 0 0 auto;
+  }
+  .budget-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .budget-chip {
+    height: 23px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 550;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    white-space: nowrap;
+  }
+  .budget-chip:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+  .budget-chip.active {
+    background: var(--apple-blue);
+    border-color: var(--apple-blue);
+    color: #ffffff;
+  }
+  .budget-chip:disabled { opacity: 0.42; cursor: not-allowed; }
   .set-field-lbl { font-size: 11.2px; color: var(--text-secondary); margin-bottom: 2px; }
   .set-form-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-top: 4px; }
   .set-saved-msg { font-size: 11.2px; color: var(--apple-green); margin-right: auto; }
@@ -1052,7 +1110,9 @@
     hud_paused: false,
     settings: {
       kvmem_url: "http://127.0.0.1:18200", api_mode: "openai_compatible", model: "qwen4-35b-a3b", has_api_key: false,
-      endpoint_ok: false, endpoint_detail: "检测中…", voice_available: false,
+      endpoint_ok: false, endpoint_detail: "检测中…",
+      thinking_mode: "adaptive", thinking_effort: "", thinking_budget: 256,
+      voice_available: false,
       voice_backend: "文字模式", voice_mode: "session", voice_session_active: false, ptt_shortcut: "Alt+V",
       echo_suppress: "aec", loopback_active: false, echo_bypass_headphones: false, media_paused: false, voice_idle_sec: 180,
       input_device: "", active_mic_name: "", available_mics: [],
@@ -1065,6 +1125,7 @@
   let settingsOpen = false;
   let endpointOpen = false;
   let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", dirty: false };
+  let thinkingBudgetDraft = null;
   let settingsSavedMsg = "";
   let settingsSavedTimer = null;
   let copyFlashTimer = null;
@@ -1474,13 +1535,50 @@
         .concat(mics.map(m => '<option value="' + escHtml(m) + '"' + (curMic === m ? ' selected' : '') + '>' + escHtml(m) + '</option>'))
         .join("");
       const activeMicText = statusCopy.activeMicText;
-      const showSettingsPausedBadge = !!(snap.hud_paused || (settingsOpen && voiceOk));
+      const showSettingsPausedBadge = !!(voiceOk && (snap.hud_paused || settingsOpen));
 
       const urlVal = endpointDraft.dirty ? endpointDraft.url : (st.kvmem_url || "http://127.0.0.1:18200");
       const apiModeVal = endpointDraft.dirty ? endpointDraft.apiMode : (st.api_mode || "openai_compatible");
       const modelVal = endpointDraft.dirty ? endpointDraft.model : (st.model || "");
       const keyVal = endpointDraft.dirty ? endpointDraft.apiKey : "";
       const keyPlaceholder = st.has_api_key ? "已加密保存（留空保持不变）" : "可选（本地 KVMem 无需填写）";
+
+      const thinkMode = (st.thinking_mode === "on" || st.thinking_mode === "off" || st.thinking_mode === "server")
+        ? st.thinking_mode
+        : "adaptive";
+      const thinkEffort = st.thinking_effort || "";
+      const thinkBudget = (typeof st.thinking_budget === "number" && !Number.isNaN(st.thinking_budget))
+        ? Math.max(0, Math.min(32768, Math.round(st.thinking_budget)))
+        : 256;
+      const thinkBudgetDisplay = thinkingBudgetDraft !== null ? thinkingBudgetDraft : String(thinkBudget);
+      const thinkParamsDisabled = thinkMode === "off" || thinkMode === "server";
+      const thinkModeSub = thinkMode === "on"
+        ? "每一步开启深度思考，按下方等级与上限控制"
+        : (thinkMode === "off"
+            ? "每一步关闭思考，响应最快"
+            : (thinkMode === "server"
+                ? "省略思考参数，跟随模型/服务端 CLI 默认设置"
+                : "常规步骤免思考，排障与纠偏自动触发短思考"));
+      const thinkBudgetSub = thinkMode === "on"
+        ? "0 表示不限思考长度，范围 0–32768"
+        : (thinkMode === "adaptive"
+            ? "0 表示关闭自适应短思考，范围 0–32768"
+            : (thinkMode === "server"
+                ? "跟随服务端默认思考上限"
+                : "关闭思考模式下不生效"));
+      const budgetPresetItems = [
+        { val: 256, label: "256" },
+        { val: 512, label: "512" },
+        { val: 1024, label: "1024" },
+        { val: 2048, label: "2048" },
+        { val: 4096, label: "4096" },
+        { val: 0, label: thinkMode === "on" ? "不限" : "关闭" },
+      ];
+      const budgetChipsHtml = budgetPresetItems.map(p => {
+        const isActive = !thinkParamsDisabled && thinkBudget === p.val;
+        const tip = p.val === 0 ? "设为 0（始终开启模式下不限；自动短思考模式下关闭）" : ("设为 " + p.val + " tokens");
+        return '<button type="button" class="budget-chip' + (isActive ? ' active' : '') + '" data-set-think-budget="' + p.val + '" title="' + tip + '"' + (thinkParamsDisabled ? ' disabled' : '') + '>' + p.label + '</button>';
+      }).join("");
 
       html =
         '<div class="header" data-drag="1">' +
@@ -1514,6 +1612,50 @@
                     '<div id="set-mic-active-sub" class="set-sub">' + escHtml(activeMicText) + '</div>' +
                   '</div>' +
                 '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+
+          '<div>' +
+            '<div class="set-group-head">' +
+              '<div class="set-group-title">思考控制</div>' +
+              '<span class="set-group-hint">实时生效，无需重启模型</span>' +
+            '</div>' +
+            '<div class="set-group">' +
+              '<div class="set-row">' +
+                '<div class="set-label-wrap">' +
+                  '<div class="set-label">思考模式</div>' +
+                  '<div class="set-sub">' + escHtml(thinkModeSub) + '</div>' +
+                '</div>' +
+                '<select id="set-think-mode" class="mac-select" style="width:auto;min-width:144px;">' +
+                  '<option value="adaptive"' + (thinkMode === 'adaptive' ? ' selected' : '') + '>自动短思考（默认）</option>' +
+                  '<option value="on"' + (thinkMode === 'on' ? ' selected' : '') + '>始终开启思考</option>' +
+                  '<option value="off"' + (thinkMode === 'off' ? ' selected' : '') + '>始终关闭思考</option>' +
+                  '<option value="server"' + (thinkMode === 'server' ? ' selected' : '') + '>跟随服务端设置</option>' +
+                '</select>' +
+              '</div>' +
+              '<div class="set-row' + (thinkParamsDisabled ? ' is-disabled' : '') + '">' +
+                '<div class="set-label-wrap">' +
+                  '<div class="set-label">思考等级</div>' +
+                  '<div class="set-sub">透传 reasoning_effort 给推理模型</div>' +
+                '</div>' +
+                '<select id="set-think-effort" class="mac-select" style="width:auto;min-width:112px;"' + (thinkParamsDisabled ? ' disabled' : '') + '>' +
+                  '<option value=""' + (thinkEffort === '' ? ' selected' : '') + '>模型默认</option>' +
+                  '<option value="low"' + (thinkEffort === 'low' ? ' selected' : '') + '>Low</option>' +
+                  '<option value="medium"' + (thinkEffort === 'medium' ? ' selected' : '') + '>Medium</option>' +
+                  '<option value="high"' + (thinkEffort === 'high' ? ' selected' : '') + '>High</option>' +
+                  '<option value="xhigh"' + (thinkEffort === 'xhigh' ? ' selected' : '') + '>XHigh</option>' +
+                '</select>' +
+              '</div>' +
+              '<div class="set-row-col' + (thinkParamsDisabled ? ' is-disabled' : '') + '">' +
+                '<div class="set-row-head">' +
+                  '<div class="set-label-wrap">' +
+                    '<div class="set-label">思考 Token 上限</div>' +
+                    '<div class="set-sub">' + escHtml(thinkBudgetSub) + '</div>' +
+                  '</div>' +
+                  '<input id="set-think-budget" class="mac-input budget-input" type="number" min="0" max="32768" step="128" value="' + escHtml(thinkBudgetDisplay) + '"' + (thinkParamsDisabled ? ' disabled' : '') + ' />' +
+                '</div>' +
+                '<div class="budget-presets">' + budgetChipsHtml + '</div>' +
               '</div>' +
             '</div>' +
           '</div>' +
@@ -1862,6 +2004,88 @@
           }
         });
       }
+      const thinkModeSel = document.getElementById("set-think-mode");
+      if (thinkModeSel) {
+        thinkModeSel.addEventListener("pointerdown", () => {
+          ensureHostFocusableForControl();
+        });
+        thinkModeSel.addEventListener("change", () => {
+          const val = thinkModeSel.value || "adaptive";
+          thinkingBudgetDraft = null;
+          if (snap.settings) snap.settings.thinking_mode = val;
+          sendAction({ type: "update_settings", thinking_mode: val });
+          render();
+        });
+      }
+      const thinkEffortSel = document.getElementById("set-think-effort");
+      if (thinkEffortSel) {
+        thinkEffortSel.addEventListener("pointerdown", () => {
+          ensureHostFocusableForControl();
+        });
+        thinkEffortSel.addEventListener("change", () => {
+          const val = thinkEffortSel.value || "";
+          if (snap.settings) snap.settings.thinking_effort = val;
+          sendAction({ type: "update_settings", thinking_effort: val });
+          render();
+        });
+      }
+      const thinkBudgetInp = document.getElementById("set-think-budget");
+      if (thinkBudgetInp) {
+        const commitThinkBudget = (shouldBlur) => {
+          const raw = String(thinkBudgetInp.value || "").trim();
+          let val = parseInt(raw, 10);
+          if (Number.isNaN(val)) {
+            val = (snap.settings && typeof snap.settings.thinking_budget === "number")
+              ? snap.settings.thinking_budget
+              : 256;
+          }
+          val = Math.max(0, Math.min(32768, val));
+          thinkingBudgetDraft = null;
+          thinkBudgetInp.value = String(val);
+          const changed = !snap.settings || snap.settings.thinking_budget !== val;
+          if (snap.settings) snap.settings.thinking_budget = val;
+          if (changed) {
+            sendAction({ type: "update_settings", thinking_budget: val });
+          }
+          if (shouldBlur) {
+            thinkBudgetInp.blur();
+            render();
+          } else {
+            shellEl.querySelectorAll("[data-set-think-budget]").forEach((btn) => {
+              const pv = parseInt(btn.dataset.setThinkBudget || "-1", 10);
+              btn.classList.toggle("active", !btn.disabled && pv === val);
+            });
+          }
+        };
+        thinkBudgetInp.addEventListener("pointerdown", () => {
+          ensureHostFocusableForControl();
+        });
+        thinkBudgetInp.addEventListener("input", () => {
+          thinkingBudgetDraft = thinkBudgetInp.value;
+        });
+        thinkBudgetInp.addEventListener("change", () => {
+          commitThinkBudget(false);
+        });
+        thinkBudgetInp.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            commitThinkBudget(true);
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            thinkingBudgetDraft = null;
+            thinkBudgetInp.blur();
+            render();
+          }
+        });
+        thinkBudgetInp.addEventListener("blur", (ev) => {
+          if (isRendering) return;
+          const nextTarget = ev.relatedTarget;
+          const clickingPreset = !!(nextTarget && nextTarget.closest && nextTarget.closest("[data-set-think-budget]"));
+          if (!clickingPreset && thinkingBudgetDraft !== null) {
+            commitThinkBudget(false);
+          }
+        });
+      }
       const epForm = document.getElementById("endpoint-form");
       if (epForm) {
         const modeEl = document.getElementById("set-ep-mode");
@@ -2044,6 +2268,15 @@
       render();
       return;
     }
+    const thinkBudgetBtn = e.target.closest("[data-set-think-budget]");
+    if (thinkBudgetBtn && !thinkBudgetBtn.disabled) {
+      const val = Math.max(0, Math.min(32768, parseInt(thinkBudgetBtn.dataset.setThinkBudget || "256", 10) || 0));
+      thinkingBudgetDraft = null;
+      if (snap.settings) snap.settings.thinking_budget = val;
+      sendAction({ type: "update_settings", thinking_budget: val });
+      render();
+      return;
+    }
     const actEl = e.target.closest("[data-act]");
     if (!actEl) return;
     const act = actEl.dataset.act;
@@ -2056,6 +2289,7 @@
       snap.drawer_open = false;
       settingsOpen = false;
       endpointDraft.dirty = false;
+      thinkingBudgetDraft = null;
       selectedHistIdx = null;
       stepsExpanded = false;
       composerFocused = false;
@@ -2066,6 +2300,7 @@
     } else if (act === "open-settings") {
       settingsOpen = true;
       endpointDraft.dirty = false;
+      thinkingBudgetDraft = null;
       composerFocused = false;
       if (snap.settings && snap.settings.endpoint_ok === false) endpointOpen = true;
       syncHudInteractiveState();
@@ -2073,6 +2308,7 @@
     } else if (act === "close-settings") {
       settingsOpen = false;
       endpointDraft.dirty = false;
+      thinkingBudgetDraft = null;
       composerFocused = false;
       syncHudInteractiveState();
       if (pendingSseRender) pendingSseRender = false;
@@ -2177,6 +2413,7 @@
           if (!snap.drawer_open || snap.confirm || snap.spotlight_open) {
             settingsOpen = false;
             endpointDraft.dirty = false;
+            thinkingBudgetDraft = null;
             pendingSseRender = false;
           } else {
             pendingSseRender = true;
