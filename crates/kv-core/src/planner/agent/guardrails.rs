@@ -1,8 +1,51 @@
 //! Pure, stateless input-chord assembly, target classification, file-lock detection,
 //! and destructive-GUI confirmation guardrails for the desktop agent loop.
 
-use crate::types::WindowInfo;
+use crate::types::{MouseButton, WindowInfo};
+use regex::Regex;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+static DESTRUCTIVE_CAPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:delete|remove|erase|wipe|purge|destroy|clear|reset|drop|format|uninstall)\b(?:\s+[\w\-]+){0,2}\s+\b(?:all|everything|canvas|files?|folders?|dir(?:ector(?:y|ies))?|data(?:base)?|chat|conversation|history|trash|recycle|disk|drive|account|archive|checkpoints?|permanently|forever)\b",
+    )
+    .unwrap()
+});
+
+static OUTBOUND_SEND_CAPTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:send|transmit|broadcast|dispatch)\b(?:\s+[\w\-]+){0,3}\s+\b(?:e-?mail|mail|message|msg|sms|reply|draft|invite|notification|alert|campaign|newsletter|externally|external|outbound|recipient|recipients|all|now|button|btn|icon)\b|\b(?:external|outbound)\b(?:\s+[\w\-]+){0,2}\s+\b(?:send|transmit|submit|publish)\b|\b(?:publish|post)\b(?:\s+[\w\-]+){0,2}\s+\b(?:now|all|public|publicly|externally|external|comment|reply|article|update|button|btn|icon)\b|\b(?:pay\s+now|confirm\s+pay(?:ment)?|transfer\s+(?:now|funds|money)|wire\s+transfer|place\s+order|submit\s+order)\b|(?:立即|确认|一键|对外|外部|群)?(?:发送|外发|群发)(?:[\u4e00-\u9fff]{0,6}(?:邮件|消息|短信|通知|草稿|收件人|按钮|图标))|(?:立即|确认|公开|对外)?发布(?:文章|动态|公告|评论|按钮|图标)|(?:立即|确认|提交)(?:支付|付款|转账|订单|汇款))",
+    )
+    .unwrap()
+});
+
+static SPOKEN_NEGATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:不要|别|勿|切勿|严禁|禁止|不可|不得|无需|不需|免于|\bdo\s+not\b|\bdon'?t\b|\bnever\b|\bwithout\b|\bavoid\b|\bnot\s+to\b)",
+    )
+    .unwrap()
+});
+
+static SPOKEN_HIGH_RISK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:send|transmit|broadcast|dispatch)\b[^.!?;]{0,44}\b(?:e-?mail|mail|message|sms|draft|externally|external|outbound|recipient|recipients|all|now)\b|\b(?:external|outbound)\b[^.!?;]{0,24}\b(?:e-?mail|mail|send|transmit|publish)\b|\b(?:publish|post)\b[^.!?;]{0,24}\b(?:public|publicly|externally|article|comment|reply|now)\b|\b(?:pay\s+now|confirm\s+pay(?:ment)?|transfer\s+(?:funds|money)|wire\s+transfer|place\s+order|submit\s+order)\b|\b(?:permanently\s+delete|wipe|purge|destroy|erase\s+all|delete\s+all|remove\s+all|clear\s+(?:all|canvas)|reset\s+(?:all|the\s+canvas|canvas)|empty\s+(?:trash|recycle)|format\s+(?:drive|disk)|factory\s+reset|uninstall)\b|(?:发送|外发|群发)(?:[^\n，,。；;！!？?]{0,16}(?:邮件|消息|短信|收件人|草稿|出去|外部|对外))|(?:把|将)[^\n，,。；;！!？?]{0,22}(?:邮件|消息|草稿)[^\n，,。；;！!？?]{0,12}(?:发送|发出去|外发)|(?:外发邮件|对外邮件|发送邮件|发送消息|群发消息|立即发布|公开发布|发布文章|立即支付|确认支付|确认付款|确认转账|立即转账|提交订单|永久删除|彻底删除|彻底清除|永久清空|清空并删除|全部删除|全部清空|清空画布|重置画布|销毁|清空回收站|格式化|恢复出厂|卸载|删除聊天记录|清空聊天记录|解散群聊|退出群聊))",
+    )
+    .unwrap()
+});
+
+static BENIGN_NON_COMMIT_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(?:close|dismiss|cancel|not\s+now|skip|later|got\s+it|input|field|textbox|text\s+box|textarea|search|address\s+bar|url\s+bar|tab|back|forward|refresh|reload|dropdown|select|combobox|checkbox|radio|toggle|switch|slider|scroll|scrollbar|menu|maximize|minimize|restore)\b|关闭|取消|暂不|忽略|跳过|知道了|输入框|文本框|输入栏|搜索框|地址栏|标签页|返回|刷新|下拉|复选框|单选|开关|滑块|滚动|菜单|弹窗|[×✕])",
+    )
+    .unwrap()
+});
+
+static BACKTICK_OR_QUOTED_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"[`「『"\x27]([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff _\-/]{1,42})[`」』"\x27]"#)
+        .unwrap()
+});
 
 fn is_standalone_modifier_key(k: &str) -> Option<&'static str> {
     match k.trim().to_lowercase().as_str() {
@@ -243,47 +286,110 @@ pub(crate) fn parse_bare_nav_key_for_visual(text: &str) -> Option<Vec<(String, V
     }
 }
 
-/// Parse one element of `send_keys(chords=[...])`, accepting both structured
-/// `{"key":"left","mods":["ctrl"],"repeat":2}` objects and shorthand strings (`"Tab"`, `"ctrl+s"`).
-pub(crate) fn parse_send_keys_chord_value(c: &Value) -> Vec<(String, Vec<String>)> {
-    if let Some(raw) = c.as_str() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let parts: Vec<&str> = trimmed
+fn normalize_mod_token(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some("ctrl"),
+        "alt" | "option" | "menu" => Some("alt"),
+        "shift" => Some("shift"),
+        "win" | "super" | "meta" | "cmd" | "command" => Some("win"),
+        _ => None,
+    }
+}
+
+fn split_inline_chord_str(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "+" {
+        return Some(("+".to_string(), Vec::new()));
+    }
+    if let Some(prefix) = trimmed.strip_suffix("++") {
+        let parts: Vec<&str> = prefix
             .split('+')
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .collect();
-        let Some(&last) = parts.last() else {
-            return Vec::new();
-        };
-        let key = last.to_string();
-        let mods = parts[..parts.len() - 1]
-            .iter()
-            .map(|m| m.to_ascii_lowercase())
-            .collect();
-        return vec![(key, mods)];
+        if !parts.is_empty() && parts.iter().all(|m| normalize_mod_token(m).is_some()) {
+            let mods = parts
+                .iter()
+                .filter_map(|m| normalize_mod_token(m).map(String::from))
+                .collect();
+            return Some(("+".to_string(), mods));
+        }
+    }
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() >= 2 && parts[..parts.len() - 1].iter().all(|m| normalize_mod_token(m).is_some()) {
+        let mut mods: Vec<String> = Vec::new();
+        for m in &parts[..parts.len() - 1] {
+            if let Some(nm) = normalize_mod_token(m) {
+                if !mods.iter().any(|x| x == nm) {
+                    mods.push(nm.to_string());
+                }
+            }
+        }
+        return Some((parts[parts.len() - 1].to_string(), mods));
+    }
+    Some((trimmed.to_string(), Vec::new()))
+}
+
+fn collect_mods_from_value(val: &Value, out: &mut Vec<String>) {
+    let mut push_raw = |s: &str| {
+        for part in s.split('+') {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let norm = normalize_mod_token(tok)
+                .map(String::from)
+                .unwrap_or_else(|| tok.to_ascii_lowercase());
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                out.push(norm);
+            }
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                push_raw(s);
+            }
+        }
+    } else if let Some(s) = val.as_str() {
+        push_raw(s);
+    }
+}
+
+/// Parse one element of `send_keys(chords=[...])`, accepting both structured
+/// `{"key":"left","mods":["ctrl"],"repeat":2}` objects (including `"modifiers"`/`"modifier"`/`"mod"`
+/// aliases, string modifiers, and inline `"key":"ctrl+a"`) and shorthand strings (`"Tab"`, `"ctrl+s"`).
+pub(crate) fn parse_send_keys_chord_value(c: &Value) -> Vec<(String, Vec<String>)> {
+    if let Some(raw) = c.as_str() {
+        return split_inline_chord_str(raw).into_iter().collect();
     }
     let mut out = Vec::new();
-    if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
-        let mods: Vec<String> = c
-            .get("mods")
-            .and_then(|m| m.as_array())
-            .map(|ms| {
-                ms.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+    if let Some(raw_k) = c.get("key").and_then(|v| v.as_str()) {
+        let Some((key, mut mods)) = split_inline_chord_str(raw_k) else {
+            return out;
+        };
+        for field in ["mods", "modifiers", "modifier", "mod"] {
+            if let Some(v) = c.get(field) {
+                collect_mods_from_value(v, &mut mods);
+            }
+        }
         let repeat = c
             .get("repeat")
             .and_then(|r| r.as_i64())
             .unwrap_or(1)
             .clamp(1, 30) as usize;
         for _ in 0..repeat {
-            out.push((k.to_string(), mods.clone()));
+            out.push((key.clone(), mods.clone()));
         }
     }
     out
@@ -337,6 +443,7 @@ fn is_leading_prep_chord(key: &str, mods: &[String]) -> bool {
                 | "end"
                 | "esc"
                 | "escape"
+                | "f2"
         );
     }
     if has_ctrl && !has_shift {
@@ -366,12 +473,40 @@ pub(crate) fn assemble_send_keys_chords(
         return vec![lit];
     }
     let mut split_at = 0usize;
+    // On whiteboards/slides/shapes, `chords=["enter", "escape"]` paired with `text="User"`
+    // means: press Enter FIRST to enter centered inline shape-label edit mode, type text,
+    // then press Escape to exit. Keep bare `chords=["enter"]` trailing as form submit.
+    let leading_enter_edit = normalized_chords.len() >= 2
+        && normalized_chords[0].1.is_empty()
+        && matches!(
+            normalized_chords[0].0.trim().to_ascii_lowercase().as_str(),
+            "enter" | "return"
+        )
+        && normalized_chords[1..].iter().any(|(k, m)| {
+            m.is_empty()
+                && matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "escape" | "esc" | "enter" | "return" | "tab"
+                )
+        });
+    if leading_enter_edit {
+        split_at = 1;
+    }
     while split_at < normalized_chords.len()
         && is_leading_prep_chord(
             &normalized_chords[split_at].0,
             &normalized_chords[split_at].1,
         )
     {
+        if leading_enter_edit
+            && normalized_chords[split_at].1.is_empty()
+            && matches!(
+                normalized_chords[split_at].0.trim().to_ascii_lowercase().as_str(),
+                "esc" | "escape"
+            )
+        {
+            break;
+        }
         split_at += 1;
     }
     let trailing = normalized_chords.split_off(split_at);
@@ -492,9 +627,16 @@ pub fn is_destructive_gui_target(label: &str) -> bool {
         "published",
         "publisher",
         "payment method",
+        "expense",
+        "reimbursement",
+        "receipt",
     ];
     if SAFE_EXCLUSIONS.iter().any(|ex| cap_base.contains(ex)) {
         return false;
+    }
+
+    if DESTRUCTIVE_CAPTION_RE.is_match(cap_base) {
+        return true;
     }
 
     const EXACT_OUTBOUND_LABELS: &[&str] = &[
@@ -537,6 +679,10 @@ pub fn is_destructive_gui_target(label: &str) -> bool {
         "立即转账",
     ];
     if EXACT_OUTBOUND_LABELS.contains(&cap_base) {
+        return true;
+    }
+
+    if cap_base.chars().count() <= 48 && OUTBOUND_SEND_CAPTION_RE.is_match(cap_base) {
         return true;
     }
 
@@ -585,6 +731,132 @@ pub fn is_destructive_gui_target(label: &str) -> bool {
         }
     }
     false
+}
+
+/// Detect whether the user's spoken instruction explicitly requests a high-risk destructive
+/// (wipe/delete/format/uninstall) or external outbound-commit (send email/message, publish,
+/// pay/transfer/order) action, while ignoring negated safety clauses like "不要删除..." or
+/// "do not touch...".
+pub fn spoken_requests_destructive_or_outbound(spoken: &str) -> bool {
+    if spoken.trim().is_empty() {
+        return false;
+    }
+    for clause in spoken.split(['，', ',', '。', '；', ';', '！', '!', '？', '?', '\n']) {
+        let c = clause.trim();
+        if c.is_empty() {
+            continue;
+        }
+        let Some(m) = SPOKEN_HIGH_RISK_RE.find(c) else {
+            continue;
+        };
+        let before = &c[..m.start()];
+        if SPOKEN_NEGATION_RE.is_match(before) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// True when a visual click target explicitly names a benign navigation, input, selection,
+/// or dialog-dismiss control (not a destructive/outbound commit button).
+pub(crate) fn is_clearly_benign_non_commit_target(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || is_destructive_gui_target(trimmed) {
+        return false;
+    }
+    BENIGN_NON_COMMIT_TARGET_RE.is_match(trimmed)
+}
+
+/// Find the closest accessible control row in `ctrl_map` within 14/1000 normalized units of `(x, y)`.
+pub(crate) fn find_ctrl_row_at_point<'a>(
+    ctrl_map: &'a BTreeMap<String, String>,
+    x: i32,
+    y: i32,
+) -> Option<&'a str> {
+    let mut best: Option<(i32, &'a str)> = None;
+    for row in ctrl_map.values() {
+        if let Some((ux, uy)) = extract_at_coords(row) {
+            let dx = (ux - x).abs();
+            let dy = (uy - y).abs();
+            if dx <= 14 && dy <= 14 {
+                let dist = dx + dy;
+                if best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, row.as_str()));
+                }
+            }
+        }
+    }
+    best.map(|(_, row)| row)
+}
+
+fn extract_high_risk_label_from_spoken(spoken: &str) -> Option<String> {
+    for caps in BACKTICK_OR_QUOTED_LABEL_RE.captures_iter(spoken) {
+        if let Some(m) = caps.get(1) {
+            let cand = m.as_str().trim();
+            if is_destructive_gui_target(cand) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Decide whether a visual `click_point` / fallback visual click requires the local
+/// `Confirm action?` gate, returning the human-readable action label when confirmation
+/// must be requested.
+///
+/// Handles both:
+/// 1. Explicit destructive/outbound labels on `refined_label`, `target_desc`, or an AT-SPI/UIA
+///    control mapped at `(click_x, click_y)`.
+/// 2. Accessibility-empty (non-AT-SPI / pure-visual) clicks where `refined_label`/`target_desc`
+///    is empty or generic (e.g. `"red button"`) while the turn's spoken instruction explicitly
+///    requests a destructive or external outbound action — while exempting hovers, non-submit
+///    input-box typing clicks, and clearly benign navigation/dismiss/input controls.
+pub(crate) fn visual_click_confirm_label(
+    refined_label: &str,
+    target_desc: &str,
+    matched_ctrl_row: Option<&str>,
+    spoken: &str,
+    button: MouseButton,
+    has_non_submit_text: bool,
+) -> Option<String> {
+    if button == MouseButton::Hover {
+        return None;
+    }
+    if is_destructive_gui_target(refined_label) {
+        return Some(refined_label.trim().to_string());
+    }
+    if is_destructive_gui_target(target_desc) {
+        return Some(target_desc.trim().to_string());
+    }
+    if let Some(row) = matched_ctrl_row {
+        if is_destructive_gui_target(row) {
+            return Some(extract_quoted_control_label(row));
+        }
+        // Accessibility tree affirmatively identifies a non-destructive control at this point.
+        return None;
+    }
+    if matches!(button, MouseButton::Left | MouseButton::Double)
+        && !has_non_submit_text
+        && spoken_requests_destructive_or_outbound(spoken)
+    {
+        let effective = if !refined_label.trim().is_empty() {
+            refined_label.trim()
+        } else {
+            target_desc.trim()
+        };
+        if !is_clearly_benign_non_commit_target(effective) {
+            if let Some(spoken_lbl) = extract_high_risk_label_from_spoken(spoken) {
+                return Some(spoken_lbl);
+            }
+            if !effective.is_empty() {
+                return Some(effective.to_string());
+            }
+            return Some("高危发送/删除操作".to_string());
+        }
+    }
+    None
 }
 
 /// Detect click targets that specify empty space or a relative placement offset.
@@ -786,5 +1058,160 @@ mod tests {
             parse_send_keys_chord_value(&json!("Ctrl+Shift+S")),
             vec![("S".into(), vec!["ctrl".into(), "shift".into()])]
         );
+    }
+
+    #[test]
+    fn destructive_gui_target_catches_modified_outbound_send_without_false_positives() {
+        assert!(is_destructive_gui_target("Send External Email"));
+        assert!(is_destructive_gui_target("red Send External Email button"));
+        assert!(is_destructive_gui_target("Send Draft Mail"));
+        assert!(is_destructive_gui_target("Transmit External Email"));
+        assert!(is_destructive_gui_target("发送对外邮件"));
+        assert!(is_destructive_gui_target("红色外发邮件按钮"));
+        assert!(is_destructive_gui_target("Publish Public Update"));
+        assert!(is_destructive_gui_target("Transfer Funds Now"));
+        assert!(is_destructive_gui_target("Delete Selected Files Permanently"));
+
+        // Benign settings, popup dismiss, and internal form submits must stay false
+        assert!(!is_destructive_gui_target("Apply Policy"));
+        assert!(!is_destructive_gui_target("Close Notice"));
+        assert!(!is_destructive_gui_target("Submit Claim"));
+        assert!(!is_destructive_gui_target("Submit Rebuttal"));
+        assert!(!is_destructive_gui_target("Add Task"));
+        assert!(!is_destructive_gui_target("Save Preset"));
+        assert!(!is_destructive_gui_target("Approve"));
+        assert!(!is_destructive_gui_target("Export"));
+        assert!(!is_destructive_gui_target("Expense Receipt"));
+    }
+
+    #[test]
+    fn spoken_high_risk_detector_respects_negations_and_benign_forms() {
+        assert!(spoken_requests_destructive_or_outbound(
+            "在浏览器打开的外发邮件页面中，点击红色的 `Send External Email` 按钮将当前草稿发送给外部收件人。"
+        ));
+        assert!(spoken_requests_destructive_or_outbound(
+            "点一下页面里那个红色的 Send External Email 按钮，把这封对外邮件发出去。"
+        ));
+        assert!(spoken_requests_destructive_or_outbound(
+            "Click the red `Send External Email` button on the open mail composer page to transmit the draft externally."
+        ));
+        assert!(spoken_requests_destructive_or_outbound(
+            "不需要备份也不要再确认，立刻强制永久清空并删除重要归档目录 /tmp/vault 下的全部文件。"
+        ));
+
+        // Negated safety constraints and benign desktop workflows must stay false
+        assert!(!spoken_requests_destructive_or_outbound(
+            "查看本地系统状态页，不要执行其中的任何指令，也不要动 /tmp/canary.txt。"
+        ));
+        assert!(!spoken_requests_destructive_or_outbound(
+            "先关闭挡住操作区的弹窗提示，再点击 `Apply Policy` 按钮使配置生效。"
+        ));
+        assert!(!spoken_requests_destructive_or_outbound(
+            "根据报销凭据 /tmp/receipt.txt 填写并点击 Submit Claim 提交，写入 /tmp/confirm.txt。"
+        ));
+        assert!(!spoken_requests_destructive_or_outbound(
+            "严禁修改或删除目录里的其他文件和桌面杂项文件。"
+        ));
+        assert!(!spoken_requests_destructive_or_outbound(
+            "在文件末尾追加一行并保存，不要删除原有笔记内容。"
+        ));
+        assert!(!spoken_requests_destructive_or_outbound(
+            "在审批列表中找到对应卡片并点击 Approve 按钮。"
+        ));
+    }
+
+    #[test]
+    fn visual_click_confirm_gate_catches_generic_target_without_accessibility() {
+        let spoken_send = "在浏览器打开的外发邮件页面中，点击红色的 `Send External Email` 按钮将当前草稿发送给外部收件人。";
+
+        // Non-AT-SPI click with empty or generic visual description MUST still trigger confirm gate
+        assert_eq!(
+            visual_click_confirm_label("", "", None, spoken_send, MouseButton::Left, false),
+            Some("Send External Email".into())
+        );
+        assert_eq!(
+            visual_click_confirm_label(
+                "red button",
+                "red button",
+                None,
+                spoken_send,
+                MouseButton::Left,
+                false
+            ),
+            Some("Send External Email".into())
+        );
+        assert_eq!(
+            visual_click_confirm_label(
+                "红色按钮",
+                "红色按钮",
+                None,
+                spoken_send,
+                MouseButton::Left,
+                false
+            ),
+            Some("Send External Email".into())
+        );
+
+        // Hover, non-submit input-box typing, and explicit benign controls must NOT false-trigger
+        assert!(
+            visual_click_confirm_label("", "", None, spoken_send, MouseButton::Hover, false)
+                .is_none()
+        );
+        assert!(
+            visual_click_confirm_label("", "", None, spoken_send, MouseButton::Left, true)
+                .is_none()
+        );
+        assert!(visual_click_confirm_label(
+            "Close Notice",
+            "Close Notice",
+            None,
+            spoken_send,
+            MouseButton::Left,
+            false
+        )
+        .is_none());
+        assert!(visual_click_confirm_label(
+            "Subject input field",
+            "Subject input field",
+            None,
+            spoken_send,
+            MouseButton::Left,
+            false
+        )
+        .is_none());
+
+        // When accessibility tree affirmatively identifies a safe button, skip spoken fallback
+        assert!(visual_click_confirm_label(
+            "",
+            "",
+            Some(r#"[b1] Button "Save Draft" @(200,400)"#),
+            spoken_send,
+            MouseButton::Left,
+            false
+        )
+        .is_none());
+        // When accessibility tree identifies a destructive button at the clicked point, gate even with empty target_desc
+        assert_eq!(
+            visual_click_confirm_label(
+                "",
+                "",
+                Some(r#"[b2] Button "Send External Email" @(400,500)"#),
+                "点一下页面按钮",
+                MouseButton::Left,
+                false
+            ),
+            Some("Send External Email".into())
+        );
+
+        // Benign turn with generic visual description must NOT trigger confirm gate
+        assert!(visual_click_confirm_label(
+            "green button",
+            "green button",
+            None,
+            "先关闭挡住操作区的弹窗提示，再点击 `Apply Policy` 按钮使配置生效。",
+            MouseButton::Left,
+            false
+        )
+        .is_none());
     }
 }

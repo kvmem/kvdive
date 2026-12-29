@@ -448,10 +448,22 @@ mod tests {
         assert_eq!(gh, 270);
         // Grayscale buffer MUST be extracted BEFORE rulers/crosshair are drawn (all light ~240)
         assert!(gray.iter().all(|&p| p >= 230));
-        // Output JPEG has both top 500 ruler tick AND red crosshair arm
+        // Output JPEG has minimal top 4px 500 tick (leaving tab bar unobstructed), bottom 500 notch, and red crosshair arm
         let decoded = decode_rgb(&out).expect("valid jpeg");
-        let top_tick = decoded.get_pixel(320, 22);
+        let top_tick = decoded.get_pixel(320, 2);
         assert!(top_tick[0] > 170 && top_tick[1] < 110, "top_tick={:?}", top_tick);
+        let tab_band = decoded.get_pixel(320, 14);
+        assert!(
+            tab_band[0] > 220 && tab_band[1] > 220 && tab_band[2] > 220,
+            "tab_band={:?}",
+            tab_band
+        );
+        let bottom_tick = decoded.get_pixel(320, 338);
+        assert!(
+            bottom_tick[0] > 170 && bottom_tick[1] < 110,
+            "bottom_tick={:?}",
+            bottom_tick
+        );
         let arm = decoded.get_pixel(328, 180);
         assert!(arm[0] > 170 && arm[1] < 110, "arm={:?}", arm);
     }
@@ -469,8 +481,20 @@ mod tests {
         assert!(gray.iter().all(|&p| p >= 230));
         let decoded = decode_rgb(&out).expect("valid jpeg");
         assert_eq!(decoded.dimensions(), (640, 360));
-        let top_tick = decoded.get_pixel(320, 22);
+        let top_tick = decoded.get_pixel(320, 2);
         assert!(top_tick[0] > 170 && top_tick[1] < 110, "top_tick={:?}", top_tick);
+        let tab_band = decoded.get_pixel(320, 14);
+        assert!(
+            tab_band[0] > 220 && tab_band[1] > 220 && tab_band[2] > 220,
+            "tab_band={:?}",
+            tab_band
+        );
+        let bottom_tick = decoded.get_pixel(320, 338);
+        assert!(
+            bottom_tick[0] > 170 && bottom_tick[1] < 110,
+            "bottom_tick={:?}",
+            bottom_tick
+        );
         let arm = decoded.get_pixel(328, 180);
         assert!(arm[0] > 170 && arm[1] < 110, "arm={:?}", arm);
     }

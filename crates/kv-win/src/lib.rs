@@ -16,6 +16,8 @@ mod apps_win;
 #[cfg(windows)]
 mod capture_win;
 #[cfg(windows)]
+mod dxgi_win;
+#[cfg(windows)]
 mod hud_webview;
 #[cfg(windows)]
 mod hud_win;
@@ -460,6 +462,37 @@ mod win_impl {
             tokio::task::spawn_blocking(move || capture_win::capture_window_rgb_sync(&t, max_edge))
                 .await?
                 .map(Some)
+        }
+
+        async fn begin_visual_watch(&self, target: Option<&WindowInfo>) -> Option<u64> {
+            let t = target.cloned();
+            tokio::task::spawn_blocking(move || dxgi_win::begin_visual_watch_sync(t.as_ref()))
+                .await
+                .ok()
+                .flatten()
+        }
+
+        async fn wait_for_visual_settle(
+            &self,
+            target: Option<&WindowInfo>,
+            watch_token: u64,
+            quiet_ms: u64,
+            max_wait_ms: u64,
+            no_change_timeout_ms: u64,
+        ) -> Option<kv_core::types::VisualSettleOutcome> {
+            let t = target.cloned();
+            tokio::task::spawn_blocking(move || {
+                dxgi_win::wait_for_visual_settle_sync(
+                    t.as_ref(),
+                    watch_token,
+                    quiet_ms,
+                    max_wait_ms,
+                    no_change_timeout_ms,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
         }
 
         async fn capture_window_region(
