@@ -9120,3 +9120,1206 @@ async fn e2e_codesign_preserves_kv_prefix_uses_rgb_fast_path_and_preencodes_visu
         preencode_hits
     );
 }
+
+#[tokio::test]
+async fn e2e_saved_window_shot_allows_turn2_draw_path_without_extra_screenshot_and_isolates_click_point(
+) {
+    // Turn 1: clean full-window screenshot + draw_path + auto-screenshot on hybrid Paint window.
+    // Turn 2: same window & exact same size (1600x1000) -> first-step draw_path succeeds
+    //         immediately with 0 extra screenshot calls!
+    // Turn 3: blind click_point on the same window is STILL rejected (proving cross-turn
+    //         SavedWindowShot NEVER leaks into last_visual / require_fresh_screenshot / click_point).
+    let png1 = make_solid_png_data_url(320, 200, [245, 245, 245]);
+    let png2 = make_solid_png_data_url(320, 200, [220, 230, 240]);
+    let png3 = make_solid_png_data_url(320, 200, [200, 210, 225]);
+    let png4 = make_solid_png_data_url(320, 200, [190, 200, 215]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: screenshot -> draw_path -> reply
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "t1_s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t1_d".into(),
+            "draw_path".into(),
+            json!({
+                "description": "sun circle",
+                "strokes": [{"arc": {"cx": 300, "cy": 500, "rx": 60, "start_deg": 0, "end_deg": 360}}]
+            }),
+        )]),
+        MockReply::Content("已完成第一轮太阳绘制。".into()),
+        // Turn 2: direct first-step draw_path (ZERO screenshot tool call!) -> reply
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "t2_d".into(),
+            "draw_path".into(),
+            json!({
+                "description": "moon arc",
+                "strokes": [{"bezier": [[620, 360], [500, 440], [500, 560], [620, 640]]}]
+            }),
+        )]),
+        MockReply::Content("已完成第二轮月亮绘制。".into()),
+        // Turn 3: blind click_point must STILL be rejected until explicit screenshot()
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "t3_blind_click".into(),
+            "click_point".into(),
+            json!({"x": 450, "y": 215}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t3_s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t3_click_ok".into(),
+            "click_point".into(),
+            json!({"x": 420, "y": 273}),
+        )]),
+        MockReply::Content("已截图并完成点击。".into()),
+    ])
+    .await;
+
+    let win = browser_win("无标题 - 画图");
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "无标题 - 画图"),
+            substantive_uia_snap("100", "无标题 - 画图"),
+            substantive_uia_snap("100", "无标题 - 画图"),
+        ]),
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![png1, png2, png3, png4]),
+        capture_gray_frames: VecDeque::from(vec![
+            (4, 4, vec![240u8; 16]),
+            (4, 4, vec![100u8; 16]),
+            (4, 4, vec![240u8; 16]),
+            (4, 4, vec![100u8; 16]),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+
+    let out1 = engine.run("画一个太阳").await;
+    assert_eq!(out1.steps, vec!["screenshot", "draw_path"]);
+    let caps_after_t1 = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        caps_after_t1, 2,
+        "Turn 1 should capture explicit screenshot + post-draw auto-screenshot"
+    );
+
+    let out2 = engine.run("在右边画个月亮").await;
+    assert_eq!(
+        out2.steps,
+        vec!["draw_path"],
+        "Turn 2 must authorize first-step draw_path with 0 extra screenshot tool calls"
+    );
+    let caps_after_t2 = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(
+        caps_after_t2, 3,
+        "Turn 2 should perform 0 pre-draw captures and 1 post-draw auto-screenshot"
+    );
+
+    let out3 = engine.run("点一下颜色按钮").await;
+    assert_eq!(
+        out3.steps,
+        vec!["click_point", "screenshot", "click_point"],
+        "Turn 3 blind click_point must STILL be rejected despite SavedWindowShot"
+    );
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        !actions.iter().any(|a| a.contains("450,215")),
+        "blind click_point must never execute: {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a.contains("420,273")),
+        "post-screenshot click_point must execute: {:?}",
+        actions
+    );
+
+    // Verify Turn 2's draw_path succeeded cleanly with auto_screenshot=true.
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    let t2_receipt_str = agent_reqs[4].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let t2_receipt: Value = serde_json::from_str(t2_receipt_str).unwrap();
+    assert_eq!(t2_receipt["ok"], json!(true));
+    assert_eq!(t2_receipt["strokes_drawn"], json!(1));
+    assert_eq!(t2_receipt["auto_screenshot"], json!(true));
+}
+
+#[tokio::test]
+async fn e2e_saved_window_shot_rejects_proportional_resize_identity_change_and_minimized_window() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let run_case = |mutate_win: Box<dyn FnOnce(&mut WindowInfo) + Send>| async move {
+        let png1 = make_solid_png_data_url(320, 240, [240, 240, 240]);
+        let (url, rec) = spawn_mock_kvmem(vec![
+            // Turn 1: full-window screenshot on 800x600 window
+            MockReply::ToolCalls(vec![(
+                "t1_s".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            MockReply::Content("Turn 1 observed.".into()),
+            // Turn 2: attempts direct draw_path without screenshot -> must be rejected!
+            MockReply::ToolCalls(vec![(
+                "t2_d".into(),
+                "draw_path".into(),
+                json!({"strokes": [{"points": [[200, 200], [400, 400]]}]}),
+            )]),
+            MockReply::Content("需要先重新截图。".into()),
+        ])
+        .await;
+
+        let mut win1 = browser_win("Paint 800x600");
+        win1.bounds = Some("0,0,800,600".into());
+        let mut win2 = win1.clone();
+        mutate_win(&mut win2);
+
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win1.clone()],
+            uia_snapshots: VecDeque::from(vec![
+                substantive_uia_snap("100", "Paint 800x600"),
+                substantive_uia_snap("100", "Paint 800x600"),
+            ]),
+            capture_frames: VecDeque::from(vec![png1]),
+            ..Default::default()
+        });
+        let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+        cfg.kvmem_url = url.clone();
+        cfg.kvcache_enabled = false;
+        let kv = KvMemClient::new(&url, false, true);
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        let telemetry =
+            TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut sess = AgentSession::new();
+
+        let r1 = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "查看画布",
+                None,
+                None,
+                Some(&win1),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(r1.steps, vec!["screenshot"]);
+        assert!(sess.has_saved_window_shot());
+
+        // Apply window geometry/identity/minimized mutation before Turn 2.
+        backend.st.lock().unwrap().windows = vec![win2.clone()];
+
+        let r2 = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "直接画一条线",
+                None,
+                None,
+                Some(&win2),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(r2.steps, vec!["draw_path"]);
+        assert!(
+            !sess.has_saved_window_shot(),
+            "stale shot must not be re-committed when rejected"
+        );
+        let actions = backend.st.lock().unwrap().actions.clone();
+        assert!(
+            !actions.iter().any(|a| a.starts_with("stroke_paths:")),
+            "stroke_paths must NOT execute when window changed: {:?}",
+            actions
+        );
+
+        let reqs = rec.lock().unwrap();
+        let agent_reqs: Vec<&RecordedRequest> = reqs
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .collect();
+        let err_msg = agent_reqs
+            .last()
+            .unwrap()
+            .body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            err_msg.contains("capture a live screenshot") || err_msg.contains("window not found"),
+            "expected screenshot-required or window guard error, got: {err_msg}"
+        );
+    };
+
+    // Case A: Proportional resize 800x600 -> 1600x1200 (identical 4:3 aspect ratio!)
+    run_case(Box::new(|w| {
+        w.bounds = Some("0,0,1600,1200".into());
+    }))
+    .await;
+
+    // Case B: Window identity change (same id & bounds, different PID)
+    run_case(Box::new(|w| {
+        w.pid = 999;
+    }))
+    .await;
+
+    // Case C: Minimized window
+    run_case(Box::new(|w| {
+        w.min = true;
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn e2e_saved_window_shot_soft_ttl_triggers_proactive_turn2_refresh() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+    let png2 = make_solid_png_data_url(320, 200, [215, 225, 235]);
+    let png3 = make_solid_png_data_url(320, 200, [195, 205, 215]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: full-window screenshot
+        MockReply::ToolCalls(vec![(
+            "t1_s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Turn 1 observed.".into()),
+        // Turn 2: soft-TTL expired -> Turn 2 proactively attaches fresh screenshot in turn1_visual,
+        // so first-step draw_path executes immediately on the fresh frame!
+        MockReply::ToolCalls(vec![(
+            "t2_d".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 200], [450, 450]]}]}),
+        )]),
+        MockReply::Content("已在刷新后的画面上完成绘制。".into()),
+    ])
+    .await;
+
+    let win = browser_win("Canvas App");
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Canvas App"),
+            substantive_uia_snap("100", "Canvas App"),
+        ]),
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![png1, png2, png3]),
+        capture_gray_frames: VecDeque::from(vec![
+            (4, 4, vec![240u8; 16]),
+            (4, 4, vec![100u8; 16]),
+        ]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url.clone();
+    cfg.kvcache_enabled = false;
+    let kv = KvMemClient::new(&url, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess = AgentSession::new();
+    sess.set_saved_window_shot_soft_ttl(Duration::ZERO);
+
+    let r1 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "看看当前画布",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r1.steps, vec!["screenshot"]);
+    assert!(sess.has_saved_window_shot());
+    assert_eq!(sess.visual_dirty(), None);
+
+    let r2 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "画一条斜线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r2.steps, vec!["draw_path"]);
+    assert!(sess.has_saved_window_shot());
+    assert_eq!(sess.visual_dirty(), None);
+
+    // 3 captures total: Turn 1 explicit screenshot + Turn 2 proactive TTL refresh + Turn 2 post-draw auto-shot.
+    let cap_count = backend
+        .st
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|a| a.starts_with("cap_win:"))
+        .count();
+    assert_eq!(cap_count, 3, "expected proactive TTL refresh before Turn 2 LLM call");
+
+    // Verify Turn 2's very first LLM request already carries the refreshed live screenshot
+    // (without emitting a dirty-state notice).
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 4);
+    let t2_first_user = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    let parts = t2_first_user["content"]
+        .as_array()
+        .expect("Turn 2 user message must carry proactively refreshed image_url");
+    assert!(parts.iter().any(|p| p["type"] == "image_url"));
+    let txt = parts
+        .iter()
+        .find(|p| p["type"] == "text")
+        .and_then(|p| p["text"].as_str())
+        .unwrap_or("");
+    assert!(txt.contains("[LIVE SCREENSHOT #1"), "txt={txt}");
+    assert!(
+        !txt.contains("[STATE NOTICE:"),
+        "clean soft-TTL refresh should not emit stale/interrupted notice: {txt}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_saved_window_shot_invalidated_by_dirty_compaction_region_zoom_partial_draw_and_cancel()
+{
+    use kv_core::agent::{AgentSession, CompactionEnvOverrides, VisualDirtyReason};
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let win = browser_win("Canvas App");
+
+    // --- Case 1: visual_dirty (InterruptedOrTakeover) with failed refresh -> old shot NOT reused ---
+    {
+        let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+        let (url, _) = spawn_mock_kvmem(vec![
+            MockReply::ToolCalls(vec![(
+                "t1_s".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            MockReply::Content("Turn 1 ok.".into()),
+            MockReply::ToolCalls(vec![(
+                "t2_d".into(),
+                "draw_path".into(),
+                json!({"strokes": [{"points": [[200, 200], [350, 350]]}]}),
+            )]),
+            MockReply::Content("需要重新截图。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win.clone()],
+            uia_snapshots: VecDeque::from(vec![
+                substantive_uia_snap("100", "Canvas App"),
+                substantive_uia_snap("100", "Canvas App"),
+            ]),
+            // Empty string on 2nd capture simulates refresh failure so no turn1_visual is attached.
+            capture_frames: VecDeque::from(vec![png1, String::new()]),
+            ..Default::default()
+        });
+        let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+        cfg.kvmem_url = url.clone();
+        cfg.kvcache_enabled = false;
+        let kv = KvMemClient::new(&url, false, true);
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        let telemetry =
+            TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut sess = AgentSession::new();
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "截图",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(sess.has_saved_window_shot());
+
+        sess.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "继续画",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            !backend
+                .st
+                .lock()
+                .unwrap()
+                .actions
+                .iter()
+                .any(|a| a.starts_with("stroke_paths:")),
+            "visual_dirty must block reusing stale saved_window_shot"
+        );
+        assert!(!sess.has_saved_window_shot());
+    }
+
+    // --- Case 2: Hard-watermark compacted / placeholder-only history -> old shot NOT reused ---
+    {
+        let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+        let (url, _) = spawn_mock_kvmem(vec![
+            MockReply::ToolCalls(vec![(
+                "t1_s".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            MockReply::Content("Turn 1 ok.".into()),
+            MockReply::ToolCalls(vec![(
+                "t2_d".into(),
+                "draw_path".into(),
+                json!({"strokes": [{"points": [[200, 200], [350, 350]]}]}),
+            )]),
+            MockReply::Content("已压缩历史，需重新截图。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win.clone()],
+            uia_snapshots: VecDeque::from(vec![
+                substantive_uia_snap("100", "Canvas App"),
+                substantive_uia_snap("100", "Canvas App"),
+            ]),
+            capture_frames: VecDeque::from(vec![png1]),
+            ..Default::default()
+        });
+        let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+        cfg.kvmem_url = url.clone();
+        cfg.kvcache_enabled = false;
+        let kv = KvMemClient::new(&url, false, true);
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        let telemetry =
+            TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut sess = AgentSession::new();
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "截图",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(sess.has_saved_window_shot());
+
+        // Force synchronous turn-boundary compaction (strips images -> placeholders).
+        sess.set_compaction_overrides(CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(1),
+            ..Default::default()
+        });
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "继续画",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            !backend
+                .st
+                .lock()
+                .unwrap()
+                .actions
+                .iter()
+                .any(|a| a.starts_with("stroke_paths:")),
+            "compacted placeholder-only history must block reusing saved_window_shot"
+        );
+        assert!(!sess.has_saved_window_shot());
+    }
+
+    // --- Case 3: Region-zoom-only history NEVER commits SavedWindowShot ---
+    {
+        let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+        let (url, _) = spawn_mock_kvmem(vec![
+            MockReply::ToolCalls(vec![(
+                "t1_reg".into(),
+                "screenshot".into(),
+                json!({"full_screen": false, "region": [100, 100, 500, 500]}),
+            )]),
+            MockReply::Content("已放大局部区域。".into()),
+            MockReply::ToolCalls(vec![(
+                "t2_d".into(),
+                "draw_path".into(),
+                json!({"strokes": [{"points": [[200, 200], [350, 350]]}]}),
+            )]),
+            MockReply::Content("需要全窗口截图。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win.clone()],
+            uia_snapshots: VecDeque::from(vec![
+                substantive_uia_snap("100", "Canvas App"),
+                substantive_uia_snap("100", "Canvas App"),
+            ]),
+            capture_frames: VecDeque::from(vec![png1]),
+            ..Default::default()
+        });
+        let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+        cfg.kvmem_url = url.clone();
+        cfg.kvcache_enabled = false;
+        let kv = KvMemClient::new(&url, false, true);
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        let telemetry =
+            TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut sess = AgentSession::new();
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "放大看看左上角",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            !sess.has_saved_window_shot(),
+            "region zoom must NEVER create a SavedWindowShot"
+        );
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "画一条线",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            !backend
+                .st
+                .lock()
+                .unwrap()
+                .actions
+                .iter()
+                .any(|a| a.starts_with("stroke_paths:")),
+            "region-zoom-only history must NOT authorize draw_path"
+        );
+    }
+
+    // --- Case 4: Partial draw_path failure (strokes_drawn > 0) clears shot & marks visual_dirty ---
+    {
+        let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+        let (url, _) = spawn_mock_kvmem(vec![
+            MockReply::ToolCalls(vec![(
+                "t1_s".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            MockReply::Content("Turn 1 ok.".into()),
+            MockReply::ToolCalls(vec![(
+                "t2_d_partial".into(),
+                "draw_path".into(),
+                json!({"strokes": [
+                    {"points": [[200, 200], [300, 200]]},
+                    {"points": [[200, 250], [300, 250]]},
+                    {"points": [[200, 300], [300, 300]]}
+                ]}),
+            )]),
+            MockReply::Content("绘制失败，只完成了部分笔画。".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win.clone()],
+            uia_snapshots: VecDeque::from(vec![
+                substantive_uia_snap("100", "Canvas App"),
+                substantive_uia_snap("100", "Canvas App"),
+            ]),
+            capture_frames: VecDeque::from(vec![png1]),
+            stroke_paths_errors: VecDeque::from(vec![Some(
+                "target window lost foreground focus after 2/3 strokes".into(),
+            )]),
+            ..Default::default()
+        });
+        let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+        cfg.kvmem_url = url.clone();
+        cfg.kvcache_enabled = false;
+        let kv = KvMemClient::new(&url, false, true);
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        let telemetry =
+            TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut sess = AgentSession::new();
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "截图",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(sess.has_saved_window_shot());
+
+        let r2 = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "画三条线",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(r2.steps, vec!["draw_path"]);
+        assert!(
+            !sess.has_saved_window_shot(),
+            "partial strokes_drawn > 0 error must clear saved_window_shot"
+        );
+        assert_eq!(
+            sess.visual_dirty(),
+            Some(VisualDirtyReason::MutatedAfterVisual),
+            "partial strokes_drawn > 0 error must mark visual_dirty"
+        );
+    }
+
+    // --- Case 5: Early cancel at turn start leaves saved_window_shot == None & marks visual_dirty ---
+    {
+        let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+        let (url, _) = spawn_mock_kvmem(vec![
+            MockReply::ToolCalls(vec![(
+                "t1_s".into(),
+                "screenshot".into(),
+                json!({"full_screen": false}),
+            )]),
+            MockReply::Content("Turn 1 ok.".into()),
+        ])
+        .await;
+        let backend = StatefulMockBackend::new(BackendState {
+            windows: vec![win.clone()],
+            uia_snapshots: VecDeque::from(vec![
+                substantive_uia_snap("100", "Canvas App"),
+                substantive_uia_snap("100", "Canvas App"),
+            ]),
+            capture_frames: VecDeque::from(vec![png1]),
+            ..Default::default()
+        });
+        let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+        cfg.kvmem_url = url.clone();
+        cfg.kvcache_enabled = false;
+        let kv = KvMemClient::new(&url, false, true);
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        let telemetry =
+            TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut sess = AgentSession::new();
+        let _ = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "截图",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(sess.has_saved_window_shot());
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let r2 = sess
+            .run_turn(
+                backend.as_ref(),
+                &kv,
+                &cfg,
+                "被立即打断的任务",
+                None,
+                None,
+                Some(&win),
+                &[],
+                None,
+                None,
+                false,
+                &workers,
+                false,
+                None,
+                &telemetry,
+                cancelled,
+            )
+            .await;
+        assert_eq!(r2.reply, "已停止。");
+        assert!(
+            !sess.has_saved_window_shot(),
+            "take-at-entry must leave saved_window_shot == None on early cancel"
+        );
+        assert_eq!(
+            sess.visual_dirty(),
+            Some(VisualDirtyReason::InterruptedOrTakeover)
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_saved_window_shot_final_verify_nudges_when_post_draw_auto_shot_fails() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png1 = make_solid_png_data_url(320, 200, [245, 245, 245]);
+    let png2 = make_solid_png_data_url(320, 200, [210, 220, 230]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: full-window screenshot
+        MockReply::ToolCalls(vec![(
+            "t1_s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Turn 1 observed.".into()),
+        // Turn 2: draw_path succeeds via SavedWindowShot, post-draw auto-screenshot returns empty
+        // (fails), model prematurely claims completion -> final_verify nudges screenshot()!
+        MockReply::ToolCalls(vec![(
+            "t2_d".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 200], [400, 400]]}]}),
+        )]),
+        MockReply::Content("已完成绘制！".into()),
+        MockReply::ToolCalls(vec![(
+            "t2_verify_s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("已截图确认绘制生效。".into()),
+    ])
+    .await;
+
+    let win = browser_win("Canvas App");
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Canvas App"),
+            substantive_uia_snap("100", "Canvas App"),
+        ]),
+        mutate_on_action: true,
+        // 1st: Turn 1 screenshot; 2nd: empty -> Turn 2 post-draw auto-shot fails; 3rd: verify screenshot
+        capture_frames: VecDeque::from(vec![png1, String::new(), png2]),
+        capture_gray_frames: VecDeque::from(vec![
+            (4, 4, vec![240u8; 16]),
+            (4, 4, vec![100u8; 16]),
+        ]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url.clone();
+    cfg.kvcache_enabled = false;
+    let kv = KvMemClient::new(&url, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess = AgentSession::new();
+
+    let r1 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "看看画布",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r1.steps, vec!["screenshot"]);
+    assert!(sess.has_saved_window_shot());
+
+    let r2 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "在画布上画一条线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r2.steps, vec!["draw_path", "screenshot"]);
+    assert!(r2.reply.contains("已截图确认"));
+    assert!(sess.has_saved_window_shot());
+    assert_eq!(sess.visual_dirty(), None);
+
+    // Confirm final_verify injected the unseen-visual-mutation SYSTEM VERIFY nudge.
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    let saw_verify_nudge = agent_reqs.iter().any(|req| {
+        req.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("SYSTEM VERIFY:") && s.contains("screenshot()"))
+            })
+    });
+    assert!(
+        saw_verify_nudge,
+        "final_verify must nudge screenshot() when saved-shot draw_path lacked a post-action screenshot"
+    );
+}
+
+#[tokio::test]
+async fn e2e_saved_window_shot_has_zero_side_effects_on_send_keys_paste_text_and_scroll() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png1 = make_solid_png_data_url(320, 200, [240, 240, 240]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: full-window screenshot on UIA-rich hybrid window -> commits SavedWindowShot
+        MockReply::ToolCalls(vec![(
+            "t1_s".into(),
+            "screenshot".into(),
+            json!({"full_screen": false}),
+        )]),
+        MockReply::Content("Turn 1 observed.".into()),
+        // Turn 2: send_keys + paste_text + scroll on the same window (no screenshot this turn)
+        MockReply::ToolCalls(vec![(
+            "t2_keys".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "right"}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t2_paste".into(),
+            "paste_text".into(),
+            json!({"text": "hello"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "t2_scroll".into(),
+            "scroll".into(),
+            json!({"direction": "down", "amount": 3}),
+        )]),
+        MockReply::Content("已执行键盘、粘贴和滚动。".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Hybrid Editor");
+    win.control = Some("Edit".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![
+            substantive_uia_snap("100", "Hybrid Editor"),
+            substantive_uia_snap("100", "Hybrid Editor"),
+        ]),
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![png1]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url.clone();
+    cfg.kvcache_enabled = false;
+    let kv = KvMemClient::new(&url, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess = AgentSession::new();
+
+    let r1 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "看看窗口",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r1.steps, vec!["screenshot"]);
+    assert!(sess.has_saved_window_shot());
+
+    let r2 = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "右移粘贴并向下滚动",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(r2.steps, vec!["send_keys", "paste_text", "scroll"]);
+
+    // Turn 2 must NOT trigger any visual-mode auto-screenshots for send_keys/scroll,
+    // and paste_text must NOT be routed as literal keys via visual_only_window || last_visual.is_some().
+    let actions = backend.st.lock().unwrap().actions.clone();
+    let cap_count = actions.iter().filter(|a| a.starts_with("cap_win:")).count();
+    assert_eq!(
+        cap_count, 1,
+        "SavedWindowShot must NOT trigger auto-screenshots on Turn 2 send_keys/scroll: {:?}",
+        actions
+    );
+    assert!(
+        actions.iter().any(|a| a == "paste:100:hello"),
+        "paste_text must use clipboard paste path, not visual literal-keys fallback: {:?}",
+        actions
+    );
+
+    // None of Turn 2's tool receipts should report auto_screenshot=true.
+    let reqs = rec.lock().unwrap();
+    let last_msgs = reqs
+        .iter()
+        .rfind(|r| r.body.get("tools").is_some())
+        .unwrap()
+        .body["messages"]
+        .as_array()
+        .unwrap();
+    for m in last_msgs.iter().rev().take(6) {
+        if m["role"] == "tool" {
+            let s = m["content"].as_str().unwrap_or("");
+            assert!(
+                !s.contains("\"auto_screenshot\":true"),
+                "unexpected auto_screenshot in non-visual Turn 2 receipt: {s}"
+            );
+        }
+    }
+    // Mutating Turn 2 without a fresh screenshot must leave saved_window_shot == None.
+    assert!(!sess.has_saved_window_shot());
+}
