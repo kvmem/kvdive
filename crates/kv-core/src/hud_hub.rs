@@ -29,6 +29,10 @@ fn default_thinking_budget() -> u32 {
     crate::types::DEFAULT_THINKING_BUDGET
 }
 
+fn default_fast_route_mode() -> String {
+    "slim".into()
+}
+
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSettingsState {
@@ -61,6 +65,8 @@ pub struct HudSettingsState {
     pub active_mic_name: String,
     pub available_mics: Vec<String>,
     pub confirm_destructive: bool,
+    #[serde(default = "default_fast_route_mode")]
+    pub fast_route_mode: String,
     pub sound_enabled: bool,
     pub autostart_supported: bool,
     pub autostart_enabled: bool,
@@ -92,6 +98,7 @@ impl Default for HudSettingsState {
             active_mic_name: String::new(),
             available_mics: Vec::new(),
             confirm_destructive: true,
+            fast_route_mode: default_fast_route_mode(),
             sound_enabled: true,
             autostart_supported: cfg!(windows),
             autostart_enabled: false,
@@ -112,6 +119,8 @@ pub struct HudSettingsPatch {
     pub input_device: Option<String>,
     #[serde(default)]
     pub confirm_destructive: Option<bool>,
+    #[serde(default)]
+    pub fast_route_mode: Option<String>,
     #[serde(default)]
     pub sound_enabled: Option<bool>,
     #[serde(default)]
@@ -1185,6 +1194,7 @@ mod tests {
         assert_eq!(sig, HudSignal::SubmitPrompt("打开计算器".into()));
 
         // Settings update + health probe actions
+        assert_eq!(snap.settings.fast_route_mode, "slim");
         let r_set = client
             .post(format!(
                 "http://127.0.0.1:{}/api/action?token={}",
@@ -1197,7 +1207,8 @@ mod tests {
                 "confirm_destructive": false,
                 "thinking_mode": "on",
                 "thinking_effort": "high",
-                "thinking_budget": 2048
+                "thinking_budget": 2048,
+                "fast_route_mode": "direct"
             }))
             .send()
             .await
@@ -1215,6 +1226,7 @@ mod tests {
                 thinking_mode: Some("on".into()),
                 thinking_effort: Some("high".into()),
                 thinking_budget: Some(2048),
+                fast_route_mode: Some("direct".into()),
                 ..Default::default()
             }))
         );

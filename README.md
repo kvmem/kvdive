@@ -180,7 +180,8 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_SOUND` | `1` | Enable subtle UI audio chimes on turn start, completion, and confirmation alert (`0` silences) |
 | `DIVE_CONFIRM_GATE` | `0` | Require explicit physical-pointer local confirmation before destructive/high-risk actions (`1` enables) |
 | `DIVE_TAKEOVER` | `1` | Pause active turns on manual mouse click or scroll wheel (`0` disables) |
-| `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop (`0` routes straight into the unified `agent` loop) |
+| `DIVE_FAST_MODE` | `slim` | Fast-router dispatch tier: `slim` (default: 6 zero-context reflex/window ops only, disables `dive-compact`), `direct` (skip fast router straight to main agent), or `full` (legacy full fast router); `DIVE_FAST` (`0`/`false`/`off`/`direct`/`none`, `full`/`legacy`/`all`, `slim`/`1`/`true`) remains supported |
+| `DIVE_COMPACT` | `1` | Enable the fast UIA/AT-SPI2 compact control loop in `full` fast-route mode (`0` routes straight into the unified `agent` loop; always disabled in `slim` and `direct` modes) |
 | `DIVE_SHELL` | `1` | Enable guarded local workspace/office tools (`list_dir`, `search_files`, `read_file`, `edit_file`, `write_file`, `open_file`, `fetch_url`, `preview_doc`, `run_command`) |
 | `DIVE_PYTHON` | auto | Optional explicit Python interpreter path for office extraction (skips broken Windows Store stubs) |
 | `DIVE_WINDOW_REFINE` | `1` | Enable adaptive 520px 1:1 crop refinement for small/dense visual targets (`0` forces single-pass click) |

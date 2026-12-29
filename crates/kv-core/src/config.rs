@@ -4,7 +4,7 @@
 //! so CLI subcommands (`--dump-config`, `doctor`, `init`) and runtime modules share a single
 //! source of truth instead of scattered ad-hoc `std::env::var` lookups.
 
-use crate::types::{EngineConfig, ThinkingMode, MAX_THINKING_BUDGET};
+use crate::types::{EngineConfig, FastRouteMode, ThinkingMode, MAX_THINKING_BUDGET};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +17,7 @@ pub struct RuntimeConfigSnapshot {
     pub allow_system_input: bool,
     pub confirm_destructive: bool,
     pub shell_actions: bool,
+    pub fast_route_mode: String,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
     pub window_visual_refine: bool,
@@ -126,6 +127,15 @@ impl RuntimeConfigSnapshot {
             &mut warnings,
         );
 
+        if let Ok(raw) = std::env::var("DIVE_FAST_MODE") {
+            if !raw.trim().is_empty() && FastRouteMode::parse_env_value(&raw).is_none() {
+                warnings.push(format!(
+                    "DIVE_FAST_MODE={:?} invalid (expected slim|direct|full); using {}",
+                    raw,
+                    cfg.effective_fast_route_mode().as_str()
+                ));
+            }
+        }
         if !cfg.kvmem_url.starts_with("http://127.0.0.1")
             && !cfg.kvmem_url.starts_with("http://localhost")
             && !cfg.kvmem_url.starts_with("https://")
@@ -147,7 +157,8 @@ impl RuntimeConfigSnapshot {
             allow_system_input: cfg.allow_system_input,
             confirm_destructive: cfg.confirm_destructive,
             shell_actions: cfg.shell_actions,
-            compact_enabled: cfg.compact_enabled,
+            fast_route_mode: cfg.effective_fast_route_mode().as_str().to_string(),
+            compact_enabled: cfg.effective_compact_enabled(),
             visual_enabled: cfg.visual_enabled,
             window_visual_refine: cfg.window_visual_refine,
             visual_max_edge: cfg.visual_max_edge,
@@ -198,6 +209,9 @@ mod tests {
     fn runtime_config_snapshot_serializes_cleanly() {
         let cfg = EngineConfig {
             kvmem_url: "http://127.0.0.1:18200".into(),
+            fast_enabled: true,
+            fast_route_mode: FastRouteMode::Slim,
+            compact_enabled: true,
             ..Default::default()
         };
         let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
@@ -205,6 +219,8 @@ mod tests {
         assert_eq!(json["kvmem_url"], "http://127.0.0.1:18200");
         assert_eq!(json["thinking_mode"], "adaptive");
         assert_eq!(json["thinking_budget"], 256);
+        assert_eq!(json["fast_route_mode"], "slim");
+        assert_eq!(json["compact_enabled"], false);
         assert!(json["hud_enabled"].is_boolean());
         assert!(json["vad_silence_ms"].as_u64().unwrap() >= 250);
     }

@@ -1081,6 +1081,16 @@ impl KvMemClient {
         self.state.lock().await.seeds.contains_key(lane)
     }
 
+    /// Clear cached warm-seed and keepalive/reseed tracking for a single lane
+    /// (e.g. `"fast"` or `"compact"`) without touching any other lane or
+    /// `agent_anchor` / `dive-agent-anchor`.
+    pub async fn clear_lane_seed(&self, lane: &str) {
+        let mut st = self.state.lock().await;
+        st.seeds.remove(lane);
+        st.seed_age.remove(lane);
+        st.needs_reseed.remove(lane);
+    }
+
     pub async fn anchored_messages(
         &self,
         lane: &str,

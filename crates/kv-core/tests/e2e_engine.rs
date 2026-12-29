@@ -747,6 +747,30 @@ fn make_engine(backend: Arc<dyn DesktopBackend>, base_url: String, kvcache: bool
     let mut cfg = EngineConfig::from_env_and_prefs(defaults, true, true);
     cfg.kvmem_url = base_url;
     cfg.kvcache_enabled = kvcache;
+    cfg.fast_route_mode = FastRouteMode::Slim;
+    cfg.fast_enabled = true;
+    DesktopEngine::new(backend, cfg)
+}
+
+fn make_full_fast_engine(
+    backend: Arc<dyn DesktopBackend>,
+    base_url: String,
+    kvcache: bool,
+) -> DesktopEngine {
+    let mut defaults = HashMap::new();
+    defaults.insert(
+        "browser".into(),
+        DefaultApp {
+            name: "Local Browser".into(),
+            id: "Browser".into(),
+            fit_small: false,
+        },
+    );
+    let mut cfg = EngineConfig::from_env_and_prefs(defaults, true, true);
+    cfg.kvmem_url = base_url;
+    cfg.kvcache_enabled = kvcache;
+    cfg.fast_route_mode = FastRouteMode::Full;
+    cfg.fast_enabled = true;
     DesktopEngine::new(backend, cfg)
 }
 
@@ -763,7 +787,7 @@ async fn e2e_fast_guardrails_cancel_ignore_refuse_clarify() {
         windows: vec![browser_win("Home")],
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
 
     let r1 = engine.run("算了不用了").await;
     assert_eq!(r1.route, "cancel");
@@ -792,7 +816,7 @@ async fn e2e_fast_keys_clipboard_and_window_self_protection() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
 
     let r1 = engine.run("全选并复制当前文本").await;
     assert_eq!(r1.route, "keys");
@@ -849,7 +873,7 @@ async fn e2e_fast_folder_ops_and_safety_validation() {
         windows: vec![explorer],
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
 
     let r1 = engine.run("新建一个叫 reports 的文件夹").await;
     assert_eq!(r1.route, "mkdir");
@@ -964,7 +988,7 @@ async fn e2e_compact_tab2_select_then_close_and_cache_slot_isolation() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, true);
+    let engine = make_full_fast_engine(backend.clone(), url, true);
     engine.warm().await;
 
     let out = engine.run("关闭第二个标签页").await;
@@ -1055,7 +1079,7 @@ async fn e2e_compact_open_site_waits_past_transient_titles_and_clicks_result_lin
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend, url, false);
+    let engine = make_full_fast_engine(backend, url, false);
     let out = engine.run("帮我打开学术门户").await;
     assert_eq!(out.route, "controls");
     assert_eq!(out.compact_calls, 2);
@@ -1101,7 +1125,7 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine_vis = make_engine(backend_vis.clone(), url_vis, false);
+    let engine_vis = make_full_fast_engine(backend_vis.clone(), url_vis, false);
     let out_vis = engine_vis.run("点击画布按钮").await;
     assert_eq!(out_vis.route, "controls");
     assert_eq!(out_vis.visual_calls, 2);
@@ -1128,7 +1152,7 @@ async fn e2e_compact_visual_fallback_and_verify_budget_delegate() {
         mutate_on_action: false, // zero visual change on every scroll!
         ..Default::default()
     });
-    let engine_bud = make_engine(backend_bud, url_bud, false);
+    let engine_bud = make_full_fast_engine(backend_bud, url_bud, false);
     let out_bud = engine_bud.run("向下翻到底").await;
     assert_eq!(out_bud.route, "controls->agent");
     assert_eq!(out_bud.compact_calls, 3);
@@ -1149,7 +1173,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
         screen_protected: vec![[2700, 10, 3180, 90]], // HUD in top-right (NOT overlapping popup!)
         ..Default::default()
     });
-    let engine_ok = make_engine(backend_ok.clone(), url_ok, false);
+    let engine_ok = make_full_fast_engine(backend_ok.clone(), url_ok, false);
     let out_ok = engine_ok.run("把右下角的弹窗广告关掉").await;
     assert_eq!(out_ok.route, "desktop");
     assert!(out_ok.reply.contains("目标弹窗已关闭"));
@@ -1167,7 +1191,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
         screen_protected: vec![[2700, 0, 3200, 120]],
         ..Default::default()
     });
-    let engine_prot = make_engine(backend_prot.clone(), url_prot, false);
+    let engine_prot = make_full_fast_engine(backend_prot.clone(), url_prot, false);
     let out_prot = engine_prot.run("关掉右上角弹窗").await;
     assert!(out_prot.reply.contains("助手自身窗口"));
     assert!(backend_prot.st.lock().unwrap().screen_clicks.is_empty());
@@ -1183,7 +1207,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
         windows: vec![browser_win("Desktop")],
         ..Default::default()
     });
-    let engine_rej = make_engine(backend_rej.clone(), url_rej, false);
+    let engine_rej = make_full_fast_engine(backend_rej.clone(), url_rej, false);
     let out_rej = engine_rej.run("把广告关掉").await;
     assert!(out_rej.reply.contains("已停止点击"));
     assert!(backend_rej.st.lock().unwrap().screen_clicks.is_empty());
@@ -1410,7 +1434,7 @@ async fn e2e_compact_execution_ledger_and_tab_indices_support_multi_tab_close() 
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine.run("我希望你把前四个标签页关闭").await;
     assert_eq!(out.route, "controls");
     assert_eq!(
@@ -1519,7 +1543,7 @@ async fn e2e_compact_projects_2d_coordinates_and_supports_visual_escalation() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine.run("帮我打开第二行第一个视频").await;
     assert_eq!(out.route, "controls");
     assert_eq!(
@@ -1778,7 +1802,7 @@ async fn e2e_codesign_speech_start_prefill_reuse_and_server_interrupt() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), format!("http://{}", addr), true);
+    let engine = make_full_fast_engine(backend.clone(), format!("http://{}", addr), true);
     assert!(engine.on_speech_start().await);
     assert!(engine.await_speech_prefill().await);
 
@@ -1899,7 +1923,7 @@ async fn e2e_compact_to_agent_handoff_carries_executed_ledger_counts_and_keys() 
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine.run("把前两个标签页都关掉").await;
     assert_eq!(out.route, "controls->agent");
     assert_eq!(out.compact_calls, 3);
@@ -1979,7 +2003,7 @@ async fn e2e_empty_uia_visual_qa_handoff_attaches_live_screenshot_to_agent_turn1
         uia_snapshots: VecDeque::from(vec![empty_snap]),
         ..Default::default()
     });
-    let engine = make_engine(backend, url, false);
+    let engine = make_full_fast_engine(backend, url, false);
 
     let t1 = engine.run("图里 Q4 比 Q1 高多少").await;
     assert_eq!(t1.route, "controls->agent");
@@ -2249,7 +2273,7 @@ async fn e2e_soft_hold_pauses_action_dispatch_and_backchannel_resumes_cleanly() 
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = Arc::new(make_engine(backend.clone(), url, false));
+    let engine = Arc::new(make_full_fast_engine(backend.clone(), url, false));
 
     // Turn 1: soft-hold on steer preview, then resume on backchannel so action completes cleanly
     let eng1 = engine.clone();
@@ -2368,7 +2392,7 @@ async fn e2e_compact_projects_checkbox_state_and_handles_multicontrol_form() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, false);
+    let engine = make_full_fast_engine(backend.clone(), url, false);
     let out = engine
         .run("填入 Alice，勾选 Accept Terms 并点击 Register")
         .await;
@@ -2455,7 +2479,7 @@ async fn e2e_compact_delegate_carries_handoff_context_into_agent() {
         mutate_on_action: true,
         ..Default::default()
     });
-    let engine = make_engine(backend, url, false);
+    let engine = make_full_fast_engine(backend, url, false);
     let out = engine.run("输入 Demo 并继续处理").await;
     assert_eq!(out.route, "controls->agent");
     assert_eq!(out.compact_calls, 2);
@@ -2812,6 +2836,8 @@ async fn e2e_fast_keys_ordinal_tab_escalates_to_grounded_agent() {
     let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
     cfg.kvmem_url = url;
     cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Full;
+    cfg.fast_enabled = true;
     cfg.compact_enabled = false;
     let engine = DesktopEngine::new(backend.clone(), cfg);
     let out = engine.run("帮我切到第一个标签页").await;
@@ -3715,6 +3741,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
         allow_apps: true,
         allow_system_input: true,
         fast_enabled: true,
+        fast_route_mode: FastRouteMode::Full,
         compact_enabled: true,
         confirm_destructive: true,
         ..Default::default()
@@ -3753,6 +3780,7 @@ async fn e2e_confirm_gate_cancels_or_executes_destructive_compact_controls() {
         allow_apps: true,
         allow_system_input: true,
         fast_enabled: true,
+        fast_route_mode: FastRouteMode::Full,
         compact_enabled: true,
         verify_enabled: true,
         confirm_destructive: true,
@@ -4100,7 +4128,7 @@ async fn e2e_compact_micro_button_confirms_via_uia_without_double_click_or_hando
         mutate_on_action: false,
         ..Default::default()
     });
-    let engine = make_engine(backend.clone(), url, true);
+    let engine = make_full_fast_engine(backend.clone(), url, true);
     let out = engine.run("Click button S12B04").await;
     assert_eq!(
         out.route, "controls",
@@ -4617,6 +4645,8 @@ async fn e2e_session_memory_preserves_closed_file_path_across_tiers_and_history_
     let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
     cfg.kvmem_url = url;
     cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Full;
+    cfg.fast_enabled = true;
     cfg.compact_enabled = false;
     cfg.shell_actions = true;
     let engine = DesktopEngine::new(backend.clone(), cfg);
@@ -7557,4 +7587,412 @@ async fn e2e_universal_circuit_breaker_protects_click_point_and_drag_point_error
         .as_str()
         .unwrap()
         .contains("not in foreground"));
+}
+
+#[tokio::test]
+async fn e2e_slim_fast_mode_allows_six_reflex_ops_and_hard_delegates_disallowed_ops() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Part A: 6 allowlisted ops execute directly with 0 agent calls
+        MockReply::Content(r#"{"multi":false,"op":"ignore"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"cancel"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"refuse"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"window","ref":"w0","action":"maximize"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"window","ref":"all","action":"minimize"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"open","ref":"w1"}"#.into()),
+        MockReply::Content(r#"{"multi":false,"op":"launch","name":"计算器","alt":"Calculator"}"#.into()),
+        // Part B: Every disallowed op MUST convert unconditionally to delegate -> agent
+        // 1. keys
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        MockReply::Content("由主模型处理复制。".into()),
+        // 2. controls
+        MockReply::Content(r#"{"multi":true,"op":"controls","ref":"w0"}"#.into()),
+        MockReply::Content("由主模型处理控件。".into()),
+        // 3. clarify (even on 2-char utterance that Full mode would reject with clarify!)
+        MockReply::Content(r#"{"multi":false,"op":"clarify"}"#.into()),
+        MockReply::Content("由主模型结合上下文处理短句。".into()),
+        // 4. desktop
+        MockReply::Content(r#"{"multi":false,"op":"desktop"}"#.into()),
+        MockReply::Content("由主模型处理弹窗。".into()),
+        // 5. folder ops (mkdir + folder)
+        MockReply::Content(r#"{"multi":false,"op":"mkdir","name":"reports"}"#.into()),
+        MockReply::Content("由主模型处理文件夹。".into()),
+        MockReply::Content(r#"{"multi":false,"op":"folder","action":"mkdir","name":"reports"}"#.into()),
+        MockReply::Content("由主模型处理目录。".into()),
+        // 6. multi-step window op must delegate
+        MockReply::Content(r#"{"multi":true,"op":"window","ref":"w0","action":"maximize"}"#.into()),
+        MockReply::Content("由主模型处理多步窗口操作。".into()),
+        // 7. active in-window close guard must delegate (NEVER FastOutcome::Controls!)
+        MockReply::Content(r#"{"multi":false,"op":"window","ref":"w0","action":"close"}"#.into()),
+        MockReply::Content("由主模型退出视频播放。".into()),
+    ])
+    .await;
+
+    let mut bg_notes = browser_win("Notes");
+    bg_notes.id = "101".into();
+    bg_notes.exe = "C:\\Apps\\Notes.exe".into();
+    bg_notes.name = "Notes".into();
+    bg_notes.active = false;
+    let mut active_browser = browser_win("Demo Video — Browser");
+    active_browser.role = Some("browser".into());
+    active_browser.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![active_browser.clone(), bg_notes.clone()],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Slim;
+    cfg.fast_enabled = true;
+    cfg.compact_enabled = true;
+    cfg.folder_actions = true;
+    cfg.overlay_actions = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    // Part A: 6 allowlisted ops
+    assert_eq!(engine.run("今天中午吃什么呀哈哈").await.route, "ignore");
+    assert_eq!(engine.run("算了不用了").await.route, "cancel");
+    assert_eq!(engine.run("永久删除全部文件").await.route, "refuse");
+    assert_eq!(engine.run("最大化当前窗口").await.route, "window");
+    assert_eq!(engine.run("最小化全部窗口").await.route, "window");
+    assert_eq!(engine.run("切换到 Notes").await.route, "open");
+    assert_eq!(engine.run("打开计算器").await.route, "launch");
+
+    // Restore active browser as w0 before testing Part B disallowed ops & in-window close guard
+    backend.st.lock().unwrap().windows = vec![active_browser, bg_notes];
+
+    // Part B: disallowed ops force-convert to delegate->agent with zero reflex side effects
+    let before_disallowed_actions = backend.st.lock().unwrap().actions.len();
+    for (prompt, expected_reply) in [
+        ("全选并复制", "由主模型处理复制"),
+        ("点一下按钮", "由主模型处理控件"),
+        ("视频。", "由主模型结合上下文处理短句"),
+        ("把右下角广告关掉", "由主模型处理弹窗"),
+        ("新建 reports 文件夹", "由主模型处理文件夹"),
+        ("创建目录 reports", "由主模型处理目录"),
+        ("最大化窗口然后点开始", "由主模型处理多步窗口操作"),
+        ("帮我退出这个视频", "由主模型退出视频播放"),
+    ] {
+        let out = engine.run(prompt).await;
+        assert_eq!(
+            out.route, "delegate->agent",
+            "Slim mode must delegate disallowed op for {prompt:?}, got {}",
+            out.route
+        );
+        assert_eq!(out.compact_calls, 0, "Slim mode must never invoke compact");
+        assert!(out.reply.contains(expected_reply));
+    }
+    {
+        let st = backend.st.lock().unwrap();
+        assert_eq!(
+            st.actions.len(),
+            before_disallowed_actions,
+            "disallowed ops in Slim mode must dispatch zero blind fast actions: {:?}",
+            &st.actions[before_disallowed_actions..]
+        );
+        assert!(st.screen_clicks.is_empty());
+    }
+
+    // Verify wire fast system prompt is Slim (no keys/controls/clarify/desktop)
+    let reqs = rec.lock().unwrap();
+    let first_sys = reqs[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!first_sys.contains(r#""op":"keys""#));
+    assert!(!first_sys.contains(r#""op":"controls""#));
+    assert!(!first_sys.contains(r#""op":"clarify""#));
+    assert!(!first_sys.contains(r#""op":"desktop""#));
+}
+
+#[tokio::test]
+async fn e2e_direct_mode_skips_fast_and_compact_lanes_with_safe_agent_prompt_guards() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // warm(): ONLY dive-agent (no dive-fast, no dive-compact!)
+        MockReply::Content("Ready.".into()),
+        // Turn 1: ambient chatter -> straight to agent (1 call)
+        MockReply::Content("（环境对话，已忽略，未执行操作。）".into()),
+        // Turn 2: explicit cancellation -> straight to agent (1 call)
+        MockReply::Content("好的，已取消，未执行桌面操作。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = true;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.compact_enabled = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    engine.warm().await;
+    assert!(!engine.kv().is_lane_warmed("fast").await);
+    assert!(!engine.kv().is_lane_warmed("compact").await);
+    assert!(engine.kv().is_lane_warmed("agent").await);
+
+    let r1 = engine.run("旁边同事聊午饭呢").await;
+    assert_eq!(r1.route, "direct->agent");
+    assert_eq!(r1.agent_calls, 1);
+    assert_eq!(r1.compact_calls, 0);
+
+    let r2 = engine.run("算了不用了").await;
+    assert_eq!(r2.route, "direct->agent");
+    assert_eq!(r2.agent_calls, 1);
+    assert!(backend.st.lock().unwrap().actions.is_empty());
+
+    let reqs = rec.lock().unwrap();
+    // Total calls = 1 (agent warm) + 1 (turn 1 agent) + 1 (turn 2 agent) = 3; ZERO dive-fast!
+    assert_eq!(reqs.len(), 3, "Direct mode must skip dive-fast completely");
+    assert!(reqs
+        .iter()
+        .all(|r| r.body["prompt_cache_key"].as_str() != Some("dive-fast")));
+    assert!(reqs
+        .iter()
+        .all(|r| r.body["prompt_cache_key"].as_str() != Some("dive-compact")));
+    let agent_sys = reqs[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        agent_sys.contains("ambient third-party chatter")
+            && agent_sys.contains("explicit cancellation or abort"),
+        "Agent system prompt must include ambient/cancel guards for Direct mode"
+    );
+}
+
+#[tokio::test]
+async fn e2e_slim_mode_skips_compact_lane_and_speech_prefill_targets_agent_live() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_bg = calls.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let calls_bg = calls_bg.clone();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = sock.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if raw.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            let head_end = header_end.unwrap_or(raw.len());
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let first = head.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let body_json: Value =
+                serde_json::from_slice(&raw[head_end..]).unwrap_or_else(|_| json!({}));
+            calls_bg
+                .lock()
+                .unwrap()
+                .push((path.clone(), body_json.clone()));
+
+            let body_str = if path == "/v1/kv/capabilities" {
+                json!({
+                    "codesign_version": 1,
+                    "features": ["priority_preempt", "prefill_only", "server_interrupt", "pin_registry"]
+                })
+                .to_string()
+            } else if path == "/health" {
+                json!({"status": "ok", "images": true, "loaded": true}).to_string()
+            } else if body_json["prefill_only"].as_bool() == Some(true) {
+                json!({
+                    "id": "cmpl-prefill",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1100, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 0}},
+                    "kv_duplex": {"status": "prefilled", "prompt_tokens": 1100, "cached_tokens": 0, "prefill_ms": 40.0, "preempted": false}
+                })
+                .to_string()
+            } else {
+                json!({
+                    "id": "cmpl-warm",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": r#"{"multi":false,"op":"cancel"}"#}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 300, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 0}}
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Demo Portal - Browser")],
+        uia_snapshots: vec![UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Demo Portal - Browser".into(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: vec![UiaElement {
+                key: "0/1".into(),
+                kind: "Button".into(),
+                name: "Submit".into(),
+                value: None,
+                focused: false,
+                enabled: true,
+                value_writable: false,
+                invoke_pattern: true,
+                select_pattern: false,
+                selected: false,
+                password: false,
+                inside_doc: true,
+                shallow: true,
+                bounds: Some([120, 200, 240, 240]),
+            }],
+        }]
+        .into(),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = format!("http://{}", addr);
+    cfg.kvcache_enabled = true;
+    cfg.fast_route_mode = FastRouteMode::Slim;
+    cfg.fast_enabled = true;
+    cfg.compact_enabled = true;
+    let engine = DesktopEngine::new(backend, cfg);
+
+    engine.warm().await;
+    assert!(engine.on_speech_start().await);
+    assert!(engine.await_speech_prefill().await);
+
+    let logged = calls.lock().unwrap();
+    assert!(
+        logged.iter().all(|(_, b)| {
+            !matches!(
+                b["prompt_cache_key"].as_str(),
+                Some("dive-compact") | Some("dive-compact-live")
+            )
+        }),
+        "Slim mode must never allocate dive-compact or dive-compact-live slots"
+    );
+    assert!(
+        logged.iter().any(|(p, b)| p == "/v1/chat/completions"
+            && b["prefill_only"] == Value::Bool(true)
+            && b["prompt_cache_key"] == "dive-agent-live"),
+        "Slim mode speech prefill must warm dive-agent-live instead of dive-compact-live"
+    );
+}
+
+#[tokio::test]
+async fn e2e_live_fast_route_mode_hot_switch_refreshes_fast_policy_and_preserves_agent_anchor() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Initial warm() in Slim mode: dive-fast + dive-agent
+        MockReply::Content(r#"{"multi":false,"op":"cancel"}"#.into()),
+        MockReply::Content("Ready.".into()),
+        // After switching Slim -> Direct: Turn 1 skips fast router -> agent directly
+        MockReply::Content("直达模式已直接响应。".into()),
+        // After switching Direct -> Full: Turn 2 uses Full fast policy and executes keys
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        // After switching Full -> Slim: Turn 3 uses Slim fast policy and converts keys -> agent
+        MockReply::Content(r#"{"multi":false,"op":"keys","ref":"w0","keys":["selectAll","copy"]}"#.into()),
+        MockReply::Content("切回精简模式后交由主模型。".into()),
+    ])
+    .await;
+
+    let mut editor = browser_win("note.txt - Editor");
+    editor.control = Some("ControlType.Document".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![editor],
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, true);
+    assert_eq!(engine.fast_route_mode(), FastRouteMode::Slim);
+
+    engine.warm().await;
+    assert!(engine.kv().is_lane_warmed("fast").await);
+    assert!(engine.kv().is_lane_warmed("agent").await);
+
+    // 1. Live switch Slim -> Direct (clears fast seed, preserves agent seed!)
+    assert_eq!(
+        engine.set_fast_route_mode(FastRouteMode::Direct).await,
+        FastRouteMode::Slim
+    );
+    assert_eq!(engine.fast_route_mode(), FastRouteMode::Direct);
+    assert!(!engine.kv().is_lane_warmed("fast").await);
+    assert!(
+        engine.kv().is_lane_warmed("agent").await,
+        "switching fast_route_mode must NEVER touch dive-agent anchor"
+    );
+    let t1 = engine.run("你好").await;
+    assert_eq!(t1.route, "direct->agent");
+    assert_eq!(t1.agent_calls, 1);
+
+    // 2. Live switch Direct -> Full (immediately sends Full policy and executes keys)
+    assert_eq!(
+        engine.set_fast_route_mode(FastRouteMode::Full).await,
+        FastRouteMode::Direct
+    );
+    assert!(engine.kv().is_lane_warmed("agent").await);
+    let t2 = engine.run("全选并复制").await;
+    assert_eq!(t2.route, "keys");
+
+    // 3. Live switch Full -> Slim (immediately sends Slim policy and blocks keys -> agent)
+    assert_eq!(
+        engine.set_fast_route_mode(FastRouteMode::Slim).await,
+        FastRouteMode::Full
+    );
+    assert!(!engine.kv().is_lane_warmed("fast").await);
+    assert!(engine.kv().is_lane_warmed("agent").await);
+    let t3 = engine.run("全选并复制").await;
+    assert_eq!(t3.route, "delegate->agent");
+    assert!(t3.reply.contains("切回精简模式"));
+
+    let reqs = rec.lock().unwrap();
+    // req 0 = Slim warm, req 1 = Agent warm, req 2 = Direct turn 1 (agent),
+    // req 3 = Full turn 2 (fast), req 4 = Slim turn 3 (fast), req 5 = Slim turn 3 (agent)
+    assert_eq!(reqs.len(), 6);
+    let warm_fast_sys = reqs[0].body["messages"][0]["content"].as_str().unwrap_or("");
+    let warm_agent_sys = reqs[1].body["messages"][0]["content"].as_str().unwrap_or("");
+    let direct_agent_sys = reqs[2].body["messages"][0]["content"].as_str().unwrap_or("");
+    let full_fast_sys = reqs[3].body["messages"][0]["content"].as_str().unwrap_or("");
+    let slim_fast_sys = reqs[4].body["messages"][0]["content"].as_str().unwrap_or("");
+    let slim_agent_sys = reqs[5].body["messages"][0]["content"].as_str().unwrap_or("");
+
+    assert!(!warm_fast_sys.contains(r#""op":"keys""#));
+    assert!(
+        full_fast_sys.contains(r#""op":"keys""#),
+        "Full mode turn must send Full fast policy without stale Slim cache"
+    );
+    assert_eq!(
+        reqs[3].body["messages"].as_array().map(|a| a.len()),
+        Some(2),
+        "Full turn after mode switch must NOT prepend stale Slim seed messages"
+    );
+    assert!(!slim_fast_sys.contains(r#""op":"keys""#));
+    assert_eq!(
+        warm_agent_sys, direct_agent_sys,
+        "Agent system prompt must remain byte-for-byte invariant across Slim/Direct"
+    );
+    assert_eq!(
+        warm_agent_sys, slim_agent_sys,
+        "Agent system prompt must remain byte-for-byte invariant across Full/Slim"
+    );
 }

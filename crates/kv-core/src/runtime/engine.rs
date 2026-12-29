@@ -14,12 +14,13 @@ use crate::runtime::intent::{
 };
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
-    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, ThinkingSettings,
+    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, FastRouteMode,
+    ThinkingSettings,
     WindowAction, WindowInfo,
 };
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
@@ -318,6 +319,7 @@ pub struct DesktopEngine {
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
+    fast_route_mode: AtomicU8,
     tracker: Mutex<TurnTracker>,
     memory: Arc<Mutex<SessionMemory>>,
     agent: Arc<Mutex<AgentSession>>,
@@ -354,12 +356,14 @@ impl DesktopEngine {
             confirm_destructive: cfg.confirm_destructive,
         });
         let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
+        let fast_route_mode = AtomicU8::new(cfg.effective_fast_route_mode().as_u8());
         Self {
             backend,
             kv,
             cfg,
             live_cfg,
             live_thinking,
+            fast_route_mode,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
             agent: Arc::new(Mutex::new(AgentSession::new())),
@@ -386,6 +390,9 @@ impl DesktopEngine {
 
     fn effective_cfg(&self) -> EngineConfig {
         let mut c = self.cfg.clone();
+        let mode = self.fast_route_mode();
+        c.fast_route_mode = mode;
+        c.fast_enabled = mode.uses_fast_router();
         if let Ok(g) = self.live_cfg.read() {
             c.kvmem_url = g.kvmem_url.clone();
             c.api_mode = g.api_mode;
@@ -414,6 +421,39 @@ impl DesktopEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *g = normalized;
+    }
+
+    pub fn fast_route_mode(&self) -> FastRouteMode {
+        FastRouteMode::from_u8(self.fast_route_mode.load(Ordering::Acquire))
+    }
+
+    /// Hot-switch the fast-router tier (`Slim` / `Direct` / `Full`) immediately for the
+    /// next utterance. Clears stale `dive-fast` (and `dive-compact` when leaving `Full`)
+    /// lane seed state without touching `dive-agent` / `dive-agent-anchor`.
+    pub async fn set_fast_route_mode(&self, mode: FastRouteMode) -> FastRouteMode {
+        let prev = FastRouteMode::from_u8(self.fast_route_mode.swap(mode.as_u8(), Ordering::AcqRel));
+        if prev != mode {
+            self.kv.clear_lane_seed("fast").await;
+            if !mode.allows_compact() {
+                self.kv.clear_lane_seed("compact").await;
+                self.kv.clear_screen_anchor().await;
+                let mut pw = self.prewarmed_screen.lock().await;
+                if pw
+                    .as_ref()
+                    .is_some_and(|s| s.prefilled_compact && !s.agent_prefilled)
+                {
+                    *pw = None;
+                }
+            }
+        }
+        prev
+    }
+
+    /// Warm ONLY the active `dive-fast` lane policy (no-op in `Direct` mode, never
+    /// touches `dive-agent` / `dive-agent-anchor`).
+    pub async fn warm_fast_lane(&self) {
+        let cfg = self.effective_cfg();
+        warm_fast(&self.kv, &cfg, CancellationToken::new()).await;
     }
 
     pub fn confirm_destructive(&self) -> bool {
@@ -1180,14 +1220,16 @@ impl DesktopEngine {
         } else {
             raw
         };
+        let fast_mode = cfg.effective_fast_route_mode();
         // Active multi-turn agent continuation bypass: when the unified agent already holds
         // live conversation history on GPU (`dive-agent-live`) and the user sends a substantive
         // steer/follow-up (>28 chars), go straight into `agent` without parking `dive-agent-live`
         // for a redundant `dive-fast -> delegate` hop.
-        let active_agent_followup = matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
+        let active_agent_followup = fast_mode.uses_fast_router()
+            && matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
             && raw.chars().count() > 28
             && self.agent.lock().await.has_history();
-        let fast_res = if active_agent_followup {
+        let fast_res = if !fast_mode.uses_fast_router() || active_agent_followup {
             let rows = match cached_rows {
                 Some(r) => r,
                 None => self
@@ -1204,7 +1246,11 @@ impl DesktopEngine {
                 .cloned()
                 .collect();
             FastOutcome::Delegate {
-                route: "delegate".into(),
+                route: if !fast_mode.uses_fast_router() {
+                    "direct".into()
+                } else {
+                    "delegate".into()
+                },
                 focused,
                 others,
             }
