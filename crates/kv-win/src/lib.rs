@@ -451,6 +451,17 @@ mod win_impl {
                 .map(Some)
         }
 
+        async fn capture_window_rgb(
+            &self,
+            target: &WindowInfo,
+            max_edge: u32,
+        ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+            let t = target.clone();
+            tokio::task::spawn_blocking(move || capture_win::capture_window_rgb_sync(&t, max_edge))
+                .await?
+                .map(Some)
+        }
+
         async fn capture_window_region(
             &self,
             target: &WindowInfo,

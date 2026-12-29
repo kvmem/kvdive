@@ -466,7 +466,7 @@ fn grab_window_composite_rgb(
     res
 }
 
-pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String> {
+fn grab_window_rgb_resized(target: &WindowInfo, max_edge: u32) -> Result<RgbImage> {
     let win = parse_window_id(&target.id).ok_or_else(|| anyhow!("Invalid X11 window id"))?;
     let img = with_x11(|conn, screen_num, root, sw, sh, atoms| {
         let _ = focus_window_x11(conn, atoms, root, win);
@@ -483,7 +483,28 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
         }
         grab_region_rgb(conn, screen_num, root, l, t, rr - l, bb - t)
     })?;
-    encode_jpeg_data_url(&img, max_edge, 85)
+    let (w, h) = img.dimensions();
+    if max_edge > 0 && w.max(h) > max_edge {
+        let scale = max_edge as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        Ok(image::imageops::resize(&img, nw, nh, FilterType::Triangle))
+    } else {
+        Ok(img)
+    }
+}
+
+pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String> {
+    let img = grab_window_rgb_resized(target, max_edge)?;
+    encode_jpeg_data_url(&img, 0, 85)
+}
+
+/// Capture `target` directly as a downscaled 24-bit RGB buffer `(width, height, rgb_bytes)`
+/// so downstream ruler/SoM annotation encodes JPEG once without a lossy decode+re-encode loop.
+pub fn capture_window_rgb_sync(target: &WindowInfo, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let img = grab_window_rgb_resized(target, max_edge)?;
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
 }
 
 /// Try capturing a downscaled grayscale sub-rectangle directly from the window's XComposite

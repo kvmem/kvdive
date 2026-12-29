@@ -813,7 +813,7 @@ pub(super) async fn execute_agent_tool(
                         true
                     } else if cfg.verify_enabled {
                         let mut changed = false;
-                        for wait_ms in [70u64, 90] {
+                        for wait_ms in [40u64, 65] {
                             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                             verified_after = backend
                                 .list_windows(true, true)
@@ -866,7 +866,7 @@ pub(super) async fn execute_agent_tool(
                         true
                     } else if cfg.verify_enabled {
                         let mut changed = false;
-                        for wait_ms in [70u64, 90] {
+                        for wait_ms in [40u64, 65] {
                             tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                             verified_after = backend
                                 .list_windows(true, true)
@@ -950,7 +950,7 @@ pub(super) async fn execute_agent_tool(
             let mut after_win = if let Some(aw) = verified_after {
                 Some(aw)
             } else {
-                let settle_ms = if act == "fill" { 80 } else { 120 };
+                let settle_ms = if act == "fill" { 50 } else { 75 };
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                 backend
                     .list_windows(
@@ -2495,7 +2495,7 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed = false;
             let mut drag_visual_px = 0usize;
             if ok {
-                for delay_ms in [70u64, 90, 110] {
+                for delay_ms in [40u64, 65, 95] {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)
@@ -2697,7 +2697,7 @@ pub(super) async fn execute_agent_tool(
             let mut visual_changed = false;
             let mut changed_px = 0usize;
             if ok {
-                for delay_ms in [70u64, 90] {
+                for delay_ms in [40u64, 65] {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     if let Some(cur) = backend
                         .list_windows(true, cfg.verify_enabled)

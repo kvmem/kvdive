@@ -125,6 +125,13 @@ impl DesktopBackend for EvalBackendWrapper {
     ) -> Result<Option<(u32, u32, Vec<u8>)>> {
         self.inner.capture_window_gray(target, max_edge).await
     }
+    async fn capture_window_rgb(
+        &self,
+        target: &WindowInfo,
+        max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        self.inner.capture_window_rgb(target, max_edge).await
+    }
     async fn capture_window_region(
         &self,
         target: &WindowInfo,

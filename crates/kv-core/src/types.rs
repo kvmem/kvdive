@@ -885,6 +885,16 @@ pub trait DesktopBackend: Send + Sync {
     ) -> Result<Option<(u32, u32, Vec<u8>)>> {
         Ok(None)
     }
+    /// Optional fast path to capture a window directly as a downscaled 24-bit RGB buffer
+    /// `(width, height, rgb_bytes)` without an intermediate JPEG + base64 round-trip.
+    /// Backends that return `Ok(None)` fall back transparently to `capture_window` + JPEG decoding.
+    async fn capture_window_rgb(
+        &self,
+        _target: &WindowInfo,
+        _max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        Ok(None)
+    }
     /// Capture a normalized `[x1, y1, x2, y2]` (`0..1000`) sub-rectangle of `target` at native
     /// resolution (capped only by `max_edge`), for fine layout inspection and sibling alignment.
     /// Defaults to cropping `capture_window(target, 0)` when a backend does not override it.
@@ -1027,6 +1037,11 @@ pub trait CaptureBackend: Send + Sync {
         target: &WindowInfo,
         max_edge: u32,
     ) -> Result<Option<(u32, u32, Vec<u8>)>>;
+    async fn capture_window_rgb(
+        &self,
+        target: &WindowInfo,
+        max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>>;
     async fn capture_window_region(
         &self,
         target: &WindowInfo,
@@ -1136,6 +1151,13 @@ impl<T: DesktopBackend + ?Sized> CaptureBackend for T {
         max_edge: u32,
     ) -> Result<Option<(u32, u32, Vec<u8>)>> {
         DesktopBackend::capture_window_gray(self, target, max_edge).await
+    }
+    async fn capture_window_rgb(
+        &self,
+        target: &WindowInfo,
+        max_edge: u32,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        DesktopBackend::capture_window_rgb(self, target, max_edge).await
     }
     async fn capture_window_region(
         &self,

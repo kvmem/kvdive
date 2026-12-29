@@ -268,18 +268,16 @@ pub(super) type ProcessedScreenshotWithSom = (
     Option<[i32; 4]>,
 );
 
-/// Single-pass screenshot processor with optional on-demand pure-CPU Set-of-Mark overlay.
+/// Single-pass RGB screenshot processor with optional on-demand pure-CPU Set-of-Mark overlay.
 /// Extracts the unannotated grayscale buffer and optional bounded inner artboard/canvas box
-/// BEFORE drawing rulers/crosshair/SoM badges so detectors operate on pristine pixels.
-pub(super) fn process_window_screenshot_with_som(
-    raw_data_url: &str,
+/// BEFORE drawing rulers/crosshair/SoM badges so detectors operate on pristine pixels, and
+/// encodes JPEG exactly once.
+pub(crate) fn process_window_rgb_with_som(
+    mut img: RgbImage,
     last_ptr: Option<(i32, i32)>,
     reanchor_w: u32,
     enable_som: bool,
 ) -> ProcessedScreenshotWithSom {
-    let Some(mut img) = decode_rgb(raw_data_url) else {
-        return (raw_data_url.to_string(), None, false, Vec::new(), None);
-    };
     let gray = super::reanchor::rgb_to_gray_downscaled(&img, reanchor_w);
     let canvas_box = super::reanchor::detect_inner_canvas_box(&img);
     let som_candidates = if enable_som {
@@ -307,8 +305,55 @@ pub(super) fn process_window_screenshot_with_som(
             ptr_marked = true;
         }
     }
-    let encoded = encode_jpeg_url(&img, 86).unwrap_or_else(|| raw_data_url.to_string());
+    let encoded = encode_jpeg_url(&img, 86).unwrap_or_default();
     (encoded, gray, ptr_marked, som_candidates, canvas_box)
+}
+
+/// Single-pass screenshot processor from an encoded data URL (fallback when raw RGB is unavailable).
+pub(super) fn process_window_screenshot_with_som(
+    raw_data_url: &str,
+    last_ptr: Option<(i32, i32)>,
+    reanchor_w: u32,
+    enable_som: bool,
+) -> ProcessedScreenshotWithSom {
+    let Some(img) = decode_rgb(raw_data_url) else {
+        return (raw_data_url.to_string(), None, false, Vec::new(), None);
+    };
+    let (encoded, gray, ptr_marked, som_candidates, canvas_box) =
+        process_window_rgb_with_som(img, last_ptr, reanchor_w, enable_som);
+    let final_url = if encoded.is_empty() {
+        raw_data_url.to_string()
+    } else {
+        encoded
+    };
+    (final_url, gray, ptr_marked, som_candidates, canvas_box)
+}
+
+/// Capture `target` and annotate in a single JPEG encode pass, using `capture_window_rgb`
+/// when supported by the backend (skipping one full JPEG+base64 encode+decode round-trip)
+/// and falling back transparently to `capture_window` + JPEG decoding otherwise.
+pub(crate) async fn capture_and_process_window_with_som(
+    backend: &dyn crate::types::DesktopBackend,
+    target: &crate::types::WindowInfo,
+    max_edge: u32,
+    last_ptr: Option<(i32, i32)>,
+    reanchor_w: u32,
+    enable_som: bool,
+) -> Option<ProcessedScreenshotWithSom> {
+    if let Ok(Some((w, h, raw_rgb))) = backend.capture_window_rgb(target, max_edge).await {
+        if let Some(img) = RgbImage::from_raw(w, h, raw_rgb) {
+            let res = process_window_rgb_with_som(img, last_ptr, reanchor_w, enable_som);
+            if !res.0.is_empty() {
+                return Some(res);
+            }
+        }
+    }
+    let raw = backend.capture_window(target, max_edge).await.ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let res = process_window_screenshot_with_som(&raw, last_ptr, reanchor_w, enable_som);
+    (!res.0.is_empty()).then_some(res)
 }
 
 /// Single-pass screenshot processor: decodes `raw_data_url` ONCE into `RgbImage`, extracts
@@ -405,6 +450,25 @@ mod tests {
         assert!(gray.iter().all(|&p| p >= 230));
         // Output JPEG has both top 500 ruler tick AND red crosshair arm
         let decoded = decode_rgb(&out).expect("valid jpeg");
+        let top_tick = decoded.get_pixel(320, 22);
+        assert!(top_tick[0] > 170 && top_tick[1] < 110, "top_tick={:?}", top_tick);
+        let arm = decoded.get_pixel(328, 180);
+        assert!(arm[0] > 170 && arm[1] < 110, "arm={:?}", arm);
+    }
+
+    #[test]
+    fn process_window_rgb_with_som_annotates_pristine_rgb_in_one_encode() {
+        let img = RgbImage::from_pixel(640, 360, Rgb([236, 236, 236]));
+        let (out, gray_opt, marked, som, _) =
+            process_window_rgb_with_som(img, Some((500, 500)), 480, false);
+        assert!(out.starts_with("data:image/jpeg;base64,"));
+        assert!(marked);
+        assert!(som.is_empty());
+        let (gw, gh, gray) = gray_opt.expect("grayscale buffer extracted");
+        assert_eq!((gw, gh), (480, 270));
+        assert!(gray.iter().all(|&p| p >= 230));
+        let decoded = decode_rgb(&out).expect("valid jpeg");
+        assert_eq!(decoded.dimensions(), (640, 360));
         let top_tick = decoded.get_pixel(320, 22);
         assert!(top_tick[0] > 170 && top_tick[1] < 110, "top_tick={:?}", top_tick);
         let arm = decoded.get_pixel(328, 180);

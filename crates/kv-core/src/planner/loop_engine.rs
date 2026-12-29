@@ -8,7 +8,7 @@ use crate::grounding::surface::{
     SurfaceProjector, COMPACT_POLICY,
 };
 use crate::planner::agent::{
-    format_agent_prewarm_context, process_window_screenshot_once, REANCHOR_WORK_WIDTH,
+    capture_and_process_window_with_som, format_agent_prewarm_context, REANCHOR_WORK_WIDTH,
 };
 use crate::planner::verify::{assess_change, Verdict, VerifyBudget};
 use crate::runtime::engine::TurnTelemetry;
@@ -46,15 +46,21 @@ pub struct PrewarmedScreen {
     pub prefilled_at: Instant,
 }
 
-fn build_prewarmed_visual(raw_img: &str) -> Option<PrewarmedVisual> {
-    if raw_img.is_empty() {
-        return None;
-    }
-    let (ruled_url, gray_opt, _) =
-        process_window_screenshot_once(raw_img, None, REANCHOR_WORK_WIDTH);
-    if ruled_url.is_empty() {
-        return None;
-    }
+async fn capture_prewarmed_visual(
+    backend: &dyn DesktopBackend,
+    window: &WindowInfo,
+    max_edge: u32,
+) -> Option<PrewarmedVisual> {
+    let (ruled_url, gray_opt, _, _, _) =
+        capture_and_process_window_with_som(
+            backend,
+            window,
+            max_edge,
+            None,
+            REANCHOR_WORK_WIDTH,
+            false,
+        )
+        .await?;
     Some(PrewarmedVisual {
         data_url: ruled_url,
         gray: gray_opt,
@@ -109,11 +115,8 @@ pub async fn prefill_active_screen(
         if !vision_ok {
             return None;
         }
-        let visual_opt = backend
-            .capture_window(window, cfg.visual_max_edge)
-            .await
-            .ok()
-            .and_then(|raw| build_prewarmed_visual(&raw));
+        let visual_opt =
+            capture_prewarmed_visual(backend, window, cfg.visual_max_edge).await;
         let vis_fut = async {
             if let Some(ref pv) = visual_opt {
                 if caps.vision_preencode {
@@ -191,11 +194,8 @@ pub async fn prefill_active_screen(
             if !want_sparse_vision {
                 return (None, false);
             }
-            let visual_opt = backend
-                .capture_window(window, cfg.visual_max_edge)
-                .await
-                .ok()
-                .and_then(|raw| build_prewarmed_visual(&raw));
+            let visual_opt =
+                capture_prewarmed_visual(backend, window, cfg.visual_max_edge).await;
             let ok = match visual_opt.as_ref() {
                 Some(pv) => matches!(
                     kv.preencode_vision(&pv.data_url, CancellationToken::new())
@@ -251,11 +251,8 @@ pub async fn prefill_active_screen(
             if !want_sparse_vision {
                 return (None, false);
             }
-            let visual_opt = backend
-                .capture_window(window, cfg.visual_max_edge)
-                .await
-                .ok()
-                .and_then(|raw| build_prewarmed_visual(&raw));
+            let visual_opt =
+                capture_prewarmed_visual(backend, window, cfg.visual_max_edge).await;
             let ok = match visual_opt.as_ref() {
                 Some(pv) => matches!(
                     kv.preencode_vision(&pv.data_url, CancellationToken::new())
@@ -540,11 +537,7 @@ pub async fn run_compact_loop(
         } else if vision_ok {
             handoff_image = match prewarm_image {
                 Some(pv) => Some(pv),
-                None => backend
-                    .capture_window(window, cfg.visual_max_edge)
-                    .await
-                    .ok()
-                    .and_then(|raw| build_prewarmed_visual(&raw)),
+                None => capture_prewarmed_visual(backend, window, cfg.visual_max_edge).await,
             };
         }
         return CompactOutcome::Delegate {
@@ -704,11 +697,8 @@ pub async fn run_compact_loop(
                 }
                 handoff_image = live_img;
             } else if blocked == "visual" && vision_ok {
-                handoff_image = backend
-                    .capture_window(window, cfg.visual_max_edge)
-                    .await
-                    .ok()
-                    .and_then(|raw| build_prewarmed_visual(&raw));
+                handoff_image =
+                    capture_prewarmed_visual(backend, window, cfg.visual_max_edge).await;
             }
             return CompactOutcome::Delegate {
                 compact_calls,
@@ -1514,12 +1504,7 @@ async fn try_window_visual(
 ) -> (Option<String>, Option<PrewarmedVisual>) {
     let visual = match prewarm_visual {
         Some(pv) if !pv.data_url.is_empty() => pv.clone(),
-        _ => match backend
-            .capture_window(window, cfg.visual_max_edge)
-            .await
-            .ok()
-            .and_then(|raw| build_prewarmed_visual(&raw))
-        {
+        _ => match capture_prewarmed_visual(backend, window, cfg.visual_max_edge).await {
             Some(pv) => pv,
             None => return (None, None),
         },

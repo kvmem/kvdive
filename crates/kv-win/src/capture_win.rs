@@ -442,6 +442,23 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     Ok(data_url)
 }
 
+/// Capture `target` directly as a downscaled 24-bit RGB buffer `(width, height, rgb_bytes)`
+/// via Win32 GDI `StretchBlt(HALFTONE)`, skipping the intermediate JPEG + base64 round-trip.
+pub fn capture_window_rgb_sync(target: &WindowInfo, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
+    let [left, top, right, bottom] = clamped_window_rect(hwnd)
+        .ok_or_else(|| anyhow!("Window outside virtual desktop bounds"))?;
+    let w = right - left;
+    let h = bottom - top;
+    let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
+    let img = capture_region_rgb_scaled(left, top, w, h, dst_w, dst_h)?;
+    if dst_w == w && dst_h == h {
+        store_cached_region(left, top, w, h, img.clone());
+    }
+    let (iw, ih) = img.dimensions();
+    Ok((iw, ih, img.into_raw()))
+}
+
 /// Capture `target` directly as a downscaled 8-bit BT.601 grayscale buffer via Win32 GDI
 /// `StretchBlt(HALFTONE)`, skipping RGB allocation, JPEG encoding, base64, and JPEG decoding.
 pub fn capture_window_gray_sync(target: &WindowInfo, max_edge: u32) -> Result<(u32, u32, Vec<u8>)> {
