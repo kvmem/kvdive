@@ -285,6 +285,9 @@ struct BackendState {
     confirm_decision: Option<ConfirmDecision>,
     confirm_requests: Vec<ConfirmRequest>,
     halo_cleared: usize,
+    stroke_paths_errors: VecDeque<Option<String>>,
+    click_errors: VecDeque<Option<String>>,
+    drag_errors: VecDeque<Option<String>>,
 }
 
 struct StatefulMockBackend {
@@ -457,6 +460,9 @@ impl DesktopBackend for StatefulMockBackend {
             MouseButton::Hover => format!("click_rel:{}:hover:{},{}", target.id, x, y),
         };
         st.actions.push(entry);
+        if let Some(Some(msg)) = st.click_errors.pop_front() {
+            return Err(anyhow::anyhow!(msg));
+        }
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(80);
         }
@@ -476,6 +482,9 @@ impl DesktopBackend for StatefulMockBackend {
             "drag_rel:{}:{},{}->{},{}",
             target.id, fx, fy, tx, ty
         ));
+        if let Some(Some(msg)) = st.drag_errors.pop_front() {
+            return Err(anyhow::anyhow!(msg));
+        }
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(80);
         }
@@ -491,6 +500,9 @@ impl DesktopBackend for StatefulMockBackend {
             strokes.len(),
             total_pts
         ));
+        if let Some(Some(msg)) = st.stroke_paths_errors.pop_front() {
+            return Err(anyhow::anyhow!(msg));
+        }
         if st.mutate_on_action {
             st.frame_fill = st.frame_fill.wrapping_add(80);
         }
@@ -6319,4 +6331,291 @@ async fn multi_subgoal_visual_checklist_nudges_once_and_allows_missing_fix() {
         "expected multi-subgoal visual checklist nudge, got: {}",
         nudge_msg
     );
+}
+
+#[tokio::test]
+async fn e2e_draw_path_propagates_input_errors_and_circuit_breaker_stops_tweaked_retries() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([245, 245, 245]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // 3 consecutive draw_path retries with slightly tweaked coordinates hitting the SAME blocker
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[820, 30], [880, 50]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[830, 35], [890, 55]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[840, 40], [900, 60]]}]}),
+        )]),
+        // Must NEVER be reached — circuit breaker hard-breaks at streak == 3!
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[850, 45], [910, 65]]}]}),
+        )]),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas App")],
+        capture_frames: VecDeque::from(vec![valid_png]),
+        stroke_paths_errors: VecDeque::from(vec![
+            Some("blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [820, 30] (screen 1312, 30)".into()),
+            Some("blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [830, 35] (screen 1328, 35)".into()),
+            Some("blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [840, 40] (screen 1344, 40)".into()),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("在画布右上角画一条线").await;
+
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec!["screenshot", "draw_path", "draw_path", "draw_path"],
+        "circuit breaker must stop after 3 consecutive failures instead of looping"
+    );
+    assert!(
+        out.reply.contains("protected HUD/overlay"),
+        "hard-break reply must surface the concrete error reason, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // Exactly 4 agent LLM calls: screenshot, draw#1, draw#2 (gets nudge), draw#3 (hard-breaks immediately)
+    assert_eq!(agent_reqs.len(), 4);
+
+    // Check draw#1 receipt reports ok=false, strokes_drawn=0, and exact backend error
+    let tc1_receipt_str = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_receipt: Value = serde_json::from_str(tc1_receipt_str).unwrap();
+    assert_eq!(tc1_receipt["ok"], json!(false));
+    assert_eq!(tc1_receipt["strokes_drawn"], json!(0));
+    assert!(tc1_receipt["error"]
+        .as_str()
+        .unwrap()
+        .contains("protected HUD/overlay"));
+
+    // Check streak==2 injected a generic SYSTEM CHECK nudge referencing the error
+    let step3_msgs = agent_reqs[3].body["messages"].as_array().unwrap();
+    let nudge = step3_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nudge.contains("SYSTEM CHECK")
+            && nudge.contains("draw_path")
+            && nudge.contains("protected HUD/overlay"),
+        "expected streak==2 generic error nudge, got: {nudge}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_partial_stroke_interruption_reports_completed_count_and_screenshot_resets_streak() {
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([245, 245, 245]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // 2 consecutive failures -> nudge at streak 2
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]},
+                {"points": [[200, 320], [300, 320]]},
+                {"points": [[200, 380], [300, 380]]}
+            ]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]},
+                {"points": [[200, 320], [300, 320]]},
+                {"points": [[200, 380], [300, 380]]}
+            ]}),
+        )]),
+        // Model responds to nudge by taking a fresh screenshot -> resets failure streak to 0!
+        MockReply::ToolCalls(vec![("tc3".into(), "screenshot".into(), json!({}))]),
+        // One more failure after reset must NOT trip streak==3
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]}
+            ]}),
+        )]),
+        // Final retry succeeds!
+        MockReply::ToolCalls(vec![(
+            "tc5".into(),
+            "draw_path".into(),
+            json!({"strokes": [
+                {"points": [[200, 200], [300, 200]]},
+                {"points": [[200, 260], [300, 260]]}
+            ]}),
+        )]),
+        MockReply::Content("已完成绘制。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas App")],
+        mutate_on_action: true,
+        capture_frames: VecDeque::from(vec![valid_png.clone(), valid_png.clone(), valid_png]),
+        stroke_paths_errors: VecDeque::from(vec![
+            Some("interrupted by user takeover/stop after 2/4 strokes".into()),
+            Some("interrupted by user takeover/stop after 1/4 strokes".into()),
+            Some("interrupted by user takeover/stop after 0/2 strokes".into()),
+            None,
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("在画布上画四条横线").await;
+
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "screenshot",
+            "draw_path",
+            "draw_path",
+            "screenshot",
+            "draw_path",
+            "draw_path"
+        ]
+    );
+    assert!(out.reply.contains("已完成绘制"), "reply={}", out.reply);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // Verify tc1 reported actual completed strokes (2) rather than requested (4)
+    let tc1_str = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_str).unwrap();
+    assert_eq!(tc1_val["ok"], json!(false));
+    assert_eq!(tc1_val["strokes_drawn"], json!(2));
+    assert_eq!(tc1_val["strokes_requested"], json!(4));
+}
+
+#[tokio::test]
+async fn e2e_universal_circuit_breaker_protects_click_point_and_drag_point_errors() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 400, "y": 300, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 412, "y": 305, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 420, "y": 310, "refine": false}),
+        )]),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Protected Target")],
+        click_errors: VecDeque::from(vec![
+            Some("target window 'Protected Target' (window_id=100) is not in foreground (active foreground window: 'Other' (window_id=200)); focus the target window before sending input".into()),
+            Some("target window 'Protected Target' (window_id=100) is not in foreground (active foreground window: 'Other' (window_id=200)); focus the target window before sending input".into()),
+            Some("target window 'Protected Target' (window_id=100) is not in foreground (active foreground window: 'Other' (window_id=200)); focus the target window before sending input".into()),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("点击页面中间的按钮").await;
+
+    assert_eq!(out.steps, vec!["click_point", "click_point", "click_point"]);
+    assert!(
+        out.reply.contains("not in foreground"),
+        "expected foreground error in hard-break reply, got: {}",
+        out.reply
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    // tc1 receipt includes concrete backend error
+    let tc1_str = agent_reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_str).unwrap();
+    assert_eq!(tc1_val["ok"], json!(false));
+    assert!(tc1_val["error"]
+        .as_str()
+        .unwrap()
+        .contains("not in foreground"));
 }
