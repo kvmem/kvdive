@@ -1179,7 +1179,7 @@ async fn e2e_overlay_two_stage_popup_dismiss_and_safety_guards() {
 
 #[tokio::test]
 async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
-    // 1. Multi-turn screenshot injection on turn 1 -> stripped & truncated on turn 2!
+    // 1. Multi-turn screenshot injection on turn 1 -> preserved append-only on turn 2 below Hard Watermark!
     let (url, rec) = spawn_mock_kvmem(vec![
         // Turn 1: fast -> delegate
         MockReply::Content(r#"{"op":"delegate"}"#.into()),
@@ -1205,24 +1205,24 @@ async fn e2e_agent_multiturn_screenshot_sanitization_loop_guard_and_cancel() {
     let t2 = engine.run("一共几篇").await;
     assert_eq!(t2.agent_calls, 1);
 
-    // Check recorded payloads: step 2 of turn 1 had image_url, turn 2 replaced it with omission notice!
+    // Check recorded payloads: below Hard Watermark, Turn 2 keeps Turn 1's messages
+    // (including screenshot image_url) 100% append-only for KV cache prefix reuse.
     {
         let reqs = rec.lock().unwrap();
-        let t1_step2 = &reqs[2].body["messages"];
+        let t1_step2 = reqs[2].body["messages"].as_array().unwrap();
         assert!(
-            t1_step2.to_string().contains("image_url"),
+            reqs[2].body["messages"].to_string().contains("image_url"),
             "turn 1 step 2 must receive screenshot image_url"
         );
-        let t2_step1 = &reqs[4].body["messages"];
+        let t2_step1 = reqs[4].body["messages"].as_array().unwrap();
         assert!(
-            !t2_step1.to_string().contains("image_url"),
-            "turn 2 must strip prior-turn screenshot"
+            t2_step1.len() > t1_step2.len(),
+            "turn 2 must append onto turn 1 history"
         );
-        assert!(
-            t2_step1
-                .to_string()
-                .contains("[Prior turn screenshot omitted]"),
-            "turn 2 must include omission marker"
+        assert_eq!(
+            &t2_step1[..t1_step2.len()],
+            t1_step2.as_slice(),
+            "turn 2 below Hard Watermark must preserve turn 1 prefix verbatim (append-only)"
         );
     }
 
@@ -2004,18 +2004,15 @@ async fn e2e_empty_uia_visual_qa_handoff_attaches_live_screenshot_to_agent_turn1
         .iter()
         .any(|p| p["type"] == "text" && p["text"].as_str().unwrap_or("").contains("Q4 比 Q1")));
 
-    // On Turn 2, Turn 1's user message must have omitted the image while retaining its text prompt
+    // On Turn 2 (below Hard Watermark), Turn 1's multimodal user message is preserved
+    // append-only (retaining both text prompt and image_url for KV prefix stability).
+    let t1_msgs = agent_reqs[0].body["messages"].as_array().unwrap();
     let t2_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
-    let sanitized_t1 = t2_msgs.iter().find(|m| {
-        m["role"] == "user"
-            && m["content"]
-                .as_str()
-                .map(|s| s.contains("Q4 比 Q1") && s.contains("[Prior turn screenshot omitted]"))
-                .unwrap_or(false)
-    });
-    assert!(
-        sanitized_t1.is_some(),
-        "expected Turn 1 text preserved after screenshot sanitization"
+    assert!(t2_msgs.len() > t1_msgs.len());
+    assert_eq!(
+        &t2_msgs[..t1_msgs.len()],
+        t1_msgs.as_slice(),
+        "expected Turn 1 multimodal message preserved append-only below Hard Watermark"
     );
 }
 
@@ -6318,5 +6315,673 @@ async fn multi_subgoal_visual_checklist_nudges_once_and_allows_missing_fix() {
         nudge_msg.contains("SYSTEM VERIFY") && nudge_msg.contains("item-by-item"),
         "expected multi-subgoal visual checklist nudge, got: {}",
         nudge_msg
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_append_only_below_hard_watermark_preserves_prefix_and_lane_a() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: fast -> delegate, agent calls screenshot + list_windows -> replies
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("第一轮已完成截图观察。".into()),
+        // Turn 2: fast -> delegate, agent replies directly
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("第二轮继续复用前缀。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Append Only Workspace")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, true);
+
+    let o1 = engine.run("查看当前界面").await;
+    assert_eq!(o1.route, "delegate->agent");
+    assert_eq!(o1.agent_calls, 2);
+
+    let o2 = engine.run("继续说明细节").await;
+    assert_eq!(o2.route, "delegate->agent");
+    assert_eq!(o2.agent_calls, 1);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    for r in &agent_reqs {
+        assert_eq!(
+            r.body["prompt_cache_key"], "dive-agent-a",
+            "initial append-only turns must stay on alternating slot dive-agent-a"
+        );
+    }
+    let t1_step2_msgs = agent_reqs[1].body["messages"].as_array().unwrap();
+    let t2_msgs = agent_reqs[2].body["messages"].as_array().unwrap();
+    assert_eq!(
+        &t2_msgs[..t1_step2_msgs.len()],
+        t1_step2_msgs.as_slice(),
+        "consecutive !is_steer turns below Hard Watermark must remain 100% append-only"
+    );
+    assert!(
+        t2_msgs.iter().any(|m| {
+            m["content"]
+                .as_array()
+                .map(|arr| arr.iter().any(|p| p["type"] == "image_url"))
+                .unwrap_or(false)
+        }),
+        "prior turn screenshot must not be mutated below Hard Watermark"
+    );
+}
+
+#[tokio::test]
+async fn e2e_agent_hard_watermark_fallback_compacts_synchronously_at_turn_boundary() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: fast -> delegate -> screenshot -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("已截取第一张图。".into()),
+        // Turn 2: fast -> delegate -> exceeds Hard Watermark (hard_images = 1) -> synchronous sanitize_history()
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("第二轮已在硬水位触发同步压缩。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Hard Watermark Window")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    engine
+        .set_compaction_overrides(kv_core::agent::CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(1),
+            ..Default::default()
+        })
+        .await;
+
+    let o1 = engine.run("帮我看这张图表").await;
+    assert_eq!(o1.route, "delegate->agent");
+    let o2 = engine.run("再帮我总结一下").await;
+    assert_eq!(o2.route, "delegate->agent");
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3);
+    let t2_json = agent_reqs[2].body["messages"].to_string();
+    assert!(
+        !t2_json.contains("image_url"),
+        "exceeding Hard Watermark must strip prior images synchronously at turn boundary"
+    );
+    assert!(
+        t2_json.contains("[Prior turn screenshot omitted]"),
+        "Hard Watermark synchronous compaction must emit omission placeholder"
+    );
+}
+
+#[tokio::test]
+async fn e2e_post_turn_bg_compaction_prefills_standby_lane_and_cas_switches_next_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let calls_srv = calls.clone();
+    let replies = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1: fast -> delegate, agent calls screenshot -> final reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("第一轮已完成。".into()),
+        // Turn 2: fast -> delegate, agent final reply on dive-agent-b
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("第二轮命中备用槽位。".into()),
+    ])));
+    let replies_srv = replies.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_c = calls_srv.clone();
+            let q = replies_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(rest) =
+                                    line.to_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = rest.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_bytes = header_end.map(|he| &raw[he..]).unwrap_or(&[]);
+                let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                calls_c.lock().unwrap().push((path.to_string(), body_json.clone()));
+
+                if path == "/v1/kv/capabilities" {
+                    let body = json!({
+                        "codesign_version": 2,
+                        "features": ["priority_preempt", "prefill_only", "server_interrupt", "sparse_context_paging"],
+                        "max_context": 131072,
+                        "kvmem_sparse_paging": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/health" {
+                    let body = json!({"images": true}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/metrics" {
+                    let body = json!({"live": {"state": "idle", "queued": 0}}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if body_json["prefill_only"].as_bool() == Some(true) {
+                    let body = json!({
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 920, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 640}},
+                        "kv_duplex": {"status": "prefilled", "prompt_tokens": 920, "cached_tokens": 640, "prefill_ms": 14.2, "preempted": false}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                let is_stream = body_json["stream"].as_bool().unwrap_or(false);
+                let reply = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(MockReply::Content("ok".into()));
+                match reply {
+                    MockReply::Content(text) if is_stream => {
+                        let ev = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({
+                                "choices": [{"delta": {"content": text}}],
+                                "usage": {"prompt_tokens": 900, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 850}}
+                            })
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            ev.len(),
+                            ev
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::Content(text) => {
+                        let body = json!({
+                            "choices": [{"message": {"content": text}}],
+                            "usage": {"prompt_tokens": 120, "completion_tokens": 10}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::ToolCalls(tcs) => {
+                        let mut sse = String::new();
+                        for (idx, (id, name, args)) in tcs.into_iter().enumerate() {
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": {"name": name, "arguments": args.to_string()}
+                                            }]
+                                        }
+                                    }]
+                                })
+                            ));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("BG Compact Studio")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, format!("http://{}", addr), true);
+    engine.set_bg_compact_settle_ms(20);
+    engine
+        .set_compaction_overrides(kv_core::agent::CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(10),
+            ..Default::default()
+        })
+        .await;
+
+    // Turn 1 runs on dive-agent-a and returns immediately before background settle completes
+    let o1 = engine.run("截一张图看看").await;
+    assert_eq!(o1.route, "delegate->agent");
+    assert_eq!(o1.agent_calls, 2);
+    assert_eq!(engine.agent_active_lane().await, kv_core::agent::AgentSlot::A);
+
+    // Wait for background compaction prefill_only + CAS commit
+    engine.await_bg_compaction().await;
+    assert_eq!(
+        engine.agent_active_lane().await,
+        kv_core::agent::AgentSlot::B,
+        "CAS must atomically switch active lane from A -> B after prefill_only ok"
+    );
+
+    // Turn 2 runs on the newly committed dive-agent-b lane with compacted history
+    let o2 = engine.run("刚才看到了什么").await;
+    assert_eq!(o2.route, "delegate->agent");
+    assert_eq!(o2.agent_calls, 1);
+
+    let logged = calls.lock().unwrap();
+    let bg_prefill = logged
+        .iter()
+        .find(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b["prefill_only"] == Value::Bool(true)
+                && b["kv_reason"] == "post_turn_bg_compact"
+        })
+        .map(|(_, b)| b)
+        .expect("expected post-turn background compaction prefill_only request");
+    assert_eq!(bg_prefill["prompt_cache_key"], "dive-agent-b");
+    assert_eq!(bg_prefill["kv_priority"], "background");
+    assert_eq!(bg_prefill["max_tokens"], 0);
+    assert!(
+        bg_prefill.get("kv_pin").is_none(),
+        "background compacted slot must NEVER be pinned"
+    );
+    assert!(
+        !bg_prefill["messages"].to_string().contains("image_url"),
+        "compacted prefill payload must strip prior-turn images"
+    );
+    assert!(
+        bg_prefill["messages"]
+            .to_string()
+            .contains("[Prior turn screenshot omitted]")
+    );
+
+    let interactive_agent_reqs: Vec<&Value> = logged
+        .iter()
+        .filter(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b.get("tools").is_some()
+                && b["prefill_only"].as_bool() != Some(true)
+        })
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(interactive_agent_reqs.len(), 3);
+    assert_eq!(interactive_agent_reqs[0]["prompt_cache_key"], "dive-agent-a");
+    assert_eq!(interactive_agent_reqs[1]["prompt_cache_key"], "dive-agent-a");
+    assert_eq!(
+        interactive_agent_reqs[2]["prompt_cache_key"], "dive-agent-b",
+        "Turn 2 must run on newly CAS-committed alternating lane dive-agent-b"
+    );
+    assert!(
+        !interactive_agent_reqs[2]["messages"]
+            .to_string()
+            .contains("image_url"),
+        "Turn 2 on dive-agent-b must reuse the CAS-committed compacted history"
+    );
+}
+
+#[tokio::test]
+async fn e2e_post_turn_bg_compaction_cas_aborts_on_concurrent_followup_and_non_ok_no_spin() {
+    // Part A: Concurrent follow-up preempts in-flight prefill_only, aborts CAS, keeps hot lane A untouched
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let calls_srv = calls.clone();
+    let prefill_started = Arc::new(tokio::sync::Notify::new());
+    let prefill_started_srv = prefill_started.clone();
+    let prefill_mode = Arc::new(Mutex::new("slow_ok".to_string()));
+    let prefill_mode_srv = prefill_mode.clone();
+    let replies = Arc::new(Mutex::new(VecDeque::from(vec![
+        // Turn 1: fast -> delegate -> screenshot -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("第一轮截图完毕。".into()),
+        // Turn 2 (arrives while bg prefill is in flight): fast -> delegate -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("并发追问保持热前缀。".into()),
+        // Turn 3 (after skipped_busy on Turn 2's bg compaction): fast -> delegate -> reply
+        MockReply::Content(r#"{"op":"delegate"}"#.into()),
+        MockReply::Content("跳过忙碌后仍保持原槽位。".into()),
+    ])));
+    let replies_srv = replies.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_c = calls_srv.clone();
+            let q = replies_srv.clone();
+            let started = prefill_started_srv.clone();
+            let mode = prefill_mode_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(rest) =
+                                    line.to_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = rest.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len.unwrap_or(0) {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body_bytes = header_end.map(|he| &raw[he..]).unwrap_or(&[]);
+                let body_json: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+                calls_c.lock().unwrap().push((path.to_string(), body_json.clone()));
+
+                if path == "/v1/kv/capabilities" {
+                    let body = json!({
+                        "codesign_version": 2,
+                        "features": ["priority_preempt", "prefill_only", "server_interrupt", "sparse_context_paging"],
+                        "max_context": 131072,
+                        "kvmem_sparse_paging": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if path == "/health" || path == "/metrics" || path == "/v1/kv/interrupt" {
+                    let body = if path == "/health" {
+                        json!({"images": true})
+                    } else if path == "/metrics" {
+                        json!({"live": {"state": "idle", "queued": 0}})
+                    } else {
+                        json!({"ok": true})
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if body_json["prefill_only"].as_bool() == Some(true) {
+                    let cur_mode = mode.lock().unwrap().clone();
+                    if cur_mode == "slow_ok" {
+                        started.notify_one();
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let body = json!({
+                            "kv_duplex": {"status": "prefilled", "prompt_tokens": 900, "cached_tokens": 500, "prefill_ms": 600.0, "preempted": false}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if cur_mode == "skipped_busy" {
+                        let body = json!({
+                            "kv_duplex": {"status": "skipped_busy", "prompt_tokens": 900, "cached_tokens": 0, "prefill_ms": 0.2, "preempted": false}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = json!({
+                            "kv_duplex": {"status": "preempted", "prompt_tokens": 900, "cached_tokens": 0, "prefill_ms": 2.0, "preempted": true}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    return;
+                }
+                let is_stream = body_json["stream"].as_bool().unwrap_or(false);
+                let reply = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(MockReply::Content("ok".into()));
+                match reply {
+                    MockReply::Content(text) if is_stream => {
+                        let ev = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({
+                                "choices": [{"delta": {"content": text}}],
+                                "usage": {"prompt_tokens": 900, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 850}}
+                            })
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            ev.len(),
+                            ev
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::Content(text) => {
+                        let body = json!({
+                            "choices": [{"message": {"content": text}}],
+                            "usage": {"prompt_tokens": 120, "completion_tokens": 10}
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    MockReply::ToolCalls(tcs) => {
+                        let mut sse = String::new();
+                        for (idx, (id, name, args)) in tcs.into_iter().enumerate() {
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "choices": [{
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": idx,
+                                                "id": id,
+                                                "type": "function",
+                                                "function": {"name": name, "arguments": args.to_string()}
+                                            }]
+                                        }
+                                    }]
+                                })
+                            ));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Concurrent Followup Window")],
+        ..Default::default()
+    });
+    let engine = make_engine(backend, format!("http://{}", addr), true);
+    engine.set_bg_compact_settle_ms(10);
+    engine
+        .set_compaction_overrides(kv_core::agent::CompactionEnvOverrides {
+            soft_images: Some(1),
+            hard_images: Some(10),
+            ..Default::default()
+        })
+        .await;
+
+    // Turn 1 finishes and starts slow background prefill_only on dive-agent-b
+    let o1 = engine.run("截一张图").await;
+    assert_eq!(o1.route, "delegate->agent");
+    prefill_started.notified().await;
+
+    // Switch next bg prefill reply to skipped_busy, then immediately launch Turn 2 while Turn 1's prefill is in-flight!
+    *prefill_mode.lock().unwrap() = "skipped_busy".into();
+    let o2 = engine.run("立刻追问细节").await;
+    assert_eq!(o2.route, "delegate->agent");
+    // Wait for Turn 2's bg compaction (which receives skipped_busy)
+    engine.await_bg_compaction().await;
+    assert_eq!(
+        engine.agent_active_lane().await,
+        kv_core::agent::AgentSlot::A,
+        "concurrent follow-up and skipped_busy must leave active lane A untouched"
+    );
+
+    // Switch next bg prefill reply to preempted, run Turn 3, verify single attempt + lane A untouched
+    *prefill_mode.lock().unwrap() = "preempted".into();
+    let o3 = engine.run("再确认一下").await;
+    assert_eq!(o3.route, "delegate->agent");
+    engine.await_bg_compaction().await;
+    assert_eq!(engine.agent_active_lane().await, kv_core::agent::AgentSlot::A);
+
+    // Pause briefly to verify no retry spin occurs after preempted/skipped_busy
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let logged = calls.lock().unwrap();
+    let bg_prefill_count = logged
+        .iter()
+        .filter(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b["prefill_only"] == Value::Bool(true)
+                && b["kv_reason"] == "post_turn_bg_compact"
+        })
+        .count();
+    assert_eq!(
+        bg_prefill_count, 3,
+        "expected exactly 1 background prefill attempt per turn (no retry spin)"
+    );
+    assert!(
+        logged.iter().any(|(p, b)| {
+            p == "/v1/kv/interrupt"
+                && b["scope"] == "background"
+                && b["reason"] == "bg_compact_preempt"
+        }),
+        "concurrent follow-up must interrupt in-flight background compaction on server"
+    );
+    let interactive_agent_reqs: Vec<&Value> = logged
+        .iter()
+        .filter(|(p, b)| {
+            p == "/v1/chat/completions"
+                && b.get("tools").is_some()
+                && b["prefill_only"].as_bool() != Some(true)
+        })
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(interactive_agent_reqs.len(), 4);
+    for req in &interactive_agent_reqs {
+        assert_eq!(req["prompt_cache_key"], "dive-agent-a");
+    }
+    assert!(
+        interactive_agent_reqs[3]["messages"]
+            .to_string()
+            .contains("image_url"),
+        "live hot history must remain untouched when CAS aborts or prefill is non-ok"
     );
 }

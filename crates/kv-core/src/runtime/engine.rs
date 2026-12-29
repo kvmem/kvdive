@@ -1,5 +1,8 @@
 use crate::grounding::resolve::resolve_target_window;
-use crate::planner::agent::{agent_tools_schema, AgentSession};
+use crate::planner::agent::{
+    agent_tools_schema, compaction_has_meaningful_reduction, sanitize_history_vec, AgentSession,
+    AgentSlot, CompactionEnvOverrides, HistoryStats,
+};
 use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
 use crate::planner::loop_engine::{
     prefill_active_screen, run_compact_loop, warm_compact, CompactOutcome, PrewarmedScreen,
@@ -16,7 +19,7 @@ use crate::types::{
 };
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
@@ -316,7 +319,7 @@ pub struct DesktopEngine {
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     tracker: Mutex<TurnTracker>,
     memory: Arc<Mutex<SessionMemory>>,
-    agent: Mutex<AgentSession>,
+    agent: Arc<Mutex<AgentSession>>,
     workers: Arc<BackgroundWorkerManager>,
     foreground_gate: Arc<ForegroundGate>,
     worker_proxy: Mutex<Option<WorkerPriorityProxy>>,
@@ -327,6 +330,8 @@ pub struct DesktopEngine {
     soft_hold_notify: Arc<Notify>,
     prewarmed_screen: Arc<Mutex<Option<PrewarmedScreen>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    bg_compact_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    bg_compact_settle_ms: AtomicU64,
     activity_sink: Option<ActivitySink>,
 }
 
@@ -354,7 +359,7 @@ impl DesktopEngine {
             live_cfg,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
-            agent: Mutex::new(AgentSession::new()),
+            agent: Arc::new(Mutex::new(AgentSession::new())),
             workers: Arc::new(BackgroundWorkerManager::new()),
             foreground_gate: Arc::new(ForegroundGate::new()),
             worker_proxy: Mutex::new(None),
@@ -365,6 +370,13 @@ impl DesktopEngine {
             soft_hold_notify: Arc::new(Notify::new()),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
+            bg_compact_handle: Mutex::new(None),
+            bg_compact_settle_ms: AtomicU64::new(
+                std::env::var("DIVE_BG_COMPACT_SETTLE_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(250),
+            ),
             activity_sink: None,
         }
     }
@@ -803,6 +815,149 @@ impl DesktopEngine {
         self.prewarmed_screen.lock().await.is_some()
     }
 
+    /// Wait for any in-flight post-turn background compaction task to finish
+    /// (used in deterministic tests and diagnostics).
+    pub async fn await_bg_compaction(&self) {
+        if let Some(h) = self.bg_compact_handle.lock().await.take() {
+            let _ = h.await;
+        }
+    }
+
+    pub async fn agent_active_lane(&self) -> AgentSlot {
+        self.agent.lock().await.active_lane()
+    }
+
+    pub async fn set_compaction_overrides(&self, overrides: CompactionEnvOverrides) {
+        self.agent.lock().await.set_compaction_overrides(overrides);
+    }
+
+    pub fn set_bg_compact_settle_ms(&self, ms: u64) {
+        self.bg_compact_settle_ms.store(ms, Ordering::Release);
+    }
+
+    /// Post-turn lock-free background compaction hook: runs AFTER the turn reply is
+    /// already produced (zero latency added to user reply). If Soft Watermark is
+    /// exceeded and the server supports `prefill_only`, compacts a snapshot outside
+    /// the `AgentSession` mutex, prefills the standby alternate lane (`dive-agent-a`
+    /// or `dive-agent-b`) with `kv_priority: "background"`, and CAS-commits ONLY if
+    /// `turn_seq` is unchanged and prefill succeeded cleanly.
+    async fn maybe_schedule_post_turn_bg_compaction(&self, cfg: &EngineConfig) {
+        if !cfg.kvcache_enabled
+            || !self.kv.enabled()
+            || !self.kv.api_mode().supports_kvmem_extensions()
+        {
+            return;
+        }
+        let caps = self.kv.capabilities().await;
+        if !caps.prefill_only {
+            return;
+        }
+        let plan = {
+            let mut session = self.agent.lock().await;
+            session.prepare_post_turn_bg_compaction(&caps)
+        };
+        let Some(plan) = plan else {
+            return;
+        };
+        let mut draft_history = plan.raw_history.clone();
+        sanitize_history_vec(&mut draft_history);
+        if draft_history.is_empty()
+            || !compaction_has_meaningful_reduction(&plan.raw_history, &draft_history)
+        {
+            tracing::debug!(
+                "post-turn background compaction skipped (seq={}, no meaningful reduction)",
+                plan.captured_seq
+            );
+            return;
+        }
+        let after_stats = HistoryStats::measure(&draft_history);
+        let include_vision = cfg.visual_enabled && caps.vision_supported();
+        let sys = AgentSession::system_prompt(cfg, include_vision);
+        let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
+        let model = cfg.model.clone();
+        let settle_ms = self.bg_compact_settle_ms.load(Ordering::Acquire);
+        let bg_cancel = self.kv.begin_bg_compact().await;
+        let kv = self.kv.clone();
+        let agent = Arc::clone(&self.agent);
+        let handle = tokio::spawn(async move {
+            if settle_ms > 0 {
+                tokio::select! {
+                    _ = bg_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
+                }
+            }
+            if bg_cancel.is_cancelled() {
+                return;
+            }
+            match kv
+                .prefill_compacted_agent_lane(
+                    plan.standby_lane.lane_name(),
+                    &model,
+                    &sys,
+                    tools,
+                    draft_history.clone(),
+                    bg_cancel.clone(),
+                )
+                .await
+            {
+                Ok(res) if res.is_ok() => {
+                    if bg_cancel.is_cancelled() {
+                        tracing::debug!(
+                            "post-turn background compaction discarded after cancel (seq={})",
+                            plan.captured_seq
+                        );
+                        return;
+                    }
+                    let committed = {
+                        let mut session = agent.lock().await;
+                        session.commit_post_turn_bg_compaction(
+                            plan.captured_seq,
+                            plan.standby_lane,
+                            draft_history,
+                        )
+                    };
+                    if committed {
+                        tracing::info!(
+                            "post-turn background compaction CAS committed -> {} (seq={}, msgs {} -> {}, est_tokens {} -> {}, images {} -> {}, prompt_tokens={}, cached_tokens={}, prefill_ms={})",
+                            plan.standby_lane.cache_key(),
+                            plan.captured_seq,
+                            plan.before_stats.messages,
+                            after_stats.messages,
+                            plan.before_stats.est_tokens,
+                            after_stats.est_tokens,
+                            plan.before_stats.live_images,
+                            after_stats.live_images,
+                            res.prompt_tokens,
+                            res.cached_tokens,
+                            res.prefill_ms
+                        );
+                    } else {
+                        tracing::debug!(
+                            "post-turn background compaction CAS aborted due to newer turn (captured_seq={})",
+                            plan.captured_seq
+                        );
+                    }
+                }
+                Ok(res) => {
+                    tracing::debug!(
+                        "post-turn background compaction not committed (seq={}, status={}, preempted={})",
+                        plan.captured_seq,
+                        res.status,
+                        res.preempted
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "post-turn background compaction failed (seq={}): {}",
+                        plan.captured_seq,
+                        e
+                    );
+                }
+            }
+        });
+        *self.bg_compact_handle.lock().await = Some(handle);
+    }
+
     async fn snapshot_fast_memory(&self) -> Option<serde_json::Value> {
         self.memory.lock().await.render_for_fast()
     }
@@ -858,6 +1013,10 @@ impl DesktopEngine {
 
     pub async fn reset_session(&self) {
         self.set_soft_hold(false);
+        self.kv.cancel_background().await;
+        if let Some(h) = self.bg_compact_handle.lock().await.take() {
+            h.abort();
+        }
         self.agent.lock().await.reset();
         self.memory.lock().await.clear();
         self.tracker.lock().await.clear();
@@ -940,6 +1099,7 @@ impl DesktopEngine {
         }
 
         self.set_soft_hold(false);
+        self.kv.cancel_background().await;
         let cancel = CancellationToken::new();
         let telemetry = Arc::new(TurnTelemetry::with_sink(
             self.soft_hold.clone(),
@@ -1316,6 +1476,9 @@ impl DesktopEngine {
                     action_notes,
                     &outcome.reply,
                 );
+            }
+            if outcome.agent_calls > 0 {
+                self.maybe_schedule_post_turn_bg_compaction(&cfg).await;
             }
         }
         let kv_hit_pct = if outcome.prompt_tokens > 0 {
