@@ -1036,7 +1036,7 @@ impl KvMemClient {
             let e = st.seed_age.entry(k).or_insert(0);
             *e = e.saturating_add(1);
         }
-        if reset_seed {
+        if reset_seed && st.seeds.contains_key(lane) {
             st.seed_age.insert(lane.to_string(), 0);
         }
     }
@@ -1079,6 +1079,16 @@ impl KvMemClient {
             return false;
         }
         self.state.lock().await.seeds.contains_key(lane)
+    }
+
+    /// Clear cached warm-seed and keepalive/reseed tracking for a single lane
+    /// (e.g. `"fast"` or `"compact"`) without touching any other lane or
+    /// `agent_anchor` / `dive-agent-anchor`.
+    pub async fn clear_lane_seed(&self, lane: &str) {
+        let mut st = self.state.lock().await;
+        st.seeds.remove(lane);
+        st.seed_age.remove(lane);
+        st.needs_reseed.remove(lane);
     }
 
     pub async fn anchored_messages(
@@ -1950,7 +1960,9 @@ impl KvMemClient {
                         Ok(res) => {
                             if res.usage.prompt_tokens >= 500 && res.usage.cached_tokens == 0 {
                                 let mut st = client.state.lock().await;
-                                st.needs_reseed.insert(lane.clone());
+                                if st.seeds.contains_key(&lane) {
+                                    st.needs_reseed.insert(lane.clone());
+                                }
                             } else {
                                 client.touch_lane(&lane, true).await;
                             }

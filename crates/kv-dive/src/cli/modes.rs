@@ -18,8 +18,8 @@ use kv_core::prefs::{
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction, VisualDirtyReason};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
 use kv_core::types::{
-    clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, HudEvent,
-    ThinkingMode, WorkerHudStatus,
+    clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, FastRouteMode,
+    HudEvent, ThinkingMode, WorkerHudStatus,
 };
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal};
@@ -271,6 +271,10 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         }
     }
     println!(
+        "  Fast Route Mode: {}",
+        cfg.effective_fast_route_mode().as_str()
+    );
+    println!(
         "  Guarded Local Shell: {}",
         if cfg.shell_actions {
             "ENABLED (DIVE_SHELL=1)"
@@ -470,6 +474,14 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             cfg.thinking_budget = clamp_thinking_budget(budget);
         }
     }
+    if !env_is_set(&["DIVE_FAST_MODE", "DIVE_FAST"]) {
+        if let Some(ref mode_str) = prefs.fast_route_mode {
+            if let Some(parsed) = FastRouteMode::parse_strict(mode_str) {
+                cfg.fast_route_mode = parsed;
+                cfg.fast_enabled = parsed.uses_fast_router();
+            }
+        }
+    }
     cfg
 }
 
@@ -648,6 +660,7 @@ impl RuntimeSettingsCtx {
             active_mic_name: self.active_mic_name.clone(),
             available_mics: self.available_mics.clone(),
             confirm_destructive: engine.confirm_destructive(),
+            fast_route_mode: engine.fast_route_mode().as_str().into(),
             sound_enabled: kv_audio::is_sound_enabled(),
             autostart_supported: platform_autostart_supported(),
             autostart_enabled: platform_is_autostart_enabled(),
@@ -774,6 +787,17 @@ impl RuntimeSettingsCtx {
             engine.set_thinking_settings(next);
         }
 
+        let mut fast_mode_changed_to_router = false;
+        if let Some(ref fm) = patch.fast_route_mode {
+            if let Some(parsed) = FastRouteMode::parse_strict(fm) {
+                let prev = engine.set_fast_route_mode(parsed).await;
+                pref_patch.fast_route_mode = Some(parsed.as_str().into());
+                if prev != parsed && parsed.uses_fast_router() {
+                    fast_mode_changed_to_router = true;
+                }
+            }
+        }
+
         if let Some(sound) = patch.sound_enabled {
             kv_audio::set_sound_enabled(sound);
             hud.set_sound_enabled(sound);
@@ -863,6 +887,14 @@ impl RuntimeSettingsCtx {
             }
         } else if voice_mode_changed {
             self.sync_idle_hud(hud, voice);
+        }
+        if !endpoint_changed && fast_mode_changed_to_router && self.endpoint_ok {
+            let eng_bg = engine.clone();
+            tokio::spawn(async move {
+                if !eng_bg.is_busy().await {
+                    eng_bg.warm_fast_lane().await;
+                }
+            });
         }
         self.sync_to_hud(engine, hud, voice);
     }
@@ -2339,5 +2371,32 @@ mod tests {
         if !env_is_set(&["DIVE_THINK_BUDGET", "DIVE_ADAPTIVE_THINK_BUDGET"]) {
             assert_eq!(merged.thinking_budget, 2048);
         }
+    }
+
+    #[test]
+    fn apply_prefs_to_config_applies_persisted_fast_route_mode() {
+        if env_is_set(&["DIVE_FAST_MODE", "DIVE_FAST"]) {
+            return;
+        }
+        let base = EngineConfig {
+            fast_enabled: true,
+            fast_route_mode: FastRouteMode::Slim,
+            compact_enabled: true,
+            ..Default::default()
+        };
+        let mut prefs = Preferences {
+            fast_route_mode: Some("direct".into()),
+            ..Default::default()
+        };
+        let direct_cfg = apply_prefs_to_config(base.clone(), &prefs);
+        assert_eq!(direct_cfg.effective_fast_route_mode(), FastRouteMode::Direct);
+        assert!(!direct_cfg.fast_enabled);
+        assert!(!direct_cfg.effective_compact_enabled());
+
+        prefs.fast_route_mode = Some("full".into());
+        let full_cfg = apply_prefs_to_config(base, &prefs);
+        assert_eq!(full_cfg.effective_fast_route_mode(), FastRouteMode::Full);
+        assert!(full_cfg.fast_enabled);
+        assert!(full_cfg.effective_compact_enabled());
     }
 }

@@ -168,7 +168,7 @@ pub async fn prefill_active_screen(
     let want_sparse_vision =
         caps.vision_preencode && vision_ok && !is_folder_win && patch.order.len() <= 32;
 
-    if cfg.compact_enabled && !is_folder_win && !patch.order.is_empty() {
+    if cfg.effective_compact_enabled() && !is_folder_win && !patch.order.is_empty() {
         let screen_user_msg = json!({"screen": &patch}).to_string();
         let text_fut = async {
             if caps.prefill_only {
@@ -226,7 +226,7 @@ pub async fn prefill_active_screen(
         return None;
     }
 
-    if !cfg.compact_enabled && (caps.prefill_only || want_sparse_vision) {
+    if !cfg.effective_compact_enabled() && (caps.prefill_only || want_sparse_vision) {
         let text_fut = async {
             if caps.prefill_only && kv.is_lane_warmed("agent").await {
                 if let Some(ref ctx) = agent_ctx_opt {
@@ -360,7 +360,7 @@ fn compact_prewarm_enabled() -> bool {
 }
 
 pub async fn warm_compact(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
-    if !cfg.compact_enabled || !compact_prewarm_enabled() {
+    if !cfg.effective_compact_enabled() || !compact_prewarm_enabled() {
         return;
     }
     let _ = kv

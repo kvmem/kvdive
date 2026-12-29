@@ -262,6 +262,8 @@ mod integration_tests {
         let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
         cfg.kvmem_url = base;
         cfg.kvcache_enabled = false;
+        cfg.fast_route_mode = crate::types::FastRouteMode::Full;
+        cfg.fast_enabled = true;
         let engine = DesktopEngine::new(backend.clone(), cfg);
         let out = engine.run("在当前页面搜索 DemoQuery").await;
         assert_eq!(out.route, "controls");

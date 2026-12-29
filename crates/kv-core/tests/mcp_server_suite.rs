@@ -305,6 +305,7 @@ fn make_server(backend: Arc<MockMcpBackend>, kvmem_url: String, confirm: bool) -
         allow_apps: true,
         allow_system_input: true,
         fast_enabled: true,
+        fast_route_mode: FastRouteMode::Full,
         compact_enabled: true,
         verify_enabled: false,
         confirm_destructive: confirm,

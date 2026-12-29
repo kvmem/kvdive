@@ -14,6 +14,7 @@ pub struct Preferences {
     pub input_device: Option<String>,
     pub worker: Option<WorkerConfig>,
     pub confirm_destructive: Option<bool>,
+    pub fast_route_mode: Option<String>,
     pub sound_enabled: Option<bool>,
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
@@ -37,6 +38,7 @@ pub struct Preferences {
 pub struct PreferencesPatch {
     pub input_device: Option<Option<String>>,
     pub confirm_destructive: Option<bool>,
+    pub fast_route_mode: Option<String>,
     pub sound_enabled: Option<bool>,
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
@@ -64,6 +66,8 @@ struct RawSettings {
     worker: Option<WorkerConfig>,
     #[serde(default, rename = "confirmDestructive")]
     confirm_destructive: Option<bool>,
+    #[serde(default, rename = "fastRouteMode", alias = "fast_route_mode")]
+    fast_route_mode: Option<String>,
     #[serde(default, rename = "soundEnabled")]
     sound_enabled: Option<bool>,
     #[serde(default, rename = "voiceMode")]
@@ -205,6 +209,15 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     }
     if let Some(confirm) = patch.confirm_destructive {
         obj.insert("confirmDestructive".into(), serde_json::Value::Bool(confirm));
+    }
+    if let Some(ref fm) = patch.fast_route_mode {
+        if let Some(parsed) = crate::types::FastRouteMode::parse_strict(fm) {
+            obj.remove("fast_route_mode");
+            obj.insert(
+                "fastRouteMode".into(),
+                serde_json::Value::String(parsed.as_str().into()),
+            );
+        }
     }
     if let Some(sound) = patch.sound_enabled {
         obj.insert("soundEnabled".into(), serde_json::Value::Bool(sound));
@@ -381,6 +394,11 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                     let thinking_effort =
                         normalize_thinking_effort(parsed.thinking_effort.as_deref());
                     let thinking_budget = parsed.thinking_budget.map(clamp_thinking_budget);
+                    let fast_route_mode = parsed
+                        .fast_route_mode
+                        .as_deref()
+                        .and_then(crate::types::FastRouteMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
                     let mut hints = Vec::new();
                     for (role, app) in &parsed.default_apps {
                         hints.push(format!(
@@ -396,6 +414,7 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         input_device,
                         worker,
                         confirm_destructive: parsed.confirm_destructive,
+                        fast_route_mode,
                         sound_enabled: parsed.sound_enabled,
                         voice_mode,
                         echo_suppress,
@@ -488,6 +507,7 @@ mod tests {
             &PreferencesPatch {
                 input_device: Some(Some("USB Mic".into())),
                 confirm_destructive: Some(false),
+                fast_route_mode: Some("direct".into()),
                 sound_enabled: Some(true),
                 voice_mode: Some("session".into()),
                 echo_suppress: Some("gate".into()),
@@ -507,12 +527,14 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(raw["customFlag"], 42);
         assert_eq!(raw["worker"]["cmd"], "my-agent");
+        assert_eq!(raw["fastRouteMode"], "direct");
 
         let loaded = load_preferences(Some(&dir));
         assert!(loaded.allow_apps);
         assert!(loaded.allow_system_input);
         assert_eq!(loaded.input_device.as_deref(), Some("USB Mic"));
         assert_eq!(loaded.confirm_destructive, Some(false));
+        assert_eq!(loaded.fast_route_mode.as_deref(), Some("direct"));
         assert_eq!(loaded.sound_enabled, Some(true));
         assert_eq!(loaded.voice_mode.as_deref(), Some("session"));
         assert_eq!(loaded.echo_suppress.as_deref(), Some("gate"));
@@ -558,6 +580,27 @@ mod tests {
         .expect("clamp patch");
         let loaded3 = load_preferences(Some(&dir));
         assert_eq!(loaded3.thinking_budget, Some(32_768));
+
+        // Legacy snake_case fast_route_mode alias loads and is normalized on save
+        fs::write(
+            &path,
+            r#"{"allowDesktopApps":true,"allowSystemInput":true,"fast_route_mode":"full"}"#,
+        )
+        .unwrap();
+        let loaded_snake = load_preferences(Some(&dir));
+        assert_eq!(loaded_snake.fast_route_mode.as_deref(), Some("full"));
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                fast_route_mode: Some("slim".into()),
+                ..Default::default()
+            },
+        )
+        .expect("normalize fast_route_mode");
+        let raw_norm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw_norm["fastRouteMode"], "slim");
+        assert!(raw_norm.get("fast_route_mode").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

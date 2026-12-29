@@ -1116,7 +1116,7 @@
       voice_backend: "文字模式", voice_mode: "session", voice_session_active: false, ptt_shortcut: "Alt+V",
       echo_suppress: "aec", loopback_active: false, echo_bypass_headphones: false, media_paused: false, voice_idle_sec: 180,
       input_device: "", active_mic_name: "", available_mics: [],
-      confirm_destructive: true, sound_enabled: true, autostart_supported: false, autostart_enabled: false,
+      confirm_destructive: true, fast_route_mode: "slim", sound_enabled: true, autostart_supported: false, autostart_enabled: false,
     },
   };
   let selectedHistIdx = null;
@@ -1380,7 +1380,7 @@
     shellEl.dataset.state = activeState;
     shellEl.className = "shell mode-" + mode + (snap.worker ? " has-worker" : "");
 
-    const bodyElBefore = shellEl.querySelector(".body");
+    const bodyElBefore = shellEl.querySelector(".body, .settings-body");
     const prevScroll = bodyElBefore ? bodyElBefore.scrollTop : 0;
     const themeIcon = currentTheme === "dark" ? ICONS.sun : ICONS.moon;
     const themeTitle = currentTheme === "dark" ? "切换浅色磨砂主题" : "切换深色玻璃主题";
@@ -1516,6 +1516,14 @@
       const isPtt = vmode === "ptt";
       const isCont = vmode === "continuous";
       const echoMode = st.echo_suppress || "aec";
+      const fastMode = (st.fast_route_mode === "direct" || st.fast_route_mode === "full")
+        ? st.fast_route_mode
+        : "slim";
+      const fastModeSub = fastMode === "direct"
+        ? "跳过快路由，全部指令直达主模型执行（持续监听仍内置闲聊/取消保护）"
+        : (fastMode === "full"
+            ? "兼容模式 · 启用完整快捷键/控件/文件夹/弹窗快路由（适合低配或非 KVMem 端点）"
+            : "推荐 · 仅保留开窗/切窗/取消/拒答直通，其余交由主模型，省显存不误触发");
       const idleSec = (typeof st.voice_idle_sec === "number") ? st.voice_idle_sec : 180;
       const pttKey = st.ptt_shortcut || "Alt+V";
       const vmodeSub = isSession
@@ -1711,6 +1719,23 @@
           '</div>' +
 
           '<div>' +
+            '<div class="set-group-title">指令调度</div>' +
+            '<div class="set-group">' +
+              '<div class="set-row-col">' +
+                '<div class="set-label-wrap">' +
+                  '<div class="set-label">快路由模式</div>' +
+                  '<div class="set-sub" style="white-space:normal;">' + escHtml(fastModeSub) + '</div>' +
+                '</div>' +
+                '<div class="seg" style="align-self:flex-start;">' +
+                  '<button type="button" data-set-fast-mode="slim" class="' + (fastMode === 'slim' ? 'active' : '') + '">精简快路由</button>' +
+                  '<button type="button" data-set-fast-mode="direct" class="' + (fastMode === 'direct' ? 'active' : '') + '">直达主模型</button>' +
+                  '<button type="button" data-set-fast-mode="full" class="' + (fastMode === 'full' ? 'active' : '') + '">完整快路由</button>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+
+          '<div>' +
             '<div class="set-group-title">安全与系统</div>' +
             '<div class="set-group">' +
               '<div class="set-row">' +
@@ -1887,7 +1912,7 @@
       shellEl.innerHTML = html;
       isRendering = false;
       lastRenderKey = html;
-      const newBody = shellEl.querySelector(".body");
+      const newBody = shellEl.querySelector(".body, .settings-body");
       if (newBody && prevScroll > 0) newBody.scrollTop = prevScroll;
 
       const spInp = document.getElementById("spotlight-input");
@@ -2274,6 +2299,14 @@
       thinkingBudgetDraft = null;
       if (snap.settings) snap.settings.thinking_budget = val;
       sendAction({ type: "update_settings", thinking_budget: val });
+      render();
+      return;
+    }
+    const fastModeBtn = e.target.closest("[data-set-fast-mode]");
+    if (fastModeBtn && !fastModeBtn.disabled) {
+      const fm = fastModeBtn.dataset.setFastMode;
+      if (snap.settings) snap.settings.fast_route_mode = fm;
+      sendAction({ type: "update_settings", fast_route_mode: fm });
       render();
       return;
     }

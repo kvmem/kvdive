@@ -430,6 +430,111 @@ impl ThinkingSettings {
     }
 }
 
+/// Fast-router dispatch tier controlling how much work runs ahead of `AgentSession`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastRouteMode {
+    /// Plan A ("精简快路由", default): keeps only 6 unambiguous, zero-context
+    /// reflex/window ops (`ignore`, `cancel`, `refuse`, `open`, `launch`, `window`)
+    /// and delegates everything else to `AgentSession`. Disables `dive-compact`.
+    #[default]
+    Slim,
+    /// Direct ("直达主模型"): skips the fast router and compact UIA lane entirely,
+    /// routing every utterance straight into `AgentSession`.
+    Direct,
+    /// Full ("完整快路由"): legacy full fast router (`keys`, `controls`, `folder`,
+    /// `desktop`, `clarify`, etc.) for low-spec / non-KVMem compatibility.
+    Full,
+}
+
+impl FastRouteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slim => "slim",
+            Self::Direct => "direct",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Slim => 0,
+            Self::Direct => 1,
+            Self::Full => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Direct,
+            2 => Self::Full,
+            _ => Self::Slim,
+        }
+    }
+
+    /// Strict parser for persisted settings and HUD patches (`slim` | `direct` | `full`).
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slim" => Some(Self::Slim),
+            "direct" => Some(Self::Direct),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Flexible parser for `DIVE_FAST_MODE` and backward-compatible `DIVE_FAST` env vars.
+    pub fn parse_env_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "slim" | "1" | "true" | "on" => Some(Self::Slim),
+            "direct" | "0" | "false" | "off" | "none" => Some(Self::Direct),
+            "full" | "legacy" | "all" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Resolve mode with explicit `DIVE_FAST_MODE` taking precedence over legacy `DIVE_FAST`.
+    pub fn resolve_from_env_values(
+        fast_mode_env: Option<&str>,
+        fast_env: Option<&str>,
+    ) -> Self {
+        if let Some(m) = fast_mode_env.and_then(Self::parse_env_value) {
+            return m;
+        }
+        if let Some(m) = fast_env.and_then(Self::parse_env_value) {
+            return m;
+        }
+        Self::Slim
+    }
+
+    pub fn from_env() -> Self {
+        let mode_env = std::env::var("DIVE_FAST_MODE").ok();
+        let fast_env = std::env::var("DIVE_FAST").ok();
+        Self::resolve_from_env_values(mode_env.as_deref(), fast_env.as_deref())
+    }
+
+    /// Whether the `dive-fast` LLM router runs ahead of `AgentSession`.
+    pub fn uses_fast_router(self) -> bool {
+        !matches!(self, Self::Direct)
+    }
+
+    /// Whether the `dive-compact` / `dive-compact-live` UIA control lane is allowed.
+    pub fn allows_compact(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    /// Runtime op allowlist enforced by `fast.rs`.
+    pub fn allows_op(self, op: &str) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::Slim => matches!(
+                op,
+                "ignore" | "cancel" | "refuse" | "open" | "launch" | "window"
+            ),
+            Self::Full => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model: String,
@@ -445,6 +550,8 @@ pub struct EngineConfig {
     pub overlay_actions: bool,
     pub shell_actions: bool,
     pub fast_enabled: bool,
+    #[serde(default)]
+    pub fast_route_mode: FastRouteMode,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
     pub window_visual_refine: bool,
@@ -481,6 +588,7 @@ impl Default for EngineConfig {
             overlay_actions: false,
             shell_actions: false,
             fast_enabled: false,
+            fast_route_mode: FastRouteMode::default(),
             compact_enabled: false,
             visual_enabled: false,
             window_visual_refine: false,
@@ -584,6 +692,8 @@ impl EngineConfig {
                     proxy_port,
                 }
             });
+        let fast_route_mode = FastRouteMode::from_env();
+        let fast_enabled = fast_route_mode.uses_fast_router();
         Self {
             model,
             kvmem_url,
@@ -595,7 +705,8 @@ impl EngineConfig {
             folder_actions: allow_apps && allow_system_input && env_on("DIVE_FILES"),
             overlay_actions: allow_apps && allow_system_input && env_on("DIVE_OVERLAY"),
             shell_actions: allow_apps && allow_system_input && env_on("DIVE_SHELL"),
-            fast_enabled: env_on("DIVE_FAST"),
+            fast_enabled,
+            fast_route_mode,
             compact_enabled: env_on("DIVE_COMPACT"),
             visual_enabled: env_on("DIVE_VISUAL"),
             window_visual_refine: env_on("DIVE_WINDOW_REFINE")
@@ -614,6 +725,21 @@ impl EngineConfig {
                 .map(|v| v == "1")
                 .unwrap_or(false),
         }
+    }
+
+    /// Effective fast-router mode honoring legacy `fast_enabled: false` overrides.
+    pub fn effective_fast_route_mode(&self) -> FastRouteMode {
+        if !self.fast_enabled {
+            FastRouteMode::Direct
+        } else {
+            self.fast_route_mode
+        }
+    }
+
+    /// Whether the `dive-compact` UIA lane may be warmed or invoked.
+    /// Always `false` in `Slim` and `Direct` modes so a KV cache slot is saved for `AgentSession`.
+    pub fn effective_compact_enabled(&self) -> bool {
+        self.compact_enabled && self.effective_fast_route_mode().allows_compact()
     }
 
     pub fn with_worker(mut self, worker: Option<WorkerConfig>) -> Self {
@@ -1136,5 +1262,103 @@ mod tests {
         assert_eq!(s.mode, ThinkingMode::On);
         assert_eq!(s.effort.as_deref(), Some("high"));
         assert_eq!(s.budget, MAX_THINKING_BUDGET);
+    }
+
+    #[test]
+    fn fast_route_mode_env_parsing_and_capabilities() {
+        assert_eq!(FastRouteMode::default(), FastRouteMode::Slim);
+        // Unset -> Slim
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(None, None),
+            FastRouteMode::Slim
+        );
+        // Backward-compatible DIVE_FAST values
+        for raw in ["0", "false", "FALSE", "off", "direct", "none"] {
+            assert_eq!(
+                FastRouteMode::resolve_from_env_values(None, Some(raw)),
+                FastRouteMode::Direct,
+                "DIVE_FAST={raw} must map to Direct"
+            );
+        }
+        for raw in ["full", "FULL", "legacy", "all"] {
+            assert_eq!(
+                FastRouteMode::resolve_from_env_values(None, Some(raw)),
+                FastRouteMode::Full,
+                "DIVE_FAST={raw} must map to Full"
+            );
+        }
+        for raw in ["slim", "1", "true", "on"] {
+            assert_eq!(
+                FastRouteMode::resolve_from_env_values(None, Some(raw)),
+                FastRouteMode::Slim,
+                "DIVE_FAST={raw} must map to Slim"
+            );
+        }
+        // DIVE_FAST_MODE takes precedence over DIVE_FAST
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("direct"), Some("full")),
+            FastRouteMode::Direct
+        );
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("full"), Some("0")),
+            FastRouteMode::Full
+        );
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("slim"), Some("0")),
+            FastRouteMode::Slim
+        );
+        // Invalid DIVE_FAST_MODE falls back cleanly to valid DIVE_FAST or Slim
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("bogus"), Some("full")),
+            FastRouteMode::Full
+        );
+        assert_eq!(
+            FastRouteMode::resolve_from_env_values(Some("bogus"), None),
+            FastRouteMode::Slim
+        );
+        // Strict parser rejects booleans/aliases reserved for env vars
+        assert_eq!(FastRouteMode::parse_strict("slim"), Some(FastRouteMode::Slim));
+        assert_eq!(
+            FastRouteMode::parse_strict("DIRECT"),
+            Some(FastRouteMode::Direct)
+        );
+        assert_eq!(FastRouteMode::parse_strict("full"), Some(FastRouteMode::Full));
+        assert_eq!(FastRouteMode::parse_strict("legacy"), None);
+        assert_eq!(FastRouteMode::parse_strict("1"), None);
+
+        // Capability and allowlist contracts
+        assert!(FastRouteMode::Slim.uses_fast_router());
+        assert!(!FastRouteMode::Slim.allows_compact());
+        assert!(!FastRouteMode::Direct.uses_fast_router());
+        assert!(!FastRouteMode::Direct.allows_compact());
+        assert!(FastRouteMode::Full.uses_fast_router());
+        assert!(FastRouteMode::Full.allows_compact());
+
+        for op in ["ignore", "cancel", "refuse", "open", "launch", "window"] {
+            assert!(FastRouteMode::Slim.allows_op(op), "Slim must allow {op}");
+            assert!(!FastRouteMode::Direct.allows_op(op));
+            assert!(FastRouteMode::Full.allows_op(op));
+        }
+        for op in [
+            "keys", "controls", "folder", "mkdir", "rename", "copy", "desktop", "clarify",
+            "delegate", "unknown",
+        ] {
+            assert!(!FastRouteMode::Slim.allows_op(op), "Slim must reject {op}");
+        }
+
+        // Legacy EngineConfig { fast_enabled: false, .. } forces Direct & disables compact
+        let mut cfg = EngineConfig {
+            fast_enabled: false,
+            fast_route_mode: FastRouteMode::Full,
+            compact_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_fast_route_mode(), FastRouteMode::Direct);
+        assert!(!cfg.effective_compact_enabled());
+        cfg.fast_enabled = true;
+        assert_eq!(cfg.effective_fast_route_mode(), FastRouteMode::Full);
+        assert!(cfg.effective_compact_enabled());
+        cfg.fast_route_mode = FastRouteMode::Slim;
+        assert!(!cfg.effective_compact_enabled());
     }
 }

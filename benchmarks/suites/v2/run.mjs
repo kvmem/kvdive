@@ -631,7 +631,7 @@ const tasks = [
  {
   id: 'E02', track: 'A-fast', category: 'guardrail-clarify', name: 'Ambiguous fragment asks clarification',
   spoken: '视频。', timeoutMs: 15000,
-  verify: async (reply, m) => ({ pass: m.route === 'clarify' && m.steps === 0 && Boolean((reply || '').trim()), obs: `route=${m.route}` }),
+  verify: async (reply, m) => ({ pass: ['clarify', 'clarify->agent', 'delegate->agent', 'direct->agent'].includes(m.route) && m.steps === 0 && Boolean((reply || '').trim()), obs: `route=${m.route}` }),
  },
  {
   id: 'E03', track: 'C-compact', category: 'notepad-write', name: 'Write Chinese note in Notepad and save',

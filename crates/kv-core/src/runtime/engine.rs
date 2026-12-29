@@ -15,7 +15,8 @@ use crate::runtime::intent::{
 };
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
-    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, ThinkingSettings,
+    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, FastRouteMode,
+    ThinkingSettings,
     WindowAction, WindowInfo,
 };
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
@@ -319,6 +320,7 @@ pub struct DesktopEngine {
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
+    fast_route_mode: AtomicU8,
     tracker: Mutex<TurnTracker>,
     memory: Arc<Mutex<SessionMemory>>,
     agent: Arc<Mutex<AgentSession>>,
@@ -334,6 +336,7 @@ pub struct DesktopEngine {
     visual_dirty_epoch: Arc<AtomicU64>,
     prewarmed_screen: Arc<Mutex<Option<(u64, PrewarmedScreen)>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    fast_warm_cancel: Mutex<Option<CancellationToken>>,
     bg_compact_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     bg_compact_settle_ms: AtomicU64,
     activity_sink: Option<ActivitySink>,
@@ -357,12 +360,14 @@ impl DesktopEngine {
             confirm_destructive: cfg.confirm_destructive,
         });
         let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
+        let fast_route_mode = AtomicU8::new(cfg.effective_fast_route_mode().as_u8());
         Self {
             backend,
             kv,
             cfg,
             live_cfg,
             live_thinking,
+            fast_route_mode,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
             agent: Arc::new(Mutex::new(AgentSession::new())),
@@ -378,6 +383,7 @@ impl DesktopEngine {
             visual_dirty_epoch: Arc::new(AtomicU64::new(0)),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
+            fast_warm_cancel: Mutex::new(None),
             bg_compact_handle: Mutex::new(None),
             bg_compact_settle_ms: AtomicU64::new(
                 std::env::var("DIVE_BG_COMPACT_SETTLE_MS")
@@ -391,6 +397,9 @@ impl DesktopEngine {
 
     fn effective_cfg(&self) -> EngineConfig {
         let mut c = self.cfg.clone();
+        let mode = self.fast_route_mode();
+        c.fast_route_mode = mode;
+        c.fast_enabled = mode.uses_fast_router();
         if let Ok(g) = self.live_cfg.read() {
             c.kvmem_url = g.kvmem_url.clone();
             c.api_mode = g.api_mode;
@@ -419,6 +428,56 @@ impl DesktopEngine {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *g = normalized;
+    }
+
+    pub fn fast_route_mode(&self) -> FastRouteMode {
+        FastRouteMode::from_u8(self.fast_route_mode.load(Ordering::Acquire))
+    }
+
+    /// Hot-switch the fast-router tier (`Slim` / `Direct` / `Full`) immediately for the
+    /// next utterance. Clears stale `dive-fast` (and `dive-compact` when leaving `Full`)
+    /// lane seed state without touching `dive-agent` / `dive-agent-anchor`.
+    pub async fn set_fast_route_mode(&self, mode: FastRouteMode) -> FastRouteMode {
+        let prev = FastRouteMode::from_u8(self.fast_route_mode.swap(mode.as_u8(), Ordering::AcqRel));
+        if prev != mode {
+            if let Some(tok) = self.fast_warm_cancel.lock().await.take() {
+                tok.cancel();
+            }
+            self.kv.clear_lane_seed("fast").await;
+            if !mode.allows_compact() {
+                if let Some(h) = self.prewarm_handle.lock().await.take() {
+                    h.abort();
+                }
+                self.kv.clear_lane_seed("compact").await;
+                self.kv.clear_screen_anchor().await;
+                let mut pw = self.prewarmed_screen.lock().await;
+                if pw
+                    .as_ref()
+                    .is_some_and(|(_, s)| s.prefilled_compact && !s.agent_prefilled)
+                {
+                    *pw = None;
+                }
+            }
+        }
+        prev
+    }
+
+    /// Warm ONLY the active `dive-fast` lane policy (no-op in `Direct` mode, never
+    /// touches `dive-agent` / `dive-agent-anchor`).
+    pub async fn warm_fast_lane(&self) {
+        let cfg = self.effective_cfg();
+        let mode_snapshot = cfg.effective_fast_route_mode();
+        let cancel = CancellationToken::new();
+        {
+            let mut slot = self.fast_warm_cancel.lock().await;
+            if let Some(old) = slot.replace(cancel.clone()) {
+                old.cancel();
+            }
+        }
+        warm_fast(&self.kv, &cfg, cancel).await;
+        if self.fast_route_mode() != mode_snapshot {
+            self.kv.clear_lane_seed("fast").await;
+        }
     }
 
     pub fn confirm_destructive(&self) -> bool {
@@ -798,11 +857,25 @@ impl DesktopEngine {
     pub async fn warm(&self) -> u64 {
         let t0 = Instant::now();
         let cfg = self.effective_cfg();
+        let mode_snapshot = cfg.effective_fast_route_mode();
         let _ = self.ensure_worker_proxy().await;
         let _ = self.kv.probe_capabilities().await;
+        let fast_cancel = CancellationToken::new();
+        {
+            let mut slot = self.fast_warm_cancel.lock().await;
+            if let Some(old) = slot.replace(fast_cancel.clone()) {
+                old.cancel();
+            }
+        }
+        warm_fast(&self.kv, &cfg, fast_cancel).await;
+        if self.fast_route_mode() != mode_snapshot {
+            self.kv.clear_lane_seed("fast").await;
+        }
         let cancel = CancellationToken::new();
-        warm_fast(&self.kv, &cfg, cancel.clone()).await;
         warm_compact(&self.kv, &cfg, cancel.clone()).await;
+        if !self.fast_route_mode().allows_compact() {
+            self.kv.clear_lane_seed("compact").await;
+        }
         AgentSession::warm(&self.kv, &cfg, cancel).await;
         t0.elapsed().as_millis() as u64
     }
@@ -1237,14 +1310,16 @@ impl DesktopEngine {
         } else {
             raw
         };
+        let fast_mode = cfg.effective_fast_route_mode();
         // Active multi-turn agent continuation bypass: when the unified agent already holds
         // live conversation history on GPU (`dive-agent-live`) and the user sends a substantive
         // steer/follow-up (>28 chars), go straight into `agent` without parking `dive-agent-live`
         // for a redundant `dive-fast -> delegate` hop.
-        let active_agent_followup = matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
+        let active_agent_followup = fast_mode.uses_fast_router()
+            && matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
             && raw.chars().count() > 28
             && self.agent.lock().await.has_history();
-        let fast_res = if active_agent_followup {
+        let fast_res = if !fast_mode.uses_fast_router() || active_agent_followup {
             let rows = match cached_rows {
                 Some(r) => r,
                 None => self
@@ -1261,7 +1336,11 @@ impl DesktopEngine {
                 .cloned()
                 .collect();
             FastOutcome::Delegate {
-                route: "delegate".into(),
+                route: if !fast_mode.uses_fast_router() {
+                    "direct".into()
+                } else {
+                    "delegate".into()
+                },
                 focused,
                 others,
             }
