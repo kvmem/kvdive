@@ -256,6 +256,7 @@ static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LL_HOOKS_ALLOWED: AtomicBool = AtomicBool::new(true);
 static AGENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static USER_INTERRUPT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
 static TAKEOVER_ENABLED: AtomicBool = AtomicBool::new(false);
 static CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -312,6 +313,19 @@ fn set_agent_active(active: bool) {
     if prev != active {
         request_mouse_hook_sync();
     }
+}
+
+pub(crate) fn is_agent_active() -> bool {
+    AGENT_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn user_interrupt_epoch() -> u64 {
+    USER_INTERRUPT_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+fn bump_user_interrupt_epoch() {
+    USER_INTERRUPT_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 fn stop_input_hook_thread() {
@@ -989,6 +1003,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     match chosen.0 as u32 {
         MENU_MUTE => emit_hud_signal(HudSignal::Mute),
         MENU_STOP => {
+            bump_user_interrupt_epoch();
             set_agent_active(false);
             let _ = resolve_active_confirm(ConfirmDecision::Stopped);
             emit_hud_signal(HudSignal::Stop);
@@ -1256,6 +1271,7 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                             let prev = LAST_ESC_MS.swap(now, Ordering::SeqCst);
                             if prev > 0 && now.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
                                 LAST_ESC_MS.store(0, Ordering::SeqCst);
+                                bump_user_interrupt_epoch();
                                 let _ = PostMessageW(
                                     HWND(hud_h as *mut core::ffi::c_void),
                                     WM_DOUBLE_ESC,
@@ -1271,6 +1287,7 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                         AGENT_ACTIVE.load(Ordering::Relaxed),
                         CONFIRM_ACTIVE.load(Ordering::Relaxed),
                     ) {
+                        bump_user_interrupt_epoch();
                         let _ = PostMessageW(
                             HWND(hud_h as *mut core::ffi::c_void),
                             WM_PHYSICAL_INPUT,
@@ -1327,6 +1344,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                 AGENT_ACTIVE.load(Ordering::Relaxed),
                 CONFIRM_ACTIVE.load(Ordering::Relaxed),
             ) {
+                bump_user_interrupt_epoch();
                 let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
                 if h != 0 {
                     let _ = PostMessageW(
@@ -4179,6 +4197,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
                     tick_visuals(hwnd);
                 } else if point_in_rect(cx, cy, rects.stop) {
+                    bump_user_interrupt_epoch();
                     let _ = resolve_active_confirm(ConfirmDecision::Stopped);
                     emit_hud_signal(HudSignal::Stop);
                     tick_visuals(hwnd);
@@ -4262,6 +4281,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_DOUBLE_ESC => {
+            // Epoch was already bumped synchronously in kb_hook right before PostMessageW.
             set_agent_active(false);
             let _ = resolve_active_confirm(ConfirmDecision::Stopped);
             if let Some(tx) = GLOBAL_SIGNAL_TX
@@ -4275,6 +4295,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_HUD_QUIT => {
+            bump_user_interrupt_epoch();
             set_agent_active(false);
             stop_input_hook_thread();
             let _ = resolve_active_confirm(ConfirmDecision::Cancelled);
@@ -4307,6 +4328,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_PHYSICAL_INPUT => {
+            // Epoch was already bumped synchronously in kb_hook/mouse_hook right before PostMessageW.
             set_agent_active(false);
             if let Some(tx) = GLOBAL_SIGNAL_TX
                 .get()
@@ -4330,6 +4352,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                     tick_visuals(hwnd);
                 }
                 HK_STOP => {
+                    bump_user_interrupt_epoch();
                     set_agent_active(false);
                     let _ = resolve_active_confirm(ConfirmDecision::Stopped);
                     if let Some(tx) = GLOBAL_SIGNAL_TX
@@ -4426,6 +4449,10 @@ impl HudHandle {
         let hub = if want_webview {
             tokio::runtime::Handle::try_current().ok().and_then(|rt| {
                 let resolver: kv_core::hud_hub::ConfirmResolver = Arc::new(|dec| {
+                    if matches!(dec, ConfirmDecision::Stopped | ConfirmDecision::Cancelled) {
+                        bump_user_interrupt_epoch();
+                        set_agent_active(false);
+                    }
                     let _ = resolve_active_confirm(dec);
                     let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
                     if h != 0 {
@@ -4720,6 +4747,13 @@ impl HudHandle {
     pub fn set_sound_enabled(&self, enabled: bool) {
         if let Some(ref hub) = self.hub {
             hub.set_sound_enabled(enabled);
+        }
+    }
+
+    /// Sync soft voice-pause state during HUD interaction to the HUD UI.
+    pub fn set_hud_paused(&self, paused: bool) {
+        if let Some(ref hub) = self.hub {
+            hub.set_hud_paused(paused);
         }
     }
 

@@ -109,11 +109,22 @@ pub(crate) fn build_request(payload: &Value, stream: bool) -> Value {
         "input": [],
         "stream": stream,
     });
-    if let Some(v) = payload["temperature"].as_f64() {
-        out["temperature"] = json!(v);
+    let reasoning_effort = payload["reasoning_effort"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Official OpenAI `/v1/responses` rejects `temperature` on reasoning-enabled requests.
+    let suppress_temperature = reasoning_effort.is_some_and(|e| !e.eq_ignore_ascii_case("none"));
+    if !suppress_temperature {
+        if let Some(v) = payload["temperature"].as_f64() {
+            out["temperature"] = json!(v);
+        }
     }
     if let Some(v) = payload["max_tokens"].as_u64() {
         out["max_output_tokens"] = json!(v);
+    }
+    if let Some(effort) = reasoning_effort {
+        out["reasoning"] = json!({"effort": effort});
     }
     if let Some(format) = payload["response_format"].as_object() {
         match format.get("type").and_then(Value::as_str) {
@@ -613,5 +624,33 @@ mod tests {
         assert_eq!(res.tool_calls[1].id, "c2");
         assert_eq!(res.tool_calls[1].name, "screenshot");
         assert_eq!(res.tool_calls[1].arguments, "{\"full\":false}");
+    }
+
+    #[test]
+    fn maps_optional_reasoning_effort_and_ignores_chat_template_kwargs() {
+        let with_effort = json!({
+            "model": "gpt-5",
+            "max_tokens": 4096,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": 2048,
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let req1 = build_request(&with_effort, true);
+        assert_eq!(req1["reasoning"], json!({"effort": "high"}));
+        assert_eq!(req1["max_output_tokens"], json!(4096));
+        assert!(req1.get("chat_template_kwargs").is_none());
+        assert!(req1.get("reasoning_budget_tokens").is_none());
+        assert!(req1.get("reasoning_effort").is_none());
+
+        let server_mode = json!({
+            "model": "gpt-5",
+            "max_tokens": 4096,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let req2 = build_request(&server_mode, true);
+        assert!(req2.get("reasoning").is_none());
+        assert!(req2.get("chat_template_kwargs").is_none());
+        assert_eq!(req2["max_output_tokens"], json!(4096));
     }
 }

@@ -663,13 +663,34 @@ impl UtteranceDetector {
         let _ = self.slice_history(0, 0);
         events
     }
+
+    /// Flush any in-progress speech detection with silence frames so ambient speech
+    /// captured right before a soft pause (such as HUD Settings interaction) is discarded
+    /// cleanly and cannot leak into a subsequent utterance when listening resumes.
+    pub fn flush_silence_reset(&mut self) {
+        self.leftover.clear();
+        self.rolling_frames.clear();
+        let quiet = [0u8; 1024];
+        // Up to 70 x 32ms (~2.24s) covers the maximum configurable DIVE_VAD_SILENCE_MS (2000ms).
+        for _ in 0..70 {
+            let any_detected = self.prev_speech
+                || self.final_vad.is_detected()
+                || self.preview.as_ref().is_some_and(|p| p.is_detected());
+            if !any_detected {
+                break;
+            }
+            let _ = self.feed(&quiet);
+        }
+        self.prev_speech = false;
+        self.rolling_frames.clear();
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
 
-    struct EnergyMockVad {
+    pub(crate) struct EnergyMockVad {
         min_silence_frames: usize,
         total: usize,
         in_speech: bool,
@@ -680,7 +701,7 @@ mod tests {
     }
 
     impl EnergyMockVad {
-        fn new(min_silence_frames: usize) -> Self {
+        pub(crate) fn new(min_silence_frames: usize) -> Self {
             Self {
                 min_silence_frames,
                 total: 0,
@@ -727,6 +748,12 @@ mod tests {
             self.queue.pop_front()
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::EnergyMockVad;
+    use super::*;
 
     #[test]
     fn prepends_preroll_and_walks_back_trailing_silence() {

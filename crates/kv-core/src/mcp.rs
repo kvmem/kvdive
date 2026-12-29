@@ -1,7 +1,8 @@
 use crate::grounding::overlay::annotate_window_ruler_0_to_1000;
 use crate::planner::agent::{
     assemble_send_keys_chords, attach_ui_diff, compile_draw_strokes, format_visible_controls,
-    is_destructive_gui_target, parse_window_bounds, project_control_rows, resolve_window_arg,
+    is_destructive_gui_target, parse_completed_strokes_from_err, parse_window_bounds,
+    project_control_rows, resolve_window_arg,
 };
 use crate::planner::worker::{expand_path, open_workspace_file};
 use crate::planner::worker_proxy::ForegroundGate;
@@ -603,61 +604,109 @@ impl McpServer {
                     let _ = self.backend.window_action(&w, WindowAction::Focus).await;
                     tokio::time::sleep(Duration::from_millis(45)).await;
                 }
+                let mut backend_err: Option<String> = None;
                 let ok = match act {
-                    "click" => {
-                        let r = self.backend.click_uia(&w, key).await.unwrap_or(false);
-                        if r {
-                            true
-                        } else {
-                            self.backend.invoke_uia(&w, key, false).await.unwrap_or(false)
+                    "click" => match self.backend.click_uia(&w, key).await {
+                        Ok(true) => true,
+                        r1 => {
+                            let e1 = r1.err().map(|e| e.to_string());
+                            match self.backend.invoke_uia(&w, key, false).await {
+                                Ok(b) => {
+                                    if !b {
+                                        backend_err = e1;
+                                    }
+                                    b
+                                }
+                                Err(e2) => {
+                                    backend_err = Some(e2.to_string());
+                                    false
+                                }
+                            }
                         }
-                    }
-                    "select" => {
-                        let r = self.backend.invoke_uia(&w, key, true).await.unwrap_or(false);
-                        if r {
-                            true
-                        } else {
-                            self.backend.click_uia(&w, key).await.unwrap_or(false)
+                    },
+                    "select" => match self.backend.invoke_uia(&w, key, true).await {
+                        Ok(true) => true,
+                        r1 => {
+                            let e1 = r1.err().map(|e| e.to_string());
+                            match self.backend.click_uia(&w, key).await {
+                                Ok(b) => {
+                                    if !b {
+                                        backend_err = e1;
+                                    }
+                                    b
+                                }
+                                Err(e2) => {
+                                    backend_err = Some(e2.to_string());
+                                    false
+                                }
+                            }
                         }
-                    }
+                    },
                     "fill" => {
                         let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        let ok_v = self
-                            .backend
-                            .set_value_uia(&w, key, text)
-                            .await
-                            .unwrap_or(false);
-                        if ok_v {
-                            true
-                        } else if self.backend.click_uia(&w, key).await.unwrap_or(false) {
-                            tokio::time::sleep(Duration::from_millis(40)).await;
-                            let _ = self
-                                .backend
-                                .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
-                                .await;
-                            tokio::time::sleep(Duration::from_millis(35)).await;
-                            self.backend.paste_text(&w, text).await.unwrap_or(false)
-                        } else {
-                            false
+                        match self.backend.set_value_uia(&w, key, text).await {
+                            Ok(true) => true,
+                            r1 => {
+                                let e1 = r1.err().map(|e| e.to_string());
+                                match self.backend.click_uia(&w, key).await {
+                                    Ok(true) => {
+                                        tokio::time::sleep(Duration::from_millis(40)).await;
+                                        let _ = self
+                                            .backend
+                                            .send_keys(&w, &[("a".into(), vec!["ctrl".into()])])
+                                            .await;
+                                        tokio::time::sleep(Duration::from_millis(35)).await;
+                                        match self.backend.paste_text(&w, text).await {
+                                            Ok(b) => {
+                                                if !b {
+                                                    backend_err = e1;
+                                                }
+                                                b
+                                            }
+                                            Err(e3) => {
+                                                backend_err = Some(e3.to_string());
+                                                false
+                                            }
+                                        }
+                                    }
+                                    r2 => {
+                                        backend_err = r2.err().map(|e| e.to_string()).or(e1);
+                                        false
+                                    }
+                                }
+                            }
                         }
                     }
-                    _ => {
-                        let r = self.backend.invoke_uia(&w, key, false).await.unwrap_or(false);
-                        if r {
-                            true
-                        } else {
-                            self.backend.click_uia(&w, key).await.unwrap_or(false)
+                    _ => match self.backend.invoke_uia(&w, key, false).await {
+                        Ok(true) => true,
+                        r1 => {
+                            let e1 = r1.err().map(|e| e.to_string());
+                            match self.backend.click_uia(&w, key).await {
+                                Ok(b) => {
+                                    if !b {
+                                        backend_err = e1;
+                                    }
+                                    b
+                                }
+                                Err(e2) => {
+                                    backend_err = Some(e2.to_string());
+                                    false
+                                }
+                            }
                         }
-                    }
+                    },
                 };
-                let mut out_text = json!({
+                let mut out_val = json!({
                     "ok": ok,
                     "action": act,
                     "key": key,
                     "window_id": w.id,
                     "elapsed_ms": t0.elapsed().as_millis() as u64,
-                })
-                .to_string();
+                });
+                if let Some(err) = backend_err {
+                    out_val["error"] = json!(err);
+                }
+                let mut out_text = out_val.to_string();
                 if ok {
                     let mut st = self.ui_state.lock().await;
                     let (ref mut cmap, ref mut last_wid) = *st;
@@ -867,11 +916,14 @@ impl McpServer {
                 };
                 let cx = x.clamp(0, 1000);
                 let cy = y.clamp(0, 1000);
-                let ok = self
+                let (ok, backend_err) = match self
                     .backend
                     .click_window_relative_button(&w, cx, cy, btn)
                     .await
-                    .unwrap_or(false);
+                {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
                 let clicked_control = if ok {
                     if let Some(wb) = w.bounds.as_deref().and_then(|b| {
                         let nums: Vec<i32> =
@@ -905,6 +957,9 @@ impl McpServer {
                 if let Some(ctrl) = clicked_control {
                     out["clicked_control"] = json!(ctrl);
                 }
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
                 mcp_tool_json(out, !ok)
             }
             "drag_point" => {
@@ -929,7 +984,7 @@ impl McpServer {
                         true,
                     );
                 }
-                let ok = self
+                let (ok, backend_err) = match self
                     .backend
                     .drag_window_relative(
                         &w,
@@ -939,17 +994,21 @@ impl McpServer {
                         ty.clamp(0, 1000),
                     )
                     .await
-                    .unwrap_or(false);
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "window_id": w.id,
-                        "from": [fx, fy],
-                        "to": [tx, ty],
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
+                let mut out = json!({
+                    "ok": ok,
+                    "window_id": w.id,
+                    "from": [fx, fy],
+                    "to": [tx, ty],
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
+                mcp_tool_json(out, !ok)
             }
             "send_keys" => {
                 let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -987,20 +1046,20 @@ impl McpServer {
                         true,
                     );
                 }
-                let ok = self
-                    .backend
-                    .send_keys(&w, &chords)
-                    .await
-                    .unwrap_or(false);
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "window_id": w.id,
-                        "dispatched": chords.len(),
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                let (ok, backend_err) = match self.backend.send_keys(&w, &chords).await {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
+                let mut out = json!({
+                    "ok": ok,
+                    "window_id": w.id,
+                    "dispatched": if ok { chords.len() } else { 0 },
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
+                mcp_tool_json(out, !ok)
             }
             "paste_text" => {
                 let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -1017,25 +1076,35 @@ impl McpServer {
                         true,
                     );
                 }
-                let mut ok = self.backend.paste_text(&w, text).await.unwrap_or(false);
+                let (mut ok, mut backend_err) = match self.backend.paste_text(&w, text).await {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
                 if ok && submit {
                     tokio::time::sleep(Duration::from_millis(60)).await;
-                    ok = self
+                    match self
                         .backend
                         .send_keys(&w, &[("enter".into(), vec![])])
                         .await
-                        .unwrap_or(false);
+                    {
+                        Ok(b) => ok = b,
+                        Err(e) => {
+                            ok = false;
+                            backend_err = Some(e.to_string());
+                        }
+                    }
                 }
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "window_id": w.id,
-                        "chars": text.chars().count(),
-                        "submit": submit,
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                let mut out = json!({
+                    "ok": ok,
+                    "window_id": w.id,
+                    "chars": text.chars().count(),
+                    "submit": submit,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
+                mcp_tool_json(out, !ok)
             }
             "scroll" => {
                 let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -1052,21 +1121,21 @@ impl McpServer {
                     return mcp_tool_json(json!({"ok": false, "error": "window not found"}), true);
                 };
                 let delta = if dir == "up" { lines } else { -lines };
-                let ok = self
-                    .backend
-                    .scroll_window(&w, delta)
-                    .await
-                    .unwrap_or(false);
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "window_id": w.id,
-                        "direction": dir,
-                        "lines": lines,
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                let (ok, backend_err) = match self.backend.scroll_window(&w, delta).await {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
+                let mut out = json!({
+                    "ok": ok,
+                    "window_id": w.id,
+                    "direction": dir,
+                    "lines": lines,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
+                mcp_tool_json(out, !ok)
             }
             "window_action" => {
                 let wid = args.get("window_id").and_then(|v| v.as_str());
@@ -1104,7 +1173,10 @@ impl McpServer {
                 } else {
                     HashSet::new()
                 };
-                let ok = self.backend.window_action(&w, act).await.unwrap_or(false);
+                let (ok, backend_err) = match self.backend.window_action(&w, act).await {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
                 if ok && act == WindowAction::Close {
                     let mut still_open = true;
                     let mut modal_win: Option<WindowInfo> = None;
@@ -1151,16 +1223,17 @@ impl McpServer {
                         serde_json::from_str(&out_text).unwrap_or_else(|_| json!({"ok": true}));
                     return mcp_tool_json(parsed, false);
                 }
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "action": act_s,
-                        "window_id": w.id,
-                        "title": w.title,
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                let mut out = json!({
+                    "ok": ok,
+                    "action": act_s,
+                    "window_id": w.id,
+                    "title": w.title,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
+                mcp_tool_json(out, !ok)
             }
             "launch_app" => {
                 let Some(app_name) = args.get("name").and_then(|v| v.as_str()) else {
@@ -1213,22 +1286,33 @@ impl McpServer {
                 };
                 let strokes_n = compiled.len();
                 let total_pts: usize = compiled.iter().map(|s| s.len()).sum();
-                let ok = self
-                    .backend
-                    .stroke_paths(&w, &compiled)
-                    .await
-                    .unwrap_or(false);
-                mcp_tool_json(
-                    json!({
-                        "ok": ok,
-                        "window_id": w.id,
-                        "title": w.title,
-                        "strokes": strokes_n,
-                        "total_points": total_pts,
-                        "elapsed_ms": t0.elapsed().as_millis() as u64,
-                    }),
-                    !ok,
-                )
+                let (ok, backend_err) = match self.backend.stroke_paths(&w, &compiled).await {
+                    Ok(b) => (b, None),
+                    Err(e) => (false, Some(e.to_string())),
+                };
+                let strokes_drawn = if ok {
+                    strokes_n
+                } else {
+                    backend_err
+                        .as_deref()
+                        .and_then(parse_completed_strokes_from_err)
+                        .unwrap_or(0)
+                        .min(strokes_n)
+                };
+                let mut out = json!({
+                    "ok": ok,
+                    "window_id": w.id,
+                    "title": w.title,
+                    "strokes": strokes_drawn,
+                    "strokes_drawn": strokes_drawn,
+                    "strokes_requested": strokes_n,
+                    "total_points": total_pts,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                });
+                if let Some(err) = backend_err {
+                    out["error"] = json!(err);
+                }
+                mcp_tool_json(out, !ok)
             }
             "open_file" => {
                 let Some(raw_path) = args

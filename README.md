@@ -189,7 +189,9 @@ Exposed tools (16): `desktop_do`, `list_windows`, `inspect_window`, `act_control
 | `DIVE_VISUAL_FOLLOWUP_EDGE` | `896` | Follow-up screenshot max edge (px) inside multi-step visual loops |
 | `DIVE_OVERLAY_MAX_EDGE` | `1024` | Maximum image edge (px) for full-screen desktop overlay screenshots |
 | `DIVE_VISION_WINDOW_MAX` | `8` | Sliding visual frame window kept active in long-horizon multimodal loops |
-| `DIVE_ADAPTIVE_THINK_BUDGET` | `1` | Dynamically tighten reasoning budget on low-complexity visual follow-up steps (`0` disables) |
+| `DIVE_THINK_MODE` | `adaptive` | Live agent thinking mode (`adaptive` \| `on` \| `off` \| `server`; hot-reloadable from the HUD Settings drawer) |
+| `DIVE_THINK_EFFORT` | _(unset)_ | Optional reasoning effort (`low` \| `medium` \| `high` \| `xhigh`; unset uses model/server default) |
+| `DIVE_THINK_BUDGET` | `256` | Thinking token budget (`0..=32768`; `0` disables adaptive short-thinking in `adaptive` mode or means unlimited in `on` mode; falls back to legacy `DIVE_ADAPTIVE_THINK_BUDGET`) |
 | `DIVE_X11_NO_SHM` | `0` | Disable Linux X11 MIT-SHM fast capture and fall back to standard `GetImage` (`1` disables SHM) |
 | `DIVE_NO_REAPER` | `0` | Disable Linux `InputReaperGuard` helper process (`1` disables; not recommended for daily use) |
 | `DIVE_NO_LOCK` | `0` | Disable Linux advisory `flock` single-instance guard in `--mic` mode (`1` disables) |

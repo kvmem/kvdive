@@ -9,7 +9,7 @@
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
@@ -31,20 +31,23 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindow, KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, ASFW_ANY, GWL_EXSTYLE,
-    HWND_TOPMOST, MA_NOACTIVATE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_ACTIVATE, WM_MOUSEACTIVATE, WM_TIMER,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsWindow, KillTimer, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
+    ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_INACTIVE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_ACTIVATE, WM_MOUSEACTIVATE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::hud_win::{
@@ -54,6 +57,7 @@ use crate::hud_win::{
 
 static WEBVIEW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WEBVIEW_FOCUSABLE: AtomicBool = AtomicBool::new(false);
+static WEBVIEW_BROWSER_PID: AtomicU32 = AtomicU32::new(0);
 const TIMER_GUARD_NOACTIVATE: usize = 201;
 // Safety fallback well above software-composited WebView2's ~100-150ms cross-process activation
 // + IPC round-trip so clicking non-input HUD buttons returns focus to the prior foreground app
@@ -103,6 +107,23 @@ fn should_restore_prev_foreground(prev_fg: isize, self_hwnd: isize, cur_fg: isiz
 #[inline]
 fn should_arm_noactivate_guard(active_state: u32, is_focusable: bool) -> bool {
     active_state != WA_INACTIVE && !is_focusable
+}
+
+/// Keep the HUD host focusable across `WM_ACTIVATE(WA_INACTIVE)` when deactivation goes to
+/// an owned/child popup or a WebView2 browser-process window (`msedgewebview2.exe`, which hosts
+/// Chromium's native `<select>` dropdown `Chrome_WidgetWin_*` popups), while still revoking
+/// focusability cleanly when the user clicks an unrelated external application.
+#[inline]
+fn should_keep_focusable_on_deactivate(
+    target_owned_by_hud: bool,
+    target_pid: u32,
+    current_pid: u32,
+    webview_browser_pid: u32,
+) -> bool {
+    target_owned_by_hud
+        || (target_pid != 0
+            && (target_pid == current_pid
+                || (webview_browser_pid != 0 && target_pid == webview_browser_pid)))
 }
 
 #[inline]
@@ -183,12 +204,42 @@ unsafe extern "system" fn wv_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ACTIVATE => {
             let active_state = (wp.0 & 0xFFFF) as u32;
             if active_state == WA_INACTIVE {
-                let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
-                lock_geo().prev_fg = 0;
-                if WEBVIEW_FOCUSABLE.swap(false, Ordering::SeqCst) {
-                    set_noactivate_style(hwnd, true);
+                // Chromium's native `<select>` dropdown popup (`Chrome_WidgetWin_*`) runs inside
+                // `msedgewebview2.exe`, so cross-process `WM_ACTIVATE(WA_INACTIVE)` may arrive
+                // with `lParam == 0` while `GetForegroundWindow()` holds the popup HWND.
+                let mut target = HWND(lp.0 as *mut core::ffi::c_void);
+                if target.0.is_null() {
+                    let fg = GetForegroundWindow();
+                    if !fg.0.is_null() && fg != hwnd {
+                        target = fg;
+                    }
                 }
-                DefWindowProcW(hwnd, msg, wp, lp)
+                let mut target_pid: u32 = 0;
+                let target_owned_by_hud = if !target.0.is_null() {
+                    let _ = GetWindowThreadProcessId(target, Some(&mut target_pid));
+                    let owner = GetWindow(target, GW_OWNER).unwrap_or_default();
+                    owner == hwnd || IsChild(hwnd, target).as_bool()
+                } else {
+                    false
+                };
+                if WEBVIEW_FOCUSABLE.load(Ordering::Acquire)
+                    && should_keep_focusable_on_deactivate(
+                        target_owned_by_hud,
+                        target_pid,
+                        GetCurrentProcessId(),
+                        WEBVIEW_BROWSER_PID.load(Ordering::Relaxed),
+                    )
+                {
+                    let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                } else {
+                    let _ = KillTimer(hwnd, TIMER_GUARD_NOACTIVATE);
+                    lock_geo().prev_fg = 0;
+                    if WEBVIEW_FOCUSABLE.swap(false, Ordering::SeqCst) {
+                        set_noactivate_style(hwnd, true);
+                    }
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
             } else if should_arm_noactivate_guard(
                 active_state,
                 WEBVIEW_FOCUSABLE.load(Ordering::Relaxed),
@@ -698,6 +749,13 @@ impl WebViewHudHost {
                                         );
                                     }
                                     if let Ok(wv) = ctrl.CoreWebView2() {
+                                        let mut browser_pid: u32 = 0;
+                                        if wv.BrowserProcessId(&mut browser_pid).is_ok()
+                                            && browser_pid != 0
+                                        {
+                                            WEBVIEW_BROWSER_PID
+                                                .store(browser_pid, Ordering::SeqCst);
+                                        }
                                         if let Ok(settings) = wv.Settings() {
                                             let _ = settings.SetAreDefaultContextMenusEnabled(false);
                                             let _ = settings.SetAreDevToolsEnabled(false);
@@ -805,6 +863,7 @@ impl WebViewHudHost {
     pub unsafe fn destroy(&mut self) {
         WEBVIEW_ACTIVE.store(false, Ordering::SeqCst);
         WEBVIEW_FOCUSABLE.store(false, Ordering::SeqCst);
+        WEBVIEW_BROWSER_PID.store(0, Ordering::SeqCst);
         ACTIVE_WV_CTRL.with(|cell| {
             *cell.borrow_mut() = None;
         });
@@ -868,5 +927,56 @@ mod tests {
         assert_eq!(record_prev_fg_on_activate(0x100, 0x300, 0x200), 0x100);
         assert_eq!(record_prev_fg_on_activate(0, 0x200, 0x200), 0);
         assert_eq!(record_prev_fg_on_activate(0, 0, 0x200), 0);
+    }
+
+    #[test]
+    fn deactivate_keeps_focusable_for_owned_same_pid_and_webview_browser_pid_only() {
+        let cur_pid = 4200;
+        let browser_pid = 9800;
+        let external_pid = 1337;
+
+        // Same process (kv-dive.exe owned window / dialog) -> keep focusable
+        assert!(should_keep_focusable_on_deactivate(
+            false,
+            cur_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // msedgewebview2.exe browser process (<select> Chrome_WidgetWin_* popup) -> keep focusable
+        assert!(should_keep_focusable_on_deactivate(
+            false,
+            browser_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // Owned or child popup HWND -> keep focusable even if target_pid is 0 or external
+        assert!(should_keep_focusable_on_deactivate(
+            true,
+            0,
+            cur_pid,
+            browser_pid
+        ));
+        assert!(should_keep_focusable_on_deactivate(
+            true,
+            external_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // Unrelated external app (Paint, Chrome, Notepad) -> revoke focusable
+        assert!(!should_keep_focusable_on_deactivate(
+            false,
+            external_pid,
+            cur_pid,
+            browser_pid
+        ));
+        // Null/zero target HWND or PID -> never match even if webview_browser_pid is 0
+        assert!(!should_keep_focusable_on_deactivate(
+            false,
+            0,
+            cur_pid,
+            browser_pid
+        ));
+        assert!(!should_keep_focusable_on_deactivate(false, 0, cur_pid, 0));
+        assert!(!should_keep_focusable_on_deactivate(false, 0, 0, 0));
     }
 }

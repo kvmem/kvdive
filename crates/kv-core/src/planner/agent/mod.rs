@@ -13,6 +13,7 @@ pub use visual_som::{format_som_table, propose_som_candidates, SomCandidate};
 
 pub use guardrails::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
 pub(crate) use draw::compile_draw_strokes;
+pub(crate) use exec::parse_completed_strokes_from_err;
 pub(crate) use guardrails::{assemble_send_keys_chords, parse_window_bounds};
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
@@ -24,7 +25,10 @@ use crate::grounding::overlay::annotate_region_ruler_0_to_1000;
 use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
-use crate::types::{DesktopBackend, EngineConfig, UiaTreeSnapshot, WindowInfo};
+use crate::types::{
+    DesktopBackend, EngineConfig, ThinkingMode, ThinkingSettings, UiaTreeSnapshot, WindowInfo,
+    MAX_THINKING_BUDGET,
+};
 use exec::execute_agent_tool;
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, ServerCapabilities, AGENT_SEED_USER, LANE_AGENT_A, LANE_AGENT_B};
@@ -55,6 +59,129 @@ static GENUINE_DANGER_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 const FALSE_REFUSAL_THINK_BUDGET: u32 = 256;
+const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
+const THINKING_OUTPUT_HEADROOM: u32 = 1024;
+const UNBOUNDED_THINKING_MIN_MAX_TOKENS: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepThinkingPlan {
+    pub enable_thinking: Option<bool>,
+    pub reasoning_budget_tokens: Option<u32>,
+    pub reasoning_effort: Option<String>,
+    pub max_tokens: u32,
+    pub consumed_adaptive_slot: bool,
+    pub thinking_active: bool,
+}
+
+pub(crate) fn resolve_step_thinking(
+    settings: &ThinkingSettings,
+    base_max_toks: u32,
+    think_reason_now: Option<&'static str>,
+    think_steps_used: usize,
+    calls: usize,
+    last_think_call: Option<usize>,
+) -> StepThinkingPlan {
+    let normalized = settings.clone().normalized();
+    match normalized.mode {
+        ThinkingMode::Adaptive => {
+            let cooldown_ok = last_think_call
+                .map(|prev| calls.saturating_sub(prev) >= 2)
+                .unwrap_or(true);
+            let bypass_cooldown = matches!(
+                think_reason_now,
+                Some("zoom_inspect" | "tool_error" | "false_refusal_retry" | "stuck_recovery")
+            );
+            let think_budget_now = if think_reason_now == Some("false_refusal_retry") {
+                if normalized.budget > 0 {
+                    normalized.budget
+                } else {
+                    FALSE_REFUSAL_THINK_BUDGET
+                }
+            } else {
+                normalized.budget
+            };
+            let use_short_think = think_budget_now > 0
+                && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
+                && think_reason_now.is_some()
+                && (cooldown_ok || bypass_cooldown);
+            if use_short_think {
+                let max_tokens = base_max_toks
+                    .max(think_budget_now.saturating_add(THINKING_OUTPUT_HEADROOM))
+                    .min(MAX_THINKING_BUDGET);
+                let effective_budget =
+                    think_budget_now.min(max_tokens.saturating_sub(THINKING_OUTPUT_HEADROOM));
+                StepThinkingPlan {
+                    enable_thinking: Some(true),
+                    reasoning_budget_tokens: Some(effective_budget.max(1)),
+                    reasoning_effort: normalized.effort,
+                    max_tokens,
+                    consumed_adaptive_slot: true,
+                    thinking_active: true,
+                }
+            } else {
+                StepThinkingPlan {
+                    enable_thinking: Some(false),
+                    reasoning_budget_tokens: None,
+                    reasoning_effort: None,
+                    max_tokens: base_max_toks,
+                    consumed_adaptive_slot: false,
+                    thinking_active: false,
+                }
+            }
+        }
+        ThinkingMode::On => {
+            let (reasoning_budget_tokens, max_tokens) = if normalized.budget > 0 {
+                let mt = base_max_toks
+                    .max(normalized.budget.saturating_add(THINKING_OUTPUT_HEADROOM))
+                    .min(MAX_THINKING_BUDGET);
+                let eff_b = normalized
+                    .budget
+                    .min(mt.saturating_sub(THINKING_OUTPUT_HEADROOM))
+                    .max(1);
+                (Some(eff_b), mt)
+            } else {
+                (None, base_max_toks.max(UNBOUNDED_THINKING_MIN_MAX_TOKENS))
+            };
+            StepThinkingPlan {
+                enable_thinking: Some(true),
+                reasoning_budget_tokens,
+                reasoning_effort: normalized.effort,
+                max_tokens,
+                consumed_adaptive_slot: false,
+                thinking_active: true,
+            }
+        }
+        ThinkingMode::Off => StepThinkingPlan {
+            enable_thinking: Some(false),
+            reasoning_budget_tokens: None,
+            reasoning_effort: None,
+            max_tokens: base_max_toks,
+            consumed_adaptive_slot: false,
+            thinking_active: false,
+        },
+        ThinkingMode::Server => StepThinkingPlan {
+            enable_thinking: None,
+            reasoning_budget_tokens: None,
+            reasoning_effort: None,
+            max_tokens: base_max_toks.max(UNBOUNDED_THINKING_MIN_MAX_TOKENS),
+            consumed_adaptive_slot: false,
+            thinking_active: false,
+        },
+    }
+}
+
+pub(crate) fn apply_step_thinking_to_payload(payload: &mut Value, plan: &StepThinkingPlan) {
+    payload["max_tokens"] = json!(plan.max_tokens);
+    if let Some(enable) = plan.enable_thinking {
+        payload["chat_template_kwargs"] = json!({"enable_thinking": enable});
+    }
+    if let Some(budget) = plan.reasoning_budget_tokens {
+        payload["reasoning_budget_tokens"] = json!(budget);
+    }
+    if let Some(ref effort) = plan.reasoning_effort {
+        payload["reasoning_effort"] = Value::String(effort.clone());
+    }
+}
 
 fn looks_like_bare_false_refusal(reply: &str) -> bool {
     let trimmed = reply.trim();
@@ -184,7 +311,7 @@ impl HistoryStats {
     pub fn measure(history: &[Value]) -> Self {
         Self {
             est_tokens: estimate_history_tokens(history),
-            live_images: count_live_screenshots(history),
+            live_images: count_any_images(history),
             messages: history.len(),
         }
     }
@@ -210,18 +337,32 @@ impl CompactionWatermarks {
     pub fn resolve(caps: &ServerCapabilities, env: CompactionEnvOverrides) -> Self {
         let is_kvmem_sparse = caps.kvmem_sparse_paging || caps.max_context >= 65_536;
         if is_kvmem_sparse {
-            let soft_tokens = env.soft_tokens.unwrap_or(56_000);
+            let max_ctx = caps.max_context as usize;
+            let default_soft_tokens = if max_ctx > 0 {
+                56_000usize.min(max_ctx.saturating_mul(50) / 100).max(1)
+            } else {
+                56_000
+            };
+            let soft_tokens = env.soft_tokens.unwrap_or(default_soft_tokens);
             let soft_images = env.soft_images.unwrap_or(12);
             let soft_messages = env.soft_messages.unwrap_or(32);
             let hard_tokens = match env.hard_tokens {
                 Some(h) => h.max(soft_tokens),
                 None => {
-                    let raw = if caps.max_context > 0 {
-                        ((caps.max_context as usize).saturating_mul(65) / 100).min(144_000)
+                    if max_ctx > 0 {
+                        // Scale safely below max_context on 32K/64K servers while preserving
+                        // generous 128K/256K sparse watermarks.
+                        let cap_pct = if max_ctx >= 128_000 { 65 } else { 70 };
+                        let raw = (max_ctx.saturating_mul(cap_pct) / 100).min(144_000);
+                        let with_gap = if max_ctx >= 128_000 {
+                            raw.max(soft_tokens.saturating_add(16_000))
+                        } else {
+                            raw
+                        };
+                        with_gap.max(soft_tokens)
                     } else {
-                        144_000
-                    };
-                    raw.max(soft_tokens.saturating_add(16_000))
+                        144_000usize.max(soft_tokens.saturating_add(16_000))
+                    }
                 }
             };
             let hard_images = env.hard_images.unwrap_or(28).max(soft_images);
@@ -526,8 +667,11 @@ impl AgentSession {
         lines.join("\n")
     }
 
+    /// Warm the dedicated read-only static agent anchor (`dive-agent-anchor`, `kv_pin: true`)
+    /// so interactive `dive-agent` turns fork cleanly from the pinned `[System + Tools, seed]`
+    /// prefix even after `sanitize_history()` or `reset()`.
     pub async fn warm(kv: &KvMemClient, cfg: &EngineConfig, cancel: CancellationToken) {
-        let include_vision = cfg.visual_enabled && kv.capabilities().await.vision_supported();
+        let include_vision = cfg.visual_enabled && kv.probe_capabilities().await.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
         let _ = kv
             .warm_lane(
@@ -570,6 +714,7 @@ impl AgentSession {
         is_steer: bool,
         workers: &Arc<BackgroundWorkerManager>,
         async_worker_enabled: bool,
+        live_thinking: Option<&Arc<std::sync::RwLock<ThinkingSettings>>>,
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
@@ -928,6 +1073,7 @@ impl AgentSession {
         let mut vision_compact_retries = 0usize;
         let mut retry_temperature: Option<f64> = None;
         let mut consecutive_errors = 0usize;
+        let mut failure_guard = ConsecutiveFailureGuard::default();
         let mut retried_no_tool = false;
         let mut worker_deliverables_done = false;
         let mut worker_async_started = false;
@@ -952,7 +1098,6 @@ impl AgentSession {
         let mut commit_action_performed = false;
         let mut last_visual_unlabeled_click = false;
         let mut final_verify_nudged = false;
-        const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
 
         let max_ctx = caps.effective_max_context();
         let compact_budget_chars: usize = watermarks.hard_budget_chars();
@@ -982,66 +1127,58 @@ impl AgentSession {
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
             let think_reason_now = adaptive_think_reason.take();
-            let cooldown_ok = last_think_call
-                .map(|prev| calls.saturating_sub(prev) >= 2)
-                .unwrap_or(true);
-            let bypass_cooldown = matches!(
-                think_reason_now,
-                Some("zoom_inspect")
-                    | Some("tool_error")
-                    | Some("false_refusal_retry")
-                    | Some("stuck_recovery")
-            );
-            let think_budget_now = if think_reason_now == Some("false_refusal_retry") {
-                if cfg.adaptive_think_budget > 0 {
-                    cfg.adaptive_think_budget
-                } else {
-                    FALSE_REFUSAL_THINK_BUDGET
-                }
-            } else {
-                cfg.adaptive_think_budget
-            };
-            let use_short_think = think_budget_now > 0
-                && think_steps_used < ADAPTIVE_THINK_MAX_STEPS
-                && think_reason_now.is_some()
-                && (cooldown_ok || bypass_cooldown);
-            let max_toks = if !cfg.shell_actions {
-                if use_short_think {
-                    1536 + think_budget_now
-                } else {
-                    1536
-                }
+            let thinking_now = live_thinking
+                .and_then(|lk| lk.read().ok().map(|g| g.clone()))
+                .unwrap_or_else(|| cfg.thinking_settings())
+                .normalized();
+            let base_max_toks: u32 = if !cfg.shell_actions {
+                1536
             } else if est_chars > shrink_max_tok_chars {
                 2048
             } else {
                 4096
             };
-            if use_short_think {
+            let think_plan = resolve_step_thinking(
+                &thinking_now,
+                base_max_toks,
+                think_reason_now,
+                think_steps_used,
+                calls,
+                last_think_call,
+            );
+            if think_plan.consumed_adaptive_slot {
                 think_steps_used += 1;
                 last_think_call = Some(calls);
                 if think_reason_now == Some("stuck_recovery") {
                     no_change_streak = 0;
                 }
                 tracing::info!(
-                    "agent adaptive short-thinking (reason={}, budget={}, used={}/{})",
+                    "agent adaptive short-thinking (reason={}, budget={:?}, effort={:?}, max_tokens={}, used={}/{})",
                     think_reason_now.unwrap_or("unknown"),
-                    think_budget_now,
+                    think_plan.reasoning_budget_tokens,
+                    think_plan.reasoning_effort,
+                    think_plan.max_tokens,
                     think_steps_used,
                     ADAPTIVE_THINK_MAX_STEPS
+                );
+            } else if think_plan.thinking_active {
+                tracing::info!(
+                    "agent thinking active (mode={}, budget={:?}, effort={:?}, max_tokens={})",
+                    thinking_now.mode.as_str(),
+                    think_plan.reasoning_budget_tokens,
+                    think_plan.reasoning_effort,
+                    think_plan.max_tokens
                 );
             }
             let temp_now = retry_temperature.take().unwrap_or(0.0);
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": temp_now,
-                "max_tokens": max_toks,
+                "max_tokens": think_plan.max_tokens,
                 "tools": tools,
-                "chat_template_kwargs": {"enable_thinking": use_short_think},
                 "messages": messages,
             });
-            if use_short_think {
-                payload["reasoning_budget_tokens"] = json!(think_budget_now);
-            }
+            apply_step_thinking_to_payload(&mut payload, &think_plan);
             let cache_lane = if use_live_agent_anchor && calls == 0 {
                 "agent-live"
             } else {
@@ -1051,11 +1188,14 @@ impl AgentSession {
                 payload["prompt_cache_key"] = Value::String(k);
             }
 
-            if use_short_think {
+            if think_plan.consumed_adaptive_slot {
                 telemetry.thinking(format!("第 {} 步短思考排障…", calls + 1));
+            } else if think_plan.thinking_active {
+                telemetry.thinking(format!("第 {} 步深度思考中…", calls + 1));
             } else {
                 telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
             }
+            let is_adaptive_short_step = think_plan.consumed_adaptive_slot;
             let res = match kv
                 .complete_stream_with_progress(
                     &payload,
@@ -1073,7 +1213,11 @@ impl AgentSession {
                         } else if prog.content_bytes >= 60 {
                             telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
                         } else if prog.reasoning_bytes >= 80 && prog.tool_name.is_empty() {
-                            telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
+                            if is_adaptive_short_step {
+                                telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
+                            } else {
+                                telemetry.thinking(format!("深度思考中 ({:.1}s)…", secs));
+                            }
                         }
                     },
                 )
@@ -1292,6 +1436,8 @@ impl AgentSession {
 
             let mut pending_images: Vec<(String, String)> = Vec::new();
             let mut exact_sig_nudge_now: Option<(usize, String, Option<String>)> = None;
+            let mut failure_guard_nudge_now: Option<(String, String)> = None;
+            let mut failure_guard_break_now: Option<(String, String)> = None;
             let batch_parallel = res.tool_calls.len() >= 2
                 && res
                     .tool_calls
@@ -1368,6 +1514,11 @@ impl AgentSession {
                     }
                 });
                 let outcomes = join_all(futs).await;
+                let mut parallel_err_keys_seen: std::collections::HashSet<(
+                    String,
+                    String,
+                    String,
+                )> = std::collections::HashSet::new();
                 for (tc, out_text, img_opt, is_err, tool_ms) in outcomes {
                     steps.push(tc.name.clone());
                     step_sigs.push(format!("{}:{}", tc.name, tc.arguments));
@@ -1379,15 +1530,57 @@ impl AgentSession {
                         is_err,
                         out_text.chars().take(160).collect::<String>()
                     );
+                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
+                    let parsed_args = serde_json::from_str::<Value>(&tc.arguments).ok();
                     if is_err {
                         consecutive_errors += 1;
+                        let err_wid = resolve_tool_error_window_id(
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &last_active_win_id,
+                        );
+                        // Deduplicate repeated failures of the same (tool, window, error) within a
+                        // single parallel turn so fan-out read-only probes never jump from streak=0
+                        // straight to HardBreak before the model even sees the errors.
+                        let err_key = failure_guard_key(
+                            &tc.name,
+                            &err_wid,
+                            &out_text,
+                            parsed_receipt.as_ref(),
+                        );
+                        if parallel_err_keys_seen.insert(err_key) {
+                            match failure_guard.record_error(
+                                &tc.name,
+                                &err_wid,
+                                &out_text,
+                                parsed_receipt.as_ref(),
+                            ) {
+                                FailureGuardAction::None => {}
+                                FailureGuardAction::Nudge {
+                                    tool_name,
+                                    error_reason,
+                                } => {
+                                    failure_guard_nudge_now = Some((tool_name, error_reason));
+                                    adaptive_think_reason = Some("stuck_recovery");
+                                    retry_temperature = Some(0.2);
+                                }
+                                FailureGuardAction::HardBreak {
+                                    tool_name,
+                                    error_reason,
+                                } => {
+                                    failure_guard_break_now = Some((tool_name, error_reason));
+                                }
+                            }
+                        }
                     } else {
                         consecutive_errors = 0;
+                        failure_guard.reset();
+                        failure_guard_break_now = None;
+                        failure_guard_nudge_now = None;
                     }
                     // Update adaptive short-thinking signals: keep fast steps thinking-free
                     // while engaging a bounded 256-token reflection on errors, stuck streaks,
                     // zoomed coordinate inspection, crosshair verification, or deep checkpoints.
-                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
                     let focused_now = parsed_receipt
                         .as_ref()
                         .and_then(|v| v.get("focused_control"))
@@ -1431,7 +1624,9 @@ impl AgentSession {
                             no_change_streak += 1;
                         }
                     }
-                    if is_err {
+                    if failure_guard_nudge_now.is_some() {
+                        adaptive_think_reason = Some("stuck_recovery");
+                    } else if is_err {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
                         adaptive_think_reason = Some("zoom_inspect");
@@ -1519,6 +1714,24 @@ impl AgentSession {
                     self.repair_interrupted_history();
                     return AgentRunResult {
                         reply: "已停止。".into(),
+                        calls,
+                        steps,
+                    };
+                }
+                if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
+                    tracing::warn!(
+                        "agent consecutive-failure circuit breaker triggered (parallel): tool='{}' streak={} err={}",
+                        tool_name,
+                        failure_guard.streak(),
+                        error_reason
+                    );
+                    self.repair_interrupted_history();
+                    let reply = format_failure_guard_reply(&tool_name, &error_reason);
+                    self.history
+                        .push(json!({"role": "assistant", "content": reply.clone()}));
+                    kv.schedule_keepalive(cfg.model.clone(), 450);
+                    return AgentRunResult {
+                        reply,
                         calls,
                         steps,
                     };
@@ -2016,6 +2229,7 @@ impl AgentSession {
                                 last_ctrl_map.clear();
                                 last_visual = None;
                                 last_pointer = None;
+                                failure_guard.reset();
                             }
                         }
                     }
@@ -3128,8 +3342,40 @@ impl AgentSession {
                     {
                         stopped_by_repeat = true;
                     }
+                    if active_win_changed || title_changed {
+                        failure_guard.reset();
+                        failure_guard_break_now = None;
+                        failure_guard_nudge_now = None;
+                    }
                     if is_err {
                         consecutive_errors += 1;
+                        let err_wid = resolve_tool_error_window_id(
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &last_active_win_id,
+                        );
+                        match failure_guard.record_error(
+                            &tc.name,
+                            &err_wid,
+                            &out_text,
+                            parsed_receipt.as_ref(),
+                        ) {
+                            FailureGuardAction::None => {}
+                            FailureGuardAction::Nudge {
+                                tool_name,
+                                error_reason,
+                            } => {
+                                failure_guard_nudge_now = Some((tool_name, error_reason));
+                                adaptive_think_reason = Some("stuck_recovery");
+                                retry_temperature = Some(0.2);
+                            }
+                            FailureGuardAction::HardBreak {
+                                tool_name,
+                                error_reason,
+                            } => {
+                                failure_guard_break_now = Some((tool_name, error_reason));
+                            }
+                        }
                         if out_text.contains("\"target_missing_in_crop\":true") {
                             missing_crop_streak += 1;
                             if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
@@ -3148,13 +3394,18 @@ impl AgentSession {
                         }
                     } else {
                         consecutive_errors = 0;
+                        failure_guard.reset();
+                        failure_guard_break_now = None;
+                        failure_guard_nudge_now = None;
                         missing_crop_streak = 0;
                         missing_crop_nudged = false;
                     }
                     // Update adaptive short-thinking signals: keep fast steps thinking-free
                     // while engaging a bounded 256-token reflection on errors, stuck streaks,
                     // zoomed coordinate inspection, crosshair verification, or deep checkpoints.
-                    if is_err {
+                    if failure_guard_nudge_now.is_some() {
+                        adaptive_think_reason = Some("stuck_recovery");
+                    } else if is_err {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
                         adaptive_think_reason = Some("zoom_inspect");
@@ -3177,8 +3428,27 @@ impl AgentSession {
                     if let Some(img) = img_opt {
                         if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
                             took_screenshot_this_turn = true;
+                            failure_guard.reset();
                         }
                         pending_images.push((img, img_caption));
+                    }
+                    if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
+                        tracing::warn!(
+                            "agent consecutive-failure circuit breaker triggered: tool='{}' streak={} err={}",
+                            tool_name,
+                            failure_guard.streak(),
+                            error_reason
+                        );
+                        self.repair_interrupted_history();
+                        let reply = format_failure_guard_reply(&tool_name, &error_reason);
+                        self.history
+                            .push(json!({"role": "assistant", "content": reply.clone()}));
+                        kv.schedule_keepalive(cfg.model.clone(), 450);
+                        return AgentRunResult {
+                            reply,
+                            calls,
+                            steps,
+                        };
                     }
                     if consecutive_errors >= 5 {
                         self.reset();
@@ -3272,7 +3542,20 @@ impl AgentSession {
                     "content": "SYSTEM CHECK: Repeating that key cycled focus all the way around the window frame back to an already-visited control without changing the main viewport. Stop repeating that key — click directly inside the main content area or send arrow/action chords (`chords=[{\"key\":\"left\"}]`) instead."
                 }));
             }
-            if missing_crop_streak >= 2 && !missing_crop_nudged {
+            let mut pushed_failure_guard_nudge = false;
+            if let Some((tool_name, error_reason)) = failure_guard_nudge_now.take() {
+                pushed_failure_guard_nudge = true;
+                tracing::info!(
+                    "agent consecutive-failure guard nudging on 2x '{}' error: {}",
+                    tool_name,
+                    error_reason
+                );
+                self.history.push(json!({
+                    "role": "user",
+                    "content": format_failure_guard_nudge(&tool_name, &error_reason)
+                }));
+            }
+            if missing_crop_streak >= 2 && !missing_crop_nudged && !pushed_failure_guard_nudge {
                 missing_crop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
@@ -3303,7 +3586,7 @@ impl AgentSession {
                 break 'agent_loop;
             }
 
-            if repeat_count == 1 && !repeat_nudged {
+            if repeat_count == 1 && !repeat_nudged && !pushed_failure_guard_nudge {
                 repeat_nudged = true;
                 let nudge = if last_tool_name == "click_point" {
                     "SYSTEM CHECK: Your last two `click_point` calls at the exact same coordinates produced unchanged state. You likely clicked an already-active tab, missed the intended label, or hit non-clickable space. Do NOT click the same `(x, y)` again — either pass `target=\"<exact visible label>\"` to `click_point` (for 1:1 native zoom refinement), call `zoom_region(x, y)` to read exact 0..1000 ruler coordinates, switch to `run_command` for system/network diagnostics, or answer directly with what you have already verified on screen.".to_string()
@@ -3392,13 +3675,15 @@ impl AgentSession {
                 "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success."
             }));
             let messages = kv.anchored_messages("agent", &sys, sum_hist.clone()).await;
+            // Forced fallback summary must stay short and bounded so it never stalls 30s
+            // inside an unbounded reasoning loop with no progress callback.
             let mut payload = json!({
                 "model": cfg.model,
                 "temperature": 0,
                 "max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": false},
                 "tools": tools,
                 "tool_choice": "none",
-                "chat_template_kwargs": {"enable_thinking": false},
                 "messages": messages,
             });
             if let Some(k) = kv.lane_key(self.active_lane.lane_name()).await {
@@ -3465,8 +3750,15 @@ pub(crate) fn sanitize_history_vec(history: &mut Vec<Value>) {
             .position(|m| m["role"] == "user" && m["content"].is_string())
             .or_else(|| history[keep_from..].iter().position(|m| m["role"] == "user"))
             .map(|p| keep_from + p)
-            .unwrap_or(history.len());
-        history.drain(..start);
+            .or_else(|| {
+                history[..keep_from]
+                    .iter()
+                    .rposition(|m| m["role"] == "user")
+            })
+            .unwrap_or(0);
+        if start > 0 {
+            history.drain(..start);
+        }
     }
     for m in history.iter_mut() {
         if m["role"] == "tool" {
@@ -3644,6 +3936,258 @@ fn clicked_control_state_changed(prev: Option<&str>, cur: Option<&str>) -> bool 
         }
         (None, Some(c)) => control_has_live_state_tag(c),
         _ => false,
+    }
+}
+
+/// Universal consecutive-failure circuit breaker across ALL tools (GUI, file, shell, web, worker).
+/// Keyed by `(tool_name, window_id, normalized_error_reason)` where volatile numbers/coordinates
+/// are stripped so retrying slightly tweaked coordinates against the same blocker still trips.
+#[derive(Debug, Default)]
+struct ConsecutiveFailureGuard {
+    last_key: Option<(String, String, String)>,
+    streak: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FailureGuardAction {
+    None,
+    Nudge {
+        tool_name: String,
+        error_reason: String,
+    },
+    HardBreak {
+        tool_name: String,
+        error_reason: String,
+    },
+}
+
+impl ConsecutiveFailureGuard {
+    fn reset(&mut self) {
+        self.last_key = None;
+        self.streak = 0;
+    }
+
+    fn streak(&self) -> usize {
+        self.streak
+    }
+
+    fn record_error(
+        &mut self,
+        tool_name: &str,
+        window_id: &str,
+        out_text: &str,
+        parsed_receipt: Option<&Value>,
+    ) -> FailureGuardAction {
+        let raw_reason = extract_tool_error_reason(out_text, parsed_receipt);
+        let norm_reason = normalize_error_reason(&raw_reason);
+        let key = (
+            tool_name.to_string(),
+            window_id.to_string(),
+            norm_reason,
+        );
+        if self.last_key.as_ref() == Some(&key) {
+            self.streak += 1;
+        } else {
+            self.last_key = Some(key);
+            self.streak = 1;
+        }
+        if self.streak >= 3 {
+            FailureGuardAction::HardBreak {
+                tool_name: tool_name.to_string(),
+                error_reason: raw_reason,
+            }
+        } else if self.streak == 2 {
+            FailureGuardAction::Nudge {
+                tool_name: tool_name.to_string(),
+                error_reason: raw_reason,
+            }
+        } else {
+            FailureGuardAction::None
+        }
+    }
+}
+
+fn failure_guard_key(
+    tool_name: &str,
+    window_id: &str,
+    out_text: &str,
+    parsed_receipt: Option<&Value>,
+) -> (String, String, String) {
+    let raw_reason = extract_tool_error_reason(out_text, parsed_receipt);
+    let norm_reason = normalize_error_reason(&raw_reason);
+    (tool_name.to_string(), window_id.to_string(), norm_reason)
+}
+
+fn resolve_tool_error_window_id(
+    args: Option<&Value>,
+    receipt: Option<&Value>,
+    fallback_wid: &str,
+) -> String {
+    receipt
+        .and_then(|r| r.get("window_id").or_else(|| r.get("active_window_id")))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            args.and_then(|a| a.get("window_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(fallback_wid)
+        .to_string()
+}
+
+fn extract_tool_error_reason(out_text: &str, parsed_receipt: Option<&Value>) -> String {
+    if let Some(v) = parsed_receipt {
+        for field in ["error", "reason"] {
+            if let Some(s) = v
+                .get(field)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let first_line = s.lines().next().unwrap_or(s).trim();
+                return first_line.chars().take(240).collect();
+            }
+        }
+        if let Some(s) = v
+            .get("stderr")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Prefer the last non-empty stderr line (e.g. `ValueError: ...`) over generic
+            // multi-line headers like `Traceback (most recent call last):`.
+            let line = s
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(s);
+            return line.chars().take(240).collect();
+        }
+        if v.get("target_missing_in_crop").and_then(|x| x.as_bool()) == Some(true) {
+            return "target_missing_in_crop".into();
+        }
+        if v.get("no_op").and_then(|x| x.as_bool()) == Some(true) {
+            return "no_op".into();
+        }
+        if v.get("stale_duplicate_drag").and_then(|x| x.as_bool()) == Some(true) {
+            return "stale_duplicate_drag".into();
+        }
+        if let Some(s) = v
+            .get("hint")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let first_line = s.lines().next().unwrap_or(s).trim();
+            return first_line.chars().take(240).collect();
+        }
+        if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
+            return "tool_returned_ok_false".into();
+        }
+    }
+    let trimmed = out_text.trim();
+    let stripped = trimmed
+        .strip_prefix("error:")
+        .or_else(|| trimmed.strip_prefix("ERROR:"))
+        .unwrap_or(trimmed)
+        .trim();
+    let first_line = stripped.lines().next().unwrap_or(stripped).trim();
+    if first_line.is_empty() {
+        "unknown_error".into()
+    } else {
+        first_line.chars().take(240).collect()
+    }
+}
+
+/// Normalize an error string by lowercasing ASCII, collapsing whitespace, and replacing
+/// standalone volatile numeric tokens (coordinates, screen pixels, window handles, stroke counts,
+/// hex addresses) with `#` while keeping digits embedded inside identifiers (`b12`, `step1.py`).
+fn normalize_error_reason(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len().min(180));
+    let mut out_chars = 0usize;
+    let mut i = 0usize;
+    let mut prev_space = true;
+    while i < chars.len() && out_chars < 180 {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                out_chars += 1;
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        let prev_is_ident = i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
+        let is_signed_num = ch == '-'
+            && !prev_is_ident
+            && i + 1 < chars.len()
+            && chars[i + 1].is_ascii_digit();
+        if (ch.is_ascii_digit() && !prev_is_ident) || is_signed_num {
+            if is_signed_num {
+                i += 1;
+            }
+            if i + 2 < chars.len()
+                && chars[i] == '0'
+                && matches!(chars[i + 1], 'x' | 'X')
+                && chars[i + 2].is_ascii_hexdigit()
+            {
+                i += 2;
+                while i < chars.len() && (chars[i].is_ascii_hexdigit() || chars[i] == '_') {
+                    i += 1;
+                }
+            } else {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            if !out.ends_with('#') {
+                out.push('#');
+                out_chars += 1;
+            }
+            prev_space = false;
+            continue;
+        }
+        out.push(ch.to_ascii_lowercase());
+        out_chars += 1;
+        prev_space = false;
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+fn format_failure_guard_nudge(tool_name: &str, error_reason: &str) -> String {
+    let reason = if error_reason == "tool_returned_ok_false" {
+        "ok=false (operation failed without producing effect)"
+    } else {
+        error_reason
+    };
+    format!(
+        "SYSTEM CHECK: `{}` has failed 2 times in a row with the same error: \"{}\". Do NOT blindly retry the same call — resolve the reported blocker first (e.g. focus the target window, avoid protected HUD/overlay coordinates, capture a fresh screenshot, or switch strategy/tool), or report the exact blocker clearly to the user.",
+        tool_name, reason
+    )
+}
+
+fn format_failure_guard_reply(tool_name: &str, error_reason: &str) -> String {
+    if error_reason == "tool_returned_ok_false" {
+        format!(
+            "操作失败，已停止重试（`{}` 连续 3 次返回失败）。请检查目标窗口状态后重试。",
+            tool_name
+        )
+    } else {
+        format!(
+            "操作失败，已停止重试（`{}` 连续 3 次失败：{}）。",
+            tool_name, error_reason
+        )
     }
 }
 
@@ -5185,15 +5729,29 @@ mod tests {
         assert_eq!(wm_128k.soft_tokens, 56_000);
         assert_eq!(wm_128k.hard_tokens, 85_196);
 
-        // 3) KVMem 64K backend: 65536 * 65 / 100 = 42598 < soft + 16000 -> clamped up to 72000
+        // 3) KVMem 64K backend: scales safely below 65536 (50% soft = 32768, 70% hard = 45875)
         let caps_64k = ServerCapabilities {
             probed: true,
             max_context: 65_536,
             ..Default::default()
         };
         let wm_64k = CompactionWatermarks::resolve(&caps_64k, CompactionEnvOverrides::default());
-        assert_eq!(wm_64k.soft_tokens, 56_000);
-        assert_eq!(wm_64k.hard_tokens, 72_000);
+        assert_eq!(wm_64k.soft_tokens, 32_768);
+        assert_eq!(wm_64k.hard_tokens, 45_875);
+        assert!(wm_64k.hard_tokens < 65_536);
+
+        // 3b) KVMem 32K sparse backend also stays strictly below max_context
+        let caps_32k_sparse = ServerCapabilities {
+            probed: true,
+            kvmem_sparse_paging: true,
+            max_context: 32_768,
+            ..Default::default()
+        };
+        let wm_32k_sparse =
+            CompactionWatermarks::resolve(&caps_32k_sparse, CompactionEnvOverrides::default());
+        assert_eq!(wm_32k_sparse.soft_tokens, 16_384);
+        assert_eq!(wm_32k_sparse.hard_tokens, 22_937);
+        assert!(wm_32k_sparse.hard_tokens < 32_768);
 
         // 4) Standard / non-KVMem backend with unknown context
         let caps_std = ServerCapabilities::default();
@@ -5328,5 +5886,238 @@ mod tests {
         assert!(!session.has_history());
         assert!(!session.commit_post_turn_bg_compaction(4, AgentSlot::A, vec![json!({"role":"user","content":"stale"})]));
         assert!(!session.has_history());
+    }
+
+    #[test]
+    fn resolve_step_thinking_handles_all_modes_and_max_tokens_headroom() {
+        // 1) Adaptive default: routine step is thinking-free; troubleshooting triggers bounded think
+        let adaptive = ThinkingSettings::default();
+        let p_normal = resolve_step_thinking(&adaptive, 1536, None, 0, 0, None);
+        assert_eq!(p_normal.enable_thinking, Some(false));
+        assert_eq!(p_normal.reasoning_budget_tokens, None);
+        assert_eq!(p_normal.reasoning_effort, None);
+        assert_eq!(p_normal.max_tokens, 1536);
+        assert!(!p_normal.consumed_adaptive_slot);
+
+        let p_zoom = resolve_step_thinking(&adaptive, 1536, Some("zoom_inspect"), 0, 1, None);
+        assert_eq!(p_zoom.enable_thinking, Some(true));
+        assert_eq!(p_zoom.reasoning_budget_tokens, Some(256));
+        assert_eq!(p_zoom.max_tokens, 1536);
+        assert!(p_zoom.consumed_adaptive_slot);
+
+        // Adaptive with large budget adds >=1024 headroom above budget
+        let adaptive_big = ThinkingSettings {
+            mode: ThinkingMode::Adaptive,
+            effort: Some("high".into()),
+            budget: 4096,
+        };
+        let p_big = resolve_step_thinking(&adaptive_big, 1536, Some("tool_error"), 0, 1, None);
+        assert_eq!(p_big.enable_thinking, Some(true));
+        assert_eq!(p_big.reasoning_budget_tokens, Some(4096));
+        assert_eq!(p_big.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(p_big.max_tokens, 5120);
+
+        // Adaptive respects ADAPTIVE_THINK_MAX_STEPS
+        let p_capped = resolve_step_thinking(
+            &adaptive,
+            1536,
+            Some("tool_error"),
+            ADAPTIVE_THINK_MAX_STEPS,
+            5,
+            Some(4),
+        );
+        assert_eq!(p_capped.enable_thinking, Some(false));
+        assert_eq!(p_capped.reasoning_budget_tokens, None);
+
+        // 2) On mode with explicit budget + effort
+        let on_budget = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some("medium".into()),
+            budget: 2048,
+        };
+        let p_on = resolve_step_thinking(&on_budget, 1536, None, 0, 0, None);
+        assert_eq!(p_on.enable_thinking, Some(true));
+        assert_eq!(p_on.reasoning_budget_tokens, Some(2048));
+        assert_eq!(p_on.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(p_on.max_tokens, 3072);
+        assert!(p_on.thinking_active);
+        assert!(!p_on.consumed_adaptive_slot);
+
+        // On mode with budget=32768 caps max_tokens at 32768 cleanly
+        let on_max = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: None,
+            budget: 32_768,
+        };
+        assert_eq!(resolve_step_thinking(&on_max, 1536, None, 0, 0, None).max_tokens, 32_768);
+
+        // On mode with budget=0 (unlimited) omits budget and guarantees max_tokens >= 4096
+        let on_unlimited = ThinkingSettings {
+            mode: ThinkingMode::On,
+            effort: Some("xhigh".into()),
+            budget: 0,
+        };
+        let p_unlim = resolve_step_thinking(&on_unlimited, 512, None, 0, 0, None);
+        assert_eq!(p_unlim.enable_thinking, Some(true));
+        assert_eq!(p_unlim.reasoning_budget_tokens, None);
+        assert_eq!(p_unlim.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(p_unlim.max_tokens, 4096);
+
+        // 3) Off mode: always disabled, skips even false_refusal_retry / tool_error
+        let off = ThinkingSettings {
+            mode: ThinkingMode::Off,
+            effort: Some("high".into()),
+            budget: 4096,
+        };
+        let p_off = resolve_step_thinking(&off, 1536, Some("false_refusal_retry"), 0, 0, None);
+        assert_eq!(p_off.enable_thinking, Some(false));
+        assert_eq!(p_off.reasoning_budget_tokens, None);
+        assert_eq!(p_off.reasoning_effort, None);
+        assert_eq!(p_off.max_tokens, 1536);
+
+        // 4) Server mode: omits chat_template_kwargs / budget / effort and guarantees max_tokens >= 4096
+        let server = ThinkingSettings {
+            mode: ThinkingMode::Server,
+            effort: Some("high".into()),
+            budget: 1024,
+        };
+        let p_srv = resolve_step_thinking(&server, 512, Some("tool_error"), 0, 0, None);
+        assert_eq!(p_srv.enable_thinking, None);
+        assert_eq!(p_srv.reasoning_budget_tokens, None);
+        assert_eq!(p_srv.reasoning_effort, None);
+        assert_eq!(p_srv.max_tokens, 4096);
+
+        let mut payload = json!({"model": "qwen4"});
+        apply_step_thinking_to_payload(&mut payload, &p_srv);
+        assert!(payload.get("chat_template_kwargs").is_none());
+        assert!(payload.get("reasoning_budget_tokens").is_none());
+        assert!(payload.get("reasoning_effort").is_none());
+        assert_eq!(payload["max_tokens"], json!(4096));
+
+        let mut payload_on = json!({"model": "qwen4"});
+        apply_step_thinking_to_payload(&mut payload_on, &p_on);
+        assert_eq!(payload_on["chat_template_kwargs"]["enable_thinking"], json!(true));
+        assert_eq!(payload_on["reasoning_budget_tokens"], json!(2048));
+        assert_eq!(payload_on["reasoning_effort"], json!("medium"));
+        assert_eq!(payload_on["max_tokens"], json!(3072));
+    }
+
+    #[test]
+    fn normalize_error_reason_strips_volatile_numbers_while_preserving_identifiers() {
+        let a = normalize_error_reason(
+            "blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [850, 40] (screen 1632, 43)",
+        );
+        let b = normalize_error_reason(
+            "blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [872, 55] (screen 1674, 59)",
+        );
+        assert_eq!(a, b);
+        assert!(a.contains("kv-dive hud"), "normalized={a}");
+        assert!(a.contains("[#, #]"), "normalized={a}");
+
+        let fg1 = normalize_error_reason(
+            "target window 'Paint' (window_id=12345) is not in foreground (active foreground window: 'Explorer' (window_id=67890))",
+        );
+        let fg2 = normalize_error_reason(
+            "target window 'Paint' (window_id=99999) is not in foreground (active foreground window: 'Explorer' (window_id=11111))",
+        );
+        assert_eq!(fg1, fg2);
+
+        let neg = normalize_error_reason("point (-12, 0x4B56) outside bounds 1920.5");
+        assert_eq!(neg, "point (#, #) outside bounds #");
+
+        // Digits embedded inside identifiers stay distinct (e.g. UIA keys or filenames).
+        assert_ne!(
+            normalize_error_reason("control 'b12' not found"),
+            normalize_error_reason("control 'b14' not found")
+        );
+        assert_ne!(
+            normalize_error_reason("file not found: part1.md"),
+            normalize_error_reason("file not found: part2.md")
+        );
+
+        // Multi-line stderr uses the final error line rather than a shared traceback header.
+        let py1 = json!({"ok": false, "stderr": "Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad hue"});
+        let py2 = json!({"ok": false, "stderr": "Traceback (most recent call last):\n  File \"b.py\", line 2\nKeyError: 'mask'"});
+        assert_ne!(
+            extract_tool_error_reason(&py1.to_string(), Some(&py1)),
+            extract_tool_error_reason(&py2.to_string(), Some(&py2))
+        );
+    }
+
+    #[test]
+    fn consecutive_failure_guard_nudges_at_2_breaks_at_3_and_resets_cleanly() {
+        let mut guard = ConsecutiveFailureGuard::default();
+
+        // 1st failure -> None
+        let r1 = json!({
+            "ok": false,
+            "window_id": "100",
+            "error": "blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [850, 40] (screen 1632, 43)"
+        });
+        assert_eq!(
+            guard.record_error("draw_path", "100", &r1.to_string(), Some(&r1)),
+            FailureGuardAction::None
+        );
+
+        // 2nd failure with tweaked coordinates against the SAME blocker -> Nudge
+        let r2 = json!({
+            "ok": false,
+            "window_id": "100",
+            "error": "blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [868, 48] (screen 1666, 52)"
+        });
+        match guard.record_error("draw_path", "100", &r2.to_string(), Some(&r2)) {
+            FailureGuardAction::Nudge {
+                tool_name,
+                error_reason,
+            } => {
+                assert_eq!(tool_name, "draw_path");
+                assert!(error_reason.contains("protected HUD/overlay"));
+            }
+            other => panic!("expected Nudge at streak=2, got {:?}", other),
+        }
+
+        // 3rd failure with tweaked coordinates -> HardBreak
+        let r3 = json!({
+            "ok": false,
+            "window_id": "100",
+            "error": "blocked by protected HUD/overlay area 'KV-Dive HUD' at norm [880, 52] (screen 1690, 56)"
+        });
+        match guard.record_error("draw_path", "100", &r3.to_string(), Some(&r3)) {
+            FailureGuardAction::HardBreak {
+                tool_name,
+                error_reason,
+            } => {
+                assert_eq!(tool_name, "draw_path");
+                assert!(error_reason.contains("protected HUD/overlay"));
+            }
+            other => panic!("expected HardBreak at streak=3, got {:?}", other),
+        }
+
+        // Reset (e.g. non-error step, window switch, or fresh screenshot) clears streak
+        guard.reset();
+        assert_eq!(guard.streak(), 0);
+        assert_eq!(
+            guard.record_error("draw_path", "100", &r1.to_string(), Some(&r1)),
+            FailureGuardAction::None
+        );
+        // Switching tool or window resets streak to 1 instead of tripping prematurely
+        assert_eq!(
+            guard.record_error("click_point", "100", &r1.to_string(), Some(&r1)),
+            FailureGuardAction::None
+        );
+        assert_eq!(
+            guard.record_error("click_point", "200", &r1.to_string(), Some(&r1)),
+            FailureGuardAction::None
+        );
+        // Different error string resets streak to 1
+        let other_err = json!({
+            "ok": false,
+            "window_id": "200",
+            "error": "SendInput blocked by OS/UIPI"
+        });
+        assert_eq!(
+            guard.record_error("click_point", "200", &other_err.to_string(), Some(&other_err)),
+            FailureGuardAction::None
+        );
     }
 }

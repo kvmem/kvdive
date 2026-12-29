@@ -17,7 +17,10 @@ use kv_core::prefs::{
 };
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
-use kv_core::types::{DesktopBackend, EngineConfig, HudEvent, WorkerHudStatus};
+use kv_core::types::{
+    clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, HudEvent,
+    ThinkingMode, WorkerHudStatus,
+};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal};
 #[cfg(not(target_os = "linux"))]
@@ -294,6 +297,12 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         "  Permissions: allowDesktopApps={} allowSystemInput={}",
         cfg.allow_apps, cfg.allow_system_input
     );
+    println!(
+        "  Thinking Control: mode={}, effort={}, budget={}",
+        cfg.thinking_mode.as_str(),
+        cfg.thinking_effort.as_deref().unwrap_or("default"),
+        cfg.thinking_budget
+    );
     let prefs_diag = load_preferences(None);
     if let Some((ref bad_path, ref err)) = prefs_diag.parse_error {
         println!(
@@ -442,6 +451,23 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
     if !env_is_set(&["DIVE_CONFIRM_GATE"]) {
         if let Some(confirm) = prefs.confirm_destructive {
             cfg.confirm_destructive = confirm;
+        }
+    }
+    if !env_is_set(&["DIVE_THINK_MODE"]) {
+        if let Some(ref mode_str) = prefs.thinking_mode {
+            if let Some(parsed) = ThinkingMode::parse_strict(mode_str) {
+                cfg.thinking_mode = parsed;
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_THINK_EFFORT"]) {
+        if let Some(ref effort) = prefs.thinking_effort {
+            cfg.thinking_effort = normalize_thinking_effort(Some(effort));
+        }
+    }
+    if !env_is_set(&["DIVE_THINK_BUDGET", "DIVE_ADAPTIVE_THINK_BUDGET"]) {
+        if let Some(budget) = prefs.thinking_budget {
+            cfg.thinking_budget = clamp_thinking_budget(budget);
         }
     }
     cfg
@@ -597,6 +623,7 @@ impl RuntimeSettingsCtx {
     }
 
     fn to_hud_state(&self, engine: &DesktopEngine, voice: Option<&VoicePipeline>) -> HudSettingsState {
+        let thinking = engine.thinking_settings();
         HudSettingsState {
             kvmem_url: engine.current_kvmem_url(),
             api_mode: engine.current_api_mode().as_str().into(),
@@ -604,6 +631,9 @@ impl RuntimeSettingsCtx {
             has_api_key: engine.has_api_key(),
             endpoint_ok: self.endpoint_ok,
             endpoint_detail: self.endpoint_detail.clone(),
+            thinking_mode: thinking.mode.as_str().into(),
+            thinking_effort: thinking.effort.unwrap_or_default(),
+            thinking_budget: thinking.budget,
             voice_available: self.voice_available,
             voice_backend: self.voice_backend.clone(),
             voice_mode: self.voice_mode.clone(),
@@ -719,6 +749,29 @@ impl RuntimeSettingsCtx {
         if let Some(confirm) = patch.confirm_destructive {
             engine.set_confirm_destructive(confirm);
             pref_patch.confirm_destructive = Some(confirm);
+        }
+
+        if patch.thinking_mode.is_some()
+            || patch.thinking_effort.is_some()
+            || patch.thinking_budget.is_some()
+        {
+            let mut next = engine.thinking_settings();
+            if let Some(ref tm) = patch.thinking_mode {
+                let parsed = ThinkingMode::from_str_lossy(tm);
+                next.mode = parsed;
+                pref_patch.thinking_mode = Some(parsed.as_str().into());
+            }
+            if let Some(ref te) = patch.thinking_effort {
+                let norm = normalize_thinking_effort(Some(te));
+                next.effort = norm.clone();
+                pref_patch.thinking_effort = Some(norm);
+            }
+            if let Some(tb) = patch.thinking_budget {
+                let clamped = clamp_thinking_budget(tb);
+                next.budget = clamped;
+                pref_patch.thinking_budget = Some(clamped);
+            }
+            engine.set_thinking_settings(next);
         }
 
         if let Some(sound) = patch.sound_enabled {
@@ -1064,7 +1117,9 @@ pub async fn run_chat_mode(
                     HudSignal::SubmitPrompt(text) => {
                         let _ = input_tx.send(ChatEvent::HudPrompt(text));
                     }
-                    HudSignal::ToggleVoiceSession | HudSignal::PttState(_) => {}
+                    HudSignal::ToggleVoiceSession
+                    | HudSignal::PttState(_)
+                    | HudSignal::HudInteracting(_) => {}
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
                         if let Err(e) = platform_set_autostart_enabled(next) {
@@ -1073,7 +1128,7 @@ pub async fn run_chat_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, None);
                     }
                     HudSignal::UpdateSettings(patch) => {
-                        settings_ctx.apply_patch(patch, &engine, &hud, None).await;
+                        settings_ctx.apply_patch(*patch, &engine, &hud, None).await;
                     }
                     HudSignal::ProbeHealth => {
                         engine.kv().reset_capabilities().await;
@@ -1408,6 +1463,7 @@ pub async fn run_mic_mode(
                     if settings_ctx.voice_mode == "session"
                         && v.is_session_active()
                         && !v.is_muted()
+                        && !v.is_hud_paused()
                         && settings_ctx.voice_idle_sec > 0
                         && !in_speech_ui
                         && !is_busy
@@ -1616,7 +1672,12 @@ pub async fn run_mic_mode(
                                 v.is_session_active(),
                                 v.is_media_paused(),
                             );
-                            if active && !v.is_muted() && !is_busy && ptt_owns_ui {
+                            if active
+                                && !v.is_muted()
+                                && !v.is_hud_paused()
+                                && !is_busy
+                                && ptt_owns_ui
+                            {
                                 in_speech_ui = true;
                                 last_voice_activity = std::time::Instant::now();
                                 let _ = engine.on_speech_start().await;
@@ -1625,6 +1686,20 @@ pub async fn run_mic_mode(
                                 hud_state(&hud, "listening", "按住说话中…", &hint);
                             }
                         }
+                    }
+                    HudSignal::HudInteracting(active) => {
+                        let has_voice = voice.is_some();
+                        if let Some(ref v) = voice {
+                            v.set_hud_paused(active);
+                        }
+                        if active && in_speech_ui {
+                            in_speech_ui = false;
+                            engine.clear_speech_active();
+                        }
+                        if !active {
+                            last_voice_activity = std::time::Instant::now();
+                        }
+                        hud.set_hud_paused(active && has_voice);
                     }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
@@ -1641,7 +1716,7 @@ pub async fn run_mic_mode(
                     HudSignal::UpdateSettings(patch) => {
                         let echo_patched = patch.echo_suppress.is_some();
                         settings_ctx
-                            .apply_patch(patch, &engine, &hud, voice.as_ref())
+                            .apply_patch(*patch, &engine, &hud, voice.as_ref())
                             .await;
                         if echo_patched {
                             let policy = apply_audio_guard(
@@ -2009,6 +2084,7 @@ pub async fn run_mcp_mode(
                 }
                 HudSignal::SubmitPrompt(_)
                 | HudSignal::ToggleVoiceSession
+                | HudSignal::HudInteracting(_)
                 | HudSignal::Mute
                 | HudSignal::ToggleSound
                 | HudSignal::PttState(_)
@@ -2220,5 +2296,26 @@ mod tests {
         // Active hands-free Session / Continuous without media pause -> do not clobber HUD
         assert!(!should_ptt_drive_listening_hud(VoiceMode::Session, true, false));
         assert!(!should_ptt_drive_listening_hud(VoiceMode::Continuous, true, false));
+    }
+
+    #[test]
+    fn apply_prefs_to_config_loads_persisted_thinking_settings() {
+        let base = EngineConfig::default();
+        let prefs = Preferences {
+            thinking_mode: Some("on".into()),
+            thinking_effort: Some("high".into()),
+            thinking_budget: Some(2048),
+            ..Default::default()
+        };
+        let merged = apply_prefs_to_config(base, &prefs);
+        if !env_is_set(&["DIVE_THINK_MODE"]) {
+            assert_eq!(merged.thinking_mode, ThinkingMode::On);
+        }
+        if !env_is_set(&["DIVE_THINK_EFFORT"]) {
+            assert_eq!(merged.thinking_effort.as_deref(), Some("high"));
+        }
+        if !env_is_set(&["DIVE_THINK_BUDGET", "DIVE_ADAPTIVE_THINK_BUDGET"]) {
+            assert_eq!(merged.thinking_budget, 2048);
+        }
     }
 }

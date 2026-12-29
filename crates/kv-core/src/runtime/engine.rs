@@ -14,8 +14,8 @@ use crate::runtime::intent::{
 };
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
-    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, WindowAction,
-    WindowInfo,
+    ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, ThinkingSettings,
+    WindowAction, WindowInfo,
 };
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
 use serde::{Deserialize, Serialize};
@@ -317,6 +317,7 @@ pub struct DesktopEngine {
     kv: KvMemClient,
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
+    live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
     tracker: Mutex<TurnTracker>,
     memory: Arc<Mutex<SessionMemory>>,
     agent: Arc<Mutex<AgentSession>>,
@@ -352,11 +353,13 @@ impl DesktopEngine {
             api_key: cfg.api_key.clone(),
             confirm_destructive: cfg.confirm_destructive,
         });
+        let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
         Self {
             backend,
             kv,
             cfg,
             live_cfg,
+            live_thinking,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
             agent: Arc::new(Mutex::new(AgentSession::new())),
@@ -390,7 +393,27 @@ impl DesktopEngine {
             c.api_key = g.api_key.clone();
             c.confirm_destructive = g.confirm_destructive;
         }
+        let th = self.thinking_settings();
+        c.thinking_mode = th.mode;
+        c.thinking_effort = th.effort;
+        c.thinking_budget = th.budget;
         c
+    }
+
+    pub fn thinking_settings(&self) -> ThinkingSettings {
+        self.live_thinking
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    pub fn set_thinking_settings(&self, settings: ThinkingSettings) {
+        let normalized = settings.normalized();
+        let mut g = self
+            .live_thinking
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = normalized;
     }
 
     pub fn confirm_destructive(&self) -> bool {
@@ -818,7 +841,8 @@ impl DesktopEngine {
     /// Wait for any in-flight post-turn background compaction task to finish
     /// (used in deterministic tests and diagnostics).
     pub async fn await_bg_compaction(&self) {
-        if let Some(h) = self.bg_compact_handle.lock().await.take() {
+        let h = self.bg_compact_handle.lock().await.take();
+        if let Some(h) = h {
             let _ = h.await;
         }
     }
@@ -955,7 +979,9 @@ impl DesktopEngine {
                 }
             }
         });
-        *self.bg_compact_handle.lock().await = Some(handle);
+        if let Some(prev) = self.bg_compact_handle.lock().await.replace(handle) {
+            prev.abort();
+        }
     }
 
     async fn snapshot_fast_memory(&self) -> Option<serde_json::Value> {
@@ -1323,6 +1349,7 @@ impl DesktopEngine {
                                 is_steer,
                                 &self.workers,
                                 self.async_worker_enabled(),
+                                Some(&self.live_thinking),
                                 &telemetry,
                                 cancel.clone(),
                             )
@@ -1388,6 +1415,7 @@ impl DesktopEngine {
                         is_steer,
                         &self.workers,
                         self.async_worker_enabled(),
+                        Some(&self.live_thinking),
                         &telemetry,
                         cancel.clone(),
                     )
