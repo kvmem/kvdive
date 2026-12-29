@@ -1384,7 +1384,7 @@ impl KvMemClient {
             return Ok(false);
         }
         let caps = self.probe_capabilities().await;
-        let fp = seed_fingerprint(sys_prompt, seed_user, json_mode, tools.as_ref());
+        let fp = seed_fingerprint(model, sys_prompt, seed_user, json_mode, tools.as_ref());
         {
             let st = self.state.lock().await;
             if let Some(existing) = st.seeds.get(lane) {
@@ -1393,7 +1393,10 @@ impl KvMemClient {
                 }
             }
         }
-        let cache_key = self.lane_key(warm_cache_lane(lane)).await;
+        let use_agent_anchor = caps.has_codesign() || caps.kv_pin_native;
+        let cache_key = self
+            .lane_key(warm_cache_lane(lane, use_agent_anchor))
+            .await;
         let mut payload = json!({
             "model": model,
             "stream": false,
@@ -1449,6 +1452,7 @@ impl KvMemClient {
         payload: &Value,
         timeout: Duration,
         cancel: CancellationToken,
+        server_interrupt: bool,
     ) -> Result<bool> {
         let req = self
             .http_client()
@@ -1461,7 +1465,15 @@ impl KvMemClient {
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
-            r = req => r.context("KVMem anchor reseed prefill HTTP error")?,
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if e.is_timeout() && server_interrupt {
+                        let _ = self.interrupt_server("background", "prefill_reanchor_timeout").await;
+                    }
+                    return Err(e).context("KVMem anchor reseed prefill HTTP error");
+                }
+            },
         };
         if !resp.status().is_success() {
             return Err(anyhow!("KVMem anchor reseed prefill HTTP {}", resp.status()));
@@ -1478,7 +1490,7 @@ impl KvMemClient {
         if dp.is_object() {
             let status = dp["status"].as_str().unwrap_or("prefilled");
             let preempted = dp["preempted"].as_bool().unwrap_or(false);
-            if preempted || status == "skipped_busy" || status == "preempted" {
+            if preempted || !matches!(status, "ok" | "prefilled") {
                 return Ok(false);
             }
         }
@@ -1502,6 +1514,11 @@ impl KvMemClient {
             let token = CancellationToken::new();
             {
                 let mut st = client.state.lock().await;
+                // Avoid disturbing `bg_cancel` (e.g. an immediately-arriving SpeechStart prefill)
+                // when native pinning is active and no explicit reseed is pending.
+                if st.caps.kv_pin_native && st.needs_reseed.is_empty() {
+                    return;
+                }
                 if let Some(old) = st.bg_cancel.replace(token.clone()) {
                     old.cancel();
                 }
@@ -1511,6 +1528,7 @@ impl KvMemClient {
                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
             }
             let caps = client.capabilities().await;
+            let use_agent_anchor = caps.has_codesign() || caps.kv_pin_native;
             for _ in 0..3 {
                 if token.is_cancelled() {
                     break;
@@ -1560,7 +1578,14 @@ impl KvMemClient {
                         && caps.prefill_only
                         && !seed.seed_assistant.trim().is_empty();
                     if prefill_reanchor {
-                        reseed["prompt_cache_key"] = Value::String(LANE_AGENT_ANCHOR.into());
+                        reseed["prompt_cache_key"] = Value::String(
+                            if use_agent_anchor {
+                                LANE_AGENT_ANCHOR
+                            } else {
+                                LANE_AGENT
+                            }
+                            .into(),
+                        );
                         reseed["max_tokens"] = Value::Number(0.into());
                         reseed["prefill_only"] = Value::Bool(true);
                         reseed["kv_priority"] =
@@ -1574,7 +1599,12 @@ impl KvMemClient {
                         msgs.push(json!({"role": "assistant", "content": seed.seed_assistant}));
                         reseed["messages"] = Value::Array(msgs);
                         match client
-                            .prefill_reanchor_raw(&reseed, Duration::from_secs(20), token.clone())
+                            .prefill_reanchor_raw(
+                                &reseed,
+                                Duration::from_secs(20),
+                                token.clone(),
+                                caps.server_interrupt,
+                            )
                             .await
                         {
                             Ok(true) => {
@@ -1587,7 +1617,7 @@ impl KvMemClient {
                             Ok(false) | Err(_) => break,
                         }
                     } else {
-                        if lane == "agent" {
+                        if lane == "agent" && use_agent_anchor {
                             reseed["prompt_cache_key"] = Value::String(LANE_AGENT_ANCHOR.into());
                         }
                         if caps.has_codesign() {
@@ -2373,9 +2403,9 @@ fn parse_tool_calls(v: &Value) -> Vec<ToolCall> {
         .collect()
 }
 
-fn warm_cache_lane(lane: &str) -> &str {
+fn warm_cache_lane(lane: &str, use_agent_anchor: bool) -> &str {
     match lane {
-        "agent" => "agent-anchor",
+        "agent" if use_agent_anchor => "agent-anchor",
         other => other,
     }
 }
@@ -2449,12 +2479,14 @@ impl Fnv1a128 {
 }
 
 fn seed_fingerprint(
+    model: &str,
     sys_prompt: &str,
     seed_user: &str,
     json_mode: bool,
     tools: Option<&Value>,
 ) -> String {
     let mut h = Fnv1a128::new();
+    h.update_len_prefixed(model.as_bytes());
     h.update_len_prefixed(sys_prompt.as_bytes());
     h.update_len_prefixed(seed_user.as_bytes());
     h.update_bytes(&[u8::from(json_mode)]);
@@ -2479,7 +2511,7 @@ fn apply_capabilities_json(v: &Value, caps: &mut ServerCapabilities) {
                 "prefill_only" => caps.prefill_only = true,
                 "server_interrupt" => caps.server_interrupt = true,
                 "pin_registry" => caps.pin_registry = true,
-                "native_kv_pin" => caps.kv_pin_native = true,
+                "native_kv_pin" | "kv_pin_native" => caps.kv_pin_native = true,
                 "vision_preencode" => caps.vision_preencode = true,
                 "sparse_context_paging" => caps.kvmem_sparse_paging = true,
                 "stale_vision_eviction" => caps.stale_vision_eviction = true,
@@ -4488,5 +4520,42 @@ mod tests {
             chain,
             msg
         );
+    }
+
+    #[tokio::test]
+    async fn standard_server_without_codesign_keeps_agent_warmup_on_lane_agent() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, _body, _idx| match path {
+            "/v1/kv/capabilities" => (404, json!({})),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Ready."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 600, "completion_tokens": 2}
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let tools = json!([{"type": "function", "function": {"name": "click_point"}}]);
+        assert!(client
+            .warm_agent_anchor("gpt-test", "Agent sys", tools, CancellationToken::new())
+            .await
+            .unwrap());
+        server.abort();
+
+        let req = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b.clone())
+            .expect("warmup request must be sent");
+        assert_eq!(
+            req["prompt_cache_key"], LANE_AGENT,
+            "non-KVMem servers must keep agent warmup on LANE_AGENT for same-key cache hits"
+        );
+        assert!(req.get("kv_pin").is_none());
     }
 }
