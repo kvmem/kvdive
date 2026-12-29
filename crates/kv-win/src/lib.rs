@@ -265,29 +265,33 @@ mod win_impl {
         ) -> Result<bool> {
             let t = target.clone();
             let c = chords.to_vec();
-            tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c))
+            let res = tokio::task::spawn_blocking(move || input_win::send_keys_sync(&t, &c))
                 .await?
-                .map_err(anyhow::Error::msg)?;
+                .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
         async fn paste_text(&self, target: &WindowInfo, text: &str) -> Result<bool> {
             let t = target.clone();
             let s = text.to_string();
-            tokio::task::spawn_blocking(move || input_win::paste_text_sync(&t, &s))
+            let res = tokio::task::spawn_blocking(move || input_win::paste_text_sync(&t, &s))
                 .await?
-                .map_err(anyhow::Error::msg)?;
+                .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
         async fn scroll_window(&self, target: &WindowInfo, delta_lines: i32) -> Result<bool> {
             let t = target.clone();
-            tokio::task::spawn_blocking(move || input_win::scroll_window_sync(&t, delta_lines))
-                .await?
-                .map_err(anyhow::Error::msg)?;
+            let res =
+                tokio::task::spawn_blocking(move || input_win::scroll_window_sync(&t, delta_lines))
+                    .await?
+                    .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
@@ -298,7 +302,7 @@ mod win_impl {
             y_thousandths: i32,
         ) -> Result<bool> {
             let t = target.clone();
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 input_win::click_window_relative_button_sync(
                     &t,
                     x_thousandths,
@@ -307,8 +311,9 @@ mod win_impl {
                 )
             })
             .await?
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
@@ -320,7 +325,7 @@ mod win_impl {
             button: MouseButton,
         ) -> Result<bool> {
             let t = target.clone();
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 input_win::click_window_relative_button_sync(
                     &t,
                     x_thousandths,
@@ -329,8 +334,9 @@ mod win_impl {
                 )
             })
             .await?
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
@@ -343,7 +349,7 @@ mod win_impl {
             to_y_thousandths: i32,
         ) -> Result<bool> {
             let t = target.clone();
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 input_win::drag_window_relative_sync(
                     &t,
                     from_x_thousandths,
@@ -353,8 +359,9 @@ mod win_impl {
                 )
             })
             .await?
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
@@ -365,12 +372,13 @@ mod win_impl {
         ) -> Result<bool> {
             let t = target.clone();
             let s = strokes.to_vec();
-            tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 input_win::stroke_paths_window_relative_sync(&t, &s)
             })
             .await?
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg);
             capture_win::invalidate_capture_cache();
+            res?;
             Ok(true)
         }
 
@@ -532,7 +540,31 @@ mod input_tag_regression_tests {
         let mut out = String::with_capacity(prod.len());
         let mut i = 0usize;
         while i < bytes.len() {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            if bytes[i] == b'"' {
+                // Preserve string literals verbatim so `"https://..."` or `"/*"` never gets stripped.
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        let ch = prod[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        if i < bytes.len() {
+                            let esc = prod[i..].chars().next().unwrap();
+                            out.push(esc);
+                            i += esc.len_utf8();
+                        }
+                    } else if bytes[i] == b'"' {
+                        out.push('"');
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = prod[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
                 i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
@@ -548,8 +580,12 @@ mod input_tag_regression_tests {
                         depth -= 1;
                         i += 2;
                     } else {
-                        i += 1;
+                        let ch = prod[i..].chars().next().unwrap();
+                        i += ch.len_utf8();
                     }
+                }
+                if depth > 0 {
+                    break;
                 }
             } else {
                 let ch = prod[i..].chars().next().unwrap();
@@ -568,13 +604,28 @@ mod input_tag_regression_tests {
         let mut rest = compact.as_str();
         while let Some(pos) = rest.find("dwExtraInfo:0") {
             let after = &rest[pos + "dwExtraInfo:0".len()..];
-            let next_is_ident_or_hex = after.chars().next().is_some_and(|c| {
-                c.is_ascii_alphanumeric() || c == '_'
-            });
-            if !next_is_ident_or_hex {
+            // Read the full numeric literal token (e.g. `0`, `0usize`, `0_usize`, `0x0`, `0x4B56`).
+            let tok_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            let tail = &after[..tok_len];
+            let is_zero_literal = tail.is_empty()
+                || tail.starts_with("usize")
+                || tail.starts_with("_usize")
+                || tail
+                    .strip_prefix('x')
+                    .or_else(|| tail.strip_prefix('X'))
+                    .is_some_and(|hex| {
+                        let digits = hex
+                            .trim_end_matches("usize")
+                            .trim_matches('_');
+                        !digits.is_empty() && digits.chars().all(|c| c == '0' || c == '_')
+                    })
+                || tail.chars().all(|c| c == '0' || c == '_');
+            if is_zero_literal {
                 return true;
             }
-            rest = after;
+            rest = &after[tok_len..];
         }
         false
     }
@@ -595,10 +646,16 @@ mod input_tag_regression_tests {
                 "{name} contains forbidden untagged `dwExtraInfo: 0` in production SendInput code"
             );
         }
-        // Self-check the detector catches untagged zero while allowing non-zero hex tags.
+        // Self-check the detector catches untagged zero variants while allowing non-zero hex tags.
         assert!(has_untagged_dw_extra_info_zero("mi: MOUSEINPUT { dwExtraInfo: 0, }"));
         assert!(has_untagged_dw_extra_info_zero("dwExtraInfo : 0\n}"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo: 0usize,"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo: 0_usize,"));
+        assert!(has_untagged_dw_extra_info_zero("dwExtraInfo: 0x0,"));
         assert!(!has_untagged_dw_extra_info_zero("dwExtraInfo: 0x4B56_4456,"));
         assert!(!has_untagged_dw_extra_info_zero("dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,"));
+        // URL strings must not be stripped as line comments.
+        let kept = strip_comments_and_tests("let u = \"https://example.com\";\ndwExtraInfo: 0,");
+        assert!(has_untagged_dw_extra_info_zero(&kept));
     }
 }

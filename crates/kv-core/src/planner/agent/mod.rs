@@ -1134,6 +1134,11 @@ impl AgentSession {
                     }
                 });
                 let outcomes = join_all(futs).await;
+                let mut parallel_err_keys_seen: std::collections::HashSet<(
+                    String,
+                    String,
+                    String,
+                )> = std::collections::HashSet::new();
                 for (tc, out_text, img_opt, is_err, tool_ms) in outcomes {
                     steps.push(tc.name.clone());
                     step_sigs.push(format!("{}:{}", tc.name, tc.arguments));
@@ -1154,31 +1159,44 @@ impl AgentSession {
                             parsed_receipt.as_ref(),
                             &last_active_win_id,
                         );
-                        match failure_guard.record_error(
+                        // Deduplicate repeated failures of the same (tool, window, error) within a
+                        // single parallel turn so fan-out read-only probes never jump from streak=0
+                        // straight to HardBreak before the model even sees the errors.
+                        let err_key = failure_guard_key(
                             &tc.name,
                             &err_wid,
                             &out_text,
                             parsed_receipt.as_ref(),
-                        ) {
-                            FailureGuardAction::None => {}
-                            FailureGuardAction::Nudge {
-                                tool_name,
-                                error_reason,
-                            } => {
-                                failure_guard_nudge_now = Some((tool_name, error_reason));
-                                adaptive_think_reason = Some("stuck_recovery");
-                                retry_temperature = Some(0.2);
-                            }
-                            FailureGuardAction::HardBreak {
-                                tool_name,
-                                error_reason,
-                            } => {
-                                failure_guard_break_now = Some((tool_name, error_reason));
+                        );
+                        if parallel_err_keys_seen.insert(err_key) {
+                            match failure_guard.record_error(
+                                &tc.name,
+                                &err_wid,
+                                &out_text,
+                                parsed_receipt.as_ref(),
+                            ) {
+                                FailureGuardAction::None => {}
+                                FailureGuardAction::Nudge {
+                                    tool_name,
+                                    error_reason,
+                                } => {
+                                    failure_guard_nudge_now = Some((tool_name, error_reason));
+                                    adaptive_think_reason = Some("stuck_recovery");
+                                    retry_temperature = Some(0.2);
+                                }
+                                FailureGuardAction::HardBreak {
+                                    tool_name,
+                                    error_reason,
+                                } => {
+                                    failure_guard_break_now = Some((tool_name, error_reason));
+                                }
                             }
                         }
                     } else {
                         consecutive_errors = 0;
                         failure_guard.reset();
+                        failure_guard_break_now = None;
+                        failure_guard_nudge_now = None;
                     }
                     // Update adaptive short-thinking signals: keep fast steps thinking-free
                     // while engaging a bounded 256-token reflection on errors, stuck streaks,
@@ -1226,7 +1244,9 @@ impl AgentSession {
                             no_change_streak += 1;
                         }
                     }
-                    if is_err {
+                    if failure_guard_nudge_now.is_some() {
+                        adaptive_think_reason = Some("stuck_recovery");
+                    } else if is_err {
                         adaptive_think_reason = Some("tool_error");
                     } else if tc.name == "zoom_region" {
                         adaptive_think_reason = Some("zoom_inspect");
@@ -2944,6 +2964,8 @@ impl AgentSession {
                     }
                     if active_win_changed || title_changed {
                         failure_guard.reset();
+                        failure_guard_break_now = None;
+                        failure_guard_nudge_now = None;
                     }
                     if is_err {
                         consecutive_errors += 1;
@@ -2993,6 +3015,8 @@ impl AgentSession {
                     } else {
                         consecutive_errors = 0;
                         failure_guard.reset();
+                        failure_guard_break_now = None;
+                        failure_guard_nudge_now = None;
                         missing_crop_streak = 0;
                         missing_crop_nudged = false;
                     }
@@ -3491,13 +3515,24 @@ impl ConsecutiveFailureGuard {
     }
 }
 
+fn failure_guard_key(
+    tool_name: &str,
+    window_id: &str,
+    out_text: &str,
+    parsed_receipt: Option<&Value>,
+) -> (String, String, String) {
+    let raw_reason = extract_tool_error_reason(out_text, parsed_receipt);
+    let norm_reason = normalize_error_reason(&raw_reason);
+    (tool_name.to_string(), window_id.to_string(), norm_reason)
+}
+
 fn resolve_tool_error_window_id(
     args: Option<&Value>,
     receipt: Option<&Value>,
     fallback_wid: &str,
 ) -> String {
     receipt
-        .and_then(|r| r.get("window_id"))
+        .and_then(|r| r.get("window_id").or_else(|| r.get("active_window_id")))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -3511,7 +3546,7 @@ fn resolve_tool_error_window_id(
 
 fn extract_tool_error_reason(out_text: &str, parsed_receipt: Option<&Value>) -> String {
     if let Some(v) = parsed_receipt {
-        for field in ["error", "reason", "stderr", "hint"] {
+        for field in ["error", "reason"] {
             if let Some(s) = v
                 .get(field)
                 .and_then(|x| x.as_str())
@@ -3522,6 +3557,22 @@ fn extract_tool_error_reason(out_text: &str, parsed_receipt: Option<&Value>) -> 
                 return first_line.chars().take(240).collect();
             }
         }
+        if let Some(s) = v
+            .get("stderr")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // Prefer the last non-empty stderr line (e.g. `ValueError: ...`) over generic
+            // multi-line headers like `Traceback (most recent call last):`.
+            let line = s
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(s);
+            return line.chars().take(240).collect();
+        }
         if v.get("target_missing_in_crop").and_then(|x| x.as_bool()) == Some(true) {
             return "target_missing_in_crop".into();
         }
@@ -3530,6 +3581,15 @@ fn extract_tool_error_reason(out_text: &str, parsed_receipt: Option<&Value>) -> 
         }
         if v.get("stale_duplicate_drag").and_then(|x| x.as_bool()) == Some(true) {
             return "stale_duplicate_drag".into();
+        }
+        if let Some(s) = v
+            .get("hint")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let first_line = s.lines().next().unwrap_or(s).trim();
+            return first_line.chars().take(240).collect();
         }
         if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
             return "tool_returned_ok_false".into();
@@ -3550,18 +3610,20 @@ fn extract_tool_error_reason(out_text: &str, parsed_receipt: Option<&Value>) -> 
 }
 
 /// Normalize an error string by lowercasing ASCII, collapsing whitespace, and replacing
-/// volatile numeric tokens (coordinates, screen pixels, window handles, stroke counts, hex
-/// addresses) with `#` so retrying slightly tweaked coordinates against the same blocker matches.
+/// standalone volatile numeric tokens (coordinates, screen pixels, window handles, stroke counts,
+/// hex addresses) with `#` while keeping digits embedded inside identifiers (`b12`, `step1.py`).
 fn normalize_error_reason(raw: &str) -> String {
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len().min(180));
+    let mut out_chars = 0usize;
     let mut i = 0usize;
     let mut prev_space = true;
-    while i < chars.len() && out.len() < 180 {
+    while i < chars.len() && out_chars < 180 {
         let ch = chars[i];
         if ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
+                out_chars += 1;
                 prev_space = true;
             }
             i += 1;
@@ -3572,7 +3634,7 @@ fn normalize_error_reason(raw: &str) -> String {
             && !prev_is_ident
             && i + 1 < chars.len()
             && chars[i + 1].is_ascii_digit();
-        if ch.is_ascii_digit() || is_signed_num {
+        if (ch.is_ascii_digit() && !prev_is_ident) || is_signed_num {
             if is_signed_num {
                 i += 1;
             }
@@ -3598,11 +3660,13 @@ fn normalize_error_reason(raw: &str) -> String {
             }
             if !out.ends_with('#') {
                 out.push('#');
+                out_chars += 1;
             }
             prev_space = false;
             continue;
         }
         out.push(ch.to_ascii_lowercase());
+        out_chars += 1;
         prev_space = false;
         i += 1;
     }
@@ -5172,6 +5236,24 @@ mod tests {
 
         let neg = normalize_error_reason("point (-12, 0x4B56) outside bounds 1920.5");
         assert_eq!(neg, "point (#, #) outside bounds #");
+
+        // Digits embedded inside identifiers stay distinct (e.g. UIA keys or filenames).
+        assert_ne!(
+            normalize_error_reason("control 'b12' not found"),
+            normalize_error_reason("control 'b14' not found")
+        );
+        assert_ne!(
+            normalize_error_reason("file not found: part1.md"),
+            normalize_error_reason("file not found: part2.md")
+        );
+
+        // Multi-line stderr uses the final error line rather than a shared traceback header.
+        let py1 = json!({"ok": false, "stderr": "Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad hue"});
+        let py2 = json!({"ok": false, "stderr": "Traceback (most recent call last):\n  File \"b.py\", line 2\nKeyError: 'mask'"});
+        assert_ne!(
+            extract_tool_error_reason(&py1.to_string(), Some(&py1)),
+            extract_tool_error_reason(&py2.to_string(), Some(&py2))
+        );
     }
 
     #[test]

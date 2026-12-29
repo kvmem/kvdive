@@ -105,7 +105,7 @@ fn build_mouse_wheel_input(delta_lines: i32) -> INPUT {
             mi: MOUSEINPUT {
                 dx: 0,
                 dy: 0,
-                mouseData: (delta_lines * 120) as u32,
+                mouseData: delta_lines.saturating_mul(120) as u32,
                 dwFlags: MOUSEEVENTF_WHEEL,
                 time: 0,
                 dwExtraInfo: crate::KVDIVE_INPUT_EXTRA_INFO,

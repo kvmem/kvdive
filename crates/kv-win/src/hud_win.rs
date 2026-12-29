@@ -4281,7 +4281,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_DOUBLE_ESC => {
-            bump_user_interrupt_epoch();
+            // Epoch was already bumped synchronously in kb_hook right before PostMessageW.
             set_agent_active(false);
             let _ = resolve_active_confirm(ConfirmDecision::Stopped);
             if let Some(tx) = GLOBAL_SIGNAL_TX
@@ -4328,7 +4328,7 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             LRESULT(0)
         }
         WM_PHYSICAL_INPUT => {
-            bump_user_interrupt_epoch();
+            // Epoch was already bumped synchronously in kb_hook/mouse_hook right before PostMessageW.
             set_agent_active(false);
             if let Some(tx) = GLOBAL_SIGNAL_TX
                 .get()
@@ -4449,6 +4449,10 @@ impl HudHandle {
         let hub = if want_webview {
             tokio::runtime::Handle::try_current().ok().and_then(|rt| {
                 let resolver: kv_core::hud_hub::ConfirmResolver = Arc::new(|dec| {
+                    if matches!(dec, ConfirmDecision::Stopped | ConfirmDecision::Cancelled) {
+                        bump_user_interrupt_epoch();
+                        set_agent_active(false);
+                    }
                     let _ = resolve_active_confirm(dec);
                     let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
                     if h != 0 {

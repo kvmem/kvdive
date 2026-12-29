@@ -216,12 +216,13 @@ fn should_route_paste_via_literal_keys(visual_only_window: bool, text: &str) -> 
 /// `"interrupted by user takeover/stop after 3/10 strokes"`.
 pub(crate) fn parse_completed_strokes_from_err(err: &str) -> Option<usize> {
     let idx = err.rfind("after ")?;
-    let rest = &err[idx + "after ".len()..];
-    let token = rest.split_whitespace().next()?;
-    let (done_s, total_s) = token.split_once('/')?;
-    if !rest[token.len()..].trim_start().starts_with("stroke") {
+    let mut parts = err[idx + "after ".len()..].split_whitespace();
+    let token = parts.next()?;
+    let unit = parts.next()?;
+    if !unit.starts_with("stroke") {
         return None;
     }
+    let (done_s, total_s) = token.split_once('/')?;
     let done = done_s.parse::<usize>().ok()?;
     let total = total_s.parse::<usize>().ok()?;
     (done <= total).then_some(done)
@@ -1441,20 +1442,25 @@ pub(super) async fn execute_agent_tool(
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let (enter_ok, enter_err) =
                     unwrap_backend_bool(backend.send_keys(&w, &[("enter".into(), vec![])]).await);
-                if !enter_ok && backend_err.is_none() {
-                    backend_err = enter_err;
+                if !enter_ok {
+                    ok = false;
+                    if backend_err.is_none() {
+                        backend_err = enter_err;
+                    }
                 }
-                for wait_ms in [70u64, 110, 160, 220] {
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    after_title = backend
-                        .list_windows(true, false)
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|x| x.active))
-                        .map(|x| x.title)
-                        .unwrap_or_default();
-                    if after_title != w.title && !is_transient_nav_title(&after_title) {
-                        break;
+                if ok {
+                    for wait_ms in [70u64, 110, 160, 220] {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        after_title = backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active))
+                            .map(|x| x.title)
+                            .unwrap_or_default();
+                        if after_title != w.title && !is_transient_nav_title(&after_title) {
+                            break;
+                        }
                     }
                 }
             } else if ok {
