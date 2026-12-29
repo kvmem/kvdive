@@ -18,6 +18,7 @@ pub const LANE_FAST: &str = "dive-fast";
 pub const LANE_COMPACT: &str = "dive-compact";
 pub const LANE_COMPACT_LIVE: &str = "dive-compact-live";
 pub const LANE_AGENT: &str = "dive-agent";
+pub const LANE_AGENT_ANCHOR: &str = "dive-agent-anchor";
 pub const LANE_AGENT_LIVE: &str = "dive-agent-live";
 pub const LANE_REVIEW: &str = "dive-review";
 pub const LANE_SPEC: &str = "dive-spec";
@@ -58,6 +59,8 @@ pub struct ServerCapabilities {
     pub prefill_only: bool,
     pub server_interrupt: bool,
     pub pin_registry: bool,
+    #[serde(default)]
+    pub kv_pin_native: bool,
     #[serde(default)]
     pub vision_preencode: bool,
     #[serde(default)]
@@ -461,6 +464,7 @@ pub struct MetricsResponse {
 #[derive(Debug, Clone)]
 struct LaneSeed {
     sys_hash: String,
+    seed_fingerprint: String,
     seed_user: String,
     seed_assistant: String,
     warm_payload: Value,
@@ -781,47 +785,7 @@ impl KvMemClient {
             caps.probed = true;
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
-                    caps.codesign_version = v["codesign_version"].as_u64().unwrap_or(0) as u32;
-                    if let Some(feats) = v["features"].as_array() {
-                        for f in feats.iter().filter_map(|x| x.as_str()) {
-                            match f {
-                                "priority_preempt" => caps.priority_preempt = true,
-                                "priority_queue" => caps.priority_queue = true,
-                                "tenant_isolation" => caps.tenant_isolation = true,
-                                "prefill_only" => caps.prefill_only = true,
-                                "server_interrupt" => caps.server_interrupt = true,
-                                "pin_registry" => caps.pin_registry = true,
-                                "vision_preencode" => caps.vision_preencode = true,
-                                "sparse_context_paging" => caps.kvmem_sparse_paging = true,
-                                "stale_vision_eviction" => caps.stale_vision_eviction = true,
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(mc) = v["max_context"].as_u64() {
-                        caps.max_context = mc;
-                    }
-                    if let Some(kb) = v["kvmem_budget"].as_u64() {
-                        caps.kvmem_budget = kb;
-                    }
-                    if let Some(sp) = v["kvmem_sparse_paging"].as_bool() {
-                        caps.kvmem_sparse_paging = sp;
-                    }
-                    if v["stale_vision_keep_recent"].as_u64().unwrap_or(0) > 0 {
-                        caps.stale_vision_eviction = true;
-                    }
-                    if let (Some(experts), Some(expert_slots)) =
-                        (v["experts"].as_u64(), v["expert_slots"].as_u64())
-                    {
-                        if let Some(raw_pct) = expert_slots.saturating_mul(100).checked_div(experts)
-                        {
-                            let all_cached = v["all_cached"].as_bool().unwrap_or(false)
-                                || v["all_cached"].as_u64().unwrap_or(0) >= 1;
-                            caps.expert_cache_pct = Some(raw_pct.min(100) as u8);
-                            caps.tight_vram_moe =
-                                !all_cached && expert_slots.saturating_mul(3) < experts;
-                        }
-                    }
+                    apply_capabilities_json(&v, &mut caps);
                 }
             }
         }
@@ -984,6 +948,7 @@ impl KvMemClient {
             "compact" => LANE_COMPACT,
             "compact-live" => LANE_COMPACT_LIVE,
             "agent" => LANE_AGENT,
+            "agent-anchor" => LANE_AGENT_ANCHOR,
             "agent-live" => LANE_AGENT_LIVE,
             "review" => LANE_REVIEW,
             "spec" => LANE_SPEC,
@@ -1103,7 +1068,6 @@ impl KvMemClient {
             "prompt_cache_key": LANE_COMPACT_LIVE,
             "kv_priority": KvPriority::Background.as_str(),
             "prefill_only": true,
-            "kv_pin": true,
             "kv_reason": "speech_start_screen_prefill",
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": [
@@ -1253,7 +1217,6 @@ impl KvMemClient {
             "prompt_cache_key": LANE_AGENT_LIVE,
             "kv_priority": KvPriority::Background.as_str(),
             "prefill_only": true,
-            "kv_pin": true,
             "kv_reason": "speech_start_agent_prefill",
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": msgs,
@@ -1381,6 +1344,30 @@ impl KvMemClient {
         Ok(body["ok"].as_bool().unwrap_or(false) && !body["preempted"].as_bool().unwrap_or(false))
     }
 
+    /// Warm the dedicated read-only static agent anchor (`LANE_AGENT_ANCHOR` =
+    /// `"dive-agent-anchor"`) with `[System (+ Tools), AGENT_SEED_USER]` and
+    /// `kv_pin: true` (`kv_reason: "static_agent_anchor"`), while interactive agent
+    /// turns remain on `LANE_AGENT` (`"dive-agent"`) without `kv_pin`.
+    pub async fn warm_agent_anchor(
+        &self,
+        model: &str,
+        sys_prompt: &str,
+        tools: Value,
+        cancel: CancellationToken,
+    ) -> Result<bool> {
+        self.warm_lane(
+            "agent",
+            model,
+            sys_prompt,
+            AGENT_SEED_USER,
+            false,
+            Some(tools),
+            16,
+            cancel,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn warm_lane(
         &self,
@@ -1397,15 +1384,19 @@ impl KvMemClient {
             return Ok(false);
         }
         let caps = self.probe_capabilities().await;
+        let fp = seed_fingerprint(model, sys_prompt, seed_user, json_mode, tools.as_ref());
         {
             let st = self.state.lock().await;
             if let Some(existing) = st.seeds.get(lane) {
-                if existing.sys_hash == sys_prompt {
+                if existing.seed_fingerprint == fp {
                     return Ok(true);
                 }
             }
         }
-        let cache_key = self.lane_key(lane).await;
+        let use_agent_anchor = caps.has_codesign() || caps.kv_pin_native;
+        let cache_key = self
+            .lane_key(warm_cache_lane(lane, use_agent_anchor))
+            .await;
         let mut payload = json!({
             "model": model,
             "stream": false,
@@ -1422,7 +1413,10 @@ impl KvMemClient {
         }
         if caps.has_codesign() {
             payload["kv_priority"] = Value::String(KvPriority::Interactive.as_str().into());
+        }
+        if caps.has_codesign() || caps.kv_pin_native {
             payload["kv_pin"] = Value::Bool(true);
+            payload["kv_reason"] = Value::String(static_anchor_reason(lane).into());
         }
         if json_mode {
             payload["response_format"] = json!({"type": "json_object"});
@@ -1442,6 +1436,7 @@ impl KvMemClient {
             lane.to_string(),
             LaneSeed {
                 sys_hash: sys_prompt.to_string(),
+                seed_fingerprint: fp,
                 seed_user: seed_user.to_string(),
                 seed_assistant: reply,
                 warm_payload: payload,
@@ -1452,10 +1447,64 @@ impl KvMemClient {
         Ok(true)
     }
 
+    async fn prefill_reanchor_raw(
+        &self,
+        payload: &Value,
+        timeout: Duration,
+        cancel: CancellationToken,
+        server_interrupt: bool,
+    ) -> Result<bool> {
+        let req = self
+            .http_client()
+            .post(self.endpoint_url("/v1/chat/completions"))
+            .header("authorization", self.auth_header())
+            .header("content-type", "application/json")
+            .timeout(timeout)
+            .json(payload)
+            .send();
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
+            r = req => match r {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if e.is_timeout() && server_interrupt {
+                        let _ = self.interrupt_server("background", "prefill_reanchor_timeout").await;
+                    }
+                    return Err(e).context("KVMem anchor reseed prefill HTTP error");
+                }
+            },
+        };
+        if !resp.status().is_success() {
+            return Err(anyhow!("KVMem anchor reseed prefill HTTP {}", resp.status()));
+        }
+        let body: Value = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow!("Inference cancelled")),
+            b = resp.json() => b.context("KVMem anchor reseed prefill JSON")?,
+        };
+        if let Some(err_msg) = extract_error_message(&body) {
+            return Err(anyhow!("KVMem engine error: {}", err_msg));
+        }
+        let dp = &body["kv_duplex"];
+        if dp.is_object() {
+            let status = dp["status"].as_str().unwrap_or("prefilled");
+            let preempted = dp["preempted"].as_bool().unwrap_or(false);
+            if preempted || !matches!(status, "ok" | "prefilled") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Background idle maintenance:
     /// 1) Re-seed any lane whose 1-turn KVMem prefix snapshot was evicted (`needs_reseed`).
-    /// 2) Send cheap background pings (zero-decode `prefill_only` when co-designed KVMem is active)
-    ///    to keep aged anchor lanes warm without stalling interactive turns.
+    ///    When `agent` needs reseeding on a `prefill_only` server and `seed_assistant` is
+    ///    already known, re-anchors `dive-agent-anchor` via zero-decode background prefill
+    ///    with `[System, seed_user, seed_assistant]` + `tools` + `kv_pin: true`.
+    /// 2) On older servers without native `kv_pin_native` snapshot pinning, send cheap
+    ///    background pings to keep aged anchor lanes warm. When `caps.kv_pin_native` is true,
+    ///    skip routine age pings completely (zero GPU slot switches / zero keepalive churn).
     pub fn schedule_keepalive(&self, model: String, delay_ms: u64) {
         if !self.enabled || !self.keepalive_enabled || !self.api_mode().supports_kvmem_extensions() {
             return;
@@ -1465,6 +1514,11 @@ impl KvMemClient {
             let token = CancellationToken::new();
             {
                 let mut st = client.state.lock().await;
+                // Avoid disturbing `bg_cancel` (e.g. an immediately-arriving SpeechStart prefill)
+                // when native pinning is active and no explicit reseed is pending.
+                if st.caps.kv_pin_native && st.needs_reseed.is_empty() {
+                    return;
+                }
                 if let Some(old) = st.bg_cancel.replace(token.clone()) {
                     old.cancel();
                 }
@@ -1474,6 +1528,7 @@ impl KvMemClient {
                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
             }
             let caps = client.capabilities().await;
+            let use_agent_anchor = caps.has_codesign() || caps.kv_pin_native;
             for _ in 0..3 {
                 if token.is_cancelled() {
                     break;
@@ -1489,7 +1544,7 @@ impl KvMemClient {
                             }
                         }
                     }
-                    if chosen.is_none() {
+                    if chosen.is_none() && !caps.kv_pin_native {
                         let mut best: Option<(String, u32, LaneSeed)> = None;
                         for lane in ["fast", "compact", "agent"] {
                             let age = st.seed_age.get(lane).copied().unwrap_or(0);
@@ -1519,29 +1574,80 @@ impl KvMemClient {
                     let mut reseed = seed.warm_payload.clone();
                     reseed["model"] = Value::String(model.clone());
                     reseed["stream"] = Value::Bool(false);
-                    if caps.has_codesign() {
+                    let prefill_reanchor = lane == "agent"
+                        && caps.prefill_only
+                        && !seed.seed_assistant.trim().is_empty();
+                    if prefill_reanchor {
+                        reseed["prompt_cache_key"] = Value::String(
+                            if use_agent_anchor {
+                                LANE_AGENT_ANCHOR
+                            } else {
+                                LANE_AGENT
+                            }
+                            .into(),
+                        );
+                        reseed["max_tokens"] = Value::Number(0.into());
+                        reseed["prefill_only"] = Value::Bool(true);
                         reseed["kv_priority"] =
                             Value::String(KvPriority::Background.as_str().into());
                         reseed["kv_pin"] = Value::Bool(true);
-                    }
-                    match client
-                        .complete_json_raw(&reseed, Duration::from_secs(20), token.clone())
-                        .await
-                    {
-                        Ok(res) => {
-                            let reply = res.content.trim().to_string();
-                            {
-                                let mut st = client.state.lock().await;
-                                if !reply.is_empty() {
-                                    if let Some(s) = st.seeds.get_mut(&lane) {
-                                        s.seed_assistant = reply;
-                                    }
+                        reseed["kv_reason"] = Value::String(static_anchor_reason(&lane).into());
+                        let mut msgs = seed.warm_payload["messages"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default();
+                        msgs.push(json!({"role": "assistant", "content": seed.seed_assistant}));
+                        reseed["messages"] = Value::Array(msgs);
+                        match client
+                            .prefill_reanchor_raw(
+                                &reseed,
+                                Duration::from_secs(20),
+                                token.clone(),
+                                caps.server_interrupt,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                {
+                                    let mut st = client.state.lock().await;
+                                    st.needs_reseed.remove(&lane);
                                 }
-                                st.needs_reseed.remove(&lane);
+                                client.touch_lane(&lane, true).await;
                             }
-                            client.touch_lane(&lane, true).await;
+                            Ok(false) | Err(_) => break,
                         }
-                        Err(_) => break,
+                    } else {
+                        if lane == "agent" && use_agent_anchor {
+                            reseed["prompt_cache_key"] = Value::String(LANE_AGENT_ANCHOR.into());
+                        }
+                        if caps.has_codesign() {
+                            reseed["kv_priority"] =
+                                Value::String(KvPriority::Background.as_str().into());
+                        }
+                        if caps.has_codesign() || caps.kv_pin_native {
+                            reseed["kv_pin"] = Value::Bool(true);
+                            reseed["kv_reason"] =
+                                Value::String(static_anchor_reason(&lane).into());
+                        }
+                        match client
+                            .complete_json_raw(&reseed, Duration::from_secs(20), token.clone())
+                            .await
+                        {
+                            Ok(res) => {
+                                let reply = res.content.trim().to_string();
+                                {
+                                    let mut st = client.state.lock().await;
+                                    if !reply.is_empty() {
+                                        if let Some(s) = st.seeds.get_mut(&lane) {
+                                            s.seed_assistant = reply;
+                                        }
+                                    }
+                                    st.needs_reseed.remove(&lane);
+                                }
+                                client.touch_lane(&lane, true).await;
+                            }
+                            Err(_) => break,
+                        }
                     }
                 } else {
                     let mut ping = seed.warm_payload.clone();
@@ -1600,10 +1706,10 @@ impl KvMemClient {
             };
             p["kv_priority"] = Value::String(prio.as_str().into());
         }
-        // Do NOT inject `kv_pin: true` on interactive streaming turns: warm_lane(),
-        // prefill_*_anchor(), and keepalive explicitly pin anchor slots. Leaving `kv_pin`
-        // unset on live turns allows KVMem duplex to route turns to `<owner>::turn`
-        // without clobbering the pinned system/tools anchor.
+        // Do NOT inject `kv_pin: true` on interactive streaming turns (or transient
+        // per-utterance `prefill_*_anchor()` calls): only static anchor warmups
+        // (`warm_lane()` / static anchor reseed) set `kv_pin: true`, keeping native
+        // `KvmemSessions` pin quota strictly reserved for read-only static anchors.
     }
 
     pub async fn complete_json_raw(
@@ -2297,6 +2403,149 @@ fn parse_tool_calls(v: &Value) -> Vec<ToolCall> {
         .collect()
 }
 
+fn warm_cache_lane(lane: &str, use_agent_anchor: bool) -> &str {
+    match lane {
+        "agent" if use_agent_anchor => "agent-anchor",
+        other => other,
+    }
+}
+
+fn static_anchor_reason(lane: &str) -> &'static str {
+    match lane {
+        "agent" | "agent-anchor" => "static_agent_anchor",
+        "fast" => "static_fast_anchor",
+        "compact" => "static_compact_anchor",
+        _ => "static_lane_anchor",
+    }
+}
+
+struct Fnv1a128(u128);
+
+impl Fnv1a128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn update_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u128;
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn update_len_prefixed(&mut self, bytes: &[u8]) {
+        self.update_bytes(&(bytes.len() as u64).to_le_bytes());
+        self.update_bytes(bytes);
+    }
+
+    fn update_canonical_json(&mut self, v: &Value) {
+        match v {
+            Value::Null => self.update_bytes(&[0x01]),
+            Value::Bool(b) => self.update_bytes(&[0x02, u8::from(*b)]),
+            Value::Number(n) => {
+                self.update_bytes(&[0x03]);
+                self.update_len_prefixed(n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                self.update_bytes(&[0x04]);
+                self.update_len_prefixed(s.as_bytes());
+            }
+            Value::Array(arr) => {
+                self.update_bytes(&[0x05]);
+                self.update_bytes(&(arr.len() as u64).to_le_bytes());
+                for item in arr {
+                    self.update_canonical_json(item);
+                }
+            }
+            Value::Object(map) => {
+                self.update_bytes(&[0x06]);
+                self.update_bytes(&(map.len() as u64).to_le_bytes());
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                for (k, val) in entries {
+                    self.update_len_prefixed(k.as_bytes());
+                    self.update_canonical_json(val);
+                }
+            }
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
+
+fn seed_fingerprint(
+    model: &str,
+    sys_prompt: &str,
+    seed_user: &str,
+    json_mode: bool,
+    tools: Option<&Value>,
+) -> String {
+    let mut h = Fnv1a128::new();
+    h.update_len_prefixed(model.as_bytes());
+    h.update_len_prefixed(sys_prompt.as_bytes());
+    h.update_len_prefixed(seed_user.as_bytes());
+    h.update_bytes(&[u8::from(json_mode)]);
+    match tools {
+        None => h.update_bytes(&[0x00]),
+        Some(v) => {
+            h.update_bytes(&[0x01]);
+            h.update_canonical_json(v);
+        }
+    }
+    h.finish_hex()
+}
+
+fn apply_capabilities_json(v: &Value, caps: &mut ServerCapabilities) {
+    caps.codesign_version = v["codesign_version"].as_u64().unwrap_or(0) as u32;
+    if let Some(feats) = v["features"].as_array() {
+        for f in feats.iter().filter_map(|x| x.as_str()) {
+            match f {
+                "priority_preempt" => caps.priority_preempt = true,
+                "priority_queue" => caps.priority_queue = true,
+                "tenant_isolation" => caps.tenant_isolation = true,
+                "prefill_only" => caps.prefill_only = true,
+                "server_interrupt" => caps.server_interrupt = true,
+                "pin_registry" => caps.pin_registry = true,
+                "native_kv_pin" | "kv_pin_native" => caps.kv_pin_native = true,
+                "vision_preencode" => caps.vision_preencode = true,
+                "sparse_context_paging" => caps.kvmem_sparse_paging = true,
+                "stale_vision_eviction" => caps.stale_vision_eviction = true,
+                _ => {}
+            }
+        }
+    }
+    if v["kv_pin_native"].as_bool() == Some(true) {
+        caps.kv_pin_native = true;
+    }
+    if let Some(mc) = v["max_context"].as_u64() {
+        caps.max_context = mc;
+    }
+    if let Some(kb) = v["kvmem_budget"].as_u64() {
+        caps.kvmem_budget = kb;
+    }
+    if let Some(sp) = v["kvmem_sparse_paging"].as_bool() {
+        caps.kvmem_sparse_paging = sp;
+    }
+    if v["stale_vision_keep_recent"].as_u64().unwrap_or(0) > 0 {
+        caps.stale_vision_eviction = true;
+    }
+    if let (Some(experts), Some(expert_slots)) =
+        (v["experts"].as_u64(), v["expert_slots"].as_u64())
+    {
+        if let Some(raw_pct) = expert_slots.saturating_mul(100).checked_div(experts) {
+            let all_cached = v["all_cached"].as_bool().unwrap_or(false)
+                || v["all_cached"].as_u64().unwrap_or(0) >= 1;
+            caps.expert_cache_pct = Some(raw_pct.min(100) as u8);
+            caps.tight_vram_moe = !all_cached && expert_slots.saturating_mul(3) < experts;
+        }
+    }
+}
+
 fn apply_metrics_capabilities(v: &Value, caps: &mut ServerCapabilities) {
     let Some(eng) = v.get("engine") else {
         return;
@@ -2630,6 +2879,586 @@ mod tests {
             payload.get("kv_pin").is_none(),
             "interactive turns must not inject kv_pin=true and overwrite pinned anchors"
         );
+    }
+
+    async fn spawn_mock_kv_router<F>(
+        handler: F,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str, &Value, usize) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_bg = calls.clone();
+        let handle = tokio::spawn(async move {
+            let mut chat_idx = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (head, body_bytes) = read_http_request(&mut sock).await;
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let body_json: Value = if body_bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
+                };
+                let idx = if path == "/v1/chat/completions" {
+                    let cur = chat_idx;
+                    chat_idx += 1;
+                    cur
+                } else {
+                    0
+                };
+                calls_bg.lock().unwrap().push((path.clone(), body_json.clone()));
+                let (status, resp_json) = handler(&path, &body_json, idx);
+                let resp_body = resp_json.to_string();
+                let status_text = if status == 200 { "OK" } else { "Not Found" };
+                let resp = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    status_text,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        (format!("http://{}", addr), calls, handle)
+    }
+
+    #[tokio::test]
+    async fn lane_key_maps_agent_anchor_separately_from_interactive_agent() {
+        let client = KvMemClient::new("http://127.0.0.1:18200", true, false);
+        assert_eq!(LANE_AGENT, "dive-agent");
+        assert_eq!(LANE_AGENT_ANCHOR, "dive-agent-anchor");
+        assert_eq!(
+            client.lane_key("agent-anchor").await.as_deref(),
+            Some(LANE_AGENT_ANCHOR)
+        );
+        assert_eq!(client.lane_key("agent").await.as_deref(), Some(LANE_AGENT));
+
+        // Even when steering without co-design, static agent-anchor never redirects to steer.
+        client.set_steering(true).await;
+        assert_eq!(
+            client.lane_key("agent-anchor").await.as_deref(),
+            Some(LANE_AGENT_ANCHOR)
+        );
+        assert_eq!(client.lane_key("agent").await.as_deref(), Some(LANE_STEER));
+    }
+
+    #[tokio::test]
+    async fn warm_lane_agent_uses_readonly_anchor_pin_and_interactive_turns_omit_pin() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, _body, _idx| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({
+                    "codesign_version": 1,
+                    "kv_pin_native": true,
+                    "features": ["priority_preempt", "prefill_only", "pin_registry", "native_kv_pin"]
+                }),
+            ),
+            "/health" => (200, json!({"status": "ok", "images": true})),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Ready."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 9600, "completion_tokens": 2}
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let sys = "You are the desktop agent.";
+        let tools = json!([{
+            "type": "function",
+            "function": {"name": "inspect_window", "parameters": {"type": "object"}}
+        }]);
+        let warmed = client
+            .warm_lane(
+                "agent",
+                "qwen4",
+                sys,
+                AGENT_SEED_USER,
+                false,
+                Some(tools.clone()),
+                16,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(warmed);
+        server.abort();
+
+        let logged = calls.lock().unwrap().clone();
+        let warm_req = logged
+            .iter()
+            .find(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b)
+            .expect("expected warm_lane chat completion request");
+        assert_eq!(warm_req["prompt_cache_key"], LANE_AGENT_ANCHOR);
+        assert_eq!(warm_req["kv_pin"], json!(true));
+        assert_eq!(warm_req["kv_reason"], "static_agent_anchor");
+        assert_eq!(warm_req["tools"], tools);
+        assert_eq!(
+            warm_req["messages"],
+            json!([
+                {"role": "system", "content": sys},
+                {"role": "user", "content": AGENT_SEED_USER}
+            ])
+        );
+
+        // anchored_messages prepends the exact [System, AGENT_SEED_USER, seed_assistant] prefix
+        // both for live turns and immediately after history reset().
+        let anchored = client
+            .anchored_messages("agent", sys, vec![json!({"role": "user", "content": "open browser"})])
+            .await;
+        assert_eq!(
+            anchored,
+            vec![
+                json!({"role": "system", "content": sys}),
+                json!({"role": "user", "content": AGENT_SEED_USER}),
+                json!({"role": "assistant", "content": "Ready."}),
+                json!({"role": "user", "content": "open browser"}),
+            ]
+        );
+        let anchored_after_reset = client.anchored_messages("agent", sys, Vec::new()).await;
+        assert_eq!(anchored_after_reset.len(), 3);
+        assert_eq!(anchored_after_reset[2]["content"], "Ready.");
+
+        // Interactive agent turn uses LANE_AGENT ("dive-agent") WITHOUT kv_pin.
+        let interactive_key = client.lane_key("agent").await.unwrap();
+        assert_eq!(interactive_key, LANE_AGENT);
+        let interactive_payload = json!({
+            "model": "qwen4",
+            "tools": tools,
+            "prompt_cache_key": interactive_key,
+            "messages": anchored
+        });
+        let (_, body_bytes) = client
+            .prepare_stream_request(LlmApiMode::OpenAiCompatible, &interactive_payload)
+            .await
+            .unwrap();
+        let prepared: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(prepared["prompt_cache_key"], LANE_AGENT);
+        assert_eq!(prepared["kv_priority"], "interactive");
+        assert!(
+            prepared.get("kv_pin").is_none(),
+            "interactive dive-agent turns must never set kv_pin"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_lane_tools_schema_change_invalidates_seed_and_rewarms_anchor() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, _body, idx| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({
+                    "codesign_version": 1,
+                    "kv_pin_native": true,
+                    "features": ["prefill_only", "native_kv_pin"]
+                }),
+            ),
+            "/health" => (200, json!({"status": "ok", "images": true})),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": format!("Ready-v{}", idx + 1)},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 9600, "completion_tokens": 2}
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let sys = "Identical system prompt.";
+        let tools_v1 = json!([{
+            "type": "function",
+            "function": {"name": "inspect_window", "description": "Inspect UIA", "parameters": {"type": "object"}}
+        }]);
+        // Same schema with reordered object keys must NOT spuriously invalidate.
+        let tools_v1_reordered: Value = serde_json::from_str(
+            r#"[{"function":{"parameters":{"type":"object"},"description":"Inspect UIA","name":"inspect_window"},"type":"function"}]"#,
+        )
+        .unwrap();
+        let tools_v2 = json!([
+            {
+                "type": "function",
+                "function": {"name": "inspect_window", "description": "Inspect UIA", "parameters": {"type": "object"}}
+            },
+            {
+                "type": "function",
+                "function": {"name": "delegate_worker", "description": "Delegate task", "parameters": {"type": "object"}}
+            }
+        ]);
+
+        assert!(client
+            .warm_agent_anchor("qwen4", sys, tools_v1, CancellationToken::new())
+            .await
+            .unwrap());
+        assert!(client
+            .warm_agent_anchor("qwen4", sys, tools_v1_reordered, CancellationToken::new())
+            .await
+            .unwrap());
+        {
+            let logged = calls.lock().unwrap();
+            let chat_reqs: Vec<&Value> = logged
+                .iter()
+                .filter(|(p, _)| p == "/v1/chat/completions")
+                .map(|(_, b)| b)
+                .collect();
+            assert_eq!(
+                chat_reqs.len(),
+                1,
+                "identical (sys_prompt, tools) must hit cached LaneSeed"
+            );
+        }
+
+        // Changing tools (while sys_prompt stays identical!) must invalidate and re-warm anchor.
+        assert!(client
+            .warm_agent_anchor("qwen4", sys, tools_v2.clone(), CancellationToken::new())
+            .await
+            .unwrap());
+        server.abort();
+
+        let logged = calls.lock().unwrap().clone();
+        let chat_reqs: Vec<&Value> = logged
+            .iter()
+            .filter(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(
+            chat_reqs.len(),
+            2,
+            "tools schema change must trigger fresh dive-agent-anchor warmup"
+        );
+        assert_eq!(chat_reqs[1]["prompt_cache_key"], LANE_AGENT_ANCHOR);
+        assert_eq!(chat_reqs[1]["kv_pin"], json!(true));
+        assert_eq!(chat_reqs[1]["kv_reason"], "static_agent_anchor");
+        assert_eq!(chat_reqs[1]["tools"], tools_v2);
+
+        let anchored = client.anchored_messages("agent", sys, Vec::new()).await;
+        assert_eq!(anchored[2]["content"], "Ready-v2");
+    }
+
+    #[tokio::test]
+    async fn speculative_live_prefills_never_send_kv_pin() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, _body, _idx| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({
+                    "codesign_version": 1,
+                    "kv_pin_native": true,
+                    "features": ["priority_preempt", "prefill_only", "pin_registry", "native_kv_pin"]
+                }),
+            ),
+            "/health" => (200, json!({"status": "ok", "images": true})),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1200, "completion_tokens": 0},
+                    "kv_duplex": {"status": "prefilled", "prompt_tokens": 1200, "cached_tokens": 900, "prefill_ms": 25.0, "preempted": false}
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let screen_res = client
+            .prefill_screen_anchor("qwen4", "compact sys", "w1", "Browser", "screen ctx".into())
+            .await
+            .unwrap();
+        assert_eq!(screen_res.status, "prefilled");
+
+        let agent_res = client
+            .prefill_agent_anchor(
+                "qwen4",
+                "agent sys",
+                json!([]),
+                "w1",
+                "Browser",
+                "agent ctx".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent_res.status, "prefilled");
+        server.abort();
+
+        let logged = calls.lock().unwrap();
+        let chat_reqs: Vec<&Value> = logged
+            .iter()
+            .filter(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b)
+            .collect();
+        assert_eq!(chat_reqs.len(), 2);
+
+        assert_eq!(chat_reqs[0]["prompt_cache_key"], LANE_COMPACT_LIVE);
+        assert_eq!(chat_reqs[0]["prefill_only"], json!(true));
+        assert!(
+            chat_reqs[0].get("kv_pin").is_none(),
+            "prefill_screen_anchor must not set kv_pin (transient per-utterance lane)"
+        );
+
+        assert_eq!(chat_reqs[1]["prompt_cache_key"], LANE_AGENT_LIVE);
+        assert_eq!(chat_reqs[1]["prefill_only"], json!(true));
+        assert!(
+            chat_reqs[1].get("kv_pin").is_none(),
+            "prefill_agent_anchor must not set kv_pin (transient per-utterance lane)"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_capabilities_parses_kv_pin_native_top_level_and_feature() {
+        // 1) Top-level `"kv_pin_native": true`
+        let (url_top, _, srv_top) = spawn_mock_kv_router(|path, _, _| match path {
+            "/v1/kv/capabilities" => (200, json!({"codesign_version": 1, "kv_pin_native": true})),
+            _ => (404, json!({})),
+        })
+        .await;
+        let caps_top = KvMemClient::new(url_top, true, false)
+            .probe_capabilities()
+            .await;
+        srv_top.abort();
+        assert!(caps_top.probed);
+        assert!(caps_top.kv_pin_native);
+
+        // 2) Feature list `"features": ["native_kv_pin"]`
+        let (url_feat, _, srv_feat) = spawn_mock_kv_router(|path, _, _| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({"codesign_version": 1, "features": ["prefill_only", "native_kv_pin"]}),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+        let caps_feat = KvMemClient::new(url_feat, true, false)
+            .probe_capabilities()
+            .await;
+        srv_feat.abort();
+        assert!(caps_feat.probed);
+        assert!(caps_feat.prefill_only);
+        assert!(caps_feat.kv_pin_native);
+
+        // 3) Older server without native pin advertisement
+        let (url_old, _, srv_old) = spawn_mock_kv_router(|path, _, _| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({"codesign_version": 1, "features": ["prefill_only", "pin_registry"]}),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+        let caps_old = KvMemClient::new(url_old, true, false)
+            .probe_capabilities()
+            .await;
+        srv_old.abort();
+        assert!(caps_old.probed);
+        assert!(caps_old.pin_registry);
+        assert!(!caps_old.kv_pin_native);
+    }
+
+    #[tokio::test]
+    async fn schedule_keepalive_skips_age_pings_when_kv_pin_native_and_honors_reseed() {
+        let return_skipped_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy_flag = return_skipped_busy.clone();
+        let (url, calls, server) = spawn_mock_kv_router(move |path, body, _idx| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({
+                    "codesign_version": 1,
+                    "kv_pin_native": true,
+                    "features": ["priority_preempt", "prefill_only", "pin_registry", "native_kv_pin"]
+                }),
+            ),
+            "/health" => (200, json!({"status": "ok", "images": true})),
+            "/metrics" => (200, json!({"live": {"state": "idle", "queued": 0}})),
+            "/v1/chat/completions" => {
+                if body["prefill_only"].as_bool() == Some(true) {
+                    let busy = busy_flag.load(std::sync::atomic::Ordering::SeqCst);
+                    (
+                        200,
+                        json!({
+                            "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 9600, "completion_tokens": 0},
+                            "kv_duplex": {
+                                "status": if busy { "skipped_busy" } else { "prefilled" },
+                                "prompt_tokens": 9600,
+                                "cached_tokens": 0,
+                                "prefill_ms": 40.0,
+                                "preempted": false
+                            }
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "choices": [{"message": {"role": "assistant", "content": "Ready."}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 9600, "completion_tokens": 2}
+                        }),
+                    )
+                }
+            }
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, true);
+        let sys = "Agent system prompt.";
+        let tools = json!([{
+            "type": "function",
+            "function": {"name": "click_point", "parameters": {"type": "object"}}
+        }]);
+        assert!(client
+            .warm_agent_anchor("qwen4", sys, tools.clone(), CancellationToken::new())
+            .await
+            .unwrap());
+
+        // Clear recorded setup requests, age the lane well past threshold (>= 5), and verify
+        // schedule_keepalive sends ZERO pings/metrics checks when kv_pin_native == true.
+        calls.lock().unwrap().clear();
+        for _ in 0..8 {
+            client.touch_lane("fast", true).await;
+        }
+        client.schedule_keepalive("qwen4".into(), 20);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "kv_pin_native server must skip routine age keepalive pings completely"
+        );
+
+        // Now simulate an unexpected eviction (`cached_tokens == 0` on >=500 prompt tokens).
+        client
+            .observe_usage(
+                "agent",
+                &Usage {
+                    prompt_tokens: 9600,
+                    completion_tokens: 12,
+                    cached_tokens: 0,
+                },
+            )
+            .await;
+
+        // First test skipped_busy: needs_reseed must remain pending for retry.
+        return_skipped_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        client.schedule_keepalive("qwen4".into(), 20);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            client.state.lock().await.needs_reseed.contains("agent"),
+            "skipped_busy prefill reseed must keep needs_reseed pending"
+        );
+
+        // Next idle window succeeds and re-anchors dive-agent-anchor with [System, seed_user, seed_assistant] + tools.
+        calls.lock().unwrap().clear();
+        return_skipped_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        client.schedule_keepalive("qwen4".into(), 20);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        server.abort();
+
+        let logged = calls.lock().unwrap().clone();
+        let reseed_req = logged
+            .iter()
+            .find(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b)
+            .expect("explicit needs_reseed must still trigger re-anchor on kv_pin_native server");
+        assert_eq!(reseed_req["prompt_cache_key"], LANE_AGENT_ANCHOR);
+        assert_eq!(reseed_req["kv_pin"], json!(true));
+        assert_eq!(reseed_req["kv_reason"], "static_agent_anchor");
+        assert_eq!(reseed_req["prefill_only"], json!(true));
+        assert_eq!(reseed_req["max_tokens"], json!(0));
+        assert_eq!(reseed_req["kv_priority"], "background");
+        assert_eq!(reseed_req["tools"], tools);
+        assert_eq!(
+            reseed_req["messages"],
+            json!([
+                {"role": "system", "content": sys},
+                {"role": "user", "content": AGENT_SEED_USER},
+                {"role": "assistant", "content": "Ready."}
+            ])
+        );
+        assert!(
+            !client.state.lock().await.needs_reseed.contains("agent"),
+            "successful re-anchor must clear needs_reseed"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_keepalive_preserves_legacy_age_ping_without_kv_pin_native() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, body, _idx| match path {
+            "/v1/kv/capabilities" => (
+                200,
+                json!({
+                    "codesign_version": 1,
+                    "features": ["priority_preempt", "prefill_only", "pin_registry"]
+                }),
+            ),
+            "/health" => (200, json!({"status": "ok", "images": true})),
+            "/metrics" => (200, json!({"live": {"state": "idle", "queued": 0}})),
+            "/v1/chat/completions" => {
+                if body["prefill_only"].as_bool() == Some(true) {
+                    (
+                        200,
+                        json!({
+                            "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 9620, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 9600}}
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "choices": [{"message": {"role": "assistant", "content": "Ready."}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 9600, "completion_tokens": 2}
+                        }),
+                    )
+                }
+            }
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, true);
+        assert!(client
+            .warm_agent_anchor("qwen4", "legacy sys", json!([]), CancellationToken::new())
+            .await
+            .unwrap());
+        assert!(!client.capabilities().await.kv_pin_native);
+
+        calls.lock().unwrap().clear();
+        for _ in 0..6 {
+            client.touch_lane("fast", true).await;
+        }
+        client.schedule_keepalive("qwen4".into(), 20);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        server.abort();
+
+        let logged = calls.lock().unwrap();
+        let ping_req = logged
+            .iter()
+            .find(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b)
+            .expect("older servers without kv_pin_native must retain legacy age keepalive ping");
+        assert_eq!(ping_req["prompt_cache_key"], LANE_AGENT_ANCHOR);
+        assert_eq!(ping_req["prefill_only"], json!(true));
+        assert_eq!(ping_req["kv_priority"], "background");
+        assert_eq!(ping_req["kv_pin"], json!(true));
     }
 
     #[tokio::test]
@@ -3691,5 +4520,42 @@ mod tests {
             chain,
             msg
         );
+    }
+
+    #[tokio::test]
+    async fn standard_server_without_codesign_keeps_agent_warmup_on_lane_agent() {
+        let (url, calls, server) = spawn_mock_kv_router(|path, _body, _idx| match path {
+            "/v1/kv/capabilities" => (404, json!({})),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "choices": [{"message": {"role": "assistant", "content": "Ready."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 600, "completion_tokens": 2}
+                }),
+            ),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let tools = json!([{"type": "function", "function": {"name": "click_point"}}]);
+        assert!(client
+            .warm_agent_anchor("gpt-test", "Agent sys", tools, CancellationToken::new())
+            .await
+            .unwrap());
+        server.abort();
+
+        let req = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| p == "/v1/chat/completions")
+            .map(|(_, b)| b.clone())
+            .expect("warmup request must be sent");
+        assert_eq!(
+            req["prompt_cache_key"], LANE_AGENT,
+            "non-KVMem servers must keep agent warmup on LANE_AGENT for same-key cache hits"
+        );
+        assert!(req.get("kv_pin").is_none());
     }
 }
