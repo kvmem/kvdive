@@ -19,4 +19,4 @@ tracing.workspace = true
 base64.workspace = true
 image.workspace = true
 libc = "0.2"
-x11rb = { version = "0.13", features = ["composite", "xtest", "randr", "shape", "shm"] }
+x11rb = { version = "0.13", features = ["composite", "xtest", "randr", "shape", "shm", "damage", "xfixes"] }

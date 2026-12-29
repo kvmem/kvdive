@@ -1,7 +1,7 @@
 mod draw;
 mod exec;
 mod final_verify;
-mod guardrails;
+pub(crate) mod guardrails;
 mod reanchor;
 mod schema;
 mod tools_io;
@@ -11,10 +11,15 @@ mod visual_som;
 
 pub use visual_som::{format_som_table, propose_som_candidates, SomCandidate};
 
-pub use guardrails::{has_gui_lock_file, is_destructive_gui_target, is_file_write_locked};
+pub use guardrails::{
+    has_gui_lock_file, is_destructive_gui_target, is_file_write_locked,
+    spoken_requests_destructive_or_outbound,
+};
 pub(crate) use draw::compile_draw_strokes;
 pub(crate) use exec::parse_completed_strokes_from_err;
-pub(crate) use guardrails::{assemble_send_keys_chords, parse_window_bounds};
+pub(crate) use guardrails::{
+    assemble_send_keys_chords, parse_window_bounds, visual_click_confirm_label,
+};
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
 pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
@@ -698,7 +703,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Always pass the exact `workdir` if the user mentions a directory path, combine ALL file/office requirements of the turn into ONE single `delegate_worker` call (never split a single deliverable across multiple duplicate calls), and include every input path, exact URL, exact output filename, formula/format rule, and negative constraint verbatim inside `task`."
+                "- Always pass the exact `workdir` if the user mentions a directory path, and include every input path, exact URL, exact output filename, formula/format rule, and negative constraint verbatim inside `task`. Avoid splitting identical file work across duplicate calls, EXCEPT in two-stage cross-app workflows where you first read local input file(s), then perform live browser/GUI form submission, and then call `delegate_worker` a second time to write a local output file containing post-submission results (e.g. a confirmation code or submitted summary). NEVER launch a GUI text editor just to create or save local `.txt`/`.md`/`.csv`/`.json` output files — always write them cleanly via `delegate_worker`."
                     .into(),
             );
             lines.push(
@@ -706,7 +711,7 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
-                "- Once `delegate_worker` returns `accepted: true` (background started/queued) or `ok: true` with deliverables ready, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open files. Whenever the user corrects, clarifies, or supersedes a running/queued background job (e.g. fixing a misheard name or topic), ALWAYS pass `replace_job_id=\"bg-X\"` in `delegate_worker` so the obsolete job is cancelled immediately instead of wasting GPU. Use `worker_jobs(action=\"status\"|\"cancel\")` at most ONCE per turn when asked — NEVER poll `worker_jobs(status)` in a loop. On stalled/unloading webpages, NEVER spam `F5`/`Ctrl+Shift+R` more than once or twice; stop and report/diagnose proxy or network connectivity instead. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
+                "- Cross-app hybrid tasks: when a request references local input file(s) (e.g. `.md`, `.txt`, `.csv`, `.json`) AND also asks to fill forms or click buttons on a live browser/GUI window, call `delegate_worker` FIRST to read/extract the exact data (and write any requested local output file(s) that do not depend on post-submit UI responses) — NEVER invent or hallucinate form entries from memory before reading the local file! Once `delegate_worker` returns `accepted: true` (background started/queued), or `ok: true` when NO remaining live browser/GUI steps or post-submit output files were requested, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open generated files. Conversely, if live browser/GUI form entries or button clicks are still needed after `delegate_worker` returns the extracted data, complete those live GUI steps immediately (and if a local output file must record a post-submit confirmation code or final reply, call `delegate_worker` once more to write that file cleanly) before replying. Whenever the user corrects, clarifies, or supersedes a running/queued background job (e.g. fixing a misheard name or topic), ALWAYS pass `replace_job_id=\"bg-X\"` in `delegate_worker` so the obsolete job is cancelled immediately instead of wasting GPU. Use `worker_jobs(action=\"status\"|\"cancel\")` at most ONCE per turn when asked — NEVER poll `worker_jobs(status)` in a loop. On stalled/unloading webpages, NEVER spam `F5`/`Ctrl+Shift+R` more than once or twice; stop and report/diagnose proxy or network connectivity instead. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
                     .into(),
             );
         } else if cfg.shell_actions {
@@ -1149,12 +1154,64 @@ impl AgentSession {
             task_parts.push(h.to_string());
         }
         task_parts.push(prompt.to_string());
+        let default_cwd = focused.and_then(|w| w.folder.clone());
+        let mut open_doc_paths: Vec<String> = Vec::new();
+        if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
+            open_doc_paths.push(fp);
+        }
+        if let Some(f) = focused {
+            for sp in &f.selected_files {
+                if !open_doc_paths.iter().any(|x| x == sp) {
+                    open_doc_paths.push(sp.clone());
+                }
+            }
+        }
+        for w in others {
+            if let Some(fp) = &w.doc_path {
+                if !open_doc_paths.iter().any(|x| x == fp) {
+                    open_doc_paths.push(fp.clone());
+                }
+            }
+        }
+
+        let mut unread_input_files = if cfg.shell_actions || cfg.worker.is_some() {
+            final_verify::extract_requested_input_files(
+                prompt,
+                default_cwd.as_deref(),
+                &open_doc_paths,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut input_file_grounding_nudged = false;
+
         if dirty_state_notice {
             task_parts.push(VISUAL_DIRTY_STATE_NOTICE.to_string());
+        }
+        if !unread_input_files.is_empty() {
+            let paths_preview = unread_input_files
+                .iter()
+                .take(3)
+                .map(|p| format!("\"{}\"", p.display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if cfg.worker.is_some() {
+                task_parts.push(format!(
+                    "[LOCAL FILE GROUNDING: The request references existing local input file(s) ({}) not visible in the current window. Call `delegate_worker` FIRST to read/extract their exact contents (and write any requested output file that does not depend on a post-submit UI response) before filling any form or typing entries — NEVER invent or guess values from memory, and ALWAYS use `delegate_worker` (never launch a GUI text editor) to write/save any requested local output file.]",
+                    paths_preview
+                ));
+            } else {
+                task_parts.push(format!(
+                    "[LOCAL FILE GROUNDING: The request references existing local input file(s) ({}) not visible in the current window. Read them FIRST via `read_file` before filling any form, typing entries, or clicking submit — NEVER invent or guess values from memory, and write any requested local output file via `write_file` before replying.]",
+                    paths_preview
+                ));
+            }
         }
         if turn1_visual.is_some() {
             if dirty_fresh_captured && !visual_only_window {
                 task_parts.push("[LIVE SCREENSHOT #1 — refreshed live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders. Use this fresh image as your current visual reference; you may still use inspect_window/act_control for named UI controls or click_point/drag_point/scroll/send_keys for visual elements.]".to_string());
+            } else if !unread_input_files.is_empty() {
+                task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; after reading the referenced local input file(s) first, interact directly with the window via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first.]".to_string());
             } else {
                 task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
             }
@@ -1230,26 +1287,6 @@ impl AgentSession {
                 .push(json!({"role": "user", "content": user_msg}));
         }
 
-        let default_cwd = focused.and_then(|w| w.folder.clone());
-        let mut open_doc_paths: Vec<String> = Vec::new();
-        if let Some(fp) = focused.and_then(|w| w.doc_path.clone()) {
-            open_doc_paths.push(fp);
-        }
-        if let Some(f) = focused {
-            for sp in &f.selected_files {
-                if !open_doc_paths.iter().any(|x| x == sp) {
-                    open_doc_paths.push(sp.clone());
-                }
-            }
-        }
-        for w in others {
-            if let Some(fp) = &w.doc_path {
-                if !open_doc_paths.iter().any(|x| x == fp) {
-                    open_doc_paths.push(fp.clone());
-                }
-            }
-        }
-
         let mut calls = 0usize;
         let mut steps = Vec::new();
         let mut cycle_records: Vec<CycleStepRecord> = Vec::new();
@@ -1260,6 +1297,7 @@ impl AgentSession {
         let mut visual_noop_nudged = false;
         let mut last_noop_click_pt: Option<(i32, i32)> = None;
         let mut last_noop_req_pt: Option<(i32, i32)> = None;
+        let mut last_noop_was_drag = false;
         let mut nearby_noop_streak = 0usize;
         let mut nearby_noop_nudged = false;
         let mut total_no_change_streak = 0usize;
@@ -1289,6 +1327,7 @@ impl AgentSession {
         let mut prev_call_had_prefix_hit = false;
         let mut last_clicked_control: Option<String> = None;
         let mut stopped_by_repeat = false;
+        let mut hard_block_repeat = false;
         let mut same_out_streak = 0usize;
         let mut same_out_nudged = false;
         let mut same_out_nudges_total = 0usize;
@@ -1304,7 +1343,8 @@ impl AgentSession {
         let mut worker_already_opened = false;
         let mut worker_timed_out = false;
         let mut worker_attempts = 0usize;
-        let mut post_worker_steps = 0usize;
+        let mut post_worker_churn_steps = 0usize;
+        let mut post_worker_total_steps = 0usize;
         let mut worker_status_polls = 0usize;
         let mut reload_key_attempts = 0usize;
         let mut adaptive_think_reason: Option<&'static str> = None;
@@ -1320,7 +1360,6 @@ impl AgentSession {
         let mut saw_explicit_save_after_edit = false;
         let mut visual_mutations = 0usize;
         let mut commit_action_performed = false;
-        let mut last_visual_unlabeled_click = false;
         let mut final_verify_nudged = false;
 
         let max_ctx = caps.effective_max_context();
@@ -1630,8 +1669,7 @@ impl AgentSession {
                             saw_explicit_save_after_edit,
                             visual_only_window,
                             visual_mutations,
-                            commit_action_performed: commit_action_performed
-                                || (visual_only_window && last_visual_unlabeled_click),
+                            commit_action_performed,
                             took_screenshot_this_turn,
                             action_since_last_shot,
                             active_window_title: active_title_opt.as_deref(),
@@ -1889,6 +1927,14 @@ impl AgentSession {
                     if !is_err && is_visual_mutating_tool(&tc.name) {
                         self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
                     }
+                    if !is_err
+                        && matches!(
+                            tc.name.as_str(),
+                            "read_file" | "run_command" | "open_file" | "delegate_worker"
+                        )
+                    {
+                        unread_input_files.clear();
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -1961,7 +2007,7 @@ impl AgentSession {
                                         model_img = decorated;
                                         last_region = None;
                                         img_caption = format!(
-                                            "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            "[LIVE SCREENSHOT #{} — current window state; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY]",
                                             screenshot_seq
                                         );
                                     } else {
@@ -2063,7 +2109,8 @@ impl AgentSession {
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
-                        && (worker_deliverables_done || worker_attempts >= 2)
+                        && ((worker_deliverables_done && !final_verify_nudged)
+                            || worker_attempts >= if final_verify_nudged { 3 } else { 2 })
                     {
                         (
                             "error: delegate_worker limit reached for this turn (deliverables already produced or max 2 worker invocations reached); reply concisely with the verified status now.".into(),
@@ -2155,9 +2202,34 @@ impl AgentSession {
                                     && is_browser_reload_send_keys(&args);
                                 let blocked_reload_spam =
                                     is_reload_keys && reload_key_attempts >= 2;
-                                if blocked_worker_poll {
+                                let blocked_unread_file_typing = !unread_input_files.is_empty()
+                                    && !input_file_grounding_nudged
+                                    && is_non_url_gui_typing_call(&tc.name, &args);
+                                if blocked_unread_file_typing {
+                                    input_file_grounding_nudged = true;
+                                    let paths_preview = unread_input_files
+                                        .iter()
+                                        .take(3)
+                                        .map(|p| format!("\"{}\"", p.display()))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let read_hint = if cfg.worker.is_some() {
+                                        "Call `delegate_worker(...)` FIRST to read the referenced local input file(s) and write any requested local output file(s), then complete the live browser/GUI form using those verified values."
+                                    } else {
+                                        "Call `read_file(...)` FIRST to read the exact contents of the referenced local input file(s) before typing or submitting anything in the window."
+                                    };
+                                    (
+                                        format!(
+                                            "error: BLOCKED premature GUI text entry before reading referenced local input file(s) [{}]. {} NEVER invent or guess form values from memory.",
+                                            paths_preview, read_hint
+                                        ),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_worker_poll {
                                     worker_status_polls += 1;
                                     stopped_by_repeat = true;
+                                    hard_block_repeat = true;
                                     (
                                         json!({
                                             "ok": false,
@@ -2171,6 +2243,7 @@ impl AgentSession {
                                 } else if blocked_reload_spam {
                                     reload_key_attempts += 1;
                                     stopped_by_repeat = true;
+                                    hard_block_repeat = true;
                                     (
                                         json!({
                                             "ok": false,
@@ -2337,6 +2410,14 @@ impl AgentSession {
                     } else if is_action_tool && tc.name != "screenshot" {
                         reload_key_attempts = 0;
                     }
+                    if !is_err
+                        && matches!(
+                            tc.name.as_str(),
+                            "read_file" | "run_command" | "open_file" | "delegate_worker"
+                        )
+                    {
+                        unread_input_files.clear();
+                    }
                     if tc.name == "delegate_worker" {
                         // Only count actual worker executions (not fast path-typo validation errors).
                         if let Ok(v) = serde_json::from_str::<Value>(&out_text) {
@@ -2369,7 +2450,32 @@ impl AgentSession {
                             }
                         }
                     } else if worker_deliverables_done {
-                        post_worker_steps += 1;
+                        post_worker_total_steps += 1;
+                        let is_redundant_inspect_or_reopen = matches!(
+                            tc.name.as_str(),
+                            "launch_app"
+                                | "list_windows"
+                                | "open_file"
+                                | "preview_doc"
+                                | "inspect_window"
+                                | "screenshot"
+                        );
+                        if is_redundant_inspect_or_reopen {
+                            post_worker_churn_steps += 1;
+                        } else if !is_err
+                            && matches!(
+                                tc.name.as_str(),
+                                "click_point"
+                                    | "drag_point"
+                                    | "draw_path"
+                                    | "act_control"
+                                    | "send_keys"
+                                    | "paste_text"
+                                    | "scroll"
+                            )
+                        {
+                            post_worker_churn_steps = 0;
+                        }
                     }
                     if tc.name == "drag_point"
                         && is_err
@@ -2420,15 +2526,6 @@ impl AgentSession {
                             "click_point" | "drag_point" | "draw_path"
                         ) {
                             visual_mutations += 1;
-                            last_visual_unlabeled_click = tc.name == "click_point"
-                                && serde_json::from_str::<Value>(&tc.arguments)
-                                    .ok()
-                                    .and_then(|a| {
-                                        a.get("target")
-                                            .and_then(|v| v.as_str())
-                                            .map(|s| s.trim().is_empty())
-                                    })
-                                    .unwrap_or(true);
                         }
                         if matches!(tc.name.as_str(), "drag_point" | "send_keys")
                             && !out_text.contains("\"no_op\":true")
@@ -2787,7 +2884,7 @@ impl AgentSession {
                                     let som_line = format_som_table(&last_som_candidates);
                                     img_caption = if som_line.is_empty() {
                                         format!(
-                                            "[LIVE SCREENSHOT #{} — current window state; read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
+                                            "[LIVE SCREENSHOT #{} — current window state; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY]",
                                             screenshot_seq
                                         )
                                     } else {
@@ -2837,11 +2934,17 @@ impl AgentSession {
                                 .get("active_window_id")
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("");
-                            let switched_away = v.get("title_changed").and_then(|x| x.as_bool())
+                            let active_wid_changed = v
+                                .get("active_window_changed")
+                                .and_then(|x| x.as_bool())
                                 == Some(true)
                                 || (!active_wid.is_empty()
                                     && !clicked_wid.is_empty()
                                     && active_wid != clicked_wid);
+                            let title_changed_now =
+                                v.get("title_changed").and_then(|x| x.as_bool()) == Some(true);
+                            let in_window_nav = title_changed_now && !active_wid_changed;
+                            let switched_away = active_wid_changed;
                             if switched_away {
                                 last_visual = None;
                                 latest_state_digest = None;
@@ -2850,6 +2953,23 @@ impl AgentSession {
                                 last_som_candidates.clear();
                                 visual_only_window = false;
                                 skip_uia_diff_canvas = false;
+                            } else if in_window_nav {
+                                // Same window navigated to another tab/page: drop stale pixel frame
+                                // and crosshair from the previous tab, while preserving
+                                // `visual_only_window` when `last_ctrl_map` is empty (0-UIA window)
+                                // so post-navigation auto-screenshots remain enabled.
+                                if last_ctrl_map.is_empty() {
+                                    if last_visual.is_some() {
+                                        visual_only_window = true;
+                                    }
+                                } else {
+                                    visual_only_window = false;
+                                    skip_uia_diff_canvas = false;
+                                }
+                                last_visual = None;
+                                last_pointer = None;
+                                just_zoomed_win = None;
+                                last_som_candidates.clear();
                             } else if let (Some(wid), Some(arr)) = (
                                 v.get("window_id").and_then(|x| x.as_str()),
                                 v.get("clicked").and_then(|x| x.as_array()),
@@ -2900,6 +3020,10 @@ impl AgentSession {
                                 .get("button")
                                 .and_then(|x| x.as_str())
                                 .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
+                            let is_zero_uia_tab_nav = tc.name == "send_keys"
+                                && v.get("tab_nav_shortcut").and_then(|x| x.as_bool())
+                                    == Some(true)
+                                && (visual_only_window || last_ctrl_map.is_empty());
                             let send_keys_allows_auto = if tc.name == "send_keys" {
                                 let has_mod = v
                                     .get("has_modifier")
@@ -2924,14 +3048,16 @@ impl AgentSession {
                                                     .is_some_and(|s| s.contains("value="))
                                             })
                                         });
-                                (!has_mod || is_canvas_edit)
+                                ((!has_mod || is_canvas_edit)
                                     && (visual_only_window
-                                        || (last_visual.is_some() && !has_editable_ui_diff))
+                                        || (last_visual.is_some() && !has_editable_ui_diff)))
+                                    || is_zero_uia_tab_nav
                             } else {
                                 true
                             };
                             let force_canvas_auto_shot =
-                                matches!(tc.name.as_str(), "draw_path" | "drag_point");
+                                matches!(tc.name.as_str(), "draw_path" | "drag_point")
+                                    || is_zero_uia_tab_nav;
                             if is_last_in_batch
                                 && include_vision
                                 && img_opt.is_none()
@@ -3220,12 +3346,12 @@ impl AgentSession {
                                             };
                                             img_caption = if som_line.is_empty() {
                                                 format!(
-                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; inspect ONLY this latest image and proceed directly without calling screenshot() again]",
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY and proceed directly without calling screenshot() again]",
                                                     screenshot_seq
                                                 )
                                             } else {
                                                 format!(
-                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first]\n{}",
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; read normalized 0..1000 coordinates off the 100..900 border rulers (NEVER raw pixels), pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first]\n{}",
                                                     screenshot_seq, som_line
                                                 )
                                             };
@@ -3518,9 +3644,11 @@ impl AgentSession {
                             });
                             if near_clicked || near_req {
                                 nearby_noop_streak += 1;
+                                last_noop_was_drag = tc.name == "drag_point";
                             } else if clicked_pt.is_some() || req_pt.is_some() {
                                 last_noop_click_pt = clicked_pt;
                                 last_noop_req_pt = req_pt;
+                                last_noop_was_drag = tc.name == "drag_point";
                                 nearby_noop_streak = 1;
                                 nearby_noop_nudged = false;
                             }
@@ -3531,6 +3659,7 @@ impl AgentSession {
                         visual_noop_nudged = false;
                         last_noop_click_pt = None;
                         last_noop_req_pt = None;
+                        last_noop_was_drag = false;
                         nearby_noop_streak = 0;
                         nearby_noop_nudged = false;
                     }
@@ -3800,6 +3929,14 @@ impl AgentSession {
                     {
                         self.visual_dirty = None;
                     }
+                    if !is_err
+                        && matches!(
+                            tc.name.as_str(),
+                            "read_file" | "run_command" | "open_file" | "delegate_worker"
+                        )
+                    {
+                        unread_input_files.clear();
+                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -3931,12 +4068,20 @@ impl AgentSession {
                 let (nx, ny) = last_noop_click_pt
                     .or(last_noop_req_pt)
                     .unwrap_or((0, 0));
-                self.history.push(json!({
-                    "role": "user",
-                    "content": format!(
+                let nudge = if last_noop_was_drag {
+                    format!(
+                        "SYSTEM CHECK: Your last 2 `drag_point` calls starting near ({}, {}) both produced `visual_changed=false`. Do NOT assume a popup is blocking input — compare the red start crosshair `({},{})` on the latest screenshot against the 100..900 border rulers (red dashed lines = 500,500; NEVER use raw pixel coords) and shift `(from_x, from_y)` directly onto the draggable knob/item center (or, for a slider track, call `click_point(x, y, refine=false)` directly at the desired position along the track instead of dragging).",
+                        nx, ny, nx, ny
+                    )
+                } else {
+                    format!(
                         "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or pick a distinct Set-of-Mark `#id` / different target cell instead of nudging nearby again.",
                         nx, ny
                     )
+                };
+                self.history.push(json!({
+                    "role": "user",
+                    "content": nudge
                 }));
             } else if draw_unchanged_in_batch
                 && total_no_change_streak >= 2
@@ -3995,19 +4140,66 @@ impl AgentSession {
             if worker_async_started
                 || worker_already_opened
                 || worker_timed_out
-                || post_worker_steps >= 3
+                || post_worker_churn_steps >= 3
+                || post_worker_total_steps >= 20
             {
                 tracing::info!(
-                    "agent concluding turn after worker delegation (async={}, already_opened={}, timed_out={}, post_steps={})",
+                    "agent concluding turn after worker delegation (async={}, already_opened={}, timed_out={}, post_churn={}, post_total={})",
                     worker_async_started,
                     worker_already_opened,
                     worker_timed_out,
-                    post_worker_steps
+                    post_worker_churn_steps,
+                    post_worker_total_steps
                 );
                 break;
             }
 
             if stopped_by_repeat {
+                let pending_verify_nudge = if !final_verify_nudged && !hard_block_repeat {
+                    final_verify::check_uncommitted_ui_action(
+                        prompt,
+                        "",
+                        &last_ctrl_map,
+                        visual_only_window,
+                        visual_mutations,
+                        commit_action_performed,
+                    )
+                    .or_else(|| {
+                        final_verify::check_multi_subgoal_visual_checklist(
+                            prompt,
+                            "",
+                            visual_only_window,
+                            visual_mutations,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(nudge) = pending_verify_nudge {
+                    tracing::warn!(
+                        "agent granting one final verification nudge turn before stopped_by_repeat exit: {}",
+                        nudge.chars().take(120).collect::<String>()
+                    );
+                    final_verify_nudged = true;
+                    stopped_by_repeat = false;
+                    repeat_count = 0;
+                    exact_sig_streak = 0;
+                    visual_noop_streak = 0;
+                    nearby_noop_streak = 0;
+                    total_no_change_streak = 0;
+                    no_change_streak = 0;
+                    recent_idempotent_sigs.clear();
+                    adaptive_think_reason = Some("stuck_recovery");
+                    retry_temperature = Some(0.2);
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "SYSTEM CHECK: Repeated attempts on `{}` stopped making progress — move ON from that stuck gesture immediately. {}",
+                            last_tool_name, nudge
+                        )
+                    }));
+                    continue 'agent_loop;
+                }
                 tracing::info!(
                     "agent detected repeated identical call '{}' with unchanged state; synthesizing grounded reply",
                     last_tool_name
@@ -4024,7 +4216,7 @@ impl AgentSession {
                     self.history.push(json!({
                         "role": "user",
                         "content": format!(
-                            "SYSTEM CHECK: You have alternated between the same two GUI actions (`{}` <-> `{}`) twice in a row without breaking the pattern. A prerequisite tool, card, or mode may need to be re-selected before each action, or those two targets may not be responding as expected. Inspect the latest screenshot carefully and change your sequence instead of alternating between those two spots again.",
+                            "SYSTEM CHECK: You have alternated between the same two GUI actions (`{}` <-> `{}`) twice in a row without breaking the pattern. A prerequisite tool, card, or mode may need to be re-selected before each action, or two nearby coordinates may be accidentally hitting the SAME control (check the red crosshair against the 100..900 border rulers: DOWN = LARGER y, UP = SMALLER y). Inspect the latest screenshot carefully and change your coordinates/sequence instead of alternating between those two spots again.",
                             la, lb
                         )
                     }));
@@ -6262,6 +6454,35 @@ pub(crate) fn resolve_adaptive_followup_edge(
     ceiling.min(896)
 }
 
+fn looks_like_url_text(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://") || t.starts_with("file://")
+}
+
+/// Returns true when a GUI tool call attempts to type non-URL content into a form/editor
+/// (used by the one-shot local input-file grounding guard so agents read referenced input
+/// files before fabricating form entries).
+fn is_non_url_gui_typing_call(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "paste_text" => args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && !looks_like_url_text(t)),
+        "click_point" => args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && !looks_like_url_text(t)),
+        "send_keys" => args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|t| t.chars().count() >= 2 && !looks_like_url_text(t)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::guardrails::is_transient_nav_title;
@@ -7884,5 +8105,33 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    fn non_url_gui_typing_call_allows_navigation_and_blocks_form_fabrication() {
+        assert!(!is_non_url_gui_typing_call(
+            "paste_text",
+            &json!({"text": "http://127.0.0.1:8080/", "submit": true})
+        ));
+        assert!(!is_non_url_gui_typing_call(
+            "click_point",
+            &json!({"x": 300, "y": 400, "refine": false})
+        ));
+        assert!(!is_non_url_gui_typing_call(
+            "send_keys",
+            &json!({"chords": [{"key": "t", "mods": ["ctrl"]}]})
+        ));
+        assert!(is_non_url_gui_typing_call(
+            "paste_text",
+            &json!({"text": "Alice"})
+        ));
+        assert!(is_non_url_gui_typing_call(
+            "click_point",
+            &json!({"x": 300, "y": 400, "refine": false, "text": "Task A"})
+        ));
+        assert!(is_non_url_gui_typing_call(
+            "send_keys",
+            &json!({"text": "Benchmark GPU-42"})
+        ));
     }
 }

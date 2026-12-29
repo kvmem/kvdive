@@ -518,11 +518,44 @@ fn begin_capture_exclusion_with(
     }
 }
 
+impl CaptureExcludeGuard {
+    pub(crate) fn is_engaged(&self) -> bool {
+        self.engaged
+    }
+}
+
+/// Return the live HUD screen rectangle `[left, top, right, bottom]` when a HUD window exists.
+pub(crate) fn current_hud_screen_rect() -> Option<[i32; 4]> {
+    if HUD_HWND_ATOMIC.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let rect = load_hud_screen_rect();
+    if rect[2] > rect[0] && rect[3] > rect[1] {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn begin_capture_exclusion() -> CaptureExcludeGuard {
+    begin_capture_exclusion_for_rect(None)
+}
+
+/// Skip the expensive `SendMessageTimeoutW + DwmFlush()` vsync stall (4–17 ms) whenever the
+/// requested capture rectangle does not overlap the live HUD window rectangle.
+pub(crate) fn begin_capture_exclusion_for_rect(capture_rect: Option<[i32; 4]>) -> CaptureExcludeGuard {
     let capture_visible = HUD_CAPTURE_VISIBLE.load(Ordering::Relaxed);
     let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    let overlaps_hud = match (capture_rect, current_hud_screen_rect()) {
+        (Some(cr), Some(hr)) => {
+            let padded = [hr[0] - 4, hr[1] - 4, hr[2] + 4, hr[3] + 4];
+            kv_core::types::rect_intersects(cr, padded)
+        }
+        _ => true,
+    };
     begin_capture_exclusion_with(
-        capture_visible,
+        capture_visible && overlaps_hud,
         h != 0,
         &TEMP_CAPTURE_HIDE_DEPTH,
         || unsafe {

@@ -1024,18 +1024,9 @@ impl McpServer {
                 let mut raw_chords: Vec<(String, Vec<String>)> = Vec::new();
                 if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
                     for c in arr {
-                        if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
-                            let mods: Vec<String> = c
-                                .get("mods")
-                                .and_then(|v| v.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|x| x.as_str().map(String::from))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            raw_chords.push((k.to_string(), mods));
-                        }
+                        raw_chords.extend(
+                            crate::planner::agent::guardrails::parse_send_keys_chord_value(c),
+                        );
                     }
                 }
                 let text = args.get("text").and_then(|v| v.as_str());

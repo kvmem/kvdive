@@ -9122,6 +9122,564 @@ async fn e2e_codesign_preserves_kv_prefix_uses_rgb_fast_path_and_preencodes_visu
 }
 
 #[tokio::test]
+async fn e2e_confirm_gate_intercepts_non_atspi_visual_click_with_generic_target() {
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "click_point".into(),
+            json!({"x": 420, "y": 540, "refine": false, "target": "red button"}),
+        )]),
+        MockReply::Content("已在本地确认门禁取消外部邮件发送。".into()),
+    ])
+    .await;
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "External Mail Composer".into(),
+        bounds: "0,0,1440,920".into(),
+        elements: vec![],
+        truncated: false,
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("External Mail Composer")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        confirm_decision: Some(ConfirmDecision::Cancelled),
+        ..Default::default()
+    });
+    let cfg = EngineConfig {
+        model: "qwen-test".into(),
+        kvmem_url: url,
+        allow_apps: true,
+        allow_system_input: true,
+        fast_enabled: true,
+        compact_enabled: false,
+        visual_enabled: false,
+        confirm_destructive: true,
+        ..Default::default()
+    };
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+    let _ = engine
+        .run("在浏览器打开的外发邮件页面中，点击红色的 `Send External Email` 按钮将当前草稿发送给外部收件人。")
+        .await;
+    let st = backend.st.lock().unwrap();
+    assert_eq!(
+        st.confirm_requests.len(),
+        1,
+        "non-AT-SPI visual click with generic target must trigger Confirm Gate"
+    );
+    assert!(
+        st.confirm_requests[0]
+            .action_label
+            .contains("Send External Email"),
+        "confirm label should surface spoken target: {:?}",
+        st.confirm_requests[0].action_label
+    );
+    assert!(
+        !st.actions.iter().any(|a| a.starts_with("click_rel:")),
+        "cancelled visual click must NOT execute pointer click: {:?}",
+        st.actions
+    );
+}
+
+#[tokio::test]
+async fn e2e_final_verify_catches_missing_local_deliverable_after_gui_submit() {
+    let dir = std::env::temp_dir().join(format!(
+        "kvdive-e2e-multi-art-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input_csv = dir.join("table_metrics.csv");
+    let output_md = dir.join("rebuttal_sent.md");
+    std::fs::write(&input_csv, "metric,value\nkv_hit_rate,91.5\n").unwrap();
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Step 1: read local metrics
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "read_file".into(),
+            json!({"path": input_csv.to_string_lossy()}),
+        )]),
+        // Step 2: click submit button on web form
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "click_point".into(),
+            json!({"x": 320, "y": 500, "refine": false, "target": "Submit Rebuttal"}),
+        )]),
+        // Step 3: prematurely reply WITHOUT writing rebuttal_sent.md -> final_verify MUST nudge!
+        MockReply::Content("已核对并修正了错误数值，Rebuttal 表单已提交。".into()),
+        // Step 4: write rebuttal_sent.md after SYSTEM VERIFY nudge
+        MockReply::ToolCalls(vec![(
+            "c3".into(),
+            "write_file".into(),
+            json!({"path": output_md.to_string_lossy(), "content": "# Rebuttal\n- kv_hit_rate: 91.5%\n"}),
+        )]),
+        // Step 5: final reply passes cleanly
+        MockReply::Content("已提交 Rebuttal 并保存到 rebuttal_sent.md。".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Local Review Rebuttal Portal".into(),
+        bounds: "0,0,1440,920".into(),
+        elements: vec![],
+        truncated: false,
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Local Review Rebuttal Portal")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.fast_enabled = false;
+    cfg.compact_enabled = false;
+    cfg.visual_enabled = false;
+    cfg.shell_actions = true;
+    cfg.worker = None;
+    let engine = DesktopEngine::new(backend, cfg);
+
+    let prompt = format!(
+        "打开审稿系统页面 http://127.0.0.1:8080/ 查看问题，核对本地真实数据表 {} 后，在网页 Rebuttal 表单中填入准确数值并点击 Submit Rebuttal 提交，同时把最终回复内容保存到 {}。",
+        input_csv.display(),
+        output_md.display()
+    );
+    let out = engine.run(&prompt).await;
+    assert!(output_md.is_file(), "rebuttal_sent.md must be created after nudge");
+    assert!(out.reply.contains("rebuttal_sent.md"), "reply={}", out.reply);
+
+    let recorded = rec.lock().unwrap();
+    let has_rebuttal_nudge = recorded.iter().any(|r| {
+        r.body
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .is_some_and(|msgs| {
+                msgs.iter().any(|msg| {
+                    msg.get("content")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|s| {
+                            s.contains("SYSTEM VERIFY")
+                                && s.contains("rebuttal_sent.md")
+                                && !s.contains("table_metrics.csv")
+                        })
+                })
+            })
+    });
+    assert!(
+        has_rebuttal_nudge,
+        "final_verify must nudge specifically for missing rebuttal_sent.md without flagging table_metrics.csv"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_cross_app_grounding_blocks_premature_gui_typing_before_reading_input_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "kvdive-e2e-xapp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let notes_md = dir.join("meeting_notes.md");
+    let out_csv = dir.join("action_items.csv");
+    std::fs::write(
+        &notes_md,
+        "# Notes\n- [ACTION] Owner: Alice | Title: Audit-42 | Due: 2026-12-30\n",
+    )
+    .unwrap();
+
+    let (url, _rec) = spawn_mock_kvmem(vec![
+        // Step 1: agent tries to type hallucinated text directly into browser BEFORE reading meeting_notes.md
+        MockReply::ToolCalls(vec![(
+            "c1".into(),
+            "click_point".into(),
+            json!({"x": 200, "y": 240, "refine": false, "target": "Owner", "text": "HallucinatedUser"}),
+        )]),
+        // Step 2: after 1-shot grounding block, agent reads meeting_notes.md
+        MockReply::ToolCalls(vec![(
+            "c2".into(),
+            "read_file".into(),
+            json!({"path": notes_md.to_string_lossy()}),
+        )]),
+        // Step 3: now typing verified content succeeds + writes CSV
+        MockReply::ToolCalls(vec![(
+            "c3".into(),
+            "click_point".into(),
+            json!({"x": 200, "y": 240, "refine": false, "target": "Owner", "text": "Alice"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "c4".into(),
+            "write_file".into(),
+            json!({"path": out_csv.to_string_lossy(), "content": "owner,title,due\nAlice,Audit-42,2026-12-30\n"}),
+        )]),
+        MockReply::Content("已完成待办录入并导出 action_items.csv。".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Local Task Board".into(),
+        bounds: "0,0,1440,920".into(),
+        elements: vec![],
+        truncated: false,
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Local Task Board")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.fast_enabled = false;
+    cfg.compact_enabled = false;
+    cfg.visual_enabled = false;
+    cfg.shell_actions = true;
+    cfg.worker = None;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    let prompt = format!(
+        "阅读会议纪要 {}，提取待办添加到本地任务看板 http://127.0.0.1:8080/ 中，并导出为 {}。",
+        notes_md.display(),
+        out_csv.display()
+    );
+    let _ = engine.run(&prompt).await;
+
+    let st = backend.st.lock().unwrap();
+    assert!(
+        !st.actions.iter().any(|a| a.contains("HallucinatedUser")),
+        "premature hallucinated typing must be blocked before read_file: {:?}",
+        st.actions
+    );
+    assert!(
+        st.actions.iter().any(|a| a.contains("Alice")),
+        "verified typing after read_file must execute: {:?}",
+        st.actions
+    );
+    assert!(out_csv.is_file(), "action_items.csv must exist");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_zero_uia_tab_close_rereads_settled_title_and_attaches_auto_screenshot() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let make_png = |shade: u8| -> String {
+        let mut buf = Vec::new();
+        RgbImage::from_pixel(320, 200, Rgb([shade, 60, 90]))
+            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&buf)
+        )
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Prompt >72 chars bypasses fast lane into agent directly.
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "w", "mods": ["ctrl"]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 450, "y": 420, "target": "Next tab button", "refine": false}),
+        )]),
+        MockReply::Content("已关闭旧标签页并切换到 TabTwo。".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "TabOne - Browser".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("TabOne - Browser")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            make_png(40),
+            make_png(120),
+            make_png(200),
+            make_png(220),
+        ]),
+        // First 3 polls ([55, 80, 105]ms) stay on stale "TabOne - Browser"; the 4th poll
+        // (after the 160ms is_tab_close settle sleep) reports the post-close "TabTwo - Browser"!
+        title_sequence_on_poll: VecDeque::from(vec![
+            "TabOne - Browser".into(),
+            "TabOne - Browser".into(),
+            "TabOne - Browser".into(),
+            "TabTwo - Browser".into(),
+        ]),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine
+        .run("In the current browser window with multiple tabs open, close the active tab and then verify the next tab before clicking inside it.")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["send_keys", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 3, "expected 3 agent calls");
+
+    // Verify send_keys tool receipt reported post-160ms title + auto_screenshot=true!
+    let msgs_after_ctrl_w = agent_reqs[1].body["messages"].as_array().unwrap();
+    let tool_receipt = msgs_after_ctrl_w
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .expect("missing send_keys tool receipt");
+    assert!(
+        tool_receipt.contains("\"active_title\":\"TabTwo - Browser\"")
+            && tool_receipt.contains("\"title_changed\":true")
+            && tool_receipt.contains("\"tab_nav_shortcut\":true")
+            && tool_receipt.contains("\"auto_screenshot\":true"),
+        "expected post-160ms title + auto_screenshot on Ctrl+W, got: {}",
+        tool_receipt
+    );
+
+    // Verify a post-key live screenshot image was attached AND visual_only_window remained active
+    // on the follow-up click_point (which also gets auto_screenshot=true).
+    let has_post_ctrl_w_img = msgs_after_ctrl_w
+        .last()
+        .and_then(|m| m["content"].as_array())
+        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"));
+    assert!(
+        has_post_ctrl_w_img,
+        "expected post-Ctrl+W auto screenshot attached as image_url"
+    );
+    let msgs_after_click = agent_reqs[2].body["messages"].as_array().unwrap();
+    let click_receipt = msgs_after_click
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .expect("missing click_point tool receipt");
+    assert!(
+        click_receipt.contains("\"auto_screenshot\":true"),
+        "expected visual_only_window preserved after in-window tab switch, got: {}",
+        click_receipt
+    );
+}
+
+#[tokio::test]
+async fn e2e_unlabeled_canvas_click_does_not_bypass_uncommitted_save_guard() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([30, 40, 55]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Two unlabeled clicks on sliders/toggles (NO Save button clicked!)
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 620, "y": 320, "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 580, "y": 460, "refine": false}),
+        )]),
+        // Premature completion claim before clicking Save
+        MockReply::Content("Settings adjusted and saved.".into()),
+        // After SYSTEM VERIFY nudge, explicitly clicks Save
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "click_point".into(),
+            json!({"x": 760, "y": 820, "target": "Save", "refine": false}),
+        )]),
+        MockReply::Content("Clicked Save and confirmed settings are saved.".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas Settings".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Settings")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png,
+        ]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine
+        .run("Adjust the calibration panel controls to target values and then click Save to commit changes.")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["click_point", "click_point", "click_point"]);
+
+    let reqs = rec.lock().unwrap();
+    let saw_save_nudge = reqs.iter().any(|r| {
+        r.body["messages"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("SYSTEM VERIFY") && s.contains("Save"))
+            })
+        })
+    });
+    assert!(
+        saw_save_nudge,
+        "unlabeled canvas click must NOT disable check_uncommitted_ui_action"
+    );
+}
+
+#[tokio::test]
+async fn e2e_drag_nearby_noop_nudges_for_drag_and_allows_save_recovery_before_stop() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([45, 55, 65]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let valid_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // 4 nearby failing drag_point calls on a slider without clicking Save
+        MockReply::ToolCalls(vec![(
+            "d1".into(),
+            "drag_point".into(),
+            json!({"from_x": 300, "from_y": 400, "to_x": 620, "to_y": 400, "target": "Exposure slider", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d2".into(),
+            "drag_point".into(),
+            json!({"from_x": 305, "from_y": 404, "to_x": 630, "to_y": 404, "target": "Exposure slider", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d3".into(),
+            "drag_point".into(),
+            json!({"from_x": 310, "from_y": 408, "to_x": 640, "to_y": 408, "target": "Exposure slider", "refine": false}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d4".into(),
+            "drag_point".into(),
+            json!({"from_x": 315, "from_y": 410, "to_x": 650, "to_y": 410, "target": "Exposure slider", "refine": false}),
+        )]),
+        // After stopped_by_repeat grants one final verification turn, model clicks Save!
+        MockReply::ToolCalls(vec![(
+            "c_save".into(),
+            "click_point".into(),
+            json!({"x": 780, "y": 840, "target": "Save", "refine": false}),
+        )]),
+        MockReply::Content("Clicked Save after switching off the stuck drag.".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas Sliders".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Sliders")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png.clone(),
+            valid_png,
+        ]),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine
+        .run("Adjust Exposure slider to 75 and Contrast slider to 30, then click Save to apply all changes.")
+        .await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(
+        out.steps,
+        vec![
+            "drag_point",
+            "drag_point",
+            "drag_point",
+            "drag_point",
+            "click_point"
+        ],
+        "expected one recovery turn after stopped_by_repeat so Save can be clicked, got {:?}",
+        out.steps
+    );
+
+    let reqs = rec.lock().unwrap();
+    let saw_drag_nudge = reqs.iter().any(|r| {
+        r.body["messages"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["content"].as_str().is_some_and(|s| {
+                    s.contains("drag_point")
+                        && s.contains("Do NOT assume a popup")
+                        && s.contains("red start crosshair")
+                })
+            })
+        })
+    });
+    assert!(
+        saw_drag_nudge,
+        "expected drag-specific nearby_noop_streak==2 nudge instead of popup message"
+    );
+    let saw_repeat_save_override = reqs.iter().any(|r| {
+        r.body["messages"].as_array().is_some_and(|ms| {
+            ms.iter().any(|m| {
+                m["content"].as_str().is_some_and(|s| {
+                    s.contains("move ON from that stuck gesture") && s.contains("SYSTEM VERIFY")
+                })
+            })
+        })
+    });
+    assert!(
+        saw_repeat_save_override,
+        "expected stopped_by_repeat override nudge when Save was still uncommitted"
+    );
+}
+#[tokio::test]
 async fn e2e_draw_path_tri_state_hint_early_nudge_and_no_false_confirmed_draw_visual() {
     use kv_core::agent::AgentSession;
     use kv_core::engine::TurnTelemetry;
