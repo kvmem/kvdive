@@ -644,6 +644,46 @@ impl McpServer {
                     },
                     "fill" => {
                         let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        match self.backend.read_uia(&w, 900, 46, false).await {
+                            Ok(snap) => {
+                                let Some(target_el) = snap.elements.iter().find(|e| e.key == key)
+                                else {
+                                    return mcp_tool_json(
+                                        json!({
+                                            "ok": false,
+                                            "error": format!(
+                                                "target control '{}' not found in window '{}' — call inspect_window first",
+                                                key, w.title
+                                            )
+                                        }),
+                                        true,
+                                    );
+                                };
+                                if let Err(reason) =
+                                    crate::grounding::surface::validate_fillable_control(target_el)
+                                {
+                                    return mcp_tool_json(
+                                        json!({
+                                            "ok": false,
+                                            "error": format!("{} ('{}')", reason, key)
+                                        }),
+                                        true,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                return mcp_tool_json(
+                                    json!({
+                                        "ok": false,
+                                        "error": format!(
+                                            "failed to verify target control '{}' before filling: {}",
+                                            key, e
+                                        )
+                                    }),
+                                    true,
+                                );
+                            }
+                        }
                         match self.backend.set_value_uia(&w, key, text).await {
                             Ok(true) => true,
                             r1 => {
@@ -1024,18 +1064,9 @@ impl McpServer {
                 let mut raw_chords: Vec<(String, Vec<String>)> = Vec::new();
                 if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
                     for c in arr {
-                        if let Some(k) = c.get("key").and_then(|v| v.as_str()) {
-                            let mods: Vec<String> = c
-                                .get("mods")
-                                .and_then(|v| v.as_array())
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|x| x.as_str().map(String::from))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            raw_chords.push((k.to_string(), mods));
-                        }
+                        raw_chords.extend(
+                            crate::planner::agent::guardrails::parse_send_keys_chord_value(c),
+                        );
                     }
                 }
                 let text = args.get("text").and_then(|v| v.as_str());

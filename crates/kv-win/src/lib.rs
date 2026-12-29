@@ -4,6 +4,7 @@ pub mod folder;
 pub mod hud_render;
 #[allow(dead_code)]
 pub(crate) mod hud_state;
+pub mod uia_tree;
 
 pub use audio_monitor::{
     is_external_playback_sounding, probe_default_render_endpoint, AudioEndpointFormFactor,

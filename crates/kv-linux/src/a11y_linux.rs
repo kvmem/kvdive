@@ -225,6 +225,11 @@ def walk_tree(root, max_elements, max_depth, include_text):
             if not name and (is_interactive or is_text):
                 name = (safe(acc.get_description, "") or "").strip()
             editable = bool(st and st.contains(Atspi.StateType.EDITABLE)) if st else False
+            enabled = bool(st and st.contains(Atspi.StateType.ENABLED)) if st else True
+            read_only_state = getattr(Atspi.StateType, "READ_ONLY", None)
+            read_only = bool(
+                st and read_only_state is not None and st.contains(read_only_state)
+            ) if st else False
             if is_text and not name:
                 txt = safe(acc.get_text_iface)
                 if txt:
@@ -243,7 +248,8 @@ def walk_tree(root, max_elements, max_depth, include_text):
             if not dup_text and (is_interactive or bool(name)):
                 act = safe(acc.get_action_iface)
                 n_act = (safe(act.get_n_actions, 0) or 0) if act else 0
-            is_doc = (kind == "Document" and not in_doc)
+            is_editable_doc = (kind == "Document" and enabled and editable and not read_only)
+            is_doc = (kind == "Document" and (not in_doc or is_editable_doc))
             keep_prelim = (
                 not dup_text
                 and (
@@ -257,7 +263,6 @@ def walk_tree(root, max_elements, max_depth, include_text):
                 bounds = node_bounds(acc)
                 if bounds is not None:
                     focused = bool(st and st.contains(Atspi.StateType.FOCUSED)) if st else False
-                    enabled = bool(st and st.contains(Atspi.StateType.ENABLED)) if st else True
                     selected = bool(
                         st and (
                             st.contains(Atspi.StateType.SELECTED)
@@ -267,20 +272,41 @@ def walk_tree(root, max_elements, max_depth, include_text):
                     password = (role_raw == "password text")
                     val = None
                     has_value_iface = False
+                    has_editable_text_iface = False
                     if kind in ("Edit", "Slider") or editable:
-                        txt = safe(acc.get_text_iface)
-                        if txt:
-                            cc = safe(txt.get_character_count, 0) or 0
-                            if cc > 0:
-                                val = safe(lambda: txt.get_text(0, min(cc, 240)))
-                        if val is None or role_raw in ("spin button", "slider"):
+                        if not password:
+                            txt = safe(acc.get_text_iface)
+                            if txt:
+                                cc = safe(txt.get_character_count, 0) or 0
+                                if cc > 0:
+                                    val = safe(lambda: txt.get_text(0, min(cc, 240)))
+                        if kind == "Edit" and not editable and not read_only and enabled:
+                            has_editable_text_iface = safe(acc.get_editable_text_iface) is not None
+                        if not password and kind in ("Edit", "Slider"):
                             vif = safe(acc.get_value_iface)
                             if vif is not None:
                                 has_value_iface = True
-                                if val is None:
+                                if val is None or role_raw in ("spin button", "slider"):
                                     cv = safe(vif.get_current_value)
                                     if cv is not None:
                                         val = f"{cv:g}"
+                    non_input_actionable = kind in (
+                        "Button",
+                        "Hyperlink",
+                        "MenuItem",
+                        "TabItem",
+                        "CheckBox",
+                        "RadioButton",
+                        "ListItem",
+                        "TreeItem",
+                    )
+                    value_writable = (
+                        enabled
+                        and not read_only
+                        and not non_input_actionable
+                        and (editable or has_editable_text_iface or has_value_iface)
+                    )
+                    text_editable = is_editable_doc
                     elements.append({
                         "key": key,
                         "kind": kind,
@@ -288,7 +314,8 @@ def walk_tree(root, max_elements, max_depth, include_text):
                         "value": val,
                         "focused": focused,
                         "enabled": enabled,
-                        "value_writable": editable or has_value_iface or (kind in ("Edit", "Slider") and enabled),
+                        "value_writable": value_writable,
+                        "text_editable": text_editable,
                         "invoke_pattern": n_act > 0,
                         "select_pattern": (kind == "TabItem" or kind == "ListItem" or kind == "TreeItem"),
                         "selected": selected,
@@ -299,14 +326,18 @@ def walk_tree(root, max_elements, max_depth, include_text):
                     })
                     if is_interactive and name:
                         next_parent_label = name
+        n = safe(acc.get_child_count, 0) or 0
         if depth < max_depth:
-            n = safe(acc.get_child_count, 0) or 0
+            if n > 160:
+                truncated = True
             cap = min(n, 160)
             for idx in range(cap - 1, -1, -1):
                 ch = safe(lambda idx=idx: acc.get_child_at_index(idx))
                 if ch is not None:
                     ckey = f"{key}/{idx}" if key else str(idx)
                     stack.append((ch, ckey, depth + 1, next_in_doc, next_parent_label))
+        elif n > 0:
+            truncated = True
     return elements, truncated
 
 def resolve_key(root, key):

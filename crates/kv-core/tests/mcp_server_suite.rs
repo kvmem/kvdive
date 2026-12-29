@@ -512,6 +512,7 @@ async fn mcp_structured_accessibility_screenshot_and_overlay_primitives() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: true,
                 select_pattern: false,
                 selected: false,
@@ -528,6 +529,7 @@ async fn mcp_structured_accessibility_screenshot_and_overlay_primitives() {
                 focused: false,
                 enabled: true,
                 value_writable: false,
+                text_editable: false,
                 invoke_pattern: false,
                 select_pattern: false,
                 selected: false,
@@ -716,6 +718,7 @@ async fn mcp_window_close_surfaces_unsaved_modal_and_desktop_do_runs_fast_lane()
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -738,6 +741,7 @@ async fn mcp_window_close_surfaces_unsaved_modal_and_desktop_do_runs_fast_lane()
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: false,
             selected: false,
@@ -1023,4 +1027,102 @@ async fn mcp_input_tools_propagate_backend_errors_and_report_accurate_strokes_dr
     assert_eq!(partial_val["strokes"], json!(2));
     assert_eq!(partial_val["strokes_drawn"], json!(2));
     assert_eq!(partial_val["strokes_requested"], json!(3));
+}
+
+#[tokio::test]
+async fn mcp_act_control_fill_validates_targets_fail_closed() {
+    let url = spawn_mock_llm(vec![]).await;
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Docs".into(),
+        bounds: "0,0,1200,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "ro_doc".into(),
+                kind: "Document".into(),
+                name: "ReadOnly Page".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([0, 80, 1200, 760]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "btn_del".into(),
+                kind: "Button".into(),
+                name: "Delete all".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([100, 100, 200, 140]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "ed_ok".into(),
+                kind: "Edit".into(),
+                name: "Query".into(),
+                enabled: true,
+                value_writable: true,
+                bounds: Some([100, 160, 400, 200]),
+                ..Default::default()
+            },
+        ],
+    };
+    let backend = MockMcpBackend::new(MockMcpState {
+        windows: vec![sample_window("100", 12, "Docs", true)],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        ..Default::default()
+    });
+    let srv = make_server(backend.clone(), url, false);
+
+    // 1. Read-only Document rejected without mutating
+    let r_doc = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"act_control","arguments":{"window_id":"100","key":"ro_doc","action":"fill","text":"hi"}}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    let (v_doc, err_doc) = parse_tool_payload(&r_doc);
+    assert!(err_doc && v_doc["ok"] == json!(false));
+    assert!(v_doc["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("read-only Document"));
+
+    // 2. Destructive Button rejected without mutating
+    let r_btn = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"act_control","arguments":{"window_id":"100","key":"btn_del","action":"fill","text":"hi"}}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    let (v_btn, err_btn) = parse_tool_payload(&r_btn);
+    assert!(err_btn && v_btn["ok"] == json!(false));
+
+    // 3. Missing key fails closed
+    let r_miss = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"act_control","arguments":{"window_id":"100","key":"no_such_key","action":"fill","text":"hi"}}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    let (v_miss, err_miss) = parse_tool_payload(&r_miss);
+    assert!(err_miss && v_miss["ok"] == json!(false));
+    assert!(
+        backend.st.lock().unwrap().actions.is_empty(),
+        "rejected MCP fill calls must perform zero backend mutations"
+    );
+
+    // 4. Legitimate writable Edit succeeds
+    let r_ok = srv
+        .handle_rpc_line(
+            &json!({"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"act_control","arguments":{"window_id":"100","key":"ed_ok","action":"fill","text":"hello"}}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    let (v_ok, err_ok) = parse_tool_payload(&r_ok);
+    assert!(!err_ok && v_ok["ok"] == json!(true));
 }

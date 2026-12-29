@@ -1,7 +1,7 @@
 mod draw;
 mod exec;
 mod final_verify;
-mod guardrails;
+pub(crate) mod guardrails;
 mod reanchor;
 mod schema;
 mod tools_io;
@@ -30,6 +30,7 @@ pub(crate) use visual_annotate::{
 
 use crate::grounding::overlay::annotate_region_ruler_0_to_1000;
 use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
+use crate::planner::verify::{GRID_H, GRID_LEN, GRID_W};
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{
@@ -495,6 +496,75 @@ impl VisualDirtyReason {
 
 const VISUAL_DIRTY_STATE_NOTICE: &str = "[STATE NOTICE: The screen changed or the previous turn was interrupted/taken over after an earlier screenshot. Treat earlier screenshots in conversation history as STALE — judge the current UI strictly from the newest screenshot or take a fresh screenshot before claiming the current state.]";
 
+pub(crate) const SAVED_WINDOW_SHOT_SOFT_TTL: Duration = Duration::from_secs(60);
+
+/// Isolated cross-turn metadata for the latest clean **full-window** screenshot still live in
+/// `AgentSession::history`. Used strictly to authorize `draw_path` on a subsequent clean turn
+/// for the exact same window & raw window size without leaking into turn-local `last_visual`,
+/// `took_screenshot_this_turn`, `require_fresh_screenshot`, or click/key/drag/scroll tools.
+#[derive(Debug, Clone)]
+pub(crate) struct SavedWindowShot {
+    pub(crate) window: WindowInfo,
+    pub(crate) window_size: (i32, i32),
+    pub(crate) history_image: (usize, usize),
+    pub(crate) captured_at: Instant,
+}
+
+pub(crate) fn window_bounds_size(w: &WindowInfo) -> Option<(i32, i32)> {
+    let wb = parse_window_bounds(w)?;
+    Some((wb[2] - wb[0], wb[3] - wb[1]))
+}
+
+pub(crate) fn history_has_live_image_at(
+    history: &[Value],
+    (msg_idx, part_idx): (usize, usize),
+) -> bool {
+    let Some(part) = history
+        .get(msg_idx)
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.get(part_idx))
+    else {
+        return false;
+    };
+    part.get("type").and_then(|t| t.as_str()) == Some("image_url")
+        && part
+            .get("image_url")
+            .and_then(|iu| iu.get("url"))
+            .and_then(|u| u.as_str())
+            .is_some_and(|u| !u.is_empty())
+}
+
+fn draw_path_failed_with_partial_mutation(
+    parsed_receipt: Option<&Value>,
+    cancel_is_cancelled: bool,
+) -> bool {
+    if cancel_is_cancelled {
+        return true;
+    }
+    let Some(v) = parsed_receipt else {
+        return false;
+    };
+    if v.get("strokes_drawn")
+        .and_then(|x| x.as_u64())
+        .is_some_and(|n| n > 0)
+    {
+        return true;
+    }
+    // Mid-stroke interruption/takeover/cancellation (including partway through stroke 0
+    // after mouse-down, where `strokes_drawn` may still be 0).
+    v.get("error").and_then(|x| x.as_str()).is_some_and(|err| {
+        let low = err.to_ascii_lowercase();
+        low.contains("interrupted") || low.contains("takeover") || low.contains("cancel")
+    })
+}
+
+struct PendingImage {
+    url: String,
+    caption: String,
+    full_window: Option<(WindowInfo, (i32, i32), Instant)>,
+}
+
 pub struct AgentSession {
     history: Vec<Value>,
     compacted_up_to: usize,
@@ -503,6 +573,8 @@ pub struct AgentSession {
     bg_compact_attempted_seq: Option<u64>,
     watermark_overrides: Option<CompactionEnvOverrides>,
     visual_dirty: Option<VisualDirtyReason>,
+    saved_window_shot: Option<SavedWindowShot>,
+    saved_window_shot_soft_ttl_override: Option<Duration>,
 }
 
 impl Default for AgentSession {
@@ -521,6 +593,8 @@ impl AgentSession {
             bg_compact_attempted_seq: None,
             watermark_overrides: None,
             visual_dirty: None,
+            saved_window_shot: None,
+            saved_window_shot_soft_ttl_override: None,
         }
     }
 
@@ -531,6 +605,25 @@ impl AgentSession {
         self.active_lane = AgentSlot::A;
         self.bg_compact_attempted_seq = None;
         self.visual_dirty = None;
+        self.saved_window_shot = None;
+    }
+
+    pub fn has_saved_window_shot(&self) -> bool {
+        self.saved_window_shot.is_some()
+    }
+
+    pub fn set_saved_window_shot_soft_ttl(&mut self, ttl: Duration) {
+        self.saved_window_shot_soft_ttl_override = Some(ttl);
+    }
+
+    fn saved_window_shot_soft_ttl(&self) -> Duration {
+        self.saved_window_shot_soft_ttl_override
+            .unwrap_or(SAVED_WINDOW_SHOT_SOFT_TTL)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_window_shot(&self) -> Option<&SavedWindowShot> {
+        self.saved_window_shot.as_ref()
     }
 
     pub fn has_history(&self) -> bool {
@@ -600,6 +693,7 @@ impl AgentSession {
         self.history = compacted_history;
         self.compacted_up_to = 0;
         self.active_lane = standby_lane;
+        self.saved_window_shot = None;
         true
     }
 
@@ -840,6 +934,13 @@ impl AgentSession {
         telemetry: &TurnTelemetry,
         cancel: CancellationToken,
     ) -> AgentRunResult {
+        // Take-at-entry: `self.saved_window_shot` is cleared BEFORE any `.await` so every early
+        // return, cancel, interrupt, LLM error, circuit-breaker, or `reset()` leaves zero stale
+        // cross-turn visual state. Only a clean exit commits a verified live shot back.
+        let mut prior_shot = self.saved_window_shot.take();
+        let mut latest_turn_shot: Option<SavedWindowShot> = None;
+        let mut turn_mutated_since_shot = false;
+        let mut used_saved_draw_shot = false;
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.repair_interrupted_history();
         let had_prior_image = history_has_image(&self.history);
@@ -904,26 +1005,33 @@ impl AgentSession {
                             .elements
                             .iter()
                             .any(|e| e.kind == "Document" || e.inside_doc);
+                        let has_editable_doc = snap
+                            .elements
+                            .iter()
+                            .any(crate::grounding::surface::is_fillable_document);
                         let doc_interactive_cnt = snap
                             .elements
                             .iter()
                             .filter(|e| {
-                                e.enabled
-                                    && !e.password
-                                    && e.inside_doc
-                                    && (e.invoke_pattern
-                                        || e.select_pattern
-                                        || e.value_writable
-                                        || matches!(
-                                            e.kind.as_str(),
-                                            "Button"
-                                                | "Hyperlink"
-                                                | "Edit"
-                                                | "Slider"
-                                                | "MenuItem"
-                                                | "CheckBox"
-                                                | "RadioButton"
-                                        ))
+                                if !e.enabled || e.password || !e.inside_doc {
+                                    return false;
+                                }
+                                if e.kind == "Document" {
+                                    return crate::grounding::surface::is_fillable_document(e);
+                                }
+                                e.invoke_pattern
+                                    || e.select_pattern
+                                    || e.value_writable
+                                    || matches!(
+                                        e.kind.as_str(),
+                                        "Button"
+                                            | "Hyperlink"
+                                            | "Edit"
+                                            | "Slider"
+                                            | "MenuItem"
+                                            | "CheckBox"
+                                            | "RadioButton"
+                                    )
                             })
                             .count();
                         let win_rect: Option<[i32; 4]> = snap
@@ -959,22 +1067,26 @@ impl AgentSession {
                                 if !e.enabled || e.password {
                                     return false;
                                 }
-                                let is_ctrl = e.invoke_pattern
-                                    || e.select_pattern
-                                    || e.value_writable
-                                    || matches!(
-                                        e.kind.as_str(),
-                                        "Button"
-                                            | "Hyperlink"
-                                            | "Edit"
-                                            | "Slider"
-                                            | "MenuItem"
-                                            | "CheckBox"
-                                            | "RadioButton"
-                                            | "ListItem"
-                                            | "TreeItem"
-                                            | "DataItem"
-                                    );
+                                let is_ctrl = if e.kind == "Document" {
+                                    crate::grounding::surface::is_fillable_document(e)
+                                } else {
+                                    e.invoke_pattern
+                                        || e.select_pattern
+                                        || e.value_writable
+                                        || matches!(
+                                            e.kind.as_str(),
+                                            "Button"
+                                                | "Hyperlink"
+                                                | "Edit"
+                                                | "Slider"
+                                                | "MenuItem"
+                                                | "CheckBox"
+                                                | "RadioButton"
+                                                | "ListItem"
+                                                | "TreeItem"
+                                                | "DataItem"
+                                        )
+                                };
                                 let in_viewport = e
                                     .bounds
                                     .map(|b| (b[1] + b[3]) / 2 >= top_chrome_cutoff_y)
@@ -996,7 +1108,8 @@ impl AgentSession {
                         // single-tab viewports exposing only the top toolbar strip (0 interactive
                         // controls in the lower 82% viewport), or when compact planner is disabled
                         // and the window has no substantive controls.
-                        let is_doc_canvas_viewport = has_doc_container && doc_interactive_cnt == 0;
+                        let is_doc_canvas_viewport =
+                            has_doc_container && doc_interactive_cnt == 0 && !has_editable_doc;
                         let is_lazy_chrome_only_viewport = !has_doc_container
                             && has_tabbed_toolbar
                             && tab_count <= 1
@@ -1067,6 +1180,7 @@ impl AgentSession {
             .unwrap_or_default();
         let mut last_active_win_id = focused.map(|w| w.id.clone()).unwrap_or_default();
         let mut last_visual: Option<LastVisualFrame> = None;
+        let mut latest_state_digest: Option<CompactGrayGrid> = None;
         let mut last_pointer: Option<(String, i32, i32, Instant)> = None;
         let mut just_zoomed_win: Option<(String, Instant)> = None;
         let mut last_som_candidates: Vec<SomCandidate> = Vec::new();
@@ -1132,6 +1246,79 @@ impl AgentSession {
                     dirty_fresh_captured,
                     turn1_visual.is_some() && !dirty_fresh_captured
                 );
+            }
+        }
+
+        // Turn-entry eligibility check for the isolated cross-turn `SavedWindowShot` (strictly for
+        // `draw_path`; NEVER leaks into `last_visual`, `took_screenshot_this_turn`, or other tools).
+        // If all clean/identity/size/live-history checks pass except soft-TTL expiry (>60s),
+        // discard the old shot and proactively capture one fresh lightweight screenshot into
+        // `turn1_visual` before the model wastes tokens generating `draw_path` JSON.
+        let mut ttl_fresh_captured = false;
+        let soft_ttl = self.saved_window_shot_soft_ttl();
+        if let Some(shot) = prior_shot.take() {
+            let focused_matches = focused.is_some_and(|win| {
+                !win.id.is_empty()
+                    && !win.min
+                    && !win.is_self_window()
+                    && win.same_identity(&shot.window)
+                    && window_bounds_size(win) == Some(shot.window_size)
+            });
+            let base_eligible = include_vision
+                && dirty_reason.is_none()
+                && !is_steer
+                && turn1_visual.is_none()
+                && history_has_live_image_at(&self.history, shot.history_image)
+                && focused_matches;
+            if base_eligible {
+                let expired = soft_ttl.is_zero() || shot.captured_at.elapsed() > soft_ttl;
+                if !expired {
+                    prior_shot = Some(shot);
+                } else if !cancel.is_cancelled() {
+                    if let Some(win) = focused {
+                        telemetry.observe("画面已静置超时，自动刷新当前窗口画面…");
+                        let refresh_edge = resolve_adaptive_followup_edge(
+                            env_followup_edge_override(),
+                            cfg.visual_max_edge,
+                            visual_only_window,
+                            false,
+                            0,
+                            caps.tight_vram_moe,
+                            estimate_history_budget_chars(&self.history),
+                        );
+                        if let Some((ruled_url, gray_opt, _, _, _)) =
+                            capture_and_process_window_with_som(
+                                backend,
+                                win,
+                                refresh_edge,
+                                None,
+                                REANCHOR_WORK_WIDTH,
+                                false,
+                            )
+                            .await
+                        {
+                            if caps.vision_preencode && !cancel.is_cancelled() {
+                                let kv_bg = kv.clone();
+                                let img_bg = ruled_url.clone();
+                                let cancel_bg = cancel.clone();
+                                tokio::spawn(async move {
+                                    let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
+                                });
+                            }
+                            turn1_visual = Some(PrewarmedVisual {
+                                data_url: ruled_url,
+                                gray: gray_opt,
+                            });
+                            ttl_fresh_captured = true;
+                        }
+                        tracing::info!(
+                            "agent saved_window_shot soft-TTL expired (elapsed_ms={}, ttl_ms={}, fresh_captured={})",
+                            shot.captured_at.elapsed().as_millis(),
+                            soft_ttl.as_millis(),
+                            ttl_fresh_captured
+                        );
+                    }
+                }
             }
         }
 
@@ -1206,7 +1393,7 @@ impl AgentSession {
             }
         }
         if turn1_visual.is_some() {
-            if dirty_fresh_captured && !visual_only_window {
+            if (dirty_fresh_captured || ttl_fresh_captured) && !visual_only_window {
                 task_parts.push("[LIVE SCREENSHOT #1 — refreshed live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders. Use this fresh image as your current visual reference; you may still use inspect_window/act_control for named UI controls or click_point/drag_point/scroll/send_keys for visual elements.]".to_string());
             } else if !unread_input_files.is_empty() {
                 task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; after reading the referenced local input file(s) first, interact directly with the window via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first.]".to_string());
@@ -1220,11 +1407,17 @@ impl AgentSession {
         let mut took_screenshot_this_turn = turn1_visual.is_some();
         let had_prior_tool_obs =
             self.history.iter().any(|m| m["role"] == "tool") || turn1_visual.is_some();
+        let turn1_visual_pushed = turn1_visual.is_some();
         let task_content: Value = if let Some(pv) = turn1_visual {
             if let (Some(wid), Some((w, h, gray))) = (
                 focused.map(|w| w.id.clone()).filter(|s| !s.is_empty()),
                 pv.gray,
             ) {
+                let win_sz = focused
+                    .map(|fw| window_size_from_info_or_gray(fw, w, h))
+                    .unwrap_or((w as i32, h as i32));
+                latest_state_digest =
+                    CompactGrayGrid::from_gray(wid.clone(), win_sz, 1, w, h, &gray);
                 last_visual = Some(LastVisualFrame {
                     window_id: wid,
                     width: w,
@@ -1280,9 +1473,27 @@ impl AgentSession {
                 .push(json!({"role": "user", "content": user_msg}));
         }
 
+        if turn1_visual_pushed {
+            if let Some(win) =
+                focused.filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window())
+            {
+                if let Some(win_size) = window_bounds_size(win) {
+                    let img_pos = (self.history.len().saturating_sub(1), 1);
+                    if history_has_live_image_at(&self.history, img_pos) {
+                        latest_turn_shot = Some(SavedWindowShot {
+                            window: win.clone(),
+                            window_size: win_size,
+                            history_image: img_pos,
+                            captured_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
         let mut calls = 0usize;
         let mut steps = Vec::new();
-        let mut step_sigs = Vec::new();
+        let mut cycle_records: Vec<CycleStepRecord> = Vec::new();
+        let mut cycle_warning: Option<(String, usize)> = None;
         let mut last_sig = String::new();
         let mut last_visual_action_sig = String::new();
         let mut visual_noop_streak = 0usize;
@@ -1302,7 +1513,7 @@ impl AgentSession {
         let mut missing_crop_nudged = false;
         let mut last_missing_crop_pt: Option<(i32, i32)> = None;
         let mut last_succeeded_drag: Option<(i32, i32, i32, i32, i32, i32)> = None;
-        let mut last_region: Option<[i32; 4]> = None;
+        let mut last_region: Option<(String, [i32; 4])> = None;
         let mut action_since_last_shot = false;
         let mut moved_this_turn = false;
         let mut screenshot_seq = if took_screenshot_this_turn { 1usize } else { 0usize };
@@ -1361,6 +1572,8 @@ impl AgentSession {
         let mut visual_mutations = 0usize;
         let mut commit_action_performed = false;
         let mut final_verify_nudged = false;
+        let mut non_launch_action_succeeded = false;
+        let mut launch_evidence = LaunchTurnEvidence::default();
 
         let max_ctx = caps.effective_max_context();
         let compact_budget_chars: usize = watermarks.hard_budget_chars();
@@ -1660,6 +1873,7 @@ impl AgentSession {
                     } else {
                         None
                     };
+                    let (launch_reused_existing, _) = launch_evidence.effective_state();
                     if let Some(nudge) = final_verify::evaluate_final_verification(
                         &final_verify::FinalVerifyInput {
                             prompt,
@@ -1671,7 +1885,11 @@ impl AgentSession {
                             visual_mutations,
                             commit_action_performed,
                             took_screenshot_this_turn,
+                            used_saved_draw_shot,
                             action_since_last_shot,
+                            only_launch_app_action: launch_evidence.any_launch_succeeded
+                                && !non_launch_action_succeeded,
+                            launch_reused_existing,
                             active_window_title: active_title_opt.as_deref(),
                             ctrl_map: &last_ctrl_map,
                             default_cwd: default_cwd.as_deref(),
@@ -1693,7 +1911,30 @@ impl AgentSession {
                         continue;
                     }
                 }
-                final_reply = candidate;
+                let only_launch_app_action =
+                    launch_evidence.any_launch_succeeded && !non_launch_action_succeeded;
+                let (launch_reused_existing, launch_focused_after) =
+                    launch_evidence.effective_state();
+                final_reply = if final_verify_nudged
+                    && final_verify::check_unverified_creation(
+                        prompt,
+                        &candidate,
+                        only_launch_app_action,
+                        launch_reused_existing,
+                    )
+                    .is_some()
+                {
+                    tracing::warn!(
+                        "agent substituted honest fallback after repeated unverified creation claim"
+                    );
+                    final_verify::honest_unverified_creation_fallback(
+                        prompt,
+                        launch_reused_existing,
+                        launch_focused_after,
+                    )
+                } else {
+                    candidate
+                };
                 self.history
                     .push(json!({"role": "assistant", "content": final_reply}));
                 break;
@@ -1716,7 +1957,9 @@ impl AgentSession {
                 "tool_calls": tc_json,
             }));
 
-            let mut pending_images: Vec<(String, String)> = Vec::new();
+            let mut pending_images: Vec<PendingImage> = Vec::new();
+            let mut shot_taken_after_last_action = false;
+            let mut draw_unchanged_in_batch = false;
             let mut exact_sig_nudge_now: Option<(usize, String, Option<String>)> = None;
             let mut two_cycle_nudge_now: Option<(String, String)> = None;
             let mut failure_guard_nudge_now: Option<(String, String)> = None;
@@ -1780,6 +2023,7 @@ impl AgentSession {
                                     open_docs,
                                     ctrl_map_ref,
                                     visual_ref,
+                                    None,
                                     ptr_ref,
                                     need_fresh_shot,
                                     false,
@@ -1787,10 +2031,12 @@ impl AgentSession {
                                     visual_only_window,
                                     include_vision,
                                     false,
+                                    None,
                                     workers,
                                     async_worker_enabled,
                                     telemetry,
                                     cancel_c,
+                                    None,
                                 )
                                 .await
                             }
@@ -1820,7 +2066,6 @@ impl AgentSession {
                 )> = std::collections::HashSet::new();
                 for (tc, out_text, img_opt, is_err, tool_ms) in outcomes {
                     steps.push(tc.name.clone());
-                    step_sigs.push(tool_step_sig(&tc.name, &tc.arguments, &last_active_win_id));
                     telemetry.record_tool_call(&tc.name, tool_ms, !is_err, batch_n);
                     tracing::info!(
                         "agent parallel tool result: {} ({}ms) err={} out={}",
@@ -1977,7 +2222,12 @@ impl AgentSession {
                                             ])
                                         });
                                     if let Some(reg) = region_opt {
-                                        last_region = Some(reg);
+                                        let reg_wid = v
+                                            .get("window_id")
+                                            .and_then(|s| s.as_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        last_region = Some((reg_wid, reg));
                                         model_img =
                                             annotate_region_ruler_0_to_1000(&model_img, reg);
                                         img_caption = format!(
@@ -1997,6 +2247,19 @@ impl AgentSession {
                                                 REANCHOR_WORK_WIDTH,
                                             );
                                         if let Some((w, h, gray)) = gray_opt {
+                                            let win_sz = window_size_from_receipt_or_gray(
+                                                parsed_receipt.as_ref(),
+                                                w,
+                                                h,
+                                            );
+                                            latest_state_digest = CompactGrayGrid::from_gray(
+                                                wid.clone(),
+                                                win_sz,
+                                                screenshot_seq,
+                                                w,
+                                                h,
+                                                &gray,
+                                            );
                                             last_visual = Some(LastVisualFrame {
                                                 window_id: wid,
                                                 width: w,
@@ -2025,8 +2288,49 @@ impl AgentSession {
                         {
                             self.visual_dirty = None;
                         }
-                        pending_images.push((model_img, img_caption));
+                        if img_caption.starts_with("[LIVE ") {
+                            shot_taken_after_last_action = true;
+                        }
+                        pending_images.push(PendingImage {
+                            url: model_img,
+                            caption: img_caption,
+                            full_window: None,
+                        });
                     }
+                    let rec_wid = resolve_cycle_window_id(
+                        parsed_args.as_ref(),
+                        parsed_receipt.as_ref(),
+                        &last_active_win_id,
+                    );
+                    let parallel_sig = if tc.name == "inspect_window" && !is_err {
+                        let out_wid = inspect_window_output_wid(&out_text);
+                        let eff_wid = if !out_wid.is_empty() {
+                            out_wid
+                        } else {
+                            rec_wid.as_str()
+                        };
+                        format!(
+                            "{}|out={:016x}",
+                            inspect_window_semantic_sig_with_wid(parsed_args.as_ref(), eff_wid),
+                            fnv1a_64_str(&out_text)
+                        )
+                    } else {
+                        build_cycle_semantic_sig(
+                            &tc.name,
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &rec_wid,
+                        )
+                    };
+                    cycle_records.push(CycleStepRecord {
+                        tool: tc.name.clone(),
+                        semantic_sig: parallel_sig,
+                        window_id: rec_wid,
+                        had_change: false,
+                        ui_or_title_changed: false,
+                        succeeded: !is_err,
+                        state_digest: latest_state_digest.clone(),
+                    });
                 }
                 if cancel.is_cancelled() {
                     return self.abort_interrupted_turn(calls, steps);
@@ -2085,10 +2389,11 @@ impl AgentSession {
                         return self.abort_interrupted_turn(calls, steps);
                     }
                     let mut sig = tool_step_sig(&tc.name, &tc.arguments, &last_active_win_id);
-                    let step_sig_idx = step_sigs.len();
                     steps.push(tc.name.clone());
-                    step_sigs.push(sig.clone());
                     let tool_t0 = Instant::now();
+                    let mut launched_window_info: Option<WindowInfo> = None;
+                    let mut captured_window: Option<WindowInfo> = None;
+                    let mut draw_used_saved_shot = false;
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
                         && ((worker_deliverables_done && !final_verify_nudged)
                             || worker_attempts >= if final_verify_nudged { 3 } else { 2 })
@@ -2101,7 +2406,30 @@ impl AgentSession {
                     } else {
                         match serde_json::from_str::<Value>(&tc.arguments) {
                             Ok(mut args) => {
-                                if let Some(reg) = last_region {
+                                if let Some((ref reg_wid, reg)) = last_region {
+                                    let explicit_wid = args
+                                        .get("window_id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty());
+                                    let region_matches_target = if reg_wid.is_empty()
+                                        || !matches!(tc.name.as_str(), "click_point" | "drag_point")
+                                    {
+                                        false
+                                    } else if let Some(ew) = explicit_wid {
+                                        ew == reg_wid
+                                    } else {
+                                        backend
+                                            .list_windows(true, false)
+                                            .await
+                                            .ok()
+                                            .and_then(|ws| {
+                                                ws.into_iter()
+                                                    .find(|w| w.active && !w.min)
+                                                    .map(|w| w.id)
+                                            })
+                                            .as_deref()
+                                            == Some(reg_wid.as_str())
+                                    };
                                     let hits_known_uia = tc.name == "click_point"
                                         && args
                                             .get("x")
@@ -2114,9 +2442,12 @@ impl AgentSession {
                                                     py as i32,
                                                 )
                                             });
-                                    if matches!(tc.name.as_str(), "click_point" | "drag_point")
-                                        && !hits_known_uia
-                                    {
+                                    if region_matches_target && !hits_known_uia {
+                                        if explicit_wid.is_none() {
+                                            if let Some(obj) = args.as_object_mut() {
+                                                obj.insert("window_id".into(), json!(reg_wid));
+                                            }
+                                        }
                                         remap_out_of_region_local_coords(&mut args, reg);
                                     }
                                 }
@@ -2301,6 +2632,19 @@ impl AgentSession {
                                             }
                                         }
                                     }
+                                    let saved_draw_shot_ref = if tc.name == "draw_path" {
+                                        prior_shot.as_ref().filter(|s| {
+                                            history_has_live_image_at(
+                                                &self.history,
+                                                s.history_image,
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    draw_used_saved_shot = tc.name == "draw_path"
+                                        && last_visual.is_none()
+                                        && saved_draw_shot_ref.is_some();
                                     execute_agent_tool(
                                         backend,
                                         kv,
@@ -2312,6 +2656,7 @@ impl AgentSession {
                                         &open_doc_paths,
                                         &last_ctrl_map,
                                         last_visual.as_ref(),
+                                        saved_draw_shot_ref,
                                         ptr_ref,
                                         (had_prior_turn_history || handoff.is_some())
                                             && !took_screenshot_this_turn,
@@ -2320,10 +2665,12 @@ impl AgentSession {
                                         visual_only_window || last_visual.is_some(),
                                         include_vision,
                                         tc_idx + 1 < batch_len,
+                                        Some(&mut captured_window),
                                         workers,
                                         async_worker_enabled,
                                         telemetry,
                                         cancel.clone(),
+                                        Some(&mut launched_window_info),
                                     )
                                     .await
                                 }
@@ -2473,10 +2820,98 @@ impl AgentSession {
                         })
                         .to_string();
                     }
+                    let mut launch_parsed_receipt: Option<Value> = None;
                     if is_action_tool && !is_err {
                         telemetry.record_action();
                         action_since_last_shot = true;
+                        shot_taken_after_last_action = false;
                         last_missing_crop_pt = None;
+                        if draw_used_saved_shot {
+                            used_saved_draw_shot = true;
+                        }
+                        let receipt_val = serde_json::from_str::<Value>(&out_text).ok();
+                        let mut step_non_launch_succeeded = false;
+                        if tc.name == "launch_app" {
+                            let reused_opt = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("reused_existing").and_then(|x| x.as_bool()));
+                            let already_focused = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("already_focused").and_then(|x| x.as_bool()));
+                            let focused_after = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("focused_after").and_then(|x| x.as_bool()));
+                            let wid_opt = receipt_val
+                                .as_ref()
+                                .and_then(|v| v.get("window_id").and_then(|x| x.as_str()))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            launch_evidence.record(
+                                launched_window_info.as_ref(),
+                                reused_opt,
+                                focused_after,
+                            );
+
+                            last_region = None;
+                            if let Some(wid) = wid_opt {
+                                let identity_changed =
+                                    wid != last_active_win_id || reused_opt == Some(false);
+                                let focus_contradicted =
+                                    focused_after == Some(false) && wid == last_active_win_id;
+                                let cached_visual_other_win = last_visual
+                                    .as_ref()
+                                    .is_some_and(|lv| lv.window_id != wid)
+                                    || prior_shot
+                                        .as_ref()
+                                        .is_some_and(|s| s.window.id != wid)
+                                    || latest_turn_shot
+                                        .as_ref()
+                                        .is_some_and(|s| s.window.id != wid)
+                                    || just_zoomed_win
+                                        .as_ref()
+                                        .is_some_and(|(zw, _)| zw != wid)
+                                    || last_region
+                                        .as_ref()
+                                        .is_some_and(|(rw, _)| !rw.is_empty() && rw != wid);
+                                let should_invalidate = identity_changed
+                                    || focus_contradicted
+                                    || already_focused != Some(true)
+                                    || cached_visual_other_win;
+                                if should_invalidate {
+                                    last_ctrl_map.clear();
+                                    last_visual = None;
+                                    prior_shot = None;
+                                    latest_turn_shot = None;
+                                    latest_state_digest = None;
+                                    last_pointer = None;
+                                    last_region = None;
+                                    last_som_candidates.clear();
+                                    just_zoomed_win = None;
+                                    failure_guard.reset();
+                                }
+                                match focused_after {
+                                    Some(true) => {
+                                        last_active_win_id = wid.to_string();
+                                    }
+                                    None if should_invalidate => {
+                                        last_active_win_id.clear();
+                                    }
+                                    Some(false) if wid == last_active_win_id => {
+                                        last_active_win_id.clear();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            launch_parsed_receipt = receipt_val;
+                        } else if non_launch_action_tool_succeeded(
+                            &tc.name,
+                            is_err,
+                            &out_text,
+                            receipt_val.as_ref(),
+                        ) {
+                            step_non_launch_succeeded = true;
+                            non_launch_action_succeeded = true;
+                        }
                         if let Ok(parsed_args) = serde_json::from_str::<Value>(&tc.arguments) {
                             if final_verify::is_commit_tool_call(
                                 &tc.name,
@@ -2508,7 +2943,8 @@ impl AgentSession {
                         ) {
                             visual_mutations += 1;
                         }
-                        if matches!(tc.name.as_str(), "drag_point" | "send_keys")
+                        if step_non_launch_succeeded
+                            && matches!(tc.name.as_str(), "drag_point" | "send_keys")
                             && !out_text.contains("\"no_op\":true")
                         {
                             moved_this_turn = true;
@@ -2570,25 +3006,6 @@ impl AgentSession {
                                 !still_open && rem == 0
                             })
                             .unwrap_or(true);
-                    if !is_err && tc.name == "launch_app" {
-                        if let Some(wid) = serde_json::from_str::<Value>(&out_text)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("window_id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|s| s.to_string())
-                            })
-                            .filter(|s| !s.is_empty())
-                        {
-                            if wid != last_active_win_id {
-                                last_active_win_id = wid;
-                                last_ctrl_map.clear();
-                                last_visual = None;
-                                last_pointer = None;
-                                failure_guard.reset();
-                            }
-                        }
-                    }
                     let drag_switched_win = tc.name == "drag_point"
                         && out_text.contains("\"active_window_changed\":true");
                     let is_pure_visual_send_keys = tc.name == "send_keys"
@@ -2629,7 +3046,8 @@ impl AgentSession {
                     let can_overlap_visual = should_run_ui_diff
                         && include_vision
                         && img_opt.is_none()
-                        && pending_images.is_empty()
+                        && (pending_images.is_empty()
+                            || matches!(tc.name.as_str(), "draw_path" | "drag_point"))
                         && matches!(
                             tc.name.as_str(),
                             "click_point" | "drag_point" | "draw_path" | "scroll" | "send_keys"
@@ -2757,6 +3175,7 @@ impl AgentSession {
                         }
                     }
                     let mut img_opt = img_opt;
+                    let mut full_window_meta: Option<(WindowInfo, (i32, i32), Instant)> = None;
                     let mut img_caption =
                         "Here is the captured screenshot from the tool call above.".to_string();
                     if tc.name == "screenshot" && !is_err {
@@ -2778,14 +3197,16 @@ impl AgentSession {
                                         ])
                                     });
                                 if let Some(reg) = region_opt {
-                                    last_region = Some(reg);
-                                    if let Some(wid) = parsed
+                                    let reg_wid = parsed
                                         .get("window_id")
                                         .and_then(|s| s.as_str())
                                         .filter(|s| !s.is_empty())
-                                    {
-                                        just_zoomed_win = Some((wid.to_string(), Instant::now()));
+                                        .unwrap_or("")
+                                        .to_string();
+                                    if !reg_wid.is_empty() {
+                                        just_zoomed_win = Some((reg_wid.clone(), Instant::now()));
                                     }
+                                    last_region = Some((reg_wid, reg));
                                     let decorated = annotate_region_ruler_0_to_1000(&raw_img, reg);
                                     img_caption = format!(
                                         "[LIVE HD REGION ZOOM #{} covering global window X={}..{}, Y={}..{} — read 0..1000 coordinates directly off the bold 4-edge rulers of THIS image ONLY]",
@@ -2823,6 +3244,16 @@ impl AgentSession {
                                             want_som,
                                         );
                                     if let Some((w, h, gray)) = gray_opt {
+                                        let win_sz =
+                                            window_size_from_receipt_or_gray(Some(&parsed), w, h);
+                                        latest_state_digest = CompactGrayGrid::from_gray(
+                                            wid.clone(),
+                                            win_sz,
+                                            screenshot_seq,
+                                            w,
+                                            h,
+                                            &gray,
+                                        );
                                         last_visual = Some(LastVisualFrame {
                                             window_id: wid.clone(),
                                             width: w,
@@ -2870,6 +3301,14 @@ impl AgentSession {
                                             let _ = kv_bg.preencode_vision(&img_bg, cancel_bg).await;
                                         });
                                     }
+                                    if !decorated.is_empty() {
+                                        if let Some(cw) = captured_window.take() {
+                                            if let Some(win_size) = window_bounds_size(&cw) {
+                                                full_window_meta =
+                                                    Some((cw, win_size, Instant::now()));
+                                            }
+                                        }
+                                    }
                                     img_opt = Some(decorated);
                                 } else {
                                     last_region = None;
@@ -2916,7 +3355,11 @@ impl AgentSession {
                             let switched_away = active_wid_changed;
                             if switched_away {
                                 last_visual = None;
+                                prior_shot = None;
+                                latest_turn_shot = None;
+                                latest_state_digest = None;
                                 last_pointer = None;
+                                last_region = None;
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
                                 visual_only_window = false;
@@ -2936,6 +3379,7 @@ impl AgentSession {
                                 }
                                 last_visual = None;
                                 last_pointer = None;
+                                last_region = None;
                                 just_zoomed_win = None;
                                 last_som_candidates.clear();
                             } else if let (Some(wid), Some(arr)) = (
@@ -3029,7 +3473,7 @@ impl AgentSession {
                             if is_last_in_batch
                                 && include_vision
                                 && img_opt.is_none()
-                                && pending_images.is_empty()
+                                && (pending_images.is_empty() || force_canvas_auto_shot)
                                 && (took_screenshot_this_turn || force_canvas_auto_shot)
                                 && !cancelled_gate
                                 && !is_hover
@@ -3274,6 +3718,16 @@ impl AgentSession {
                                                         }
                                                     }
                                                 }
+                                                let win_sz =
+                                                    window_size_from_info_or_gray(&aw, w, h);
+                                                latest_state_digest = CompactGrayGrid::from_gray(
+                                                    aw.id.clone(),
+                                                    win_sz,
+                                                    screenshot_seq,
+                                                    w,
+                                                    h,
+                                                    &gray,
+                                                );
                                                 last_visual = Some(LastVisualFrame {
                                                     window_id: aw.id.clone(),
                                                     width: w,
@@ -3313,6 +3767,15 @@ impl AgentSession {
                                                     screenshot_seq, som_line
                                                 )
                                             };
+                                            if !aw.min && !aw.is_self_window() {
+                                                if let Some(win_size) = window_bounds_size(&aw) {
+                                                    full_window_meta = Some((
+                                                        aw.clone(),
+                                                        win_size,
+                                                        Instant::now(),
+                                                    ));
+                                                }
+                                            }
                                             img_opt = Some(decorated);
                                         }
                                     }
@@ -3397,6 +3860,17 @@ impl AgentSession {
                                                     });
                                                 }
                                                 if let Some((w, h, gray)) = gray_opt {
+                                                    let win_sz =
+                                                        window_size_from_info_or_gray(&aw, w, h);
+                                                    latest_state_digest =
+                                                        CompactGrayGrid::from_gray(
+                                                            aw.id.clone(),
+                                                            win_sz,
+                                                            screenshot_seq,
+                                                            w,
+                                                            h,
+                                                            &gray,
+                                                        );
                                                     last_visual = Some(LastVisualFrame {
                                                         window_id: aw.id.clone(),
                                                         width: w,
@@ -3418,6 +3892,16 @@ impl AgentSession {
                                                     "[LIVE SCREENSHOT #{} — UPDATED post-dialog view; visually verify whether the edit actually took effect on the canvas before replying]",
                                                     screenshot_seq
                                                 );
+                                                if !aw.min && !aw.is_self_window() {
+                                                    if let Some(win_size) = window_bounds_size(&aw)
+                                                    {
+                                                        full_window_meta = Some((
+                                                            aw.clone(),
+                                                            win_size,
+                                                            Instant::now(),
+                                                        ));
+                                                    }
+                                                }
                                                 img_opt = Some(decorated);
                                             }
                                         }
@@ -3433,7 +3917,9 @@ impl AgentSession {
                         is_err,
                         out_text.chars().take(600).collect::<String>()
                     );
-                    let parsed_receipt = serde_json::from_str::<Value>(&out_text).ok();
+                    let parsed_receipt = launch_parsed_receipt
+                        .take()
+                        .or_else(|| serde_json::from_str::<Value>(&out_text).ok());
                     let focused_now = parsed_receipt
                         .as_ref()
                         .and_then(|v| v.get("focused_control"))
@@ -3454,16 +3940,29 @@ impl AgentSession {
                             | "paste_text"
                             | "scroll"
                     );
-                    let explicit_visual_unchanged = matches!(
-                        tc.name.as_str(),
-                        "click_point" | "drag_point" | "draw_path"
-                    ) && parsed_receipt.as_ref().is_some_and(|v| {
-                        v.get("visual_changed").and_then(|x| x.as_bool()) == Some(false)
-                            && v.get("screen_changed").and_then(|x| x.as_bool()) == Some(false)
-                            && v.get("title_changed").and_then(|x| x.as_bool()) != Some(true)
-                            && v.get("active_window_changed").and_then(|x| x.as_bool())
-                                != Some(true)
-                    });
+                    let draw_verify_str = if tc.name == "draw_path" {
+                        parsed_receipt
+                            .as_ref()
+                            .and_then(|v| v.get("verify"))
+                            .and_then(|x| x.as_str())
+                    } else {
+                        None
+                    };
+                    let draw_verify_uncertain =
+                        draw_verify_str.is_some_and(|s| s.starts_with("uncertain/"));
+                    let draw_verify_unchanged = draw_verify_str == Some("unchanged/draw_visual");
+                    let explicit_visual_unchanged = !draw_verify_uncertain
+                        && matches!(
+                            tc.name.as_str(),
+                            "click_point" | "drag_point" | "draw_path"
+                        )
+                        && parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("visual_changed").and_then(|x| x.as_bool()) == Some(false)
+                                && v.get("screen_changed").and_then(|x| x.as_bool()) == Some(false)
+                                && v.get("title_changed").and_then(|x| x.as_bool()) != Some(true)
+                                && v.get("active_window_changed").and_then(|x| x.as_bool())
+                                    != Some(true)
+                        });
                     let non_focus_change = if explicit_visual_unchanged {
                         false
                     } else {
@@ -3516,15 +4015,19 @@ impl AgentSession {
                             no_change_streak = 0;
                             total_no_change_streak = 0;
                             total_no_change_nudged = false;
-                        } else {
+                        } else if !draw_verify_uncertain {
                             no_change_streak += 1;
                             total_no_change_streak += 1;
                         }
                     }
+                    if !is_err && draw_verify_unchanged {
+                        draw_unchanged_in_batch = true;
+                    }
                     let parsed_visual_noop =
                         matches!(tc.name.as_str(), "click_point" | "drag_point" | "draw_path")
                             && !is_err
-                            && !had_change;
+                            && !had_change
+                            && !draw_verify_uncertain;
                     if parsed_visual_noop {
                         if sig == last_visual_action_sig {
                             visual_noop_streak += 1;
@@ -3594,22 +4097,27 @@ impl AgentSession {
                         nearby_noop_nudged = false;
                     }
                     let parsed_args = serde_json::from_str::<Value>(&tc.arguments).ok();
+                    let mut inspect_cycle_sig_override: Option<String> = None;
+                    let mut inspect_out_wid: Option<String> = None;
+                    let mut inspect_obs_changed = false;
                     if tc.name == "inspect_window" && !is_err {
                         let out_wid = inspect_window_output_wid(&out_text);
                         if !out_wid.is_empty() {
+                            inspect_out_wid = Some(out_wid.to_string());
                             if let Some(ref a) = parsed_args {
                                 sig = inspect_window_semantic_sig_with_wid(Some(a), out_wid);
                             }
                         }
-                        // Include deterministic output hash in `step_sigs` so 2-step / 3-step
-                        // cycle detection (e.g. PageDown -> inspect_window x3) never falsely
-                        // hard-stops when observed page content is actually changing.
-                        step_sigs[step_sig_idx] =
-                            format!("{}|out={:016x}", sig, fnv1a_64_str(&out_text));
+                        // Include deterministic output hash in `cycle_records` semantic_sig so
+                        // variable-length cycle detection (e.g. PageDown -> inspect_window x3)
+                        // never falsely hard-stops when observed page content is actually changing.
+                        inspect_cycle_sig_override =
+                            Some(format!("{}|out={:016x}", sig, fnv1a_64_str(&out_text)));
                         if last_inspect_obs
                             .insert(sig.clone(), out_text.clone())
                             .is_some_and(|prev_out| prev_out != out_text)
                         {
+                            inspect_obs_changed = true;
                             no_change_streak = 0;
                             total_no_change_streak = 0;
                             total_no_change_nudged = false;
@@ -3844,6 +4352,8 @@ impl AgentSession {
                         stopped_by_repeat = true;
                     }
                     if active_win_changed || title_changed {
+                        prior_shot = None;
+                        latest_turn_shot = None;
                         failure_guard.reset();
                         failure_guard_break_now = None;
                         failure_guard_nudge_now = None;
@@ -3926,6 +4436,33 @@ impl AgentSession {
                     }
                     if !is_err && !cancelled_gate && is_visual_mutating_tool(&tc.name) {
                         self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+                        turn_mutated_since_shot = true;
+                        latest_turn_shot = None;
+                        for p in &mut pending_images {
+                            p.full_window = None;
+                        }
+                        if full_window_meta.is_none()
+                            && matches!(
+                                tc.name.as_str(),
+                                "draw_path" | "window_action" | "launch_app"
+                            )
+                        {
+                            prior_shot = None;
+                        }
+                    } else if tc.name == "draw_path"
+                        && is_err
+                        && draw_path_failed_with_partial_mutation(
+                            parsed_receipt.as_ref(),
+                            cancel.is_cancelled(),
+                        )
+                    {
+                        self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
+                        turn_mutated_since_shot = true;
+                        prior_shot = None;
+                        latest_turn_shot = None;
+                        for p in &mut pending_images {
+                            p.full_window = None;
+                        }
                     }
                     if !is_err
                         && img_opt.is_some()
@@ -3949,12 +4486,55 @@ impl AgentSession {
                         "tool_call_id": tc.id,
                         "content": out_text,
                     }));
+                    let ui_or_title_changed = !is_err
+                        && (active_win_changed
+                            || title_changed
+                            || inspect_obs_changed
+                            || parsed_receipt.as_ref().is_some_and(|v| {
+                                v.get("ui_added")
+                                    .and_then(|x| x.as_array())
+                                    .is_some_and(|a| !a.is_empty())
+                                    || v.get("ui_changed")
+                                        .and_then(|x| x.as_array())
+                                        .is_some_and(|a| !a.is_empty())
+                            }));
+                    let rec_wid = inspect_out_wid.unwrap_or_else(|| {
+                        resolve_cycle_window_id(
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &last_active_win_id,
+                        )
+                    });
+                    let cycle_sig = inspect_cycle_sig_override.unwrap_or_else(|| {
+                        build_cycle_semantic_sig(
+                            &tc.name,
+                            parsed_args.as_ref(),
+                            parsed_receipt.as_ref(),
+                            &rec_wid,
+                        )
+                    });
+                    cycle_records.push(CycleStepRecord {
+                        tool: tc.name.clone(),
+                        semantic_sig: cycle_sig,
+                        window_id: rec_wid,
+                        had_change,
+                        ui_or_title_changed,
+                        succeeded: !is_err && !cancelled_gate,
+                        state_digest: latest_state_digest.clone(),
+                    });
                     if let Some(img) = img_opt {
+                        if img_caption.starts_with("[LIVE ") {
+                            shot_taken_after_last_action = true;
+                        }
                         if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
                             took_screenshot_this_turn = true;
                             failure_guard.reset();
                         }
-                        pending_images.push((img, img_caption));
+                        pending_images.push(PendingImage {
+                            url: img,
+                            caption: img_caption,
+                            full_window: full_window_meta,
+                        });
                     }
                     if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
                         tracing::warn!(
@@ -3988,7 +4568,7 @@ impl AgentSession {
             if !pending_images.is_empty() {
                 let has_live_screenshot = pending_images
                     .iter()
-                    .any(|(_, cap)| cap.starts_with("[LIVE "));
+                    .any(|item| item.caption.starts_with("[LIVE "));
                 if has_live_screenshot {
                     // KV-cache-preserving append-only vision window: mutating an earlier image
                     // invalidates KVMem prefix reuse (`own/continuation`) and forces thousands of
@@ -4007,16 +4587,36 @@ impl AgentSession {
                     } else if current_live >= max_window {
                         prune_stale_screenshots(&mut self.history, 2.min(max_window));
                     }
-                    action_since_last_shot = false;
+                    if shot_taken_after_last_action {
+                        action_since_last_shot = false;
+                    }
                 }
+                let msg_idx = self.history.len();
                 let mut parts: Vec<Value> = Vec::with_capacity(pending_images.len() * 2);
                 let mut captions: Vec<String> = Vec::with_capacity(pending_images.len());
-                for (url, cap) in pending_images {
-                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-                    captions.push(cap);
+                let mut pushed_full_shot: Option<SavedWindowShot> = None;
+                for item in pending_images {
+                    let part_idx = parts.len();
+                    parts.push(json!({"type": "image_url", "image_url": {"url": item.url}}));
+                    captions.push(item.caption);
+                    if let Some((window, window_size, captured_at)) = item.full_window {
+                        pushed_full_shot = Some(SavedWindowShot {
+                            window,
+                            window_size,
+                            history_image: (msg_idx, part_idx),
+                            captured_at,
+                        });
+                    }
                 }
                 parts.push(json!({"type": "text", "text": captions.join("\n")}));
                 self.history.push(json!({"role": "user", "content": parts}));
+                if let Some(shot) = pushed_full_shot {
+                    if history_has_live_image_at(&self.history, shot.history_image) {
+                        latest_turn_shot = Some(shot);
+                        prior_shot = None;
+                        turn_mutated_since_shot = false;
+                    }
+                }
             }
 
             if clear_ignored_streak >= 1 && !clear_ignored_nudged && !stopped_by_repeat {
@@ -4033,7 +4633,7 @@ impl AgentSession {
                 visual_noop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
-                    "content": "SYSTEM CHECK: Your last 2 identical visual clicks/drags produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target — if so, close it (`×` / `Not Now` / `Escape`) before retrying! Otherwise use the numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`) or re-read X/Y from the 4-edge rulers."
+                    "content": "SYSTEM CHECK: Your last 2 identical visual actions (clicks/drags/draw_path) produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target (or whether the active drawing tool / editable canvas area needs to be selected) — close any blocking popup (`×` / `Not Now` / `Escape`) before retrying! Otherwise use the numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`) or re-read X/Y from the 4-edge rulers."
                 }));
             } else if nearby_noop_streak == 2 && !nearby_noop_nudged && repeat_count == 0 {
                 nearby_noop_nudged = true;
@@ -4054,6 +4654,20 @@ impl AgentSession {
                 self.history.push(json!({
                     "role": "user",
                     "content": nudge
+                }));
+            } else if draw_unchanged_in_batch
+                && total_no_change_streak >= 2
+                && !total_no_change_nudged
+                && !stopped_by_repeat
+                && repeat_count == 0
+                && !visual_noop_nudged
+                && !nearby_noop_nudged
+            {
+                total_no_change_nudged = true;
+                adaptive_think_reason = Some("stuck_recovery");
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: Your last 2 GUI actions produced no confirmed strokes on the surface (`unchanged/draw_visual`). Inspect the latest screenshot carefully — verify that your coordinates fall strictly inside the active editable surface and that the currently active tool mode supports drawing — before adding any more strokes."
                 }));
             } else if total_no_change_streak == 3
                 && !total_no_change_nudged
@@ -4114,6 +4728,7 @@ impl AgentSession {
 
             if (last_tool_name == "inspect_window" && repeat_count >= 2)
                 || detect_inspect_window_oscillation(&recent_inspect_calls)
+                || detect_stuck_scroll_inspect_cycle(&cycle_records)
             {
                 stopped_by_repeat = true;
             }
@@ -4273,27 +4888,72 @@ impl AgentSession {
                 }));
             }
 
-            // Detect genuine 2-step oscillation (scroll loops, repeated identical (A,B)
-            // tool-argument pairs, or alternating tool names with >=3 consecutive no-change
-            // GUI steps) without false-killing normal multi-step screenshot -> click_point
-            // navigation across distinct targets.
-            let stuck_cycle = detect_stuck_two_step_cycle(&steps, &step_sigs, no_change_streak);
-            if stuck_cycle {
-                let n = steps.len();
-                tracing::info!(
-                    "agent detected 2-step tool cycle {:?} (no_change_streak={}); synthesizing final reply",
-                    &steps[n - 2..n],
-                    no_change_streak
-                );
-                break;
+            // Unified variable-length cycle guard (2-phase Nudge -> Stop with anti-sliding-window
+            // cooldown, collapsed observation/scroll projection, and phase-aligned state revisit).
+            let matched_cycle_id = active_cycle_identity(
+                &cycle_records,
+                total_no_change_streak,
+                cycle_warning.as_ref(),
+            );
+            match detect_stuck_cycle(
+                &cycle_records,
+                total_no_change_streak,
+                cycle_warning.as_ref(),
+            ) {
+                CycleDecision::Continue => {
+                    if matched_cycle_id.is_none() {
+                        cycle_warning = None;
+                    }
+                }
+                CycleDecision::Nudge { period, reason } => {
+                    if let Some(cid) = matched_cycle_id {
+                        cycle_warning = Some((cid, cycle_records.len()));
+                    }
+                    adaptive_think_reason = Some("stuck_recovery");
+                    retry_temperature = Some(0.2);
+                    tracing::info!(
+                        "agent cycle guard nudging on {}-step loop (reason={}, total_no_change_streak={})",
+                        period,
+                        reason,
+                        total_no_change_streak
+                    );
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "SYSTEM CHECK: You have been repeating a {}-step action loop ({}) without making meaningful progress. STOP repeating this cycle — inspect the latest screen/state carefully and switch to a genuinely different strategy or tool, or report the blocker honestly to the user.",
+                            period, reason
+                        )
+                    }));
+                }
+                CycleDecision::Stop { period, reason } => {
+                    tracing::info!(
+                        "agent cycle guard stopping turn on {}-step loop (reason={}, total_no_change_streak={}); synthesizing final reply",
+                        period,
+                        reason,
+                        total_no_change_streak
+                    );
+                    stopped_by_repeat = true;
+                    break 'agent_loop;
+                }
             }
         }
 
         if final_reply.is_empty() && !steps.is_empty() && !cancel.is_cancelled() {
             let mut sum_hist = self.history.clone();
+            let mut sum_prompt = String::from(
+                "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success.",
+            );
+            let only_launch_app_action =
+                launch_evidence.any_launch_succeeded && !non_launch_action_succeeded;
+            let (launch_reused_existing, launch_focused_after) = launch_evidence.effective_state();
+            if only_launch_app_action && launch_reused_existing != Some(false) {
+                sum_prompt.push_str(
+                    " Note: only launch_app succeeded in this turn and it did not confirm a newly created window (it reused an existing window or reuse status was unconfirmed); do NOT claim a new document, page, canvas, or tab was created.",
+                );
+            }
             sum_hist.push(json!({
                 "role": "user",
-                "content": "Based ONLY on the tool observations already collected above, answer the user's request concisely now without calling any more tools. If the latest verification output shows the requested change did NOT take effect or a step remained stuck, report that honestly instead of claiming success."
+                "content": sum_prompt
             }));
             let messages = kv.anchored_messages("agent", &sys, sum_hist.clone()).await;
             // Forced fallback summary must stay short and bounded so it never stalls 30s
@@ -4333,7 +4993,25 @@ impl AgentSession {
                 telemetry.record_llm_call("agent-summary", calls, &res);
                 let txt = res.content.trim().to_string();
                 if !txt.is_empty() {
-                    final_reply = txt;
+                    final_reply = if final_verify::check_unverified_creation(
+                        prompt,
+                        &txt,
+                        only_launch_app_action,
+                        launch_reused_existing,
+                    )
+                    .is_some()
+                    {
+                        tracing::warn!(
+                            "agent forced fallback summary made unsupported creation claim; substituting honest fallback"
+                        );
+                        final_verify::honest_unverified_creation_fallback(
+                            prompt,
+                            launch_reused_existing,
+                            launch_focused_after,
+                        )
+                    } else {
+                        txt
+                    };
                     self.history
                         .push(json!({"role": "assistant", "content": final_reply}));
                 }
@@ -4361,6 +5039,16 @@ impl AgentSession {
                 final_reply = "已达到本轮桌面工具调用上限，请确认当前状态。".into();
             }
             self.reset();
+        } else if !cancel.is_cancelled() && self.visual_dirty.is_none() && !turn_mutated_since_shot
+        {
+            // Single-point commit at clean exit: keep the latest verified live full-window shot
+            // (or carry forward `prior_shot` on a clean non-mutating turn) only while its exact
+            // `(msg_idx, part_idx)` slot in `self.history` still holds a live `image_url`.
+            if let Some(cand) = latest_turn_shot.or(prior_shot) {
+                if history_has_live_image_at(&self.history, cand.history_image) {
+                    self.saved_window_shot = Some(cand);
+                }
+            }
         }
         kv.schedule_keepalive(cfg.model.clone(), 450);
         AgentRunResult {
@@ -5079,6 +5767,101 @@ fn is_parallel_readonly_tool(name: &str) -> bool {
     )
 }
 
+#[derive(Default)]
+struct LaunchTurnEvidence {
+    any_launch_succeeded: bool,
+    fresh_windows: Vec<WindowInfo>,
+    unresolved: Vec<(Option<WindowInfo>, Option<bool>, Option<bool>)>,
+}
+
+impl LaunchTurnEvidence {
+    fn record(
+        &mut self,
+        launched: Option<&WindowInfo>,
+        reused_existing: Option<bool>,
+        focused_after: Option<bool>,
+    ) {
+        self.any_launch_succeeded = true;
+        if reused_existing == Some(false) {
+            if let Some(w) = launched {
+                if !self.fresh_windows.iter().any(|fw| fw.same_identity(w)) {
+                    self.fresh_windows.push(w.clone());
+                }
+            }
+            return;
+        }
+        if let Some(w) = launched {
+            if self.fresh_windows.iter().any(|fw| fw.same_identity(w)) {
+                return;
+            }
+            if let Some(existing) = self
+                .unresolved
+                .iter_mut()
+                .find(|(uw, _, _)| uw.as_ref().is_some_and(|u| u.same_identity(w)))
+            {
+                if existing.1.is_none() && reused_existing == Some(true) {
+                    existing.1 = Some(true);
+                }
+                existing.2 = focused_after;
+                return;
+            }
+            self.unresolved
+                .push((Some(w.clone()), reused_existing, focused_after));
+        } else {
+            self.unresolved.push((None, reused_existing, focused_after));
+        }
+    }
+
+    fn effective_state(&self) -> (Option<bool>, Option<bool>) {
+        if !self.unresolved.is_empty() {
+            let effective_reused = if self.unresolved.iter().any(|(_, r, _)| *r == Some(true)) {
+                Some(true)
+            } else {
+                None
+            };
+            let effective_focused = if self.unresolved.iter().any(|(_, _, f)| *f == Some(false)) {
+                Some(false)
+            } else if self.unresolved.iter().all(|(_, _, f)| *f == Some(true)) {
+                Some(true)
+            } else {
+                None
+            };
+            (effective_reused, effective_focused)
+        } else if self.any_launch_succeeded {
+            (Some(false), Some(true))
+        } else {
+            (None, None)
+        }
+    }
+}
+
+fn non_launch_action_tool_succeeded(
+    tool_name: &str,
+    is_err: bool,
+    out_text: &str,
+    receipt_val: Option<&Value>,
+) -> bool {
+    if is_err || tool_name == "launch_app" {
+        return false;
+    }
+    if tool_name == "desktop_overlay" {
+        return out_text.starts_with("已在桌面点击");
+    }
+    match receipt_val {
+        Some(v) => {
+            if v.get("cancelled_by_user").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("no_op").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+            {
+                return false;
+            }
+            v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                || v.get("accepted").and_then(|x| x.as_bool()) == Some(true)
+        }
+        None => false,
+    }
+}
+
 fn is_visual_mutating_tool(name: &str) -> bool {
     matches!(
         name,
@@ -5120,102 +5903,796 @@ fn history_has_image(history: &[Value]) -> bool {
     })
 }
 
-fn detect_stuck_two_step_cycle(
-    steps: &[String],
-    step_sigs: &[String],
-    no_change_streak: usize,
-) -> bool {
-    let n = steps.len();
-    if n < 2 || step_sigs.len() != n {
-        return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactGrayGrid {
+    window_id: String,
+    window_size: (i32, i32),
+    capture_id: usize,
+    pixels: Vec<u8>,
+}
+
+impl CompactGrayGrid {
+    fn from_gray(
+        window_id: String,
+        window_size: (i32, i32),
+        capture_id: usize,
+        w: u32,
+        h: u32,
+        gray: &[u8],
+    ) -> Option<Self> {
+        let wu = w as usize;
+        let hu = h as usize;
+        if wu < 4 || hu < 4 || gray.len() != wu.saturating_mul(hu) {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(GRID_LEN);
+        for gy in 0..GRID_H {
+            let y0 = (gy * hu) / GRID_H;
+            let y1 = (((gy + 1) * hu) / GRID_H).max(y0 + 1).min(hu);
+            for gx in 0..GRID_W {
+                let x0 = (gx * wu) / GRID_W;
+                let x1 = (((gx + 1) * wu) / GRID_W).max(x0 + 1).min(wu);
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for y in y0..y1 {
+                    let row = y * wu;
+                    for x in x0..x1 {
+                        sum += gray[row + x] as u32;
+                        cnt += 1;
+                    }
+                }
+                pixels.push(((sum + cnt / 2) / cnt.max(1)) as u8);
+            }
+        }
+        Some(Self {
+            window_id,
+            window_size,
+            capture_id,
+            pixels,
+        })
     }
-    // Exact 3-step signature oscillation: (A, B, C) repeating 3x in a row
-    // (checked before the 2-step distinct-tool guard because e.g. click -> clear -> type
-    // can share consecutive tool names like send_keys -> send_keys).
-    let exact_sig_cycle_3 = n >= 9
-        && (step_sigs[n - 3] != step_sigs[n - 2] || step_sigs[n - 2] != step_sigs[n - 1])
-        && (0..3).all(|k| {
-            step_sigs[n - 9 + k] == step_sigs[n - 6 + k]
-                && step_sigs[n - 6 + k] == step_sigs[n - 3 + k]
-        });
-    if exact_sig_cycle_3 {
-        return true;
+
+    fn is_comparable(&self, other: &Self) -> bool {
+        self.capture_id != other.capture_id
+            && !self.window_id.is_empty()
+            && self.window_id == other.window_id
+            && self.window_size == other.window_size
+            && self.pixels.len() == GRID_LEN
+            && other.pixels.len() == GRID_LEN
     }
-    let is_distinct_pair = steps[n - 2] != steps[n - 1];
-    if !is_distinct_pair {
-        return false;
-    }
-    let is_scroll_pair = steps[n - 1] == "scroll" || steps[n - 2] == "scroll";
-    if is_scroll_pair {
-        let scroll_name_cycle = n >= 10
-            && steps[n - 10] == steps[n - 8]
-            && steps[n - 8] == steps[n - 6]
-            && steps[n - 6] == steps[n - 4]
-            && steps[n - 4] == steps[n - 2]
-            && steps[n - 9] == steps[n - 7]
-            && steps[n - 7] == steps[n - 5]
-            && steps[n - 5] == steps[n - 3]
-            && steps[n - 3] == steps[n - 1];
-        if !scroll_name_cycle {
+
+    fn is_near_identical(&self, other: &Self) -> bool {
+        if !self.is_comparable(other) {
             return false;
         }
-        if steps[n - 1] == "inspect_window" || steps[n - 2] == "inspect_window" {
-            // Walk back across the full trailing alternating scroll <-> inspect_window run
-            // so constant, alternating, 3+-filter periodic (e.g. A,B,C,A,B,C), and shuffled
-            // unchanged inspection loops are caught while changing outputs remain exempt.
-            let mut start = n - 10;
-            while start >= 2
-                && steps[start - 2] == steps[start]
-                && steps[start - 1] == steps[start + 1]
-            {
-                start -= 2;
+        let mut sum_diff = 0u64;
+        let mut changed_cells = 0usize;
+        let mut min_x = GRID_W;
+        let mut max_x = 0usize;
+        let mut min_y = GRID_H;
+        let mut max_y = 0usize;
+        for y in 0..GRID_H {
+            let row = y * GRID_W;
+            for x in 0..GRID_W {
+                let d = self.pixels[row + x].abs_diff(other.pixels[row + x]);
+                sum_diff += d as u64;
+                if d >= 14 {
+                    changed_cells += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
             }
-            if start >= 1 && steps[start - 1] == steps[start + 1] {
-                start -= 1;
-            }
-            let inspect_pairs: Vec<(&str, &str)> = (start..n)
-                .filter(|&i| steps[i] == "inspect_window")
-                .map(|i| {
-                    step_sigs[i]
-                        .rsplit_once("|out=")
-                        .filter(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .unwrap_or((step_sigs[i].as_str(), ""))
-                })
-                .collect();
-            let m = inspect_pairs.len();
-            let same_unchanged = m >= 3
-                && inspect_pairs[m - 1] == inspect_pairs[m - 2]
-                && inspect_pairs[m - 2] == inspect_pairs[m - 3];
-            let repeated_unchanged = m >= 5
-                && (m - 3..m).all(|i| {
-                    (0..i)
-                        .rev()
-                        .find(|&j| inspect_pairs[j].0 == inspect_pairs[i].0)
-                        .is_some_and(|j| inspect_pairs[j].1 == inspect_pairs[i].1)
-                });
-            return same_unchanged || repeated_unchanged;
         }
-        return true;
+        if changed_cells == 0 {
+            return true;
+        }
+        let span_x = max_x - min_x + 1;
+        let span_y = max_y - min_y + 1;
+        let caret_only = changed_cells <= 4 && span_x <= 2 && span_y <= 3;
+        if caret_only {
+            return true;
+        }
+        let mad = (sum_diff as f32) / (GRID_LEN as f32);
+        mad <= 2.5 && changed_cells < 16
     }
-    // Exact 2-step signature oscillation: (A, B) repeating 3x in a row
-    let exact_sig_cycle_2 = n >= 6
-        && step_sigs[n - 6] == step_sigs[n - 4]
-        && step_sigs[n - 4] == step_sigs[n - 2]
-        && step_sigs[n - 5] == step_sigs[n - 3]
-        && step_sigs[n - 3] == step_sigs[n - 1];
-    if exact_sig_cycle_2 {
-        return true;
+}
+
+#[derive(Debug, Clone)]
+struct CycleStepRecord {
+    tool: String,
+    semantic_sig: String,
+    window_id: String,
+    had_change: bool,
+    ui_or_title_changed: bool,
+    succeeded: bool,
+    state_digest: Option<CompactGrayGrid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CycleDecision {
+    Continue,
+    Nudge { period: usize, reason: String },
+    Stop { period: usize, reason: String },
+}
+
+fn window_size_from_info_or_gray(w: &WindowInfo, gray_w: u32, gray_h: u32) -> (i32, i32) {
+    parse_window_bounds(w)
+        .map(|wb| ((wb[2] - wb[0]).max(1), (wb[3] - wb[1]).max(1)))
+        .unwrap_or((gray_w as i32, gray_h as i32))
+}
+
+fn window_size_from_receipt_or_gray(
+    receipt: Option<&Value>,
+    gray_w: u32,
+    gray_h: u32,
+) -> (i32, i32) {
+    receipt
+        .and_then(|r| r.get("window_size_px"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            let w = a.first()?.as_i64()? as i32;
+            let h = a.get(1)?.as_i64()? as i32;
+            (w > 0 && h > 0).then_some((w, h))
+        })
+        .unwrap_or((gray_w as i32, gray_h as i32))
+}
+
+fn resolve_cycle_window_id(
+    args: Option<&Value>,
+    receipt: Option<&Value>,
+    fallback_wid: &str,
+) -> String {
+    receipt
+        .and_then(|r| r.get("window_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            args.and_then(|a| a.get("window_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            receipt
+                .and_then(|r| r.get("active_window_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(fallback_wid)
+        .to_string()
+}
+
+fn canonical_json_string(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut out = String::from("{");
+            for (i, (k, val)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if let Ok(ks) = serde_json::to_string(k) {
+                    out.push_str(&ks);
+                }
+                out.push(':');
+                out.push_str(&canonical_json_string(val));
+            }
+            out.push('}');
+            out
+        }
+        Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json_string(item));
+            }
+            out.push(']');
+            out
+        }
+        _ => v.to_string(),
     }
-    // Tool-name oscillation only counts as stuck when GUI actions stopped producing changes
-    // (prevents false-killing normal multi-step screenshot -> click_point across distinct UI targets).
-    let name_cycle = n >= 8
-        && steps[n - 8] == steps[n - 6]
-        && steps[n - 6] == steps[n - 4]
-        && steps[n - 4] == steps[n - 2]
-        && steps[n - 7] == steps[n - 5]
-        && steps[n - 5] == steps[n - 3]
-        && steps[n - 3] == steps[n - 1];
-    name_cycle && no_change_streak >= 3
+}
+
+/// Lightweight execution-semantic signature for cycle detection (separate from legacy `sig`).
+/// Canonicalizes JSON key order, normalizes `act_control` keys and default args, normalizes
+/// `scroll` window/direction/lines, and uses actual executed coordinates when available.
+fn build_cycle_semantic_sig(
+    tool: &str,
+    args: Option<&Value>,
+    receipt: Option<&Value>,
+    wid: &str,
+) -> String {
+    match tool {
+        "act_control" => {
+            let key = args
+                .and_then(|a| a.get("key"))
+                .and_then(|v| v.as_str())
+                .map(guardrails::normalize_control_key)
+                .unwrap_or("");
+            let act = args
+                .and_then(|a| a.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("invoke")
+                .trim()
+                .to_ascii_lowercase();
+            let text = args
+                .and_then(|a| a.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let submit = args
+                .and_then(|a| a.get("submit"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            format!(
+                "act_control|w={}|k={}|a={}|t={}|s={}",
+                wid, key, act, text, submit
+            )
+        }
+        "scroll" => {
+            let dir = args
+                .and_then(|a| a.get("direction"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("down")
+                .trim()
+                .to_ascii_lowercase();
+            let lines = args
+                .and_then(|a| a.get("lines"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(4)
+                .clamp(1, 15);
+            format!("scroll|w={}|d={}|l={}", wid, dir, lines)
+        }
+        "click_point" => {
+            let btn = args
+                .and_then(|a| a.get("button"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+                .trim()
+                .to_ascii_lowercase();
+            let xy = receipt
+                .and_then(|r| r.get("clicked"))
+                .and_then(|c| c.as_array())
+                .and_then(|a| Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?)))
+                .or_else(|| {
+                    Some((
+                        args?.get("x")?.as_i64()?,
+                        args?.get("y")?.as_i64()?,
+                    ))
+                });
+            let text = args
+                .and_then(|a| a.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let enter = args
+                .and_then(|a| a.get("press_enter"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some((x, y)) = xy {
+                format!(
+                    "click_point|w={}|b={}|xy={},{}|t={}|e={}",
+                    wid, btn, x, y, text, enter
+                )
+            } else {
+                format!(
+                    "click_point|w={}|{}",
+                    wid,
+                    args.map(canonical_json_string).unwrap_or_default()
+                )
+            }
+        }
+        "drag_point" => {
+            let from_xy = receipt
+                .and_then(|r| r.get("from"))
+                .and_then(|c| c.as_array())
+                .and_then(|a| Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?)))
+                .or_else(|| {
+                    Some((
+                        args?.get("from_x")?.as_i64()?,
+                        args?.get("from_y")?.as_i64()?,
+                    ))
+                });
+            let to_xy = receipt
+                .and_then(|r| r.get("to"))
+                .and_then(|c| c.as_array())
+                .and_then(|a| Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?)))
+                .or_else(|| {
+                    Some((
+                        args?.get("to_x")?.as_i64()?,
+                        args?.get("to_y")?.as_i64()?,
+                    ))
+                });
+            if let (Some((fx, fy)), Some((tx, ty))) = (from_xy, to_xy) {
+                format!("drag_point|w={}|from={},{}|to={},{}", wid, fx, fy, tx, ty)
+            } else {
+                format!(
+                    "drag_point|w={}|{}",
+                    wid,
+                    args.map(canonical_json_string).unwrap_or_default()
+                )
+            }
+        }
+        "screenshot" => {
+            let fs = args
+                .and_then(|a| a.get("full_screen"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let som = args
+                .and_then(|a| a.get("annotate_candidates"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let reg = args
+                .and_then(|a| a.get("region"))
+                .map(canonical_json_string)
+                .unwrap_or_default();
+            let eff_wid = if fs { "*" } else { wid };
+            format!("screenshot|w={}|fs={}|reg={}|som={}", eff_wid, fs, reg, som)
+        }
+        "inspect_window" => inspect_window_semantic_sig_with_wid(args, wid),
+        _ => format!(
+            "{}|w={}|{}",
+            tool,
+            wid,
+            args.map(canonical_json_string).unwrap_or_default()
+        ),
+    }
+}
+
+fn is_cycle_observation_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "screenshot" | "inspect_window" | "inspect_dom" | "zoom_region" | "list_windows"
+    )
+}
+
+fn is_primitive_period(items: &[&str]) -> bool {
+    let k = items.len();
+    if k < 2 || items.iter().all(|&s| s == items[0]) {
+        return false;
+    }
+    for d in 1..=(k / 2) {
+        if k.is_multiple_of(d) && (d..k).all(|i| items[i] == items[i % d]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn canonical_cycle_identity(prefix: &str, items: &[&str]) -> String {
+    let k = items.len();
+    if k == 0 {
+        return format!("{}:k=0", prefix);
+    }
+    let mut best_rot = 0usize;
+    for r in 1..k {
+        for offset in 0..k {
+            let a = items[(r + offset) % k];
+            let b = items[(best_rot + offset) % k];
+            if a != b {
+                if a < b {
+                    best_rot = r;
+                }
+                break;
+            }
+        }
+    }
+    let mut out = format!("{}:k={}:", prefix, k);
+    for offset in 0..k {
+        if offset > 0 {
+            out.push_str(" -> ");
+        }
+        out.push_str(items[(best_rot + offset) % k]);
+    }
+    out
+}
+
+struct ProjectedOp<'a> {
+    start_idx: usize,
+    tool: &'a str,
+    key: String,
+    had_change: bool,
+    ui_or_title_changed: bool,
+    state_digest: Option<&'a CompactGrayGrid>,
+}
+
+struct CycleCandidate {
+    identity: String,
+    period: usize,
+    new_units_since_warn: usize,
+    strong_stagnation: bool,
+    reason: String,
+}
+
+fn assess_cycle_candidate(
+    layer_tag: &str,
+    is_exact: bool,
+    tail: &[ProjectedOp<'_>],
+    k: usize,
+    reps: usize,
+    total_no_change_streak: usize,
+    warned_at: Option<usize>,
+) -> Option<CycleCandidate> {
+    let latest = &tail[(reps - 1) * k..];
+
+    let mut has_state_revisit = false;
+    let mut any_phase_visual_diff = false;
+    for phase in 0..k {
+        let Some(d_last) = tail[(reps - 1) * k + phase].state_digest else {
+            continue;
+        };
+        for r in 0..(reps - 1) {
+            if let Some(d_prev) = tail[r * k + phase].state_digest {
+                if d_prev.is_near_identical(d_last) {
+                    has_state_revisit = true;
+                    break;
+                }
+            }
+        }
+        if let Some(d_prev) = tail[(reps - 2) * k + phase].state_digest {
+            if d_prev.is_comparable(d_last) && !d_prev.is_near_identical(d_last) {
+                any_phase_visual_diff = true;
+            }
+        }
+    }
+    let has_verified_visual_progress = !has_state_revisit && any_phase_visual_diff;
+    let latest_ui_or_title_progress = latest.iter().any(|op| op.ui_or_title_changed);
+
+    let mut has_mutating = false;
+    let mut all_mutating_changed = true;
+    let mut any_mutating_changed = false;
+    for op in latest {
+        if !is_cycle_observation_tool(op.tool) {
+            has_mutating = true;
+            if op.had_change {
+                any_mutating_changed = true;
+            } else {
+                all_mutating_changed = false;
+            }
+        }
+    }
+
+    // Legitimate unidirectional multi-page reading (e.g. screenshot -> scroll down x10)
+    // where scrolling still moves the viewport and frames are not revisiting MUST NEVER trigger.
+    let mut scroll_dir_key: Option<&str> = None;
+    let mut only_obs_and_unidir_scroll = true;
+    for op in latest {
+        if is_cycle_observation_tool(op.tool) {
+            continue;
+        }
+        if op.tool == "scroll" {
+            let dir_key = op
+                .key
+                .rsplit_once("|l=")
+                .map(|(prefix, _)| prefix)
+                .unwrap_or(op.key.as_str());
+            if let Some(prev) = scroll_dir_key {
+                if prev != dir_key {
+                    only_obs_and_unidir_scroll = false;
+                    break;
+                }
+            } else {
+                scroll_dir_key = Some(dir_key);
+            }
+        } else {
+            only_obs_and_unidir_scroll = false;
+            break;
+        }
+    }
+    if only_obs_and_unidir_scroll
+        && scroll_dir_key.is_some()
+        && all_mutating_changed
+        && !has_state_revisit
+    {
+        return None;
+    }
+
+    // Legitimate changing pages/states verified by distinct non-identical phase captures.
+    if has_verified_visual_progress
+        && !has_state_revisit
+        && has_mutating
+        && any_mutating_changed
+        && total_no_change_streak == 0
+    {
+        return None;
+    }
+
+    let revisit_stagnation = has_state_revisit && !latest_ui_or_title_progress;
+    let streak_stagnation = total_no_change_streak >= 3;
+    let exact_short_no_progress = is_exact
+        && k <= 3
+        && reps >= 3
+        && !has_verified_visual_progress
+        && !latest_ui_or_title_progress;
+    let strong_stagnation = revisit_stagnation || streak_stagnation || exact_short_no_progress;
+
+    let period_keys: Vec<&str> = latest.iter().map(|op| op.key.as_str()).collect();
+    let identity = canonical_cycle_identity(layer_tag, &period_keys);
+    let new_units_since_warn = warned_at
+        .map(|wa| tail.iter().filter(|op| op.start_idx >= wa).count())
+        .unwrap_or(0);
+
+    let reason = if revisit_stagnation {
+        if is_exact {
+            "exact_cycle_state_revisit".to_string()
+        } else {
+            "collapsed_cycle_state_revisit".to_string()
+        }
+    } else if streak_stagnation {
+        if is_exact {
+            format!("exact_cycle_no_change({})", total_no_change_streak)
+        } else {
+            format!("collapsed_cycle_no_change({})", total_no_change_streak)
+        }
+    } else if exact_short_no_progress {
+        "exact_short_cycle_no_progress".to_string()
+    } else if is_exact {
+        "exact_cycle_detected".to_string()
+    } else {
+        "collapsed_cycle_detected".to_string()
+    };
+
+    Some(CycleCandidate {
+        identity,
+        period: k,
+        new_units_since_warn,
+        strong_stagnation,
+        reason,
+    })
+}
+
+fn find_layer1_candidate(
+    records: &[CycleStepRecord],
+    total_no_change_streak: usize,
+    warned_at: Option<usize>,
+) -> Option<CycleCandidate> {
+    let ops: Vec<ProjectedOp<'_>> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.succeeded)
+        .map(|(idx, r)| ProjectedOp {
+            start_idx: idx,
+            tool: r.tool.as_str(),
+            key: r.semantic_sig.clone(),
+            had_change: r.had_change,
+            ui_or_title_changed: r.ui_or_title_changed,
+            state_digest: r.state_digest.as_ref(),
+        })
+        .collect();
+    let n = ops.len();
+    for k in 2..=6 {
+        let reps = if k <= 3 { 3 } else { 2 };
+        let need = k * reps;
+        if n < need {
+            continue;
+        }
+        let tail = &ops[n - need..];
+        let matches = (0..k)
+            .all(|i| (1..reps).all(|r| tail[i].key == tail[r * k + i].key));
+        if !matches {
+            continue;
+        }
+        let period_keys: Vec<&str> = (0..k).map(|i| tail[i].key.as_str()).collect();
+        if !is_primitive_period(&period_keys) {
+            continue;
+        }
+        if let Some(cand) = assess_cycle_candidate(
+            "exact",
+            true,
+            tail,
+            k,
+            reps,
+            total_no_change_streak,
+            warned_at,
+        ) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn find_layer2_candidate(
+    records: &[CycleStepRecord],
+    total_no_change_streak: usize,
+    warned_at: Option<usize>,
+) -> Option<CycleCandidate> {
+    let mut ops: Vec<ProjectedOp<'_>> = Vec::new();
+    for (idx, r) in records.iter().enumerate() {
+        if !r.succeeded {
+            continue;
+        }
+        if is_cycle_observation_tool(&r.tool) {
+            if let Some(last) = ops.last_mut() {
+                if r.state_digest.is_some() {
+                    last.state_digest = r.state_digest.as_ref();
+                }
+            }
+            continue;
+        }
+        let key = if r.tool == "scroll" {
+            format!("scroll|w={}", r.window_id)
+        } else {
+            r.semantic_sig.clone()
+        };
+        if r.tool == "scroll" {
+            if let Some(last) = ops.last_mut() {
+                if last.tool == "scroll" && last.key == key {
+                    last.had_change |= r.had_change;
+                    last.ui_or_title_changed |= r.ui_or_title_changed;
+                    if r.state_digest.is_some() {
+                        last.state_digest = r.state_digest.as_ref();
+                    }
+                    continue;
+                }
+            }
+        }
+        ops.push(ProjectedOp {
+            start_idx: idx,
+            tool: r.tool.as_str(),
+            key,
+            had_change: r.had_change,
+            ui_or_title_changed: r.ui_or_title_changed,
+            state_digest: r.state_digest.as_ref(),
+        });
+    }
+    let n = ops.len();
+    for k in 2..=4 {
+        let reps = 3;
+        let need = k * reps;
+        if n < need {
+            continue;
+        }
+        let tail = &ops[n - need..];
+        let matches = (0..k)
+            .all(|i| (1..reps).all(|r| tail[i].key == tail[r * k + i].key));
+        if !matches {
+            continue;
+        }
+        let period_keys: Vec<&str> = (0..k).map(|i| tail[i].key.as_str()).collect();
+        if !is_primitive_period(&period_keys) {
+            continue;
+        }
+        if let Some(cand) = assess_cycle_candidate(
+            "proj",
+            false,
+            tail,
+            k,
+            reps,
+            total_no_change_streak,
+            warned_at,
+        ) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Detect unchanged trailing alternating `scroll <-> inspect_window` loops (constant,
+/// alternating, 3+-filter periodic such as A,B,C,A,B,C, or shuffled unchanged revisits)
+/// while keeping changing/recovered inspection outputs exempt.
+fn detect_stuck_scroll_inspect_cycle(records: &[CycleStepRecord]) -> bool {
+    let ops: Vec<&CycleStepRecord> = records.iter().filter(|r| r.succeeded).collect();
+    let n = ops.len();
+    if n < 10 {
+        return false;
+    }
+    let is_scroll_inspect_pair = (ops[n - 1].tool == "scroll"
+        && ops[n - 2].tool == "inspect_window")
+        || (ops[n - 1].tool == "inspect_window" && ops[n - 2].tool == "scroll");
+    if !is_scroll_inspect_pair {
+        return false;
+    }
+    let scroll_name_cycle = ops[n - 10].tool == ops[n - 8].tool
+        && ops[n - 8].tool == ops[n - 6].tool
+        && ops[n - 6].tool == ops[n - 4].tool
+        && ops[n - 4].tool == ops[n - 2].tool
+        && ops[n - 9].tool == ops[n - 7].tool
+        && ops[n - 7].tool == ops[n - 5].tool
+        && ops[n - 5].tool == ops[n - 3].tool
+        && ops[n - 3].tool == ops[n - 1].tool;
+    if !scroll_name_cycle {
+        return false;
+    }
+    let mut start = n - 10;
+    while start >= 2
+        && ops[start - 2].tool == ops[start].tool
+        && ops[start - 1].tool == ops[start + 1].tool
+    {
+        start -= 2;
+    }
+    if start >= 1 && ops[start - 1].tool == ops[start + 1].tool {
+        start -= 1;
+    }
+    let inspect_pairs: Vec<(&str, &str)> = (start..n)
+        .filter(|&i| ops[i].tool == "inspect_window")
+        .map(|i| {
+            ops[i]
+                .semantic_sig
+                .rsplit_once("|out=")
+                .filter(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or((ops[i].semantic_sig.as_str(), ""))
+        })
+        .collect();
+    let m = inspect_pairs.len();
+    let same_unchanged = m >= 3
+        && inspect_pairs[m - 1] == inspect_pairs[m - 2]
+        && inspect_pairs[m - 2] == inspect_pairs[m - 3];
+    let repeated_unchanged = m >= 5
+        && (m - 3..m).all(|i| {
+            (0..i)
+                .rev()
+                .find(|&j| inspect_pairs[j].0 == inspect_pairs[i].0)
+                .is_some_and(|j| inspect_pairs[j].1 == inspect_pairs[i].1)
+        });
+    same_unchanged || repeated_unchanged
+}
+
+fn find_cycle_candidate(
+    records: &[CycleStepRecord],
+    total_no_change_streak: usize,
+    cycle_warning: Option<&(String, usize)>,
+) -> Option<CycleCandidate> {
+    let warned_at = cycle_warning.map(|(_, step)| *step);
+    let l1 = find_layer1_candidate(records, total_no_change_streak, warned_at);
+    let l2 = find_layer2_candidate(records, total_no_change_streak, warned_at);
+    if let (Some((warn_id, _)), Some(ref c2)) = (cycle_warning, &l2) {
+        if c2.identity == *warn_id
+            && l1.as_ref().is_none_or(|c1| c1.identity != *warn_id)
+        {
+            return l2;
+        }
+    }
+    l1.or(l2)
+}
+
+fn active_cycle_identity(
+    records: &[CycleStepRecord],
+    total_no_change_streak: usize,
+    cycle_warning: Option<&(String, usize)>,
+) -> Option<String> {
+    if records.last().is_none_or(|r| !r.succeeded) {
+        return cycle_warning.map(|(id, _)| id.clone());
+    }
+    find_cycle_candidate(records, total_no_change_streak, cycle_warning).map(|c| c.identity)
+}
+
+/// Unified variable-length cycle guard:
+/// - Layer 1: exact semantic cycles (`k = 2..=6`, 3x for `k <= 3`, 2x for `k = 4..=6`).
+/// - Layer 2: collapsed projection skipping pure read-only observations and merging
+///   consecutive same-window scrolls (`k = 2..=4`, 3x).
+/// - Layer 3: progress & phase-aligned state revisit gate with 2-phase `Nudge -> Stop`
+///   and anti-sliding-window full-cycle cooldown.
+fn detect_stuck_cycle(
+    records: &[CycleStepRecord],
+    total_no_change_streak: usize,
+    cycle_warning: Option<&(String, usize)>,
+) -> CycleDecision {
+    if records.last().is_none_or(|r| !r.succeeded) {
+        return CycleDecision::Continue;
+    }
+    let Some(cand) = find_cycle_candidate(records, total_no_change_streak, cycle_warning) else {
+        return CycleDecision::Continue;
+    };
+    if let Some((warn_id, _)) = cycle_warning {
+        if *warn_id == cand.identity {
+            if cand.new_units_since_warn < cand.period {
+                return CycleDecision::Continue;
+            }
+            if cand.strong_stagnation {
+                return CycleDecision::Stop {
+                    period: cand.period,
+                    reason: cand.reason,
+                };
+            }
+            return CycleDecision::Continue;
+        }
+    }
+    CycleDecision::Nudge {
+        period: cand.period,
+        reason: cand.reason,
+    }
 }
 
 fn friendly_stream_tool_label(name: &str) -> &'static str {
@@ -5947,6 +7424,7 @@ mod tests {
             focused: false,
             enabled: true,
             value_writable: false,
+            text_editable: false,
             invoke_pattern: true,
             select_pattern: kind == "TabItem",
             selected,
@@ -6261,79 +7739,291 @@ mod tests {
         assert!(!is_parallel_readonly_tool("click_point"));
     }
 
+    fn make_solid_grid(wid: &str, size: (i32, i32), cap_id: usize, fill: u8) -> CompactGrayGrid {
+        CompactGrayGrid {
+            window_id: wid.into(),
+            window_size: size,
+            capture_id: cap_id,
+            pixels: vec![fill; GRID_LEN],
+        }
+    }
+
+    fn make_cycle_rec(
+        tool: &str,
+        args: Value,
+        wid: &str,
+        had_change: bool,
+        ui_or_title_changed: bool,
+        succeeded: bool,
+        state_digest: Option<CompactGrayGrid>,
+    ) -> CycleStepRecord {
+        let semantic_sig = build_cycle_semantic_sig(tool, Some(&args), None, wid);
+        CycleStepRecord {
+            tool: tool.into(),
+            semantic_sig,
+            window_id: wid.into(),
+            had_change,
+            ui_or_title_changed,
+            succeeded,
+            state_digest,
+        }
+    }
+
     #[test]
-    fn stuck_cycle_allows_distinct_visual_clicks_but_catches_identical_oscillation() {
-        let steps: Vec<String> = [
-            "screenshot",
-            "click_point",
-            "screenshot",
-            "click_point",
-            "screenshot",
-            "click_point",
-            "screenshot",
-            "click_point",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let distinct_sigs: Vec<String> = [
-            "screenshot:{}",
-            "click_point:{\"x\":373,\"y\":150}",
-            "screenshot:{}",
-            "click_point:{\"x\":45,\"y\":133}",
-            "screenshot:{}",
-            "click_point:{\"x\":45,\"y\":238}",
-            "screenshot:{}",
-            "click_point:{\"x\":725,\"y\":150}",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        // Distinct visual clicks with screen changes MUST NOT be falsely killed
-        assert!(!detect_stuck_two_step_cycle(&steps, &distinct_sigs, 0));
-        // Same tool-name alternation WITH >=3 consecutive no-change GUI steps IS stuck
-        assert!(detect_stuck_two_step_cycle(&steps, &distinct_sigs, 3));
+    fn cycle_guard_catches_real_line_5606_variable_scroll_sequence_by_step_16() {
+        // Real trace: D! S D D S A S R R R A S R A S R R
+        let mut recs: Vec<CycleStepRecord> = Vec::new();
+        let mut cap = 0usize;
+        let mut next_grid = |fill: u8| {
+            cap += 1;
+            Some(make_solid_grid("100", (1280, 800), cap, fill))
+        };
+        let mut warning: Option<(String, usize)> = None;
 
-        // Identical (screenshot, click_point(same_xy)) repeating 3x IS stuck even at streak=0
-        let osc_sigs: Vec<String> = [
-            "screenshot:{}",
-            "click_point:{\"x\":55,\"y\":185}",
-            "screenshot:{}",
-            "click_point:{\"x\":55,\"y\":185}",
-            "screenshot:{}",
-            "click_point:{\"x\":55,\"y\":185}",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        assert!(detect_stuck_two_step_cycle(&steps[..6], &osc_sigs, 0));
+        // 1: D! (failed step does not form cycle)
+        recs.push(make_cycle_rec(
+            "draw_path",
+            json!({"strokes": []}),
+            "100",
+            false,
+            false,
+            false,
+            None,
+        ));
+        // 2: S
+        recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, next_grid(200)));
+        // 3..4: D D
+        recs.push(make_cycle_rec("click_point", json!({"x": 100, "y": 100}), "100", true, false, true, None));
+        recs.push(make_cycle_rec("click_point", json!({"x": 200, "y": 200}), "100", true, false, true, None));
+        // 5: S
+        recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, next_grid(210)));
+        // 6: A
+        recs.push(make_cycle_rec("act_control", json!({"key": "[0/5]"}), "100", false, false, true, None));
+        // 7: S (page top = 120)
+        recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, next_grid(120)));
+        // 8..10: R R R
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down", "lines": 4}), "100", true, false, true, None));
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down", "lines": 6}), "100", true, false, true, None));
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down"}), "100", true, false, true, None));
+        // 11: A
+        recs.push(make_cycle_rec("act_control", json!({"key": "0/5", "action": "invoke"}), "100", false, false, true, None));
+        // 12: S (revisited same page top = 120!)
+        recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, next_grid(120)));
+        // 13: R
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down"}), "100", true, false, true, None));
+        // 14: A
+        recs.push(make_cycle_rec("act_control", json!({"key": "0/5"}), "100", false, false, true, None));
+        // 15: S (revisited same page top = 120 again!)
+        recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, next_grid(120)));
 
-        // Exact 3-step cycle (click -> clear -> type) repeating 3x IS stuck
-        let steps3: Vec<String> = [
+        // Steps 1..15 must NOT trigger yet
+        for len in 1..=recs.len() {
+            assert_eq!(
+                detect_stuck_cycle(&recs[..len], 0, warning.as_ref()),
+                CycleDecision::Continue,
+                "unexpected trigger at step {}",
+                len
+            );
+        }
+
+        // Step 16: R -> collapsed projection is [..., A, R, A, R, A, R] -> Nudge!
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down"}), "100", true, false, true, None));
+        assert_eq!(recs.len(), 16);
+        let cid = active_cycle_identity(&recs, 0, warning.as_ref()).expect("cycle id at step 16");
+        match detect_stuck_cycle(&recs, 0, warning.as_ref()) {
+            CycleDecision::Nudge { period, reason } => {
+                assert_eq!(period, 2);
+                assert!(reason.contains("revisit"), "reason={reason}");
+            }
+            other => panic!("expected Nudge at step 16, got {:?}", other),
+        }
+        warning = Some((cid, recs.len()));
+
+        // Step 17: extra R collapses into step 16's R -> MUST NOT immediately Stop!
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down"}), "100", true, false, true, None));
+        assert_eq!(
+            detect_stuck_cycle(&recs, 0, warning.as_ref()),
+            CycleDecision::Continue
+        );
+
+        // One more full cycle A -> S(120) -> R after Nudge -> Stop!
+        recs.push(make_cycle_rec("act_control", json!({"key": "0/5"}), "100", false, false, true, None));
+        assert_eq!(detect_stuck_cycle(&recs, 0, warning.as_ref()), CycleDecision::Continue);
+        recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, next_grid(120)));
+        assert_eq!(detect_stuck_cycle(&recs, 0, warning.as_ref()), CycleDecision::Continue);
+        recs.push(make_cycle_rec("scroll", json!({"direction": "down"}), "100", true, false, true, None));
+        match detect_stuck_cycle(&recs, 0, warning.as_ref()) {
+            CycleDecision::Stop { period, reason } => {
+                assert_eq!(period, 2);
+                assert!(reason.contains("revisit"), "reason={reason}");
+            }
+            other => panic!("expected Stop after full cycle post-nudge, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cycle_guard_normalizes_json_key_order_and_default_args() {
+        let s1 = build_cycle_semantic_sig(
             "act_control",
-            "send_keys",
-            "send_keys",
+            Some(&json!({"action": "INVOKE", "key": " [ 0/1/2 ] "})),
+            None,
+            "100",
+        );
+        let s2 = build_cycle_semantic_sig(
             "act_control",
+            Some(&json!({"key": "0/1/2"})),
+            None,
+            "100",
+        );
+        assert_eq!(s1, s2);
+
+        let r1 = build_cycle_semantic_sig(
+            "scroll",
+            Some(&json!({"direction": "down"})),
+            None,
+            "100",
+        );
+        let r2 = build_cycle_semantic_sig(
+            "scroll",
+            Some(&json!({"lines": 4, "direction": "DOWN", "window_id": "100"})),
+            None,
+            "100",
+        );
+        assert_eq!(r1, r2);
+
+        let k1 = build_cycle_semantic_sig(
             "send_keys",
+            Some(&json!({"text": "hi", "chords": [{"mods": ["ctrl"], "key": "a"}]})),
+            None,
+            "100",
+        );
+        let k2 = build_cycle_semantic_sig(
             "send_keys",
-            "act_control",
-            "send_keys",
-            "send_keys",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let sigs3: Vec<String> = [
-            "act_control:{\"key\":\"0/0\"}",
-            "send_keys:{\"chords\":[{\"key\":\"a\",\"mods\":[\"ctrl\"]}]}",
-            "send_keys:{\"text\":\"H2O\"}",
-        ]
-        .iter()
-        .cycle()
-        .take(9)
-        .map(|s| s.to_string())
-        .collect();
-        assert!(detect_stuck_two_step_cycle(&steps3, &sigs3, 0));
+            Some(&json!({"chords": [{"key": "a", "mods": ["ctrl"]}], "text": "hi"})),
+            None,
+            "100",
+        );
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn cycle_guard_allows_10_page_continuous_screenshot_scroll_reading_with_zero_false_positives() {
+        let mut recs: Vec<CycleStepRecord> = Vec::new();
+        let mut warning: Option<(String, usize)> = None;
+        for page in 0..10usize {
+            let fill = ((page * 23 + 20) % 240) as u8;
+            let digest = Some(make_solid_grid("100", (1280, 800), page + 1, fill));
+            recs.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, digest.clone()));
+            assert_eq!(
+                detect_stuck_cycle(&recs, 0, warning.as_ref()),
+                CycleDecision::Continue,
+                "false positive on page {} screenshot",
+                page
+            );
+            recs.push(make_cycle_rec("scroll", json!({"direction": "down", "lines": 4}), "100", true, false, true, digest));
+            assert_eq!(
+                detect_stuck_cycle(&recs, 0, warning.as_ref()),
+                CycleDecision::Continue,
+                "false positive on page {} scroll",
+                page
+            );
+            if active_cycle_identity(&recs, 0, warning.as_ref()).is_none() {
+                warning = None;
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_guard_prevents_sliding_window_immediate_stop_and_allows_changing_targets() {
+        // 5-step exact cycle ABCDE ABCDE with phase-aligned revisit -> Nudge at step 10,
+        // Continue on steps 11..14 (sliding-window rotation BCDEA BCDEA!), Stop at step 15.
+        let ops = [
+            ("act_control", json!({"key": "0/1"})),
+            ("send_keys", json!({"text": "x"})),
+            ("click_point", json!({"x": 100, "y": 200})),
+            ("scroll", json!({"direction": "down"})),
+            ("screenshot", json!({})),
+        ];
+        let mut recs: Vec<CycleStepRecord> = Vec::new();
+        let mut cap = 0usize;
+        let mut warning: Option<(String, usize)> = None;
+
+        for rep in 0..3usize {
+            for (phase, (tool, args)) in ops.iter().enumerate() {
+                let digest = if *tool == "screenshot" {
+                    cap += 1;
+                    Some(make_solid_grid("100", (1000, 700), cap, 150))
+                } else {
+                    None
+                };
+                recs.push(make_cycle_rec(tool, args.clone(), "100", false, false, true, digest));
+                let step = recs.len();
+                let dec = detect_stuck_cycle(&recs, 0, warning.as_ref());
+                if rep == 1 && phase == 4 {
+                    // Step 10: first detection -> Nudge
+                    assert!(
+                        matches!(dec, CycleDecision::Nudge { period: 5, .. }),
+                        "expected Nudge at step 10, got {:?}",
+                        dec
+                    );
+                    let cid = active_cycle_identity(&recs, 0, warning.as_ref()).unwrap();
+                    warning = Some((cid, step));
+                } else if rep == 2 && phase < 4 {
+                    // Steps 11..14: sliding window rotation MUST NOT immediately Stop or double-Nudge
+                    assert_eq!(
+                        dec,
+                        CycleDecision::Continue,
+                        "sliding window must stay Continue at step {}",
+                        step
+                    );
+                } else if rep == 2 && phase == 4 {
+                    // Step 15: full 5-step cycle repeated after Nudge with revisit -> Stop!
+                    assert!(
+                        matches!(dec, CycleDecision::Stop { period: 5, .. }),
+                        "expected Stop at step 15, got {:?}",
+                        dec
+                    );
+                } else {
+                    assert_eq!(dec, CycleDecision::Continue, "step {}", step);
+                }
+            }
+        }
+
+        // Distinct changing click targets stay Continue
+        let mut distinct: Vec<CycleStepRecord> = Vec::new();
+        for (i, (x, y)) in [(373, 150), (45, 133), (45, 238), (725, 150)].iter().enumerate() {
+            let d = Some(make_solid_grid("100", (1000, 700), i + 1, (40 + i * 40) as u8));
+            distinct.push(make_cycle_rec("screenshot", json!({}), "100", false, false, true, d.clone()));
+            distinct.push(make_cycle_rec("click_point", json!({"x": x, "y": y}), "100", true, false, true, d));
+            assert_eq!(detect_stuck_cycle(&distinct, 0, None), CycleDecision::Continue);
+        }
+
+        // Weak evidence (k=4 cycle WITHOUT revisit or total_no_change_streak>=3) never hard-stops
+        let ops4 = [
+            ("act_control", json!({"key": "0/1"})),
+            ("send_keys", json!({"text": "a"})),
+            ("click_point", json!({"x": 100, "y": 200})),
+            ("scroll", json!({"direction": "down"})),
+        ];
+        let mut weak: Vec<CycleStepRecord> = Vec::new();
+        let mut weak_warn: Option<(String, usize)> = None;
+        for rep in 0..3 {
+            for (tool, args) in &ops4 {
+                weak.push(make_cycle_rec(tool, args.clone(), "100", true, false, true, None));
+                let dec = detect_stuck_cycle(&weak, 0, weak_warn.as_ref());
+                if rep == 1 && weak.len() == 8 {
+                    assert!(matches!(dec, CycleDecision::Nudge { period: 4, .. }));
+                    weak_warn = Some((active_cycle_identity(&weak, 0, None).unwrap(), weak.len()));
+                } else {
+                    assert_eq!(
+                        dec,
+                        CycleDecision::Continue,
+                        "weak k=4 evidence must never hard-stop (len={})",
+                        weak.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -7338,6 +9028,173 @@ mod tests {
     }
 
     #[test]
+    fn saved_window_shot_helpers_bounds_live_slot_and_partial_draw_mutation() {
+        // 1. Raw window bounds size catches proportional resize (800x600 vs 1600x1200)
+        //    while remaining invariant to pure window translation.
+        let mut w = WindowInfo {
+            id: "100".into(),
+            pid: 42,
+            start: "1".into(),
+            exe: "paint.exe".into(),
+            bounds: Some("0,0,800,600".into()),
+            ..Default::default()
+        };
+        assert_eq!(window_bounds_size(&w), Some((800, 600)));
+        w.bounds = Some("120,80,920,680".into());
+        assert_eq!(window_bounds_size(&w), Some((800, 600)));
+        w.bounds = Some("0,0,1600,1200".into());
+        assert_eq!(window_bounds_size(&w), Some((1600, 1200)));
+        w.bounds = Some("100,100,100,200".into());
+        assert_eq!(window_bounds_size(&w), None);
+        w.bounds = None;
+        assert_eq!(window_bounds_size(&w), None);
+
+        // 2. history_has_live_image_at checks the exact (msg_idx, part_idx) live image_url slot
+        //    and rejects placeholders, empty URLs, and post-compaction/pruned history.
+        let mut hist = vec![
+            json!({"role": "user", "content": "Draw a star"}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,LIVE"}},
+                    {"type": "text", "text": "[LIVE SCREENSHOT #1 — current window state]"}
+                ]
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": ""}},
+                    {"type": "text", "text": "[LIVE SCREENSHOT #2 — empty url]"}
+                ]
+            }),
+        ];
+        assert!(history_has_live_image_at(&hist, (1, 0)));
+        assert!(!history_has_live_image_at(&hist, (1, 1)));
+        assert!(!history_has_live_image_at(&hist, (0, 0)));
+        assert!(!history_has_live_image_at(&hist, (2, 0)));
+        assert!(!history_has_live_image_at(&hist, (9, 0)));
+
+        // Pruning / compacting / sanitizing immediately invalidates the recorded slot.
+        let mut pruned = hist.clone();
+        prune_stale_screenshots(&mut pruned, 0);
+        assert!(!history_has_live_image_at(&pruned, (1, 0)));
+
+        let mut compacted = hist.clone();
+        compact_older_turn_payloads(&mut compacted, 0);
+        assert!(!history_has_live_image_at(&compacted, (1, 0)));
+
+        sanitize_history_vec(&mut hist);
+        assert!(!history_has_live_image_at(&hist, (1, 0)));
+
+        // 3. Partial draw_path failure & mid-stroke cancellation classifier.
+        let partial_strokes = json!({
+            "ok": false,
+            "strokes_drawn": 2,
+            "strokes_requested": 5,
+            "error": "target window lost foreground focus after 2/5 strokes"
+        });
+        assert!(draw_path_failed_with_partial_mutation(
+            Some(&partial_strokes),
+            false
+        ));
+
+        let mid_stroke_cancel = json!({
+            "ok": false,
+            "strokes_drawn": 0,
+            "strokes_requested": 2,
+            "error": "interrupted by user takeover/stop after 0/2 strokes"
+        });
+        assert!(draw_path_failed_with_partial_mutation(
+            Some(&mid_stroke_cancel),
+            false
+        ));
+
+        let hud_blocked_zero = json!({
+            "ok": false,
+            "strokes_drawn": 0,
+            "strokes_requested": 3,
+            "error": "blocked by protected HUD/overlay area at norm [850, 40]"
+        });
+        assert!(!draw_path_failed_with_partial_mutation(
+            Some(&hud_blocked_zero),
+            false
+        ));
+        assert!(draw_path_failed_with_partial_mutation(
+            Some(&hud_blocked_zero),
+            true
+        ));
+        assert!(!draw_path_failed_with_partial_mutation(None, false));
+    }
+
+    #[test]
+    fn saved_window_shot_bg_compaction_cas_preserves_on_failure_and_clears_on_success_and_reset() {
+        let mut session = AgentSession::new();
+        assert!(!session.has_saved_window_shot());
+
+        let win = WindowInfo {
+            id: "100".into(),
+            pid: 100,
+            start: "1".into(),
+            exe: "paint.exe".into(),
+            bounds: Some("0,0,1200,800".into()),
+            ..Default::default()
+        };
+        session.turn_seq = 3;
+        session.history.push(json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "[LIVE SCREENSHOT #1]"}
+            ]
+        }));
+        session.saved_window_shot = Some(SavedWindowShot {
+            window: win.clone(),
+            window_size: (1200, 800),
+            history_image: (0, 0),
+            captured_at: Instant::now(),
+        });
+        assert!(session.has_saved_window_shot());
+        assert_eq!(
+            session.saved_window_shot().map(|s| s.window_size),
+            Some((1200, 800))
+        );
+
+        // Stale CAS failure (turn_seq mismatch) MUST preserve active saved_window_shot.
+        assert!(!session.commit_post_turn_bg_compaction(
+            2,
+            AgentSlot::B,
+            vec![json!({"role": "user", "content": "stale"})]
+        ));
+        assert!(session.has_saved_window_shot());
+        assert_eq!(
+            session.saved_window_shot().map(|s| s.history_image),
+            Some((0, 0))
+        );
+
+        // Matching CAS success replaces history and MUST clear saved_window_shot.
+        assert!(session.commit_post_turn_bg_compaction(
+            3,
+            AgentSlot::B,
+            vec![json!({"role": "user", "content": "[Prior turn screenshot omitted]"})]
+        ));
+        assert!(!session.has_saved_window_shot());
+        assert!(session.saved_window_shot().is_none());
+
+        // reset() clears saved_window_shot while preserving configured soft TTL override.
+        session.set_saved_window_shot_soft_ttl(Duration::from_secs(15));
+        session.saved_window_shot = Some(SavedWindowShot {
+            window: win,
+            window_size: (1200, 800),
+            history_image: (0, 0),
+            captured_at: Instant::now(),
+        });
+        assert!(session.has_saved_window_shot());
+        session.reset();
+        assert!(!session.has_saved_window_shot());
+        assert_eq!(session.saved_window_shot_soft_ttl(), Duration::from_secs(15));
+    }
+
+    #[test]
     fn non_url_gui_typing_call_allows_navigation_and_blocks_form_fabrication() {
         assert!(!is_non_url_gui_typing_call(
             "paste_text",
@@ -7574,99 +9431,87 @@ mod tests {
 
         // Scroll -> inspect_window x5 with changing output hashes is NOT stuck;
         // unchanged output hashes across the last 3 cycles IS stuck.
-        let scroll_steps: Vec<String> = (0..5)
-            .flat_map(|_| ["scroll".to_string(), "inspect_window".to_string()])
-            .collect();
-        let changing_scroll_sigs: Vec<String> = (0..5)
-            .flat_map(|i| {
-                [
-                    "scroll:{\"direction\":\"down\"}".to_string(),
-                    format!("inspect_window|w=100|f=|text=true|out={i:016x}"),
-                ]
-            })
-            .collect();
-        assert!(!detect_stuck_two_step_cycle(
-            &scroll_steps,
-            &changing_scroll_sigs,
-            0
-        ));
-        let stuck_scroll_sigs: Vec<String> = (0..5)
-            .flat_map(|_| {
-                [
-                    "scroll:{\"direction\":\"down\"}".to_string(),
-                    "inspect_window|w=100|f=|text=true|out=0000000000000001".to_string(),
-                ]
-            })
-            .collect();
-        assert!(detect_stuck_two_step_cycle(
-            &scroll_steps,
-            &stuck_scroll_sigs,
-            0
-        ));
-        let stuck_alt_scroll_sigs: Vec<String> = (0..5)
-            .flat_map(|i| {
-                let flt = if i % 2 == 0 { "a" } else { "b" };
-                [
-                    "scroll:{\"direction\":\"down\"}".to_string(),
-                    format!("inspect_window|w=100|f={flt}|text=true|out=0000000000000001"),
-                ]
-            })
-            .collect();
-        assert!(detect_stuck_two_step_cycle(
-            &scroll_steps,
-            &stuck_alt_scroll_sigs,
-            0
-        ));
-        let changing_alt_scroll_sigs: Vec<String> = (0..5)
-            .flat_map(|i| {
-                let flt = if i % 2 == 0 { "a" } else { "b" };
-                [
-                    "scroll:{\"direction\":\"down\"}".to_string(),
-                    format!("inspect_window|w=100|f={flt}|text=true|out={i:016x}"),
-                ]
-            })
-            .collect();
-        assert!(!detect_stuck_two_step_cycle(
-            &scroll_steps,
-            &changing_alt_scroll_sigs,
-            0
-        ));
-        let scroll_steps_6: Vec<String> = (0..6)
-            .flat_map(|_| ["scroll".to_string(), "inspect_window".to_string()])
-            .collect();
-        let stuck_tri_scroll_sigs: Vec<String> = (0..6)
-            .flat_map(|i| {
-                let flt = ["a", "b", "c"][i % 3];
-                [
-                    "scroll:{\"direction\":\"down\"}".to_string(),
-                    format!("inspect_window|w=100|f={flt}|text=true|out=0000000000000001"),
-                ]
-            })
-            .collect();
-        assert!(detect_stuck_two_step_cycle(
-            &scroll_steps_6,
-            &stuck_tri_scroll_sigs,
-            0
-        ));
-        let changing_tri_scroll_sigs: Vec<String> = (0..6)
-            .flat_map(|i| {
-                let flt = ["a", "b", "c"][i % 3];
-                [
-                    "scroll:{\"direction\":\"down\"}".to_string(),
-                    format!("inspect_window|w=100|f={flt}|text=true|out={i:016x}"),
-                ]
-            })
-            .collect();
-        assert!(!detect_stuck_two_step_cycle(
-            &scroll_steps_6,
-            &changing_tri_scroll_sigs,
-            0
-        ));
+        let mk_scroll_inspect_recs = |pairs: &[(&str, &str)]| -> Vec<CycleStepRecord> {
+            pairs
+                .iter()
+                .flat_map(|(flt, hash)| {
+                    [
+                        CycleStepRecord {
+                            tool: "scroll".into(),
+                            semantic_sig: "scroll|w=100|d=down|l=4".into(),
+                            window_id: "100".into(),
+                            had_change: false,
+                            ui_or_title_changed: false,
+                            succeeded: true,
+                            state_digest: None,
+                        },
+                        CycleStepRecord {
+                            tool: "inspect_window".into(),
+                            semantic_sig: format!(
+                                "inspect_window|w=100|f={flt}|text=true|out={hash}"
+                            ),
+                            window_id: "100".into(),
+                            had_change: false,
+                            ui_or_title_changed: false,
+                            succeeded: true,
+                            state_digest: None,
+                        },
+                    ]
+                })
+                .collect()
+        };
+        let changing_scroll_recs = mk_scroll_inspect_recs(&[
+            ("", "0000000000000000"),
+            ("", "0000000000000001"),
+            ("", "0000000000000002"),
+            ("", "0000000000000003"),
+            ("", "0000000000000004"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&changing_scroll_recs));
+        let stuck_scroll_recs = mk_scroll_inspect_recs(&[
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+            ("", "0000000000000001"),
+        ]);
+        assert!(detect_stuck_scroll_inspect_cycle(&stuck_scroll_recs));
+        let stuck_alt_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("a", "0000000000000001"),
+        ]);
+        assert!(detect_stuck_scroll_inspect_cycle(&stuck_alt_scroll_recs));
+        let changing_alt_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000000"),
+            ("b", "0000000000000001"),
+            ("a", "0000000000000002"),
+            ("b", "0000000000000003"),
+            ("a", "0000000000000004"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&changing_alt_scroll_recs));
+        let stuck_tri_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("c", "0000000000000001"),
+            ("a", "0000000000000001"),
+            ("b", "0000000000000001"),
+            ("c", "0000000000000001"),
+        ]);
+        assert!(detect_stuck_scroll_inspect_cycle(&stuck_tri_scroll_recs));
+        let changing_tri_scroll_recs = mk_scroll_inspect_recs(&[
+            ("a", "0000000000000000"),
+            ("b", "0000000000000001"),
+            ("c", "0000000000000002"),
+            ("a", "0000000000000003"),
+            ("b", "0000000000000004"),
+            ("c", "0000000000000005"),
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&changing_tri_scroll_recs));
         // Scroll loop where A changes rows -> empty -> rows must compare against most recent A (empty != rows).
-        let scroll_steps_7: Vec<String> = (0..7)
-            .flat_map(|_| ["scroll".to_string(), "inspect_window".to_string()])
-            .collect();
-        let recovered_scroll_sigs: Vec<String> = [
+        let recovered_scroll_recs = mk_scroll_inspect_recs(&[
             ("a", "0000000000000001"),
             ("a", "0000000000000002"),
             ("b", "0000000000000000"),
@@ -7674,19 +9519,113 @@ mod tests {
             ("b", "0000000000000000"),
             ("c", "0000000000000000"),
             ("a", "0000000000000001"),
-        ]
-        .into_iter()
-        .flat_map(|(flt, hash)| {
-            [
-                "scroll:{\"direction\":\"down\"}".to_string(),
-                format!("inspect_window|w=100|f={flt}|text=true|out={hash}"),
-            ]
-        })
-        .collect();
-        assert!(!detect_stuck_two_step_cycle(
-            &scroll_steps_7,
-            &recovered_scroll_sigs,
-            0
+        ]);
+        assert!(!detect_stuck_scroll_inspect_cycle(&recovered_scroll_recs));
+    }
+
+    #[test]
+    fn launch_turn_evidence_is_order_independent_and_distinguishes_recycled_window_ids() {
+        let win = |id: &str, pid: u32, start: &str, name: &str| WindowInfo {
+            id: id.into(),
+            pid,
+            start: start.into(),
+            exe: format!("C:\\Apps\\{}.exe", name),
+            name: name.into(),
+            title: name.into(),
+            ..Default::default()
+        };
+        let a_fresh = win("810", 81, "s1", "AppA");
+        let a_recycled = win("810", 99, "s2", "AppA");
+        let b_reused = win("800", 80, "s0", "DrawApp");
+
+        // Order 1: fresh A then reused B -> unresolved B remains guarded
+        let mut ev1 = LaunchTurnEvidence::default();
+        ev1.record(Some(&a_fresh), Some(false), Some(true));
+        ev1.record(Some(&b_reused), Some(true), Some(false));
+        assert_eq!(ev1.effective_state(), (Some(true), Some(false)));
+
+        // Order 2 (reverse): reused B then fresh A -> unresolved B STILL remains guarded!
+        let mut ev2 = LaunchTurnEvidence::default();
+        ev2.record(Some(&b_reused), Some(true), Some(false));
+        ev2.record(Some(&a_fresh), Some(false), Some(true));
+        assert_eq!(ev2.effective_state(), (Some(true), Some(false)));
+
+        // Same freshly created window re-launched -> stays confirmed fresh
+        let mut ev3 = LaunchTurnEvidence::default();
+        ev3.record(Some(&a_fresh), Some(false), Some(true));
+        ev3.record(Some(&a_fresh), Some(true), Some(true));
+        assert_eq!(ev3.effective_state(), (Some(false), Some(true)));
+
+        // Recycled HWND with different PID/start for same app -> NOT treated as same fresh instance!
+        let mut ev4 = LaunchTurnEvidence::default();
+        ev4.record(Some(&a_fresh), Some(false), Some(true));
+        ev4.record(Some(&a_recycled), Some(true), Some(true));
+        assert_eq!(ev4.effective_state(), (Some(true), Some(true)));
+
+        // Reused A (unfocused), reused B (focused), reused A (unfocused) -> must NOT fabricate Some(true) focus!
+        let mut ev5 = LaunchTurnEvidence::default();
+        ev5.record(Some(&a_fresh), Some(true), Some(false));
+        ev5.record(Some(&b_reused), Some(true), Some(true));
+        ev5.record(Some(&a_fresh), Some(true), Some(false));
+        assert_eq!(ev5.effective_state(), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn non_launch_action_tool_succeeded_rejects_failures_cancellations_noops_and_failed_overlay() {
+        assert!(!non_launch_action_tool_succeeded(
+            "launch_app",
+            false,
+            r#"{"ok":true}"#,
+            Some(&json!({"ok": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "send_keys",
+            true,
+            r#"{"ok":true}"#,
+            Some(&json!({"ok": true}))
+        ));
+        // Explicit ok:false takes precedence even if accepted:true is present
+        assert!(!non_launch_action_tool_succeeded(
+            "delegate_worker",
+            false,
+            r#"{"ok":false,"accepted":true}"#,
+            Some(&json!({"ok": false, "accepted": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "click_point",
+            false,
+            r#"{"ok":false,"cancelled_by_user":true}"#,
+            Some(&json!({"ok": false, "cancelled_by_user": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "drag_point",
+            false,
+            r#"{"ok":true,"no_op":true,"already_aligned":true}"#,
+            Some(&json!({"ok": true, "no_op": true, "already_aligned": true}))
+        ));
+        assert!(!non_launch_action_tool_succeeded(
+            "desktop_overlay",
+            false,
+            "当前无法捕获整个桌面画面，未能处理弹窗，请手动关闭。",
+            None
+        ));
+        assert!(non_launch_action_tool_succeeded(
+            "desktop_overlay",
+            false,
+            "已在桌面点击「关闭」，目标弹窗已关闭。",
+            None
+        ));
+        assert!(non_launch_action_tool_succeeded(
+            "send_keys",
+            false,
+            r#"{"ok":true}"#,
+            Some(&json!({"ok": true}))
+        ));
+        assert!(non_launch_action_tool_succeeded(
+            "delegate_worker",
+            false,
+            r#"{"async":true,"accepted":true}"#,
+            Some(&json!({"async": true, "accepted": true}))
         ));
     }
 }

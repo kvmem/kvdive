@@ -1706,6 +1706,48 @@ pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (Strin
     }
 }
 
+pub(crate) fn find_already_open_file_window<'a>(
+    path: &Path,
+    windows: &'a [crate::types::WindowInfo],
+) -> Option<&'a crate::types::WindowInfo> {
+    if !path.is_file() {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if file_name.is_empty() {
+        return None;
+    }
+    if let Some(w) = windows.iter().find(|w| {
+        !w.is_self_window() && w.title.to_ascii_lowercase().contains(&file_name)
+    }) {
+        return Some(w);
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if stem.len() >= 4 {
+        if let Some(w) = windows.iter().find(|w| {
+            if w.is_self_window() {
+                return false;
+            }
+            let title = w.title.trim().to_ascii_lowercase();
+            let Some(rest) = title.strip_prefix(&stem) else {
+                return false;
+            };
+            rest.is_empty()
+                || rest.starts_with(" - ")
+                || rest.starts_with(" — ")
+                || rest.starts_with(" – ")
+                || rest.starts_with('.')
+                || rest.starts_with(" [")
+        }) {
+            return Some(w);
+        }
+    }
+    None
+}
+
 pub(crate) async fn tool_open_file(
     args: &Value,
     default_cwd: Option<&str>,
@@ -1724,6 +1766,27 @@ pub(crate) async fn tool_open_file(
             format!("error: path does not exist: {}", path.display()),
             true,
         );
+    }
+    if let Ok(wins) = backend.list_windows(false, false).await {
+        if let Some(existing) = find_already_open_file_window(&path, &wins) {
+            let _ = backend
+                .window_action(existing, crate::types::WindowAction::Focus)
+                .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            return (
+                json!({
+                    "ok": true,
+                    "already_open": true,
+                    "focused_existing_window": true,
+                    "window_id": existing.id,
+                    "path": path.to_string_lossy(),
+                    "active_title": existing.title,
+                    "active_app": existing.name,
+                })
+                .to_string(),
+                false,
+            );
+        }
     }
     if !open_in_default_viewer(&path) {
         return (
@@ -2075,6 +2138,37 @@ fn command_on_path(bin: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_already_open_file_window_matches_filename_and_stem_safely() {
+        let dir = std::env::temp_dir().join("kvdive_open_file_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let target = dir.join("GitHub_Summary.docx");
+        std::fs::write(&target, b"test").unwrap();
+
+        let mk = |id: &str, title: &str, app: &str| crate::types::WindowInfo {
+            id: id.into(),
+            pid: 100,
+            title: title.into(),
+            name: app.into(),
+            ..Default::default()
+        };
+        let wins = vec![
+            mk("1", "kvmem/kvdive - Browser", "browser"),
+            mk("2", "GitHub_Summary.docx - LibreOffice Writer", "soffice.bin"),
+        ];
+        let matched = super::find_already_open_file_window(&target, &wins);
+        assert_eq!(matched.map(|w| w.id.as_str()), Some("2"));
+
+        let wins_stem = vec![mk("3", "GitHub_Summary - Document Editor", "doc-editor")];
+        let matched_stem = super::find_already_open_file_window(&target, &wins_stem);
+        assert_eq!(matched_stem.map(|w| w.id.as_str()), Some("3"));
+
+        let wins_none = vec![mk("4", "Other_Notes.docx - LibreOffice Writer", "soffice.bin")];
+        assert!(super::find_already_open_file_window(&target, &wins_none).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
