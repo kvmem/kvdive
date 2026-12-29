@@ -667,6 +667,88 @@ pub fn detect_stroke_visual_change(w: u32, h: u32, before: &[u8], after: &[u8]) 
     (!cursor_only && (span_x >= 10 || span_y >= 10), changed)
 }
 
+/// Bounds-aware stroke visual-change detector for `draw_path`.
+/// Projects normalized `0..1000` `stroke_bounds` (`[x1, y1, x2, y2]`) onto the working gray image
+/// (padded by 3 work pixels) so unrelated UI/status-bar updates outside the drawn region cannot
+/// mask missing strokes, while small intended strokes inside the target region are still detected.
+/// Falls back cleanly to whole-window `detect_stroke_visual_change` when bounds are degenerate.
+pub fn detect_stroke_visual_change_in_bounds(
+    w: u32,
+    h: u32,
+    before: &[u8],
+    after: &[u8],
+    stroke_bounds: [i32; 4],
+) -> (bool, usize) {
+    let expected = (w as usize).saturating_mul(h as usize);
+    if expected == 0 || before.len() != expected || after.len() != expected {
+        return (false, 0);
+    }
+    let [bx1, by1, bx2, by2] = stroke_bounds;
+    let degenerate = w < 4
+        || h < 4
+        || bx1 > bx2
+        || by1 > by2
+        || (bx1 == bx2 && by1 == by2)
+        || bx2 < 0
+        || by2 < 0
+        || bx1 > 1000
+        || by1 > 1000;
+    if degenerate {
+        return detect_stroke_visual_change(w, h, before, after);
+    }
+
+    let wu = w as usize;
+    let hu = h as usize;
+    let pad: usize = 3;
+    let max_x_f = (wu - 1) as f64;
+    let max_y_f = (hu - 1) as f64;
+    let rx0 = ((bx1.clamp(0, 1000) as f64 / 1000.0) * max_x_f).floor() as usize;
+    let ry0 = ((by1.clamp(0, 1000) as f64 / 1000.0) * max_y_f).floor() as usize;
+    let rx1 = ((bx2.clamp(0, 1000) as f64 / 1000.0) * max_x_f).ceil() as usize;
+    let ry1 = ((by2.clamp(0, 1000) as f64 / 1000.0) * max_y_f).ceil() as usize;
+    let x0 = rx0.saturating_sub(pad).min(wu - 1);
+    let y0 = ry0.saturating_sub(pad).min(hu - 1);
+    let x1 = rx1.saturating_add(pad).min(wu - 1);
+    let y1 = ry1.saturating_add(pad).min(hu - 1);
+
+    let mut changed = 0usize;
+    let mut min_x = wu;
+    let mut max_x = 0usize;
+    let mut min_y = hu;
+    let mut max_y = 0usize;
+    for y in y0..=y1 {
+        let row = y * wu;
+        for x in x0..=x1 {
+            let d = before[row + x].abs_diff(after[row + x]);
+            if d >= 8 {
+                changed += 1;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    let stroke_span = (rx1.saturating_sub(rx0) + 1).max(ry1.saturating_sub(ry0) + 1);
+    let (min_changed, min_span) = if stroke_span >= 12 { (12, 10) } else { (8, 7) };
+    if changed < min_changed {
+        return (false, changed);
+    }
+    let span_x = max_x - min_x + 1;
+    let span_y = max_y - min_y + 1;
+    let cursor_only = changed <= 28 && span_x <= 6 && span_y <= 6;
+    (!cursor_only && (span_x >= min_span || span_y >= min_span), changed)
+}
+
 /// Pure-CV inner artboard/paper detector (<0.4 ms, zero app hardcoding).
 /// Detects a crisp rectangular pure-white drawing sheet / slide / artboard sitting inside a
 /// darker or tinted workspace surround (e.g. Windows Paint, PowerPoint, LibreOffice Impress,
@@ -1067,5 +1149,72 @@ mod tests {
         // Full-white browser page must return None (zero false positives)
         let web = image::RgbImage::from_pixel(400, 250, image::Rgb([255, 255, 255]));
         assert_eq!(detect_inner_canvas_box(&web), None);
+    }
+
+    #[test]
+    fn detect_stroke_visual_change_in_bounds_checks_roi_ignores_outside_noise_and_falls_back() {
+        let (w, h) = (480u32, 270u32);
+        let base = vec![250u8; (w * h) as usize];
+
+        // 1. Unrelated status-bar / toolbar flicker outside stroke_bounds [300, 300, 600, 600]
+        //    must NOT count as drawn strokes, even though whole-window detector sees it.
+        let mut outside_flicker = base.clone();
+        for y in 252..264 {
+            for x in 20..90 {
+                outside_flicker[y * (w as usize) + x] = 60;
+            }
+        }
+        assert!(detect_stroke_visual_change(w, h, &base, &outside_flicker).0);
+        assert_eq!(
+            detect_stroke_visual_change_in_bounds(w, h, &base, &outside_flicker, [300, 300, 600, 600]),
+            (false, 0)
+        );
+
+        // 2. Thin pastel stroke inside stroke_bounds (delta=14) IS detected.
+        let mut in_bounds = base.clone();
+        for x in 160..220 {
+            in_bounds[120 * (w as usize) + x] = 236;
+            in_bounds[121 * (w as usize) + x] = 236;
+        }
+        let (changed, px) =
+            detect_stroke_visual_change_in_bounds(w, h, &base, &in_bounds, [330, 440, 460, 460]);
+        assert!(changed, "in-bounds stroke should be detected (px={})", px);
+        assert!(px >= 100);
+
+        // 3. Small 5x5 cursor artifact inside stroke_bounds is rejected.
+        let mut cursor_only = base.clone();
+        for y in 120..125 {
+            for x in 180..185 {
+                cursor_only[y * (w as usize) + x] = 40;
+            }
+        }
+        assert!(
+            !detect_stroke_visual_change_in_bounds(w, h, &base, &cursor_only, [350, 420, 420, 480])
+                .0
+        );
+
+        // 4. Compact intended stroke (~8 work px) inside tight bounds IS detected.
+        let mut compact = base.clone();
+        for x in 200..208 {
+            compact[100 * (w as usize) + x] = 180;
+            compact[101 * (w as usize) + x] = 180;
+        }
+        let (compact_ok, compact_px) =
+            detect_stroke_visual_change_in_bounds(w, h, &base, &compact, [416, 370, 434, 376]);
+        assert!(
+            compact_ok,
+            "compact stroke inside tight bounds should be detected (px={})",
+            compact_px
+        );
+
+        // 5. Degenerate bounds fall back cleanly to whole-window detector.
+        assert_eq!(
+            detect_stroke_visual_change_in_bounds(w, h, &base, &outside_flicker, [1000, 1000, 0, 0]),
+            detect_stroke_visual_change(w, h, &base, &outside_flicker)
+        );
+        assert_eq!(
+            detect_stroke_visual_change_in_bounds(w, h, &base, &outside_flicker, [500, 500, 500, 500]),
+            detect_stroke_visual_change(w, h, &base, &outside_flicker)
+        );
     }
 }

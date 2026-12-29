@@ -9679,3 +9679,732 @@ async fn e2e_drag_nearby_noop_nudges_for_drag_and_allows_save_recovery_before_st
         "expected stopped_by_repeat override nudge when Save was still uncommitted"
     );
 }
+#[tokio::test]
+async fn e2e_draw_path_tri_state_hint_early_nudge_and_no_false_confirmed_draw_visual() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png_canvas = make_solid_png_data_url(320, 200, [240, 240, 240]);
+    let same_gray = (480u32, 300u32, vec![240u8; 480 * 300]);
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "draw_path".into(),
+            json!({
+                "strokes": [{"points": [[200, 300], [400, 500]]}]
+            }),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "draw_path".into(),
+            json!({
+                "strokes": [{"points": [[300, 400], [500, 600]]}]
+            }),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "draw_path".into(),
+            json!({
+                "strokes": [{"points": [[250, 350], [450, 550]]}]
+            }),
+        )]),
+        MockReply::Content("未成功画出笔画，无法继续绘制，请检查画布与工具模式。".into()),
+    ])
+    .await;
+
+    let win = browser_win("Canvas App");
+    let mut title_seq: VecDeque<String> = VecDeque::new();
+    // 3 polls during tc1 + 3 polls during tc2 + 1 before_win poll on tc3 stay "Canvas App";
+    // then post-stroke poll on tc3 flickers title to "Canvas App *".
+    for _ in 0..7 {
+        title_seq.push_back("Canvas App".into());
+    }
+    title_seq.push_back("Canvas App *".into());
+    title_seq.push_back("Canvas App *".into());
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Canvas App")]),
+        mutate_on_action: false,
+        capture_frames: VecDeque::from(vec![
+            png_canvas.clone(),
+            png_canvas.clone(),
+            png_canvas.clone(),
+            png_canvas,
+        ]),
+        capture_gray_frames: VecDeque::from(vec![same_gray; 9]),
+        title_sequence_on_poll: title_seq,
+        ..Default::default()
+    });
+
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url.clone();
+    cfg.kvcache_enabled = false;
+    cfg.verify_enabled = true;
+    let kv = KvMemClient::new(&url, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess = AgentSession::new();
+
+    let res = sess
+        .run_turn(
+            backend.as_ref(),
+            &kv,
+            &cfg,
+            "画两条线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        res.steps,
+        vec!["screenshot", "draw_path", "draw_path", "draw_path"]
+    );
+
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs.len(), 5);
+
+    let last_tool_json = |req_idx: usize| -> Value {
+        let content = agent_reqs[req_idx].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        serde_json::from_str(content).unwrap()
+    };
+
+    // tc1: valid aligned before+after gray unchanged -> unchanged/draw_visual + hint
+    let r1 = last_tool_json(2);
+    assert_eq!(r1["ok"], json!(true));
+    assert_eq!(r1["visual_changed"], json!(false));
+    assert_eq!(r1["screen_changed"], json!(false));
+    assert_eq!(r1["verify"], json!("unchanged/draw_visual"));
+    let h1 = r1["hint"].as_str().expect("unchanged draw_path must emit hint");
+    assert!(h1.contains("[200,300,400,500]"), "hint={h1}");
+    assert!(h1.contains("editable surface"), "hint={h1}");
+    assert!(!h1.contains("UI or title changed"), "hint={h1}");
+
+    // tc2: 2nd confirmed unchanged draw_path triggers early generic SYSTEM CHECK
+    let r2 = last_tool_json(3);
+    assert_eq!(r2["verify"], json!("unchanged/draw_visual"));
+    let msgs_before_tc3 = agent_reqs[3].body["messages"].as_array().unwrap();
+    let saw_early_check = msgs_before_tc3.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("SYSTEM CHECK") && s.contains("unchanged/draw_visual"))
+    });
+    assert!(
+        saw_early_check,
+        "expected early SYSTEM CHECK after 2nd unchanged draw_path"
+    );
+
+    // tc3: title flickered alone without any drawn stroke pixels -> NEVER confirmed/draw_visual(0px)!
+    let r3 = last_tool_json(4);
+    assert_eq!(r3["visual_changed"], json!(false));
+    assert_eq!(r3["screen_changed"], json!(true));
+    assert_eq!(r3["title_changed"], json!(true));
+    assert_eq!(r3["verify"], json!("confirmed/window_change"));
+    let h3 = r3["hint"]
+        .as_str()
+        .expect("title flicker with unchanged strokes must still emit hint");
+    assert!(h3.contains("UI or title changed"), "hint={h3}");
+}
+
+#[tokio::test]
+async fn e2e_draw_path_uncertain_verify_disabled_and_no_capture_skip_hint_and_streaks() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png_canvas = make_solid_png_data_url(320, 200, [245, 245, 245]);
+    let win = browser_win("Canvas App");
+
+    // Case 1: verify_enabled == false -> verify="uncertain/verify_disabled", no hint, no streak nudge
+    let (url1, rec1) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![("s0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "d1".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 300], [400, 300]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d2".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 400], [400, 400]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d3".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 500], [400, 500]]}]}),
+        )]),
+        MockReply::Content("已完成三条线绘制。".into()),
+    ])
+    .await;
+
+    let backend1 = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Canvas App")]),
+        mutate_on_action: false,
+        capture_frames: VecDeque::from(vec![
+            png_canvas.clone(),
+            png_canvas.clone(),
+            png_canvas.clone(),
+            png_canvas.clone(),
+        ]),
+        ..Default::default()
+    });
+    let mut cfg1 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg1.kvmem_url = url1.clone();
+    cfg1.kvcache_enabled = false;
+    cfg1.verify_enabled = false;
+    let kv1 = KvMemClient::new(&url1, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess1 = AgentSession::new();
+    let res1 = sess1
+        .run_turn(
+            backend1.as_ref(),
+            &kv1,
+            &cfg1,
+            "画三条线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(
+        res1.steps,
+        vec!["screenshot", "draw_path", "draw_path", "draw_path"]
+    );
+    {
+        let reqs1 = rec1.lock().unwrap();
+        let agent_reqs1: Vec<&RecordedRequest> = reqs1
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .collect();
+        assert_eq!(agent_reqs1.len(), 5);
+        for req in &agent_reqs1[2..=4] {
+            let msgs = req.body["messages"].as_array().unwrap();
+            let tool_str = msgs
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            let v: Value = serde_json::from_str(tool_str).unwrap();
+            assert_eq!(v["verify"], json!("uncertain/verify_disabled"));
+            assert!(v.get("hint").is_none(), "uncertain verify must not emit hint: {v}");
+            assert!(
+                !msgs.iter().any(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("SYSTEM CHECK"))
+                }),
+                "verify_disabled must not trigger confirmed no-change SYSTEM CHECK"
+            );
+        }
+    }
+
+    // Case 2: verify_enabled == true, but post-stroke gray capture fails -> uncertain/no_capture
+    let (url2, rec2) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![("s0".into(), "screenshot".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "d1".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 300], [400, 300]]}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "d2".into(),
+            "draw_path".into(),
+            json!({"strokes": [{"points": [[200, 400], [400, 400]]}]}),
+        )]),
+        MockReply::Content("完成。".into()),
+    ])
+    .await;
+
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Canvas App")]),
+        mutate_on_action: false,
+        // Only initial screenshot returns valid PNG; subsequent captures return stub -> decode fails.
+        capture_frames: VecDeque::from(vec![png_canvas]),
+        // One valid before_gray for d1, then empty -> post-stroke capture fails on d1 & d2.
+        capture_gray_frames: VecDeque::from(vec![(480, 300, vec![240u8; 480 * 300])]),
+        ..Default::default()
+    });
+    let mut cfg2 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg2.kvmem_url = url2.clone();
+    cfg2.kvcache_enabled = false;
+    cfg2.verify_enabled = true;
+    let kv2 = KvMemClient::new(&url2, false, true);
+    let mut sess2 = AgentSession::new();
+    let res2 = sess2
+        .run_turn(
+            backend2.as_ref(),
+            &kv2,
+            &cfg2,
+            "画两条线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(res2.steps, vec!["screenshot", "draw_path", "draw_path"]);
+    let reqs2 = rec2.lock().unwrap();
+    let agent_reqs2: Vec<&RecordedRequest> = reqs2
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs2.len(), 4);
+    for req in &agent_reqs2[2..=3] {
+        let msgs = req.body["messages"].as_array().unwrap();
+        let tool_str = msgs
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let v: Value = serde_json::from_str(tool_str).unwrap();
+        assert_eq!(v["verify"], json!("uncertain/no_capture"));
+        assert!(v.get("hint").is_none(), "no_capture must not emit hint: {v}");
+        assert!(
+            !msgs.iter().any(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("SYSTEM CHECK"))
+            }),
+            "no_capture must not increment confirmed no-change streaks"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_same_batch_screenshot_and_draw_path_takes_post_draw_shot_and_tracks_action_since_shot()
+{
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let png_before = make_solid_png_data_url(320, 200, [245, 245, 245]);
+    let png_after = make_solid_png_data_url(320, 200, [180, 180, 180]);
+    let gray_before = (480u32, 300u32, vec![245u8; 480 * 300]);
+    let gray_after = (480u32, 300u32, vec![180u8; 480 * 300]);
+    let win = browser_win("Canvas App");
+
+    // Subcase A: same-batch [screenshot, draw_path] with post-draw capture succeeding
+    let (url_ok, rec_ok) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![
+            ("tc0".into(), "screenshot".into(), json!({})),
+            (
+                "tc1".into(),
+                "draw_path".into(),
+                json!({"strokes": [{"points": [[200, 300], [600, 500]]}]}),
+            ),
+        ]),
+        MockReply::Content("已绘制并确认完成。".into()),
+    ])
+    .await;
+
+    let backend_ok = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Canvas App")]),
+        mutate_on_action: false,
+        capture_frames: VecDeque::from(vec![png_before.clone(), png_after]),
+        capture_gray_frames: VecDeque::from(vec![gray_before.clone(), gray_after.clone()]),
+        ..Default::default()
+    });
+    let mut cfg_ok = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg_ok.kvmem_url = url_ok.clone();
+    cfg_ok.kvcache_enabled = false;
+    let kv_ok = KvMemClient::new(&url_ok, false, true);
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+    let mut sess_ok = AgentSession::new();
+    let res_ok = sess_ok
+        .run_turn(
+            backend_ok.as_ref(),
+            &kv_ok,
+            &cfg_ok,
+            "画一条线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(res_ok.steps, vec!["screenshot", "draw_path"]);
+    assert!(res_ok.reply.contains("已绘制并确认完成"));
+
+    {
+        let reqs_ok = rec_ok.lock().unwrap();
+        let agent_reqs_ok: Vec<&RecordedRequest> = reqs_ok
+            .iter()
+            .filter(|r| r.body.get("tools").is_some())
+            .collect();
+        // Only 2 LLM calls (no false final_verify nudge since post-draw screenshot succeeded)
+        assert_eq!(agent_reqs_ok.len(), 2);
+        let msgs_ok = agent_reqs_ok[1].body["messages"].as_array().unwrap();
+        let draw_receipt: Value = serde_json::from_str(
+            msgs_ok
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(draw_receipt["auto_screenshot"], json!(true));
+        assert!(
+            draw_receipt["verify"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("confirmed/draw_visual(")),
+            "expected confirmed/draw_visual, got: {draw_receipt}"
+        );
+        let last_user_parts = msgs_ok.last().unwrap()["content"].as_array().unwrap();
+        let img_count = last_user_parts
+            .iter()
+            .filter(|p| p["type"] == "image_url")
+            .count();
+        assert_eq!(
+            img_count, 2,
+            "same-batch screenshot + draw_path must attach both pre-action and post-draw screenshots"
+        );
+    }
+
+    // Subcase B: same-batch [screenshot, draw_path] where post-draw capture FAILS (empty string)
+    // -> action_since_last_shot must NOT be cleared by the earlier pre-action screenshot!
+    let (url_fail, rec_fail) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![
+            ("tc0".into(), "screenshot".into(), json!({})),
+            (
+                "tc1".into(),
+                "draw_path".into(),
+                json!({"strokes": [{"points": [[200, 300], [600, 500]]}]}),
+            ),
+        ]),
+        // Premature completion claim right after failed post-draw capture
+        MockReply::Content("已经画好了。".into()),
+        // After final_verify SYSTEM VERIFY nudge, take screenshot and reply
+        MockReply::ToolCalls(vec![("tc2".into(), "screenshot".into(), json!({}))]),
+        MockReply::Content("已截图确认绘制完成。".into()),
+    ])
+    .await;
+
+    let backend_fail = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Canvas App")]),
+        mutate_on_action: false,
+        // tc0 screenshot succeeds; post-draw auto-shot returns empty string (capture failure); tc2 succeeds
+        capture_frames: VecDeque::from(vec![png_before.clone(), String::new(), png_before]),
+        capture_gray_frames: VecDeque::from(vec![gray_before, gray_after]),
+        ..Default::default()
+    });
+    let mut cfg_fail = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg_fail.kvmem_url = url_fail.clone();
+    cfg_fail.kvcache_enabled = false;
+    let kv_fail = KvMemClient::new(&url_fail, false, true);
+    let mut sess_fail = AgentSession::new();
+    let res_fail = sess_fail
+        .run_turn(
+            backend_fail.as_ref(),
+            &kv_fail,
+            &cfg_fail,
+            "画一条线",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(res_fail.steps, vec!["screenshot", "draw_path", "screenshot"]);
+    let reqs_fail = rec_fail.lock().unwrap();
+    let agent_reqs_fail: Vec<&RecordedRequest> = reqs_fail
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    assert_eq!(agent_reqs_fail.len(), 4);
+    let saw_unseen_verify = agent_reqs_fail[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("SYSTEM VERIFY"))
+        });
+    assert!(
+        saw_unseen_verify,
+        "failed post-draw auto-shot in same batch must keep action_since_last_shot=true for final_verify"
+    );
+}
+
+#[tokio::test]
+async fn e2e_cycle_guard_allows_10_page_scroll_reading_and_stops_variable_revisit_loop() {
+    use kv_core::agent::AgentSession;
+    use kv_core::engine::TurnTelemetry;
+    use kv_core::kv_client::KvMemClient;
+    use kv_core::planner::worker::BackgroundWorkerManager;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let win = browser_win("Long Document");
+    let workers = Arc::new(BackgroundWorkerManager::new());
+    let telemetry = TurnTelemetry::new(Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+
+    // Part A: 10-page continuous screenshot -> scroll down reading (0 false-positives!)
+    let mut replies_a = Vec::new();
+    let mut pngs_a = VecDeque::new();
+    let mut grays_a = VecDeque::new();
+    for page in 0..10usize {
+        let s_shade = (30 + page * 20) as u8;
+        let r_shade = (40 + page * 20) as u8;
+        replies_a.push(MockReply::ToolCalls(vec![(
+            format!("s{page}"),
+            "screenshot".into(),
+            json!({}),
+        )]));
+        replies_a.push(MockReply::ToolCalls(vec![(
+            format!("r{page}"),
+            "scroll".into(),
+            json!({"direction": "down", "lines": 4}),
+        )]));
+        // screenshot capture + post-scroll auto-screenshot capture
+        pngs_a.push_back(make_solid_png_data_url(240, 160, [s_shade, s_shade, s_shade]));
+        pngs_a.push_back(make_solid_png_data_url(240, 160, [r_shade, r_shade, r_shade]));
+        // scroll exec fast gray check sees changed shade -> visual_changed=true
+        grays_a.push_back((240, 160, vec![r_shade; 240 * 160]));
+    }
+    replies_a.push(MockReply::Content("已完成 10 页连续滚动阅读。".into()));
+
+    let (url_a, rec_a) = spawn_mock_kvmem(replies_a).await;
+    let backend_a = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Long Document")]),
+        mutate_on_action: false,
+        capture_frames: pngs_a,
+        capture_gray_frames: grays_a,
+        ..Default::default()
+    });
+    let mut cfg_a = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg_a.kvmem_url = url_a.clone();
+    cfg_a.kvcache_enabled = false;
+    let kv_a = KvMemClient::new(&url_a, false, true);
+    let mut sess_a = AgentSession::new();
+    let res_a = sess_a
+        .run_turn(
+            backend_a.as_ref(),
+            &kv_a,
+            &cfg_a,
+            "逐页浏览长文档",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(res_a.steps.len(), 20);
+    assert!(res_a.reply.contains("10 页连续滚动阅读"));
+    {
+        let reqs_a = rec_a.lock().unwrap();
+        let any_cycle_nudge_a = reqs_a.iter().any(|r| {
+            r.body["messages"]
+                .as_array()
+                .is_some_and(|ms| {
+                    ms.iter().any(|m| {
+                        m["role"] == "user"
+                            && m["content"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("SYSTEM CHECK"))
+                    })
+                })
+        });
+        assert!(
+            !any_cycle_nudge_a,
+            "10-page continuous screenshot -> scroll reading must have 0 false-positive nudges"
+        );
+    }
+
+    // Part B: Variable-length revisit loop A S R R R | A S R | A S R | A S R
+    // Step 11 triggers Nudge (temp=0.2), step 14 triggers Stop with stopped_by_repeat=true.
+    let mut replies_b = Vec::new();
+    let mut seq_b: Vec<(&str, Value)> = Vec::new();
+    // Cycle 1: A S R R R
+    seq_b.push(("act_control", json!({"key": "btn_ok"})));
+    seq_b.push(("screenshot", json!({})));
+    seq_b.push(("scroll", json!({"direction": "down", "lines": 4})));
+    seq_b.push(("scroll", json!({"direction": "down", "lines": 6})));
+    seq_b.push(("scroll", json!({"direction": "down", "lines": 4})));
+    // Cycles 2, 3, 4: A S R each
+    for _ in 0..3 {
+        seq_b.push(("act_control", json!({"key": "btn_ok"})));
+        seq_b.push(("screenshot", json!({})));
+        seq_b.push(("scroll", json!({"direction": "down", "lines": 4})));
+    }
+    for (i, (tool, args)) in seq_b.iter().enumerate() {
+        replies_b.push(MockReply::ToolCalls(vec![(
+            format!("b{i}"),
+            (*tool).into(),
+            args.clone(),
+        )]));
+    }
+    // Empty summary reply so fallback message verifies stopped_by_repeat=true (NOT 28-step cap!)
+    replies_b.push(MockReply::Content(String::new()));
+
+    let png_top = make_solid_png_data_url(240, 160, [110, 110, 110]);
+    let png_scrolled = make_solid_png_data_url(240, 160, [170, 170, 170]);
+    // Provide revisiting PNGs: every S returns png_top, every R auto-shot returns png_scrolled
+    let mut pngs_b = VecDeque::new();
+    let mut grays_b = VecDeque::new();
+    for (tool, _) in &seq_b {
+        if *tool == "screenshot" {
+            pngs_b.push_back(png_top.clone());
+        } else if *tool == "scroll" {
+            grays_b.push_back((240, 160, vec![170u8; 240 * 160]));
+            pngs_b.push_back(png_scrolled.clone());
+        }
+    }
+
+    let (url_b, rec_b) = spawn_mock_kvmem(replies_b).await;
+    let backend_b = StatefulMockBackend::new(BackendState {
+        windows: vec![win.clone()],
+        uia_snapshots: VecDeque::from(vec![substantive_uia_snap("100", "Long Document")]),
+        mutate_on_action: false,
+        capture_frames: pngs_b,
+        capture_gray_frames: grays_b,
+        ..Default::default()
+    });
+    let mut cfg_b = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg_b.kvmem_url = url_b.clone();
+    cfg_b.kvcache_enabled = false;
+    let kv_b = KvMemClient::new(&url_b, false, true);
+    let mut sess_b = AgentSession::new();
+    let res_b = sess_b
+        .run_turn(
+            backend_b.as_ref(),
+            &kv_b,
+            &cfg_b,
+            "查找条目",
+            None,
+            None,
+            Some(&win),
+            &[],
+            None,
+            None,
+            false,
+            &workers,
+            false,
+            None,
+            &telemetry,
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(res_b.steps.len(), 14, "expected Stop at step 14, got {:?}", res_b.steps);
+    assert!(
+        res_b.reply.contains("多次重复"),
+        "Stop must set stopped_by_repeat=true so fallback does not claim 28-step cap, got: {}",
+        res_b.reply
+    );
+
+    let reqs_b = rec_b.lock().unwrap();
+    let agent_reqs_b: Vec<&RecordedRequest> = reqs_b
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    // Request right after step 11 (index 11) must contain the cycle SYSTEM CHECK and temp=0.2
+    let nudge_req = agent_reqs_b[11];
+    assert_eq!(nudge_req.body["temperature"], json!(0.2));
+    let saw_cycle_nudge = nudge_req.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("SYSTEM CHECK") && s.contains("action loop"))
+        });
+    assert!(saw_cycle_nudge, "expected cycle SYSTEM CHECK after step 11");
+}
