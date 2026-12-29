@@ -330,8 +330,9 @@ pub struct DesktopEngine {
     active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
     soft_hold: Arc<AtomicBool>,
     soft_hold_notify: Arc<Notify>,
-    pending_visual_dirty: AtomicU8,
-    prewarmed_screen: Arc<Mutex<Option<PrewarmedScreen>>>,
+    pending_visual_dirty: Arc<AtomicU8>,
+    visual_dirty_epoch: Arc<AtomicU64>,
+    prewarmed_screen: Arc<Mutex<Option<(u64, PrewarmedScreen)>>>,
     prewarm_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     bg_compact_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     bg_compact_settle_ms: AtomicU64,
@@ -373,7 +374,8 @@ impl DesktopEngine {
             active_telemetry: Mutex::new(None),
             soft_hold: Arc::new(AtomicBool::new(false)),
             soft_hold_notify: Arc::new(Notify::new()),
-            pending_visual_dirty: AtomicU8::new(0),
+            pending_visual_dirty: Arc::new(AtomicU8::new(0)),
+            visual_dirty_epoch: Arc::new(AtomicU64::new(0)),
             prewarmed_screen: Arc::new(Mutex::new(None)),
             prewarm_handle: Mutex::new(None),
             bg_compact_handle: Mutex::new(None),
@@ -564,6 +566,7 @@ impl DesktopEngine {
                 EntityStatus::Open,
                 turn_id,
             );
+            self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
         }
         let status = if ev.outcome.cancelled {
             "cancelled"
@@ -612,6 +615,8 @@ impl DesktopEngine {
         }
         let workers_weak = Arc::downgrade(&self.workers);
         let mem_weak = Arc::downgrade(&self.memory);
+        let dirty_flag = Arc::clone(&self.pending_visual_dirty);
+        let dirty_epoch = Arc::clone(&self.visual_dirty_epoch);
         let mcp_bridge: Arc<dyn crate::planner::worker_proxy::McpRpcDispatcher> =
             Arc::new(crate::mcp::McpServer::new_worker_bridge(
             Arc::clone(&self.backend),
@@ -620,6 +625,13 @@ impl DesktopEngine {
             Some(Arc::new(move |ev: crate::mcp::WorkerMcpEvent| {
                 if let Some(w) = workers_weak.upgrade() {
                     w.note_active_desktop_tool(&ev.detail, ev.ok, ev.mutating);
+                }
+                if ev.mutating || ev.opened_path.is_some() {
+                    merge_visual_dirty_atomic(
+                        &dirty_flag,
+                        &dirty_epoch,
+                        VisualDirtyReason::ExternalScreenChange,
+                    );
                 }
                 if let Some(path) = ev.opened_path {
                     if let Some(m) = mem_weak.upgrade() {
@@ -732,22 +744,7 @@ impl DesktopEngine {
     /// Safe to call from physical takeover / emergency-stop hot paths without waiting on
     /// `AgentSession`'s async mutex so interrupt latency stays 0-2 ms.
     pub fn mark_visual_dirty(&self, reason: VisualDirtyReason) {
-        let mut cur = self.pending_visual_dirty.load(Ordering::Acquire);
-        loop {
-            let next = VisualDirtyReason::merge(VisualDirtyReason::from_u8(cur), reason).as_u8();
-            if cur == next {
-                break;
-            }
-            match self.pending_visual_dirty.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        merge_visual_dirty_atomic(&self.pending_visual_dirty, &self.visual_dirty_epoch, reason);
     }
 
     /// Inspect any queued visual-dirty reason without clearing it.
@@ -830,6 +827,8 @@ impl DesktopEngine {
         let kv = self.kv.clone();
         let cfg = self.effective_cfg();
         let slot = self.prewarmed_screen.clone();
+        let dirty_epoch = Arc::clone(&self.visual_dirty_epoch);
+        let epoch_before = dirty_epoch.load(Ordering::Acquire);
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let agent_sys = AgentSession::system_prompt(&cfg, include_vision);
         let agent_tools =
@@ -860,7 +859,9 @@ impl DesktopEngine {
                     )
                     .await
                     {
-                        *slot.lock().await = Some(pw);
+                        if dirty_epoch.load(Ordering::Acquire) == epoch_before {
+                            *slot.lock().await = Some((epoch_before, pw));
+                        }
                     }
                 }
             }
@@ -1190,6 +1191,10 @@ impl DesktopEngine {
         let is_steer = classified.mode == TurnMode::Steer || was_active;
         self.kv.set_steering(is_steer).await;
         if was_active {
+            if let Some(h) = self.prewarm_handle.lock().await.take() {
+                h.abort();
+            }
+            *self.prewarmed_screen.lock().await = None;
             let _ = self.kv.interrupt_server("fast", "steer_override").await;
         }
 
@@ -1211,7 +1216,13 @@ impl DesktopEngine {
                         .backend
                         .window_action(&resolved.window, WindowAction::Focus)
                         .await;
-                    self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                    // Only mark visual dirty when switching to a genuinely different target window
+                    // (`mention` / `default:*`); stepping aside from KV-Dive's own HUD/Spotlight/CLI
+                    // (`behind`) simply returns focus to the existing desktop target.
+                    if resolved.reason != "behind" {
+                        self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                        *self.prewarmed_screen.lock().await = None;
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             } else {
@@ -1278,6 +1289,7 @@ impl DesktopEngine {
                 file_result,
             } => {
                 if is_screen_changing_fast_route(&route)
+                    && (!cancel.is_cancelled() || telemetry.actions_count() > 0)
                     && (route != "desktop" || telemetry.actions_count() > 0)
                 {
                     self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
@@ -1309,10 +1321,13 @@ impl DesktopEngine {
                 }
             }
             FastOutcome::Controls { window } => {
-                let prewarmed = self.prewarmed_screen.lock().await.take().filter(|pw| {
-                    pw.window_id == window.id
+                let cur_dirty_epoch = self.visual_dirty_epoch.load(Ordering::Acquire);
+                let prewarmed = self.prewarmed_screen.lock().await.take().and_then(|(ep, pw)| {
+                    (ep == cur_dirty_epoch
+                        && pw.window_id == window.id
                         && pw.window_title == window.title
-                        && pw.prefilled_at.elapsed() <= Duration::from_secs(15)
+                        && pw.prefilled_at.elapsed() <= Duration::from_secs(15))
+                    .then_some(pw)
                 });
                 prewarm_hit = prewarmed
                     .as_ref()
@@ -1345,8 +1360,10 @@ impl DesktopEngine {
                         compact_final_hits,
                         visual_calls,
                     } => {
-                        self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
-                        *self.prewarmed_screen.lock().await = None;
+                        if telemetry.actions_count() > 0 {
+                            self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                            *self.prewarmed_screen.lock().await = None;
+                        }
                         TurnOutcome {
                             reply,
                             route: "controls".into(),
@@ -1450,11 +1467,14 @@ impl DesktopEngine {
                 focused,
                 others,
             } => {
+                let cur_dirty_epoch = self.visual_dirty_epoch.load(Ordering::Acquire);
                 let prewarmed = match focused.as_ref() {
-                    Some(w) => self.prewarmed_screen.lock().await.take().filter(|pw| {
-                        pw.window_id == w.id
+                    Some(w) => self.prewarmed_screen.lock().await.take().and_then(|(ep, pw)| {
+                        (ep == cur_dirty_epoch
+                            && pw.window_id == w.id
                             && pw.window_title == w.title
-                            && pw.prefilled_at.elapsed() <= Duration::from_secs(15)
+                            && pw.prefilled_at.elapsed() <= Duration::from_secs(15))
+                        .then_some(pw)
                     }),
                     None => None,
                 };
@@ -1631,6 +1651,21 @@ impl DesktopEngine {
             reply_preview: include_txt.then(|| outcome.reply.chars().take(160).collect()),
         });
         outcome
+    }
+}
+
+fn merge_visual_dirty_atomic(slot: &AtomicU8, epoch: &AtomicU64, reason: VisualDirtyReason) {
+    epoch.fetch_add(1, Ordering::AcqRel);
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        let next = VisualDirtyReason::merge(VisualDirtyReason::from_u8(cur), reason).as_u8();
+        if cur == next {
+            break;
+        }
+        match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
     }
 }
 

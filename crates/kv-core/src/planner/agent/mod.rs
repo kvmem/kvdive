@@ -791,8 +791,8 @@ impl AgentSession {
         cancel: CancellationToken,
     ) -> AgentRunResult {
         self.turn_seq = self.turn_seq.wrapping_add(1);
-        let had_prior_image = history_has_image(&self.history);
         self.repair_interrupted_history();
+        let had_prior_image = history_has_image(&self.history);
         let caps = kv.probe_capabilities().await;
         let watermarks = self.resolve_watermarks(&caps);
         if !is_steer {
@@ -1018,8 +1018,11 @@ impl AgentSession {
         let mut dirty_state_notice = false;
         let mut dirty_fresh_captured = false;
         if let Some(reason) = dirty_reason {
-            if include_vision && turn1_visual.is_none() && has_prior_image {
-                if let Some(win) = focused.filter(|w| !w.id.is_empty()) {
+            if include_vision && turn1_visual.is_none() && has_prior_image && !cancel.is_cancelled()
+            {
+                if let Some(win) =
+                    focused.filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window())
+                {
                     telemetry.observe("屏幕状态已变更，自动刷新当前窗口画面…");
                     let refresh_edge = resolve_adaptive_followup_edge(
                         env_followup_edge_override(),
@@ -1078,7 +1081,11 @@ impl AgentSession {
             task_parts.push(VISUAL_DIRTY_STATE_NOTICE.to_string());
         }
         if turn1_visual.is_some() {
-            task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
+            if dirty_fresh_captured && !visual_only_window {
+                task_parts.push("[LIVE SCREENSHOT #1 — refreshed live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders. Use this fresh image as your current visual reference; you may still use inspect_window/act_control for named UI controls or click_point/drag_point/scroll/send_keys for visual elements.]".to_string());
+            } else {
+                task_parts.push("[LIVE SCREENSHOT #1 — live screenshot of the focused window is attached below with 100..900 normalized coordinate rulers along all 4 borders; operate directly via click_point/drag_point/scroll/send_keys without calling inspect_window/inspect_dom/screenshot first. After visual actions, an updated screenshot is automatically attached.]".to_string());
+            }
         }
         let task_msg = task_parts.join("\n");
 
@@ -1758,12 +1765,6 @@ impl AgentSession {
                     if !is_err && is_visual_mutating_tool(&tc.name) {
                         self.mark_visual_dirty(VisualDirtyReason::MutatedAfterVisual);
                     }
-                    if !is_err
-                        && img_opt.is_some()
-                        && matches!(tc.name.as_str(), "screenshot" | "inspect_window")
-                    {
-                        self.visual_dirty = None;
-                    }
                     self.history.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -1831,6 +1832,14 @@ impl AgentSession {
                                     }
                                 }
                             }
+                        }
+                        if !is_err
+                            && (tc.name == "inspect_window"
+                                || (tc.name == "screenshot"
+                                    && !img_caption.starts_with("[LIVE HD REGION ZOOM"))
+                                || img_caption.starts_with("[LIVE SCREENSHOT"))
+                        {
+                            self.visual_dirty = None;
                         }
                         pending_images.push((model_img, img_caption));
                     }
@@ -3535,7 +3544,9 @@ impl AgentSession {
                     }
                     if !is_err
                         && img_opt.is_some()
-                        && (matches!(tc.name.as_str(), "screenshot" | "inspect_window")
+                        && (tc.name == "inspect_window"
+                            || (tc.name == "screenshot"
+                                && !img_caption.starts_with("[LIVE HD REGION ZOOM"))
                             || img_caption.starts_with("[LIVE SCREENSHOT"))
                     {
                         self.visual_dirty = None;
@@ -4447,22 +4458,31 @@ fn is_visual_mutating_tool(name: &str) -> bool {
             | "act_control"
             | "window_action"
             | "launch_app"
-            | "apply_folder"
+            | "delegate_worker"
             | "desktop_overlay"
             | "open_file"
             | "run_command"
     )
 }
 
+fn contains_compacted_image_placeholder(s: &str) -> bool {
+    s.contains("[Prior turn screenshot omitted]")
+        || s.contains("[Earlier screenshot omitted")
+        || s.contains("[Earlier preview image compacted]")
+}
+
 fn history_has_image(history: &[Value]) -> bool {
-    history.iter().any(|m| {
-        m.get("content")
-            .and_then(|c| c.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
-            })
-            .unwrap_or(false)
+    history.iter().any(|m| match m.get("content") {
+        Some(Value::String(s)) => contains_compacted_image_placeholder(s),
+        Some(Value::Array(arr)) => arr.iter().any(|p| {
+            p.get("type").and_then(|t| t.as_str()) == Some("image_url")
+                || (p.get("type").and_then(|t| t.as_str()) == Some("text")
+                    && p.get("text")
+                        .and_then(|t| t.as_str())
+                        .map(contains_compacted_image_placeholder)
+                        .unwrap_or(false))
+        }),
+        _ => false,
     })
 }
 
@@ -6373,7 +6393,7 @@ mod tests {
             "act_control",
             "window_action",
             "launch_app",
-            "apply_folder",
+            "delegate_worker",
             "desktop_overlay",
             "open_file",
             "run_command",
@@ -6421,5 +6441,11 @@ mod tests {
             }),
         ];
         assert!(history_has_image(&with_image));
+
+        let with_compacted_image = vec![
+            json!({"role": "user", "content": "Inspect window\n[Prior turn screenshot omitted]"}),
+            json!({"role": "assistant", "content": "Checked."}),
+        ];
+        assert!(history_has_image(&with_compacted_image));
     }
 }
