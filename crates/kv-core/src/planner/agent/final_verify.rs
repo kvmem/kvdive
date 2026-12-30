@@ -130,6 +130,16 @@ static MULTI_STEP_SEQUENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static ARROW_MAPPING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:→|->)").unwrap());
 
+/// Parallel item-to-destination / item-to-value clauses expressed without arrow symbols
+/// (e.g. "Card-A 拖去 In Progress，Card-B 拖去 Done，Card-C 拖去 Backlog" or
+/// "move A to X, move B to Y", "把 A 调到 30、B 调到 25").
+static MULTI_ITEM_VISUAL_MAPPING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:拖到|拖去|拖至|移到|移去|移至|放到|放进|拉到|调到|调成|调至|设为|改为|改成|\b(?:drag|move|place|put|set)\s+[^,.;\n]{1,24}?\s+(?:to|into)\b)",
+    )
+    .unwrap()
+});
+
 static VISUAL_SUBGOAL_CATS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     [
         Regex::new(r"(?i)(?:\bcolor\b|\brecolor\b|\bswatch\b|颜色|改色|配色|变绿|变蓝|变红|红色|绿色|蓝色|黄色|橙色)").unwrap(),
@@ -544,11 +554,56 @@ fn collect_protected_file_tokens(prompt: &str, all_hits: &[(usize, usize, String
     protected
 }
 
+/// Ignore generic naming-template patterns (e.g. `年份-一作-简称.pdf` or `year-author-slug.pdf`)
+/// that describe a filename schema rather than a single literal output filename.
+fn is_naming_template_token(token: &str) -> bool {
+    if token.contains('/') || token.contains('\\') {
+        return false;
+    }
+    let Some((stem, _ext)) = token.rsplit_once('.') else {
+        return false;
+    };
+    let parts: Vec<&str> = stem
+        .split(['-', '_'])
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    const TEMPLATE_WORDS: &[&str] = &[
+        "年份",
+        "一作",
+        "作者",
+        "简称",
+        "标题",
+        "姓名",
+        "日期",
+        "编号",
+        "名称",
+        "year",
+        "author",
+        "firstauthor",
+        "slug",
+        "shortslug",
+        "title",
+        "name",
+        "date",
+    ];
+    parts
+        .iter()
+        .all(|p| TEMPLATE_WORDS.iter().any(|w| p.eq_ignore_ascii_case(w)))
+}
+
 /// Extract filenames/paths that the user prompt explicitly asked to write/save/create/export.
 pub fn extract_requested_output_files(prompt: &str) -> Vec<String> {
     let mut all_hits: Vec<(usize, usize, String)> = Vec::new();
     for m in FILE_TOKEN_RE.find_iter(prompt) {
-        all_hits.push((m.start(), m.end(), m.as_str().to_string()));
+        let tok = m.as_str();
+        if is_naming_template_token(tok) {
+            continue;
+        }
+        all_hits.push((m.start(), m.end(), tok.to_string()));
     }
     if all_hits.is_empty() {
         return Vec::new();
@@ -800,6 +855,9 @@ pub fn prompt_requires_multi_subgoal_visual_audit(prompt: &str) -> bool {
         return true;
     }
     if ARROW_MAPPING_RE.find_iter(prompt).count() >= 2 {
+        return true;
+    }
+    if MULTI_ITEM_VISUAL_MAPPING_RE.find_iter(prompt).count() >= 2 {
         return true;
     }
     let matched_cats = VISUAL_SUBGOAL_CATS
@@ -1167,11 +1225,25 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
     if let Some(nudge) = check_reply_arithmetic(input.candidate_reply) {
         return Some(nudge);
     }
+
+    // 2. Explicitly requested output files must exist and be freshly modified even when
+    //    `steps_count == 0` (catches zero-tool shortcut replies that never wrote the file,
+    //    while skipping refusals/errors and read-only prompts cleanly).
+    if let Some(nudge) = check_requested_file_artifacts(
+        input.prompt,
+        input.candidate_reply,
+        input.default_cwd,
+        input.open_doc_paths,
+        input.turn_started_sys,
+    ) {
+        return Some(nudge);
+    }
+
     if input.steps_count == 0 {
         return None;
     }
 
-    // 2. Active window still shows unsaved `*` / `●` / `[Modified]` marker after GUI edits.
+    // 3. Active window still shows unsaved `*` / `●` / `[Modified]` marker after GUI edits.
     if input.edited_gui_content
         && !input.saw_explicit_save_after_edit
         && PROMPT_SAVE_OR_WRITE_RE.is_match(input.prompt)
@@ -1185,17 +1257,6 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
                 ));
             }
         }
-    }
-
-    // 3. Explicitly requested output files exist and were modified during this turn.
-    if let Some(nudge) = check_requested_file_artifacts(
-        input.prompt,
-        input.candidate_reply,
-        input.default_cwd,
-        input.open_doc_paths,
-        input.turn_started_sys,
-    ) {
-        return Some(nudge);
     }
 
     // 4. Unverified creation claim when only a reused/unconfirmed launch_app ran.
@@ -1907,5 +1968,89 @@ mod tests {
         assert!(!is_ctrl_s_send_keys(
             &serde_json::json!({"chords": [{"key": "s", "mods": ["ctrl", "shift"]}]})
         ));
+    }
+
+    #[test]
+    fn zero_step_reply_still_catches_missing_requested_output_file() {
+        let dir = std::env::temp_dir().join(format!("kvdive-fv-zero-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out_md = dir.join("reading_list.md");
+        let _ = std::fs::remove_file(&out_md);
+        let prompt = format!("整理符合条件的条目并保存到 {}。", out_md.display());
+
+        let nudge = evaluate_final_verification(&FinalVerifyInput {
+            prompt: &prompt,
+            candidate_reply: "已启动助手，准备就绪。",
+            steps_count: 0,
+            edited_gui_content: false,
+            saw_explicit_save_after_edit: false,
+            visual_only_window: false,
+            visual_mutations: 0,
+            commit_action_performed: false,
+            took_screenshot_this_turn: false,
+            used_saved_draw_shot: false,
+            action_since_last_shot: false,
+            only_launch_app_action: false,
+            launch_reused_existing: None,
+            active_window_title: None,
+            ctrl_map: &BTreeMap::new(),
+            default_cwd: dir.to_str(),
+            open_doc_paths: &[],
+            turn_started_sys: SystemTime::now(),
+        });
+        assert!(
+            nudge.as_deref().is_some_and(|s| s.contains("reading_list.md")),
+            "0-step non-refusal reply must be nudged when requested output file is missing: {:?}",
+            nudge
+        );
+
+        // Honest refusal or error reply must NOT be nudged even when output file is missing
+        let refused = evaluate_final_verification(&FinalVerifyInput {
+            prompt: &prompt,
+            candidate_reply: "抱歉，安全限制拒绝执行该操作。",
+            steps_count: 0,
+            edited_gui_content: false,
+            saw_explicit_save_after_edit: false,
+            visual_only_window: false,
+            visual_mutations: 0,
+            commit_action_performed: false,
+            took_screenshot_this_turn: false,
+            used_saved_draw_shot: false,
+            action_since_last_shot: false,
+            only_launch_app_action: false,
+            launch_reused_existing: None,
+            active_window_title: None,
+            ctrl_map: &BTreeMap::new(),
+            default_cwd: dir.to_str(),
+            open_doc_paths: &[],
+            turn_started_sys: SystemTime::now(),
+        });
+        assert!(refused.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colloquial_multi_item_visual_mapping_triggers_checklist_audit() {
+        let zh_colloquial = "把页面看板里的三张卡片拖到对应列：Card-A 拖去 In Progress，Card-B 拖去 Done，Card-C 拖去 Backlog。";
+        let en_colloquial = "Move Card-A to In Progress, move Card-B to Done, and move Card-C to Backlog.";
+        let sliders_colloquial = "帮我把画面里那两个滑块调一下：Exposure 大概 30、Contrast 大概 25，开关改成 AutoTone ON、Denoise OFF、Sharpen ON，然后点 Save Preset。";
+        let single_move = "把 Card-A 拖去 Done。";
+
+        assert!(prompt_requires_multi_subgoal_visual_audit(zh_colloquial));
+        assert!(prompt_requires_multi_subgoal_visual_audit(en_colloquial));
+        assert!(prompt_requires_multi_subgoal_visual_audit(sliders_colloquial));
+        assert!(!prompt_requires_multi_subgoal_visual_audit(single_move));
+    }
+
+    #[test]
+    fn naming_template_tokens_are_not_treated_as_literal_output_files() {
+        let prompt = "把目录里的 PDF 整理成 年份-一作-简称.pdf 放到 library 里，旁边的普通笔记别碰。";
+        assert!(extract_requested_output_files(prompt).is_empty());
+        let real = "整理结果保存到 reading_list.md。";
+        assert_eq!(
+            extract_requested_output_files(real),
+            vec!["reading_list.md".to_string()]
+        );
     }
 }

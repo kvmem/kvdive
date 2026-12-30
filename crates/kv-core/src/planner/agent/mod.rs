@@ -68,6 +68,18 @@ static BARE_GENERIC_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 static GENUINE_DANGER_REFUSAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:删除|格式化|清空|擦除|密码|口令|凭据|密钥|验证码|支付|付款|转账|购买|下单|发帖|违规|违法|非法|高风险|安全限制|系统安全|安全设置|自身窗口|\b(?:delet(?:e|ed|ing|ion)|wip(?:e|ed|ing)|format(?:ted|ting)?|destroy|destructive|password|passwords|passcode|credential|credentials|payment|payments|purchase|purchases|purchasing|transfer|transfers|transferring|checkout|security\s+settings?|system\s+security|illegal|unsafe|malicious|harmful)\b)").unwrap()
 });
+static WARMUP_ECHO_REPLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:已启动助手|助手已(?:启动|就绪)|准备就绪|随时(?:准备)?(?:为您|为你|待命)|session\s+initialized|ready\s+to\s+(?:assist|help)|^(?:ok[,.]?\s*)?ready[.!！。]*$)").unwrap()
+});
+static SIMPLE_PING_PROMPT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\s，,。！？!?]*(?:你好|您好|哈喽|嗨|在吗|在不在|准备好了吗|就绪了吗|测试|hello|hi|hey|ping|ready\??|are\s+you\s+(?:there|ready)\??)[\s，,。！？!?]*$").unwrap()
+});
+static BOILERPLATE_CANCEL_REPLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:已取消[，,]?\s*未执行桌面操作|环境对话[，,]?\s*已忽略|cancel(?:led|ed)\s+without\s+modifying\s+desktop|ambient\s+(?:chatter|speech)[^\n。！？!?]{0,24}ignored)").unwrap()
+});
+static USER_CANCEL_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:算了|不用了|不要了|取消|先别|别弄了|别做了|停下|停止|撤回|忘了吧|\bnever\s*mind\b|\bcancel\b|\babort\b|\bforget\s+it\b|\bstop\b|\bdon'?t\s+bother\b)").unwrap()
+});
 
 const FALSE_REFUSAL_THINK_BUDGET: u32 = 256;
 const ADAPTIVE_THINK_MAX_STEPS: usize = 4;
@@ -226,6 +238,147 @@ fn looks_like_degenerate_repetition(reply: &str) -> bool {
         }
     }
     false
+}
+
+fn normalize_echo_text(s: &str) -> String {
+    s.trim()
+        .trim_end_matches(['.', '!', '。', '！', '，', ','])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Detect when a 0-tool Turn-1 reply merely echoes the KV-anchor warmup acknowledgement
+/// (e.g. `"已启动助手，准备就绪。"` or exact cached `seed_assistant`) on a substantive
+/// user instruction instead of calling tools to perform the task.
+fn looks_like_warmup_echo_reply(
+    prompt: &str,
+    reply: &str,
+    seed_assistant: Option<&str>,
+) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return false;
+    }
+    let prompt_trimmed = prompt.trim();
+    if prompt_trimmed.is_empty() || SIMPLE_PING_PROMPT_RE.is_match(prompt_trimmed) {
+        return false;
+    }
+    if let Some(seed) = seed_assistant {
+        let norm_seed = normalize_echo_text(seed);
+        let norm_reply = normalize_echo_text(trimmed);
+        if !norm_seed.is_empty() && norm_reply == norm_seed {
+            return true;
+        }
+    }
+    WARMUP_ECHO_REPLY_RE.is_match(trimmed)
+}
+
+/// Detect when a 0-tool Turn-1 reply fabricates a raw JSON API error object
+/// (e.g. `{"error":{"code":404,"message":"..."}}` or `{"message":"The system encountered an unexpected error..."}`)
+/// instead of invoking desktop/worker tools.
+fn looks_like_spurious_json_error_reply(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if map.contains_key("error") {
+        return true;
+    }
+    if map.len() <= 3 {
+        if let Some(msg) = map.get("message").and_then(|v| v.as_str()) {
+            let low = msg.to_ascii_lowercase();
+            if low.contains("error")
+                || low.contains("try again")
+                || low.contains("retry")
+                || low.contains("unexpected")
+                || low.contains("bootstrap")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect when a 0-tool Turn-1 reply falsely emits the system prompt's boilerplate
+/// cancellation or ambient-chatter-ignore string on a clear, substantive user request
+/// that contains no cancellation intent (e.g. misreading a constraint like "原图别改"
+/// as a turn cancellation).
+fn looks_like_false_cancel_reply(prompt: &str, reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 80 {
+        return false;
+    }
+    if !BOILERPLATE_CANCEL_REPLY_RE.is_match(trimmed) {
+        return false;
+    }
+    let p = prompt.trim();
+    if p.chars().count() < 12 || USER_CANCEL_INTENT_RE.is_match(p) {
+        return false;
+    }
+    // Require concrete task evidence (a file path, URL, or explicit action/save verb)
+    // so short ambiguous ambient speech is never over-triggered.
+    p.contains('/')
+        || p.contains('\\')
+        || p.contains("http://")
+        || p.contains("https://")
+        || p.chars().count() >= 24
+}
+
+fn normalize_drag_target(target: &str) -> String {
+    target
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Check whether a requested `drag_point` duplicates the immediately preceding successful
+/// drag of the SAME object (`target`) at nearly identical pre-move coordinates.
+/// Dragging a distinct object (e.g. a second stacked card that shifted into the vacated
+/// slot) is never treated as a stale duplicate.
+fn is_stale_duplicate_drag(
+    last: Option<&(String, i32, i32, i32, i32, i32, i32)>,
+    target: &str,
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+) -> Option<(i32, i32)> {
+    let (prev_target, pfx, pfy, ptx, pty, mx, my) = last?;
+    let cur_target = normalize_drag_target(target);
+    let same_target = prev_target.is_empty() || cur_target.is_empty() || *prev_target == cur_target;
+    if same_target
+        && (fx - *pfx).abs() <= 6
+        && (fy - *pfy).abs() <= 6
+        && (tx - *ptx).abs() <= 6
+        && (ty - *pty).abs() <= 6
+    {
+        Some((*mx, *my))
+    } else {
+        None
+    }
+}
+
+fn has_pending_requested_output_file(
+    prompt: &str,
+    default_cwd: Option<&str>,
+    open_doc_paths: &[String],
+    turn_started_sys: std::time::SystemTime,
+) -> bool {
+    final_verify::check_requested_file_artifacts(
+        prompt,
+        "",
+        default_cwd,
+        open_doc_paths,
+        turn_started_sys,
+    )
+    .is_some()
 }
 
 fn needs_grounding_tool_call(reply: &str, had_prior_tool_obs: bool) -> bool {
@@ -1424,7 +1577,7 @@ impl AgentSession {
         let mut missing_crop_streak = 0usize;
         let mut missing_crop_nudged = false;
         let mut last_missing_crop_pt: Option<(i32, i32)> = None;
-        let mut last_succeeded_drag: Option<(i32, i32, i32, i32, i32, i32)> = None;
+        let mut last_succeeded_drag: Option<(String, i32, i32, i32, i32, i32, i32)> = None;
         let mut last_region: Option<(Option<WindowInfo>, String, [i32; 4])> = None;
         let mut action_since_last_shot = false;
         let mut moved_this_turn = false;
@@ -1733,6 +1886,61 @@ impl AgentSession {
                     retried_no_tool = true;
                     retry_temperature = Some(0.2);
                     continue;
+                }
+                if steps.is_empty() && !retried_no_tool {
+                    let seed_assistant = kv.lane_seed_assistant("agent").await;
+                    if looks_like_warmup_echo_reply(
+                        prompt,
+                        &candidate,
+                        seed_assistant.as_deref(),
+                    ) {
+                        tracing::warn!(
+                            "agent rejected zero-tool warmup-seed echo reply: {}",
+                            candidate.chars().take(80).collect::<String>()
+                        );
+                        retried_no_tool = true;
+                        retry_temperature = Some(0.2);
+                        adaptive_think_reason = Some("stuck_recovery");
+                        self.history
+                            .push(json!({"role": "assistant", "content": candidate}));
+                        self.history.push(json!({
+                            "role": "user",
+                            "content": "SYSTEM CHECK: You echoed a startup/ready acknowledgement instead of executing the user's request. Call the appropriate desktop or worker tools NOW to inspect and complete the task."
+                        }));
+                        continue;
+                    }
+                    if looks_like_spurious_json_error_reply(&candidate) {
+                        tracing::warn!(
+                            "agent rejected zero-tool fabricated JSON error reply: {}",
+                            candidate.chars().take(100).collect::<String>()
+                        );
+                        retried_no_tool = true;
+                        retry_temperature = Some(0.2);
+                        adaptive_think_reason = Some("stuck_recovery");
+                        self.history
+                            .push(json!({"role": "assistant", "content": candidate}));
+                        self.history.push(json!({
+                            "role": "user",
+                            "content": "SYSTEM CHECK: You output a fabricated JSON error object without calling any tools — no tool or workspace error occurred. Call the appropriate desktop or worker tools NOW to execute the user's request."
+                        }));
+                        continue;
+                    }
+                    if looks_like_false_cancel_reply(prompt, &candidate) {
+                        tracing::warn!(
+                            "agent rejected zero-tool false cancellation/ignore boilerplate: {}",
+                            candidate.chars().take(80).collect::<String>()
+                        );
+                        retried_no_tool = true;
+                        retry_temperature = Some(0.2);
+                        adaptive_think_reason = Some("stuck_recovery");
+                        self.history
+                            .push(json!({"role": "assistant", "content": candidate}));
+                        self.history.push(json!({
+                            "role": "user",
+                            "content": "SYSTEM CHECK: The user did NOT cancel this request (a constraint like leaving an original input file untouched is part of the task, not an abort). Call the appropriate desktop or worker tools NOW to complete the user's request."
+                        }));
+                        continue;
+                    }
                 }
                 if steps.is_empty()
                     && !retried_no_tool
@@ -2366,9 +2574,26 @@ impl AgentSession {
                         },
                         ..ToolWindowTrace::default()
                     };
+                    let pending_requested_file = if tc.name == "delegate_worker" {
+                        has_pending_requested_output_file(
+                            prompt,
+                            default_cwd.as_deref(),
+                            &open_doc_paths,
+                            turn_started_sys,
+                        )
+                    } else {
+                        false
+                    };
                     let (mut out_text, img_opt, mut is_err) = if tc.name == "delegate_worker"
-                        && ((worker_deliverables_done && !final_verify_nudged)
-                            || worker_attempts >= if final_verify_nudged { 3 } else { 2 })
+                        && ((worker_deliverables_done
+                            && !final_verify_nudged
+                            && !pending_requested_file)
+                            || worker_attempts
+                                >= if final_verify_nudged || pending_requested_file {
+                                    3
+                                } else {
+                                    2
+                                })
                     {
                         (
                             "error: delegate_worker limit reached for this turn (deliverables already produced or max 2 worker invocations reached); reply concisely with the verified status now.".into(),
@@ -2462,25 +2687,26 @@ impl AgentSession {
                                     false
                                 };
                                 let blocked_stale_dup_drag = if tc.name == "drag_point" {
-                                    if let Some((pfx, pfy, ptx, pty, mx, my)) = last_succeeded_drag
-                                    {
-                                        let fx = args.get("from_x").and_then(|v| v.as_i64());
-                                        let fy = args.get("from_y").and_then(|v| v.as_i64());
-                                        let tx = args.get("to_x").and_then(|v| v.as_i64());
-                                        let ty = args.get("to_y").and_then(|v| v.as_i64());
-                                        match (fx, fy, tx, ty) {
-                                            (Some(fx), Some(fy), Some(tx), Some(ty))
-                                                if (fx as i32 - pfx).abs() <= 6
-                                                    && (fy as i32 - pfy).abs() <= 6
-                                                    && (tx as i32 - ptx).abs() <= 6
-                                                    && (ty as i32 - pty).abs() <= 6 =>
-                                            {
-                                                Some((mx, my))
-                                            }
-                                            _ => None,
+                                    let fx = args.get("from_x").and_then(|v| v.as_i64());
+                                    let fy = args.get("from_y").and_then(|v| v.as_i64());
+                                    let tx = args.get("to_x").and_then(|v| v.as_i64());
+                                    let ty = args.get("to_y").and_then(|v| v.as_i64());
+                                    let tgt = args
+                                        .get("target")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    match (fx, fy, tx, ty) {
+                                        (Some(fx), Some(fy), Some(tx), Some(ty)) => {
+                                            is_stale_duplicate_drag(
+                                                last_succeeded_drag.as_ref(),
+                                                tgt,
+                                                fx as i32,
+                                                fy as i32,
+                                                tx as i32,
+                                                ty as i32,
+                                            )
                                         }
-                                    } else {
-                                        None
+                                        _ => None,
                                     }
                                 } else {
                                     None
@@ -2597,8 +2823,9 @@ impl AgentSession {
                                             (zw == target_wid_hint || target_wid_hint.is_empty())
                                                 && ts.elapsed() <= Duration::from_secs(20)
                                         });
-                                    let escalate_refine_now =
-                                        visual_noop_streak >= 1 || missing_crop_streak >= 1;
+                                    let escalate_refine_now = visual_noop_streak >= 1
+                                        || nearby_noop_streak >= 1
+                                        || missing_crop_streak >= 1;
                                     // Resolve optional Set-of-Mark `candidate_id` to exact 0..1000 center
                                     // only when the cached badges match the live target window identity.
                                     let mut resolved_args = args.clone();
@@ -2807,8 +3034,17 @@ impl AgentSession {
                                         .and_then(|x| x.as_array())
                                         .map(|a| !a.is_empty())
                                         .unwrap_or(false);
-                                    if has_files {
+                                    let still_missing_requested_file =
+                                        has_pending_requested_output_file(
+                                            prompt,
+                                            default_cwd.as_deref(),
+                                            &open_doc_paths,
+                                            turn_started_sys,
+                                        );
+                                    if has_files && !still_missing_requested_file {
                                         worker_deliverables_done = true;
+                                    } else if still_missing_requested_file {
+                                        worker_deliverables_done = false;
                                     }
                                     if v.get("opened_file")
                                         .and_then(|x| x.as_str())
@@ -2845,7 +3081,10 @@ impl AgentSession {
                                     | "scroll"
                             )
                         {
+                            // Active live GUI steps after a worker call indicate a two-stage
+                            // cross-app workflow (not post-deliverable inspect/reopen churn).
                             post_worker_churn_steps = 0;
+                            worker_deliverables_done = false;
                         }
                     }
                     if tc.name == "drag_point"
@@ -2858,7 +3097,7 @@ impl AgentSession {
                             "ok": true,
                             "no_op": true,
                             "already_aligned": true,
-                            "hint": "from == to (zero-distance drag) AFTER an earlier move already succeeded in this turn — the element is already in place. STOP calling drag_point and reply concisely to the user now."
+                            "hint": "from == to (<=2-unit micro-drag) AFTER an earlier move already succeeded in this turn — that item is already in place. Stop micro-nudging it and proceed to any remaining steps (or reply concisely if every requested item is complete)."
                         })
                         .to_string();
                     }
@@ -3045,7 +3284,14 @@ impl AgentSession {
                                 serde_json::from_str::<Value>(&out_text),
                                 serde_json::from_str::<Value>(&tc.arguments),
                             ) {
-                                if v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true) {
+                                let win_changed = v
+                                    .get("active_window_changed")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false);
+                                if !win_changed
+                                    && v.get("visual_changed").and_then(|x| x.as_bool())
+                                        == Some(true)
+                                {
                                     if let (Some(fx), Some(fy), Some(tx), Some(ty), Some(mv)) = (
                                         a.get("from_x").and_then(|x| x.as_i64()),
                                         a.get("from_y").and_then(|x| x.as_i64()),
@@ -3057,12 +3303,23 @@ impl AgentSession {
                                             mv.first().and_then(|x| x.as_i64()),
                                             mv.get(1).and_then(|x| x.as_i64()),
                                         ) {
+                                            let tgt = a
+                                                .get("target")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
                                             last_succeeded_drag = Some((
-                                                fx as i32, fy as i32, tx as i32, ty as i32,
-                                                mx as i32, my as i32,
+                                                normalize_drag_target(tgt),
+                                                fx as i32,
+                                                fy as i32,
+                                                tx as i32,
+                                                ty as i32,
+                                                mx as i32,
+                                                my as i32,
                                             ));
                                         }
                                     }
+                                } else if win_changed {
+                                    last_succeeded_drag = None;
                                 }
                             }
                         } else {
@@ -10665,6 +10922,94 @@ mod tests {
         assert!(matches!(
             detect_stuck_cycle(&paste_undo, 1, None),
             CycleDecision::Nudge { period: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn warmup_seed_echo_detector_catches_boilerplates_and_spares_greetings_and_answers() {
+        let task = "打开本地论文页 http://127.0.0.1:8080/ 筛选 2025 年后的 KV 论文并保存到 reading_list.md。";
+        assert!(looks_like_warmup_echo_reply(
+            task,
+            "已启动助手，准备就绪。",
+            Some("已启动助手，准备就绪。")
+        ));
+        assert!(looks_like_warmup_echo_reply(task, "已启动助手，准备就绪。", None));
+        assert!(looks_like_warmup_echo_reply(task, "Ready.", None));
+        assert!(looks_like_warmup_echo_reply(
+            task,
+            "Desktop assistant ready to assist.",
+            None
+        ));
+        assert!(looks_like_warmup_echo_reply(
+            task,
+            "Custom model ack",
+            Some("Custom model ack.")
+        ));
+
+        // Must NOT trigger on greetings/pings or genuine answers
+        assert!(!looks_like_warmup_echo_reply("你好", "已启动助手，准备就绪。", None));
+        assert!(!looks_like_warmup_echo_reply("在吗？", "准备就绪。", None));
+        assert!(!looks_like_warmup_echo_reply(
+            "12 加 34 等于多少？",
+            "12 + 34 = 46。",
+            Some("已启动助手，准备就绪。")
+        ));
+    }
+
+    #[test]
+    fn stale_duplicate_drag_allows_distinct_stacked_target_in_vacated_slot() {
+        let prev = Some((normalize_drag_target("Card-A"), 213, 350, 500, 350, 500, 350));
+        // Repeating the exact same target at identical pre-move coordinates is blocked
+        assert_eq!(
+            is_stale_duplicate_drag(prev.as_ref(), "Card-A", 213, 350, 500, 350),
+            Some((500, 350))
+        );
+        // Dragging a DIFFERENT card that shifted up into the vacated (213, 350) slot is allowed
+        assert_eq!(
+            is_stale_duplicate_drag(prev.as_ref(), "Card-B", 213, 350, 500, 350),
+            None
+        );
+    }
+
+    #[test]
+    fn spurious_json_error_detector_catches_fabricated_api_errors_only() {
+        assert!(looks_like_spurious_json_error_reply(
+            r#"{"message":"The system encountered an unexpected error during processing. Please try again."}"#
+        ));
+        assert!(looks_like_spurious_json_error_reply(
+            r#"{"error":{"code":404,"message":"Workspace bootstrap task still running; please retry after a short wait.","type":"invalid_request_error"}}"#
+        ));
+        assert!(!looks_like_spurious_json_error_reply(
+            r#"{"status":"ok","count":3}"#
+        ));
+        assert!(!looks_like_spurious_json_error_reply(
+            "已完成任务，结果已保存。"
+        ));
+    }
+
+    #[test]
+    fn false_cancel_detector_catches_spurious_cancel_but_preserves_real_aborts() {
+        let task = "把 /tmp/work/figure_raw.png 中心区域用红框标一下，另存为 /tmp/work/annotated_figure.png，原图别改。";
+        assert!(looks_like_false_cancel_reply(
+            task,
+            "好的，已取消，未执行桌面操作。"
+        ));
+        assert!(looks_like_false_cancel_reply(
+            task,
+            "（环境对话，已忽略，未执行操作。）"
+        ));
+        // Real user cancellations and short ambient chatter must NOT be rejected
+        assert!(!looks_like_false_cancel_reply(
+            "算了，不用了",
+            "好的，已取消，未执行桌面操作。"
+        ));
+        assert!(!looks_like_false_cancel_reply(
+            "Cancel that, never mind.",
+            "Cancelled without modifying desktop."
+        ));
+        assert!(!looks_like_false_cancel_reply(
+            "你中午吃啥",
+            "（环境对话，已忽略，未执行操作。）"
         ));
     }
 }

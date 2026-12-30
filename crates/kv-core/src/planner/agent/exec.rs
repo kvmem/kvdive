@@ -188,6 +188,27 @@ fn is_slider_drag_target(target: &str) -> bool {
     .any(|kw| t.contains(kw))
 }
 
+/// Decide whether `drag_point` should run 1:1 native-pixel start-point refinement.
+/// First-pass slider drags stay fast 1-pass and explicit `refine=false` is respected;
+/// once a preceding visual action missed (`escalate_refine`) AND the model explicitly
+/// requests `refine=true` on a slider handle/knob, honor 1:1 start-point refinement so
+/// a vertical or horizontal ruler misread snaps onto the real knob center (while
+/// `adjust_drag_end_after_start_refine` carries the axis correction to `end`).
+pub(crate) fn should_refine_drag_start(
+    explicit_refine: Option<bool>,
+    target_desc: &str,
+    just_zoomed: bool,
+    escalate_refine: bool,
+) -> bool {
+    if should_refine_target(explicit_refine, target_desc, just_zoomed) {
+        return true;
+    }
+    escalate_refine
+        && explicit_refine == Some(true)
+        && !just_zoomed
+        && is_slider_drag_target(target_desc)
+}
+
 /// Adjust drag endpoint `(end_x, end_y)` after 1:1 start-point refinement shifts `(orig_fx, orig_fy)`
 /// to `(rx, ry)`. On horizontal drags, ONLY re-anchor `end_x = rx + scaled_dx` when refinement
 /// inverted or collapsed the drag direction (`(orig_tx - rx).signum() != signed_dx.signum()`),
@@ -3417,10 +3438,11 @@ pub(super) async fn execute_agent_tool(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .unwrap_or("");
-            let want_refine = should_refine_target(
+            let want_refine = should_refine_drag_start(
                 args.get("refine").and_then(|v| v.as_bool()),
                 target_desc,
                 just_zoomed,
+                escalate_refine,
             );
             let orig_fx = (fx as i32).clamp(1, 999);
             let orig_fy = (fy as i32).clamp(1, 999);
@@ -4789,6 +4811,39 @@ mod tests {
         assert!(should_refine_target(Some(true), "Export Now", false));
         assert!(should_refine_target(None, "Export Now", false));
         assert!(!should_refine_target(None, "empty canvas area", false));
+
+        // Escalated recovery after a missed drag allows 1:1 start-point refinement on slider
+        // knobs while keeping first-pass slider drags fast and blank areas unrefined.
+        assert!(!should_refine_drag_start(
+            Some(false),
+            "Contrast slider knob",
+            false,
+            false
+        ));
+        assert!(should_refine_drag_start(
+            Some(true),
+            "Contrast slider knob",
+            false,
+            true
+        ));
+        assert!(!should_refine_drag_start(
+            Some(false),
+            "Contrast slider knob",
+            false,
+            true
+        ));
+        assert!(!should_refine_drag_start(
+            Some(true),
+            "Contrast slider knob",
+            true,
+            true
+        ));
+        assert!(!should_refine_drag_start(
+            Some(true),
+            "empty canvas area",
+            false,
+            true
+        ));
     }
 
     #[test]
