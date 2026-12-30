@@ -1687,6 +1687,12 @@ impl KvMemClient {
         Ok(body["ok"].as_bool().unwrap_or(false) && !body["preempted"].as_bool().unwrap_or(false))
     }
 
+    /// Return the last cached warmup assistant acknowledgement for `lane`, if any.
+    pub async fn lane_seed_assistant(&self, lane: &str) -> Option<String> {
+        let st = self.state.lock().await;
+        st.seeds.get(lane).map(|s| s.seed_assistant.clone())
+    }
+
     /// Warm the dedicated read-only static agent anchor (`LANE_AGENT_ANCHOR` =
     /// `"dive-agent-anchor"`) with `[System (+ Tools), AGENT_SEED_USER]` and
     /// `kv_pin: true` (`kv_reason: "static_agent_anchor"`), while interactive agent

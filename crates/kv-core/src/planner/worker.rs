@@ -962,6 +962,82 @@ fn is_windows_batch_cmd(program: &std::ffi::OsStr) -> bool {
     false
 }
 
+/// Returns true if a directory inside `workdir` is transient/runtime noise rather than a
+/// workspace output directory (build artifacts, caches, VCS metadata, or an embedded browser
+/// profile root detected structurally by standard state/lock files).
+fn is_ignored_snapshot_dir(path: &Path, name: &str) -> bool {
+    if name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "__pycache__"
+                | "venv"
+                | "Cache"
+                | "Code Cache"
+                | "GPUCache"
+                | "GrShaderCache"
+                | "GraphiteDawnCache"
+                | "DawnCache"
+                | "ShaderCache"
+                | "Crash Reports"
+                | "Safe Browsing"
+                | "BrowserMetrics"
+                | "Session Storage"
+                | "Local Storage"
+                | "IndexedDB"
+                | "Service Worker"
+                | "extensions_crx_cache"
+                | "WidevineCdm"
+        )
+    {
+        return true;
+    }
+    // Structurally detect browser user-data profile directories (e.g. a sibling temporary
+    // browser profile launched inside the workspace) so background profile writes like
+    // History/Top Sites/Cookies journals are never misreported as worker deliverables.
+    if path.join("Local State").is_file()
+        || path.join("First Run").is_file()
+        || path.join("SingletonLock").exists()
+        || path.join("prefs.js").is_file()
+        || path.join("compatibility.ini").is_file()
+    {
+        return true;
+    }
+    let default_dir = path.join("Default");
+    default_dir.is_dir()
+        && (default_dir.join("Preferences").is_file()
+            || default_dir.join("History").is_file()
+            || default_dir.join("Cookies").is_file())
+}
+
+/// Returns true if a filename is a transient database journal, lock, swap, bytecode, or
+/// in-progress download artifact that should never be counted as a user deliverable.
+fn is_ignored_snapshot_file(name: &str) -> bool {
+    if name.starts_with('.')
+        || name.starts_with("Singleton")
+        || matches!(name, "LOCK" | "LOG" | "LOG.old" | "CURRENT")
+        || name.starts_with("MANIFEST-")
+    {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("-journal")
+        || lower.ends_with("-wal")
+        || lower.ends_with("-shm")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".lck")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".temp")
+        || lower.ends_with(".part")
+        || lower.ends_with(".crdownload")
+        || lower.ends_with(".pyc")
+        || lower.ends_with(".pyo")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with('~')
+}
+
 fn snapshot_files(root: &Path, max_depth: usize) -> HashMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut out = HashMap::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -974,17 +1050,21 @@ fn snapshot_files(root: &Path, max_depth: usize) -> HashMap<PathBuf, (u64, Optio
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with('.') || name == "node_modules" || name == "target" {
-                    continue;
-                }
-            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
+                if is_ignored_snapshot_dir(&path, name) {
+                    continue;
+                }
                 stack.push((path, depth + 1));
             } else if meta.is_file() {
+                if is_ignored_snapshot_file(name) {
+                    continue;
+                }
                 out.insert(path, (meta.len(), meta.modified().ok()));
             }
         }
@@ -2809,6 +2889,61 @@ mod tests {
         }
         let snap = prog.watchdog_snapshot(4);
         assert!(snap.loop_tool.is_some(), "Claude Code repeated tool_use must trigger loop watchdog");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_files_ignores_browser_profiles_caches_and_journals() {
+        let dir = std::env::temp_dir().join(format!("kv-worker-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simulate a sibling temporary browser profile writing SQLite/cache files in workdir
+        let prof_default = dir.join("temp_browser_profile").join("Default");
+        let prof_ext = dir.join("temp_browser_profile").join("extensions_crx_cache");
+        std::fs::create_dir_all(&prof_default).unwrap();
+        std::fs::create_dir_all(&prof_ext).unwrap();
+        std::fs::write(prof_default.join("Preferences"), "{}").unwrap();
+        std::fs::write(prof_default.join("History"), "sqlite").unwrap();
+        std::fs::write(prof_default.join("History-journal"), "j").unwrap();
+        std::fs::write(prof_ext.join("metadata.json"), "{}").unwrap();
+
+        // Also simulate SQLite WAL/journal, lock, and __pycache__ noise in root
+        std::fs::write(dir.join("app.db-wal"), "wal").unwrap();
+        std::fs::write(dir.join("draft.md.tmp"), "tmp").unwrap();
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__").join("mod.cpython-312.pyc"), "pyc").unwrap();
+
+        // Genuine deliverable files must still be captured
+        std::fs::write(dir.join("rebuttal_sent.md"), "# Rebuttal\nQ1: 90.4\n").unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        std::fs::write(dir.join("out").join("report.html"), "<h1>OK</h1>").unwrap();
+
+        let snap = snapshot_files(&dir, 3);
+        let names: Vec<String> = snap
+            .keys()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "rebuttal_sent.md"),
+            "deliverable missing: {:?}",
+            names
+        );
+        assert!(
+            names.iter().any(|n| n == "out/report.html"),
+            "nested deliverable missing: {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.contains("temp_browser_profile")),
+            "browser profile noise leaked into snapshot: {:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.ends_with("-wal") || n.ends_with(".tmp") || n.contains("__pycache__")),
+            "transient journal/cache noise leaked into snapshot: {:?}",
+            names
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
