@@ -1,5 +1,6 @@
 pub mod aec;
 pub mod asr;
+pub mod asr_http;
 pub mod capture;
 pub mod chime;
 pub mod loopback;
@@ -10,11 +11,16 @@ pub use aec::{
     resolve_audio_guard_policy, AudioGuardInput, AudioGuardMode, EchoSuppressMode,
     ResolvedAudioGuard,
 };
+pub use asr_http::{decode_wav_to_pcm16_16k, AsrBackendKind, DecodedWav};
 pub use chime::{
     init_sound_from_env, is_chime_echo_guard_active, is_sound_enabled, mark_chime_echo_guard,
     play_chime_async, set_sound_enabled, ChimeKind,
 };
 pub use playback::{start_audio_playback, AudioPlayback};
+pub use vad::{
+    chatter_guard_enabled_from_env, evaluate_chatter_guard, AdaptivePauseConfig, ChatterDecision,
+    ChatterFilterReason, VadConfig,
+};
 
 use crate::aec::EchoCanceller;
 use crate::asr::AsrServer;
@@ -23,7 +29,7 @@ use crate::loopback::{spawn_loopback_capture, LoopbackReference};
 use crate::vad::{find_sherpa_lib, SherpaLib, UtteranceDetector, VadOutput};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -63,6 +69,16 @@ pub fn pcm_s16le_rms(pcm: &[u8]) -> f32 {
         sum_sq += s * s;
     }
     (sum_sq / n as f64).sqrt() as f32
+}
+
+/// Scale a normalized RMS amplitude (`0.0..=1.0`) into an integer `0..=1000` suitable for
+/// lock-free `AtomicU32` real-time HUD metering.
+#[inline]
+pub fn rms_to_milli(rms: f32) -> u32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return 0;
+    }
+    (rms.clamp(0.0, 1.0) * 1000.0).round() as u32
 }
 
 /// Returns `true` if a finalized push-to-talk buffer contains enough non-silent audio for ASR.
@@ -264,6 +280,8 @@ pub struct VoicePipeline {
     aec_bypassed: Arc<AtomicBool>,
     media_paused: Arc<AtomicBool>,
     hud_paused: Arc<AtomicBool>,
+    chatter_guard_enabled: Arc<AtomicBool>,
+    mic_level_rms: Arc<AtomicU32>,
     loopback_ref: LoopbackReference,
     cancel: CancellationToken,
     mic_cancel: std::sync::Mutex<CancellationToken>,
@@ -429,6 +447,8 @@ impl VoicePipeline {
         let aec_bypassed = Arc::new(AtomicBool::new(init_aec_bypass));
         let media_paused = Arc::new(AtomicBool::new(false));
         let hud_paused = Arc::new(AtomicBool::new(false));
+        let chatter_guard_enabled = Arc::new(AtomicBool::new(chatter_guard_enabled_from_env()));
+        let mic_level_rms = Arc::new(AtomicU32::new(0));
         let loopback_ref = LoopbackReference::new();
         let cancel = CancellationToken::new();
 
@@ -465,7 +485,11 @@ impl VoicePipeline {
         let aec_bypassed_bg = aec_bypassed.clone();
         let media_paused_bg = media_paused.clone();
         let hud_paused_bg = hud_paused.clone();
+        let chatter_guard_bg = chatter_guard_enabled.clone();
+        let mic_level_rms_bg = mic_level_rms.clone();
         let loopback_ref_bg = loopback_ref.clone();
+        let shared_preview_text: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
         tokio::spawn(async move {
             let ev_tx = ev_tx_bg;
             let mut active_preview_cancel: Option<CancellationToken> = None;
@@ -507,7 +531,16 @@ impl VoicePipeline {
                 let is_media_paused = media_paused_bg.load(Ordering::Relaxed);
                 let is_hud_paused = hud_paused_bg.load(Ordering::Relaxed);
 
+                // Forward latest streaming preview transcript into UtteranceDetector so adaptive
+                // pause extension can detect clause continuations and urgent stop keywords.
+                if let Ok(g) = shared_preview_text.lock() {
+                    if let Some(ref txt) = *g {
+                        detector.set_last_preview_text(Some(txt.clone()));
+                    }
+                }
+
                 if is_hud_paused {
+                    mic_level_rms_bg.store(0, Ordering::Relaxed);
                     let entered_hud_pause = !was_hud_paused;
                     was_hud_paused = true;
                     // Soft-pause voice capture while user interacts with the HUD (Settings /
@@ -526,6 +559,9 @@ impl VoicePipeline {
                             tok.cancel();
                         }
                         cached_preview = None;
+                        if let Ok(mut g) = shared_preview_text.lock() {
+                            *g = None;
+                        }
                         detector.flush_silence_reset();
                         let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                         let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
@@ -549,6 +585,11 @@ impl VoicePipeline {
                     ptt_on,
                     in_ptt_tail,
                 ) {
+                    if is_muted || (!ptt_on && !in_ptt_tail && !ptt_capture.is_recording()) {
+                        mic_level_rms_bg.store(0, Ordering::Relaxed);
+                    } else {
+                        mic_level_rms_bg.store(rms_to_milli(pcm_s16le_rms(&chunk)), Ordering::Relaxed);
+                    }
                     match ptt_capture.push_frame(&chunk, is_muted, ptt_on, in_ptt_tail) {
                         PttStep::Idle => {}
                         PttStep::Recording => {
@@ -560,10 +601,12 @@ impl VoicePipeline {
                             }
                         }
                         PttStep::DropEmpty => {
+                            mic_level_rms_bg.store(0, Ordering::Relaxed);
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                             let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
                         }
                         PttStep::ReadyToTranscribe(pcm) => {
+                            mic_level_rms_bg.store(0, Ordering::Relaxed);
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
                             let res = if let Some(asr_c) = asr_bg.clone() {
@@ -644,10 +687,16 @@ impl VoicePipeline {
                     }
                 };
 
+                let frame_rms = if is_muted || gate_silence {
+                    0.0
+                } else {
+                    aec::pcm_i16_rms(vad_slice)
+                };
+                mic_level_rms_bg.store(rms_to_milli(frame_rms), Ordering::Relaxed);
+
                 if in_speech && last_level_emit.elapsed() >= std::time::Duration::from_millis(60) {
-                    let rms = aec::pcm_i16_rms(vad_slice);
                     // Map speech RMS (~0.005..0.18) smoothly onto 0.0..1.0
-                    let level = ((rms * 6.5).sqrt()).clamp(0.0, 1.0);
+                    let level = ((frame_rms * 6.5).sqrt()).clamp(0.0, 1.0);
                     let _ = ev_tx.send(VoiceEvent::AudioLevel(level));
                     last_level_emit = std::time::Instant::now();
                 }
@@ -668,6 +717,9 @@ impl VoicePipeline {
                                 tok.cancel();
                             }
                             cached_preview = None;
+                            if let Ok(mut g) = shared_preview_text.lock() {
+                                *g = None;
+                            }
                             let _ = ev_tx.send(VoiceEvent::SpeechStart);
                         }
                         VadOutput::Rolling(pcm) => {
@@ -683,9 +735,13 @@ impl VoicePipeline {
                                 active_preview_cancel = Some(tok.clone());
                                 if let Some(asr_c) = asr_bg.clone() {
                                     let tx_c = ev_tx.clone();
+                                    let prev_slot = shared_preview_text.clone();
                                     tokio::spawn(async move {
                                         if let Ok(r) = asr_c.transcribe(&pcm, true, tok).await {
                                             if !r.text.is_empty() {
+                                                if let Ok(mut g) = prev_slot.lock() {
+                                                    *g = Some(r.text.clone());
+                                                }
                                                 let _ = tx_c.send(VoiceEvent::PreviewText(r.text));
                                             }
                                         }
@@ -709,10 +765,14 @@ impl VoicePipeline {
                                 active_preview_cancel = Some(tok.clone());
                                 let pcm_clone = pcm.clone();
                                 let tx_c = ev_tx.clone();
+                                let prev_slot = shared_preview_text.clone();
                                 let handle = tokio::spawn(async move {
                                     let r = asr_c.transcribe(&pcm_clone, true, tok).await;
                                     if let Ok(ref ok) = r {
                                         if !ok.text.is_empty() {
+                                            if let Ok(mut g) = prev_slot.lock() {
+                                                *g = Some(ok.text.clone());
+                                            }
                                             let _ = tx_c.send(VoiceEvent::PreviewText(ok.text.clone()));
                                         }
                                     }
@@ -725,6 +785,9 @@ impl VoicePipeline {
                             let used_ptt = utterance_used_ptt || ptt_on || in_ptt_tail;
                             in_speech = false;
                             utterance_used_ptt = false;
+                            if let Ok(mut g) = shared_preview_text.lock() {
+                                *g = None;
+                            }
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                             if should_drop_media_gated_segment(cur_media_paused, mode, used_ptt) {
                                 if let Some(tok) = active_preview_cancel.take() {
@@ -764,6 +827,30 @@ impl VoicePipeline {
                             };
                             active_preview_cancel = None;
 
+                            // Hands-free non-command / filler / ambient chatter guard
+                            // (never suppresses deliberate PTT recordings or protected short control words).
+                            let guard_handsfree = chatter_guard_bg.load(Ordering::Relaxed)
+                                && mode != VoiceMode::Ptt
+                                && !used_ptt;
+                            if guard_handsfree {
+                                if let Ok(ref r) = res {
+                                    let seg_rms = pcm_s16le_rms(&pcm);
+                                    if let ChatterDecision::Filter(reason) =
+                                        evaluate_chatter_guard(&r.text, r.audio_ms, seg_rms)
+                                    {
+                                        tracing::info!(
+                                            "chatter guard dropped hands-free utterance ({}): {:?} (audio_ms={}, rms={:.4})",
+                                            reason.as_str(),
+                                            r.text,
+                                            r.audio_ms,
+                                            seg_rms
+                                        );
+                                        let _ = ev_tx.send(VoiceEvent::SpeechEmpty);
+                                        continue;
+                                    }
+                                }
+                            }
+
                             match (direct_audio, res) {
                                 (true, Ok(r)) => {
                                     let wav = asr::encode_wav_pcm16_16k(&pcm);
@@ -801,6 +888,7 @@ impl VoicePipeline {
                     }
                 }
             }
+            mic_level_rms_bg.store(0, Ordering::Relaxed);
         });
 
         Ok(Self {
@@ -813,6 +901,8 @@ impl VoicePipeline {
             aec_bypassed,
             media_paused,
             hud_paused,
+            chatter_guard_enabled,
+            mic_level_rms,
             loopback_ref,
             cancel,
             mic_cancel: std::sync::Mutex::new(mic_cancel_tok),
@@ -998,11 +1088,32 @@ impl VoicePipeline {
         self.muted.store(m, Ordering::SeqCst);
         if m {
             self.ptt_release_until_ms.store(0, Ordering::SeqCst);
+            self.mic_level_rms.store(0, Ordering::Relaxed);
         }
     }
 
     pub fn is_muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable the hands-free non-command/filler chatter guard at runtime.
+    pub fn set_chatter_guard_enabled(&self, enabled: bool) {
+        self.chatter_guard_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn is_chatter_guard_enabled(&self) -> bool {
+        self.chatter_guard_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free real-time microphone RMS level scaled `0..=1000` (for HUD waveform/VU rendering).
+    pub fn mic_level_rms(&self) -> u32 {
+        self.mic_level_rms.load(Ordering::Relaxed)
+    }
+
+    /// Shared atomic handle to the real-time microphone RMS level (`0..=1000`), allowing HUD
+    /// threads or SSE loops to sample levels without lock contention.
+    pub fn mic_level_rms_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.mic_level_rms)
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -1635,5 +1746,16 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn rms_to_milli_scales_and_clamps_cleanly() {
+        assert_eq!(rms_to_milli(0.0), 0);
+        assert_eq!(rms_to_milli(-0.5), 0);
+        assert_eq!(rms_to_milli(f32::NAN), 0);
+        assert_eq!(rms_to_milli(0.045), 45);
+        assert_eq!(rms_to_milli(0.5), 500);
+        assert_eq!(rms_to_milli(1.0), 1000);
+        assert_eq!(rms_to_milli(2.5), 1000);
     }
 }

@@ -393,9 +393,11 @@ impl EchoCanceller {
 
         let playback_active = ref_rms >= PLAYBACK_ACTIVE_RMS || self.hangover_frames > 0;
         if !playback_active {
-            // Speakers silent: pass live mic untouched for zero latency, quality, or CPU impact.
+            // Speakers silent: pass live mic untouched for zero latency, quality, or CPU impact,
+            // and clear stale envelope history so future playback starts cleanly.
             out[..n].copy_from_slice(&mic[..n]);
             self.dt_streak = 0;
+            self.env_hist.clear();
             return AecFrameStats {
                 playback_active: false,
                 suppressed: false,
@@ -890,6 +892,29 @@ mod tests {
         assert!(!stats.playback_active);
         assert!(!stats.suppressed);
         assert_eq!(&out[..], &near[..AEC_FRAME_SAMPLES]);
+    }
+
+    #[test]
+    fn clears_stale_envelope_history_after_playback_hangover_expires() {
+        let far = synth_speech_like(AEC_FRAME_SAMPLES * 10, 0.3, 0.5);
+        let mic = simulate_room_echo(&far, 320);
+        let silent = vec![0.0f32; AEC_FRAME_SAMPLES];
+        let mut out = vec![0.0f32; AEC_FRAME_SAMPLES];
+        let mut aec = EchoCanceller::new(EchoSuppressMode::Aec);
+
+        for f in 0..10 {
+            let s = f * AEC_FRAME_SAMPLES;
+            aec.process_f32(&mic[s..s + AEC_FRAME_SAMPLES], &far[s..s + AEC_FRAME_SAMPLES], &mut out);
+        }
+        assert!(!aec.env_hist.is_empty());
+
+        for _ in 0..(PLAYBACK_HANGOVER_FRAMES + 8) {
+            aec.process_f32(&silent, &silent, &mut out);
+        }
+        assert!(
+            aec.env_hist.is_empty(),
+            "env_hist should reset once speaker playback hangover ends"
+        );
     }
 
     #[test]

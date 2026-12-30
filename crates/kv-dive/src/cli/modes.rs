@@ -105,17 +105,8 @@ pub fn hud_state(hud: &HudHandle, state: &str, label: &str, detail: &str) {
 pub async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
     let audio_dir = find_audio_dir();
     let bytes = std::fs::read(wav_path)?;
-    let data_pos = bytes
-        .windows(4)
-        .position(|w| w == b"data")
-        .ok_or_else(|| anyhow::anyhow!("Invalid WAV file: no data chunk"))?;
-    let data_len = u32::from_le_bytes([
-        bytes[data_pos + 4],
-        bytes[data_pos + 5],
-        bytes[data_pos + 6],
-        bytes[data_pos + 7],
-    ]) as usize;
-    let pcm = &bytes[data_pos + 8..(data_pos + 8 + data_len).min(bytes.len())];
+    let decoded = kv_audio::decode_wav_to_pcm16_16k(&bytes)?;
+    let pcm = &decoded.pcm16_16k;
 
     let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
         anyhow::anyhow!(
@@ -128,7 +119,7 @@ pub async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
         kv_audio::vad::UtteranceDetector::from_sherpa_lib(sherpa_lib.clone(), &audio_dir)?;
     let mut padded = vec![0u8; 16000];
     padded.extend_from_slice(pcm);
-    padded.extend_from_slice(&vec![0u8; 48000]);
+    padded.extend_from_slice(&vec![0u8; 80000]);
 
     let mut finals = Vec::new();
     let mut candidates = 0usize;
@@ -140,6 +131,9 @@ pub async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
                 _ => {}
             }
         }
+    }
+    if let Some(rem) = det.flush_pending() {
+        finals.push(rem);
     }
     println!(
         "VAD OK: candidates={} finals={} first_ms={}",
@@ -166,6 +160,335 @@ pub async fn run_test_audio(wav_path: &PathBuf) -> Result<()> {
         res.text
     );
     asr.shutdown().await;
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReplayWavVadConfigReport {
+    silence_ms: u64,
+    adaptive_pause: bool,
+    adaptive_grace_ms: u64,
+    effective_grace_ms: u64,
+    short_utterance_ms: u64,
+    max_silence_ms: u64,
+    chatter_guard: bool,
+    asr_repair: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReplayWavSummary {
+    total_vad_segments: usize,
+    accepted_commands: usize,
+    filtered_chatter_count: usize,
+    empty_asr_count: usize,
+    repaired_count: usize,
+    hints_count: usize,
+    merged_pause_extensions: usize,
+    total_asr_ms: u64,
+    mean_asr_ms: f64,
+    p50_asr_ms: u64,
+    p90_asr_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReplayWavSegmentReport {
+    index: usize,
+    start_ms: u64,
+    end_ms: u64,
+    duration_ms: u64,
+    rms: f32,
+    raw_asr: String,
+    repaired_asr: String,
+    planner_text: String,
+    chatter_filtered: bool,
+    filter_reason: Option<String>,
+    asr_ms: u64,
+    reused_preview: bool,
+    adaptive_merges: usize,
+    token_repairs: Vec<(String, String)>,
+    context_hints: Vec<kv_core::asr_repair::RepairHint>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReplayWavReport {
+    wav_path: String,
+    input_sample_rate: u32,
+    input_channels: u16,
+    input_duration_ms: u64,
+    asr_backend: String,
+    vad_config: ReplayWavVadConfigReport,
+    summary: ReplayWavSummary,
+    segments: Vec<ReplayWavSegmentReport>,
+}
+
+fn is_silent_tail_for_replay(cand: &[u8], full: &[u8]) -> bool {
+    if full.len() < cand.len() || &full[..cand.len()] != cand {
+        return false;
+    }
+    let tail = &full[cand.len()..];
+    if tail.len() < 2 {
+        return true;
+    }
+    kv_audio::pcm_s16le_rms(tail) < 0.015
+}
+
+fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_replay_segment(
+    index: usize,
+    seg_pcm: Vec<u8>,
+    span_samples: (usize, usize),
+    lead_pad_samples: usize,
+    merges: usize,
+    cached: &mut Option<(Vec<u8>, kv_audio::asr::AsrResult)>,
+    asr: &kv_audio::asr::AsrServer,
+    cancel: &tokio_util::sync::CancellationToken,
+    prompt_hint: Option<&str>,
+    chatter_guard_on: bool,
+    repair_on: bool,
+    vocab: &kv_core::asr_repair::ScreenVocab,
+) -> Result<ReplayWavSegmentReport> {
+    let reused_cand = cached.take().and_then(|(cand_pcm, res)| {
+        is_silent_tail_for_replay(&cand_pcm, &seg_pcm).then_some(res)
+    });
+    let seg_rms = kv_audio::pcm_s16le_rms(&seg_pcm);
+    let duration_ms = (seg_pcm.len() / 32) as u64;
+    let start_ms = span_samples.0.saturating_sub(lead_pad_samples) as u64 / 16;
+    let end_ms = span_samples.1.saturating_sub(lead_pad_samples) as u64 / 16;
+    let (res, reused_preview) = match reused_cand {
+        Some(r) => (r, true),
+        None => {
+            let r = asr
+                .transcribe_with_prompt(&seg_pcm, false, prompt_hint, cancel.clone())
+                .await?;
+            (r, false)
+        }
+    };
+
+    let filter_decision = if chatter_guard_on {
+        kv_audio::evaluate_chatter_guard(&res.text, duration_ms, seg_rms)
+    } else {
+        kv_audio::ChatterDecision::Allow
+    };
+    let chatter_filtered = filter_decision.is_filtered();
+    let filter_reason = filter_decision.reason().map(|r| r.as_str().to_string());
+
+    let repair_out = if repair_on && !chatter_filtered && !res.text.trim().is_empty() {
+        kv_core::asr_repair::repair_transcript(&res.text, vocab)
+    } else {
+        let t = res.text.trim().to_string();
+        kv_core::asr_repair::AsrRepairOutcome {
+            raw: t.clone(),
+            repaired: t.clone(),
+            planner_text: t,
+            stripped_fillers: Vec::new(),
+            token_repairs: Vec::new(),
+            context_hints: Vec::new(),
+        }
+    };
+
+    Ok(ReplayWavSegmentReport {
+        index,
+        start_ms,
+        end_ms,
+        duration_ms,
+        rms: (seg_rms * 10000.0).round() / 10000.0,
+        raw_asr: res.text,
+        repaired_asr: repair_out.repaired,
+        planner_text: repair_out.planner_text,
+        chatter_filtered,
+        filter_reason,
+        asr_ms: res.ms,
+        reused_preview,
+        adaptive_merges: merges,
+        token_repairs: repair_out.token_repairs,
+        context_hints: repair_out.context_hints,
+    })
+}
+
+/// Replay a 16 kHz / 48 kHz mono/stereo WAV through the real `kv-audio` VAD + ASR +
+/// chatter guard + `kv-core::asr_repair` pipeline and print a structured JSON report.
+pub async fn run_replay_wav(
+    wav_path: &std::path::Path,
+    context_vocab_raw: Option<&str>,
+) -> Result<()> {
+    let audio_dir = find_audio_dir();
+    let bytes = std::fs::read(wav_path)
+        .map_err(|e| anyhow::anyhow!("Failed to read WAV {}: {}", wav_path.display(), e))?;
+    let decoded = kv_audio::decode_wav_to_pcm16_16k(&bytes)?;
+
+    let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
+        anyhow::anyhow!(
+            "sherpa-onnx C-API shared library not found under {}",
+            audio_dir.display()
+        )
+    })?;
+    let sherpa_lib = SherpaLib::load(&lib_path)?;
+    let vad_cfg = kv_audio::VadConfig::from_env();
+    let chatter_guard_on = kv_audio::chatter_guard_enabled_from_env();
+    let repair_on = kv_core::asr_repair::asr_repair_enabled_from_env();
+    let vocab = context_vocab_raw
+        .map(kv_core::asr_repair::ScreenVocab::from_comma_separated)
+        .unwrap_or_default();
+    let prompt_bias = vocab.to_asr_prompt_bias(240);
+
+    let mut det = kv_audio::vad::UtteranceDetector::from_sherpa_lib_with_config(
+        sherpa_lib.clone(),
+        &audio_dir,
+        vad_cfg,
+    )?;
+    let asr = kv_audio::asr::AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib));
+    let _load_ms = asr.ensure_started(false).await?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // Pad 0.5 s leading silence and 3.0 s trailing silence so final adaptive grace always settles.
+    let lead_pad_samples = 8_000usize;
+    let lead_pad_bytes = lead_pad_samples * 2;
+    let mut padded = vec![0u8; lead_pad_bytes];
+    padded.extend_from_slice(&decoded.pcm16_16k);
+    padded.extend_from_slice(&vec![0u8; 16_000 * 2 * 3]);
+
+    let mut cached_preview: Option<(Vec<u8>, kv_audio::asr::AsrResult)> = None;
+    let mut segments: Vec<ReplayWavSegmentReport> = Vec::new();
+    let mut asr_latencies: Vec<u64> = Vec::new();
+
+    for chunk in padded.chunks(1024) {
+        let events = det.feed(chunk);
+        for ev in events {
+            match ev {
+                kv_audio::vad::VadOutput::SpeechStart => {
+                    cached_preview = None;
+                }
+                kv_audio::vad::VadOutput::Candidate(cand_pcm) => {
+                    if let Ok(r) = asr
+                        .transcribe_with_prompt(
+                            &cand_pcm,
+                            true,
+                            prompt_bias.as_deref(),
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        if !r.text.is_empty() {
+                            det.set_last_preview_text(Some(r.text.clone()));
+                        }
+                        cached_preview = Some((cand_pcm, r));
+                    }
+                }
+                kv_audio::vad::VadOutput::Final(seg_pcm) => {
+                    let span = det.last_final_span_samples();
+                    let merges = det.last_final_merge_count();
+                    let rep = finalize_replay_segment(
+                        segments.len() + 1,
+                        seg_pcm,
+                        span,
+                        lead_pad_samples,
+                        merges,
+                        &mut cached_preview,
+                        &asr,
+                        &cancel,
+                        prompt_bias.as_deref(),
+                        chatter_guard_on,
+                        repair_on,
+                        &vocab,
+                    )
+                    .await?;
+                    asr_latencies.push(rep.asr_ms);
+                    segments.push(rep);
+                }
+                kv_audio::vad::VadOutput::Rolling(_) => {}
+            }
+        }
+    }
+
+    if let Some(rem_pcm) = det.flush_pending() {
+        let span = det.last_final_span_samples();
+        let merges = det.last_final_merge_count();
+        let rep = finalize_replay_segment(
+            segments.len() + 1,
+            rem_pcm,
+            span,
+            lead_pad_samples,
+            merges,
+            &mut cached_preview,
+            &asr,
+            &cancel,
+            prompt_bias.as_deref(),
+            chatter_guard_on,
+            repair_on,
+            &vocab,
+        )
+        .await?;
+        asr_latencies.push(rep.asr_ms);
+        segments.push(rep);
+    }
+
+    let backend_name = asr.backend_name().to_string();
+    asr.shutdown().await;
+
+    let total_vad_segments = segments.len();
+    let filtered_chatter_count = segments.iter().filter(|s| s.chatter_filtered).count();
+    let empty_asr_count = segments
+        .iter()
+        .filter(|s| s.raw_asr.trim().is_empty())
+        .count();
+    let accepted_commands = segments
+        .iter()
+        .filter(|s| !s.chatter_filtered && !s.repaired_asr.trim().is_empty())
+        .count();
+    let repaired_count = segments
+        .iter()
+        .filter(|s| !s.chatter_filtered && s.repaired_asr != s.raw_asr.trim())
+        .count();
+    let hints_count: usize = segments.iter().map(|s| s.context_hints.len()).sum();
+    let total_asr_ms: u64 = asr_latencies.iter().sum();
+    let mean_asr_ms = if asr_latencies.is_empty() {
+        0.0
+    } else {
+        ((total_asr_ms as f64 / asr_latencies.len() as f64) * 10.0).round() / 10.0
+    };
+    asr_latencies.sort_unstable();
+
+    let report = ReplayWavReport {
+        wav_path: wav_path.display().to_string(),
+        input_sample_rate: decoded.input_sample_rate,
+        input_channels: decoded.input_channels,
+        input_duration_ms: decoded.input_duration_ms,
+        asr_backend: backend_name,
+        vad_config: ReplayWavVadConfigReport {
+            silence_ms: vad_cfg.silence_ms,
+            adaptive_pause: vad_cfg.adaptive.enabled,
+            adaptive_grace_ms: vad_cfg.adaptive.grace_ms,
+            effective_grace_ms: vad_cfg.adaptive.effective_grace_ms(),
+            short_utterance_ms: vad_cfg.adaptive.short_utterance_ms,
+            max_silence_ms: vad_cfg.adaptive.max_silence_ms,
+            chatter_guard: chatter_guard_on,
+            asr_repair: repair_on,
+        },
+        summary: ReplayWavSummary {
+            total_vad_segments,
+            accepted_commands,
+            filtered_chatter_count,
+            empty_asr_count,
+            repaired_count,
+            hints_count,
+            merged_pause_extensions: det.total_adaptive_merges(),
+            total_asr_ms,
+            mean_asr_ms,
+            p50_asr_ms: percentile_u64(&asr_latencies, 50),
+            p90_asr_ms: percentile_u64(&asr_latencies, 90),
+        },
+        segments,
+    };
+
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
@@ -2040,10 +2363,23 @@ pub async fn run_mic_mode(
                     } => {
                         in_speech_ui = false;
                         last_voice_activity = std::time::Instant::now();
-                        let mode = if text.trim().is_empty() {
+                        let repaired_out = if text.trim().is_empty() {
+                            None
+                        } else {
+                            Some(engine.repair_asr_with_screen_context(&text).await)
+                        };
+                        let clean_text = repaired_out
+                            .as_ref()
+                            .map(|r| r.repaired.clone())
+                            .unwrap_or_else(|| text.clone());
+                        let planner_text = repaired_out
+                            .as_ref()
+                            .map(|r| r.planner_text.clone())
+                            .unwrap_or_else(|| text.clone());
+                        let mode = if clean_text.trim().is_empty() {
                             TurnMode::New
                         } else {
-                            TurnTracker::new(0).classify(&text).mode
+                            TurnTracker::new(0).classify(&clean_text).mode
                         };
                         let is_busy = active_task
                             .as_ref()
@@ -2058,10 +2394,10 @@ pub async fn run_mic_mode(
                             audio_wav.len(),
                             asr_ms,
                             if reused { " preview-hit" } else { "" },
-                            if text.trim().is_empty() {
+                            if clean_text.trim().is_empty() {
                                 "(audio)"
                             } else {
-                                text.as_str()
+                                clean_text.as_str()
                             }
                         );
                         if mode == TurnMode::SleepVoice {
@@ -2120,15 +2456,15 @@ pub async fn run_mic_mode(
                         }
                         let eng = engine.clone();
                         let hud_c = hud.clone();
-                        let display = if text.trim().is_empty() {
+                        let display = if clean_text.trim().is_empty() {
                             "[Omni 音频]".to_string()
                         } else {
-                            text.clone()
+                            clean_text
                         };
                         clear_os_input_cancel();
                         active_task = Some(tokio::spawn(async move {
                             hud_c.begin_turn(&display);
-                            let res = eng.run_with_audio(&text, &audio_wav).await;
+                            let res = eng.run_with_audio(&planner_text, &audio_wav).await;
                             if !res.reply.is_empty() {
                                 println!("{}", format_turn_banner(&res));
                                 if res.cancelled {
@@ -2145,7 +2481,10 @@ pub async fn run_mic_mode(
                     VoiceEvent::Transcript { text, asr_ms, reused } => {
                         in_speech_ui = false;
                         last_voice_activity = std::time::Instant::now();
-                        let mode = TurnTracker::new(0).classify(&text).mode;
+                        let repaired_out = engine.repair_asr_with_screen_context(&text).await;
+                        let display_text = repaired_out.repaired.clone();
+                        let planner_text = repaired_out.planner_text.clone();
+                        let mode = TurnTracker::new(0).classify(&display_text).mode;
                         let is_busy = active_task
                             .as_ref()
                             .map(|h| !h.is_finished())
@@ -2154,12 +2493,23 @@ pub async fn run_mic_mode(
                             engine.set_soft_hold(false);
                             continue;
                         }
-                        println!(
-                            "[听见 asr={}ms{}] {}",
-                            asr_ms,
-                            if reused { " preview-hit" } else { "" },
-                            text
-                        );
+                        if repaired_out.changed() {
+                            println!(
+                                "[听见 asr={}ms{}] {}  [语义校准 -> {} | hints={}]",
+                                asr_ms,
+                                if reused { " preview-hit" } else { "" },
+                                text,
+                                display_text,
+                                repaired_out.context_hints.len()
+                            );
+                        } else {
+                            println!(
+                                "[听见 asr={}ms{}] {}",
+                                asr_ms,
+                                if reused { " preview-hit" } else { "" },
+                                display_text
+                            );
+                        }
                         if mode == TurnMode::SleepVoice {
                             if is_busy {
                                 emergency_release_os_inputs();
@@ -2212,8 +2562,8 @@ pub async fn run_mic_mode(
                         let hud_c = hud.clone();
                         clear_os_input_cancel();
                         active_task = Some(tokio::spawn(async move {
-                            hud_c.begin_turn(&text);
-                            let res = eng.run(&text).await;
+                            hud_c.begin_turn(&display_text);
+                            let res = eng.run(&planner_text).await;
                             if !res.reply.is_empty() {
                                 println!("{}", format_turn_banner(&res));
                                 if res.cancelled {
