@@ -60,7 +60,7 @@ Start right away with any cloud API — a local GPU and local voice models are b
 
 ### 1. Give Claude Code / Codex Desktop Hands (MCP)
 
-Download the single binary from [GitHub Releases](https://github.com/kvmem/kvdive/releases) (or build with `cargo build --release`), then add this to your MCP config:
+Download the single binary from [GitHub Releases](https://github.com/kvmem/kvdive/releases) (or build with `cargo build --release`), run `kv-dive mcp-config --client claude-code` (or `codex` / `cursor`), or add this to your MCP config:
 
 ```json
 {
@@ -96,7 +96,7 @@ Set `DIVE_API_MODE` to `openai_compatible` (default: KVMem / `llama-server` / vL
 **Windows 10 / 11 (x64)** — unpack the release zip, then run in PowerShell:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1   # optional 0-VRAM voice pack (or add -SkipVoice)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Preset openai   # or -SkipVoice for text-only Spotlight
 .\KV-Dive.cmd doctor
 .\KV-Dive.cmd --mic    # launches frosted-glass HUD + Alt+Space Spotlight (falls back to text if no voice pack)
 ```
@@ -104,7 +104,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1   # op
 **Linux (X11 x64)** — unpack the release tarball or build with `cargo build --release` (zero C `-dev` headers):
 
 ```bash
-bash scripts/setup-linux.sh --install-deps   # optional WebKit2 HUD, AT-SPI2 & 0-VRAM local voice (or --skip-voice)
+./kv-dive init --preset openai --yes         # interactive wizard (`./kv-dive init`) supports 8 cloud & local presets
 ./kv-dive doctor
 ./kv-dive --mic                              # or ./kv-dive --chat for non-blocking terminal chat
 ```

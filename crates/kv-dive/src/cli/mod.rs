@@ -75,17 +75,38 @@ pub struct CliArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
-    /// Initialize user settings, workspace folder, and verify local model/audio readiness
+    /// Initialize user settings, provider preset, workspace folder, and verify readiness
     Init {
-        /// Skip interactive prompts and write recommended defaults
+        /// Skip interactive prompts and apply defaults (or the chosen --preset)
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Overwrite existing settings.json if present
+        /// Overwrite existing settings.json if present (otherwise merges provider fields cleanly)
         #[arg(long)]
         force: bool,
         /// Optional custom path for settings.json
         #[arg(long)]
         settings_path: Option<PathBuf>,
+        /// Built-in provider preset: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem
+        #[arg(long)]
+        preset: Option<String>,
+        /// Override model endpoint base URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Override default model ID
+        #[arg(long)]
+        model: Option<String>,
+        /// Override wire protocol: openai_compatible, openai_responses, anthropic_messages
+        #[arg(long)]
+        api_mode: Option<String>,
+        /// Optional API key (stored via Windows DPAPI or Linux chmod 0600)
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Print ready-to-paste MCP client configuration for Claude Code, Codex CLI, Cursor, or generic stdio MCP
+    McpConfig {
+        /// Target MCP client format: generic (default), claude-code, codex, cursor
+        #[arg(long, default_value = "generic")]
+        client: String,
     },
     /// Run comprehensive environment, permissions, LLM, audio, and safety diagnostics
     Doctor {
@@ -129,8 +150,21 @@ mod tests {
         assert_eq!(b.run.as_deref(), Some("open calc"));
         assert!(b.warm);
 
-        let c = CliArgs::try_parse_from(["kv-dive", "init", "--yes"]).unwrap();
-        assert!(matches!(c.command, Some(CliCommand::Init { yes: true, .. })));
+        let c = CliArgs::try_parse_from(["kv-dive", "init", "--preset", "openai", "--yes"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(CliCommand::Init {
+                yes: true,
+                preset: Some(ref p),
+                ..
+            }) if p == "openai"
+        ));
+
+        let m = CliArgs::try_parse_from(["kv-dive", "mcp-config", "--client", "claude-code"]).unwrap();
+        assert!(matches!(
+            m.command,
+            Some(CliCommand::McpConfig { ref client }) if client == "claude-code"
+        ));
 
         let d = CliArgs::try_parse_from(["kv-dive", "doctor", "--json"]).unwrap();
         assert!(matches!(d.command, Some(CliCommand::Doctor { json: true })));

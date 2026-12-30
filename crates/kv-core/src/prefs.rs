@@ -320,15 +320,30 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
                 .map_err(|e| anyhow!("create settings dir failed: {e}"))?;
         }
     }
+    #[cfg(unix)]
+    let has_secret = obj
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
     let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
     let tmp_path = target_path.with_extension("json.tmp");
     std::fs::write(&tmp_path, pretty.as_bytes())
         .map_err(|e| anyhow!("write temp settings failed: {e}"))?;
+    #[cfg(unix)]
+    if has_secret {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
     if std::fs::rename(&tmp_path, target_path).is_err() {
         // Windows `rename` can fail if destination exists and is momentarily read; fall back.
         std::fs::write(target_path, pretty.as_bytes())
             .map_err(|e| anyhow!("write settings failed: {e}"))?;
         let _ = std::fs::remove_file(&tmp_path);
+    }
+    #[cfg(unix)]
+    if has_secret {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(target_path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
 }
@@ -528,6 +543,12 @@ mod tests {
         assert_eq!(raw["customFlag"], 42);
         assert_eq!(raw["worker"]["cmd"], "my-agent");
         assert_eq!(raw["fastRouteMode"], "direct");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "settings with apiKey must be chmod 0600 on Unix");
+        }
 
         let loaded = load_preferences(Some(&dir));
         assert!(loaded.allow_apps);

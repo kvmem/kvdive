@@ -635,9 +635,8 @@ impl EngineConfig {
             })
             .unwrap_or_else(|| "http://127.0.0.1:18200".to_string());
         let api_mode = LlmApiMode::from_env();
-        let api_key = api_mode
-            .api_key_env_vars()
-            .iter()
+        let api_key = kv_client::api_key_env_vars_for_endpoint(&kvmem_url, api_mode)
+            .into_iter()
             .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()));
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()

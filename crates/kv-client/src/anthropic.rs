@@ -90,7 +90,20 @@ fn convert_tool_choice(choice: &Value) -> Option<Value> {
     None
 }
 
+fn anthropic_prompt_cache_enabled() -> bool {
+    std::env::var("DIVE_ANTHROPIC_CACHE")
+        .map(|v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) fn build_request(payload: &Value, stream: bool) -> Value {
+    build_request_with_cache(payload, stream, anthropic_prompt_cache_enabled())
+}
+
+pub(crate) fn build_request_with_cache(payload: &Value, stream: bool, enable_cache: bool) -> Value {
     let mut system_parts = Vec::new();
     let mut messages = Vec::new();
     if let Some(items) = payload["messages"].as_array() {
@@ -168,30 +181,64 @@ pub(crate) fn build_request(payload: &Value, stream: bool) -> Value {
         normalized_messages.push(message);
     }
 
+    // Attach up to 1 rolling conversation breakpoint on the penultimate user turn so
+    // multi-step visual loops reuse prior screenshots & tool results cleanly on Anthropic
+    // while staying strictly within the 4-breakpoint limit (1 system + 1 tools + 1 history = 3).
+    if enable_cache {
+        let user_indices: Vec<usize> = normalized_messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"].as_str() == Some("user")).then_some(i))
+            .collect();
+        if user_indices.len() >= 2 {
+            let prev_user_idx = user_indices[user_indices.len() - 2];
+            if let Some(last_block) = normalized_messages[prev_user_idx]["content"]
+                .as_array_mut()
+                .and_then(|arr| arr.last_mut())
+                .and_then(Value::as_object_mut)
+            {
+                last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+            }
+        }
+    }
+
     let mut out = json!({
         "model": payload["model"].as_str().unwrap_or(""),
         "max_tokens": payload["max_tokens"].as_u64().unwrap_or(4096).max(1),
         "messages": normalized_messages,
         "stream": stream,
     });
-    if !system_parts.is_empty() {
-        out["system"] = Value::String(system_parts.join("\n\n"));
-    }
+    let mut system_text = system_parts.join("\n\n");
     if payload["response_format"]["type"].as_str() == Some("json_object") {
         let suffix = "Respond with a single valid JSON object and no markdown fences.";
-        let current = out["system"].as_str().unwrap_or("");
-        out["system"] = Value::String(if current.is_empty() {
-            suffix.to_string()
+        if system_text.is_empty() {
+            system_text = suffix.to_string();
         } else {
-            format!("{}\n\n{}", current, suffix)
-        });
+            system_text = format!("{}\n\n{}", system_text, suffix);
+        }
+    }
+    if !system_text.is_empty() {
+        if enable_cache {
+            out["system"] = json!([{
+                "type": "text",
+                "text": system_text,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        } else {
+            out["system"] = Value::String(system_text);
+        }
     }
     if let Some(v) = payload["temperature"].as_f64() {
         out["temperature"] = json!(v);
     }
     if let Some(tools) = payload["tools"].as_array() {
-        let converted: Vec<Value> = tools.iter().filter_map(convert_tool).collect();
+        let mut converted: Vec<Value> = tools.iter().filter_map(convert_tool).collect();
         if !converted.is_empty() {
+            if enable_cache {
+                if let Some(last_tool) = converted.last_mut().and_then(Value::as_object_mut) {
+                    last_tool.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
             out["tools"] = Value::Array(converted);
             if let Some(tc) = payload.get("tool_choice").and_then(convert_tool_choice) {
                 out["tool_choice"] = tc;
@@ -498,5 +545,50 @@ mod tests {
         let req2 = build_request(&omitted, false);
         assert!(req2.get("chat_template_kwargs").is_none());
         assert_eq!(req2["max_tokens"], json!(4096));
+    }
+
+    #[test]
+    fn injects_bounded_ephemeral_cache_control_breakpoints_and_supports_opt_out() {
+        let payload = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "function", "function": {"name": "a", "description": "A", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "b", "description": "B", "parameters": {"type": "object"}}}
+            ],
+            "messages": [
+                {"role": "system", "content": "System anchor."},
+                {"role": "user", "content": "Step 1"},
+                {"role": "assistant", "content": "Done 1"},
+                {"role": "user", "content": "Step 2"}
+            ]
+        });
+
+        let cached = build_request_with_cache(&payload, true, true);
+        assert_eq!(
+            cached["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(cached["tools"][0].get("cache_control").is_none());
+        assert_eq!(
+            cached["tools"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // Penultimate user turn (messages[0]) gets rolling cache breakpoint; latest turn does not
+        assert_eq!(
+            cached["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(cached["messages"][2]["content"][0]
+            .get("cache_control")
+            .is_none());
+        // Total breakpoints must stay <= 4 (Anthropic hard limit)
+        let raw_json = cached.to_string();
+        let bp_count = raw_json.matches("\"cache_control\"").count();
+        assert_eq!(bp_count, 3);
+
+        let uncached = build_request_with_cache(&payload, true, false);
+        assert_eq!(uncached["system"], json!("System anchor."));
+        assert!(!uncached.to_string().contains("\"cache_control\""));
     }
 }

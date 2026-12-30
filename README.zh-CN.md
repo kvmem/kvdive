@@ -60,7 +60,7 @@
 
 ### 1. 三行配置给 Claude Code / Codex 装上桌面手脚（MCP）
 
-去 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 下载单二进制（或 `cargo build --release`），写入 MCP 配置即可：
+去 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 下载单二进制（或 `cargo build --release`），可直接运行 `kv-dive mcp-config --client claude-code` 生成命令，或写入 MCP 配置：
 
 ```json
 {
@@ -96,7 +96,7 @@
 **Windows 10 / 11 (x64)** — 解压发布包，在 PowerShell 运行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -UseMirror   # 可选下载 0 显存语音包（跳过可加 -SkipVoice）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Preset dashscope -UseMirror   # 或加 -SkipVoice 跳过语音包
 .\KV-Dive.cmd doctor
 .\KV-Dive.cmd --mic     # 启动毛玻璃悬浮窗与 Alt+Space 快捷栏（无语音包自动退化为文字模式）
 ```
@@ -104,7 +104,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -UseMi
 **Linux (X11 x64)** — 解压发布包或 `cargo build --release`（无需任何 C `-dev` 头文件）：
 
 ```bash
-bash scripts/setup-linux.sh --mirror --install-deps   # 可选装 WebKit2 / AT-SPI2 / 0 显存语音包（跳过可加 --skip-voice）
+./kv-dive init --preset dashscope --yes               # 直接跑 `./kv-dive init` 可交互选择 8 种云端/本地预设
 ./kv-dive doctor
 ./kv-dive --mic                                       # 终端交互对话可用 ./kv-dive --chat
 ```

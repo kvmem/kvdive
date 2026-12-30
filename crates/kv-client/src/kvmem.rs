@@ -4102,7 +4102,8 @@ mod tests {
         assert!(raw.contains("anthropic-version: 2023-06-01"));
         let body = request_body(&raw);
         assert_eq!(body["model"], "claude-test");
-        assert_eq!(body["system"], "Be concise.");
+        assert_eq!(body["system"][0]["text"], "Be concise.");
+        assert_eq!(body["system"][0]["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
         assert_eq!(result.content, "ok");
         assert_eq!(result.usage.completion_tokens, 2);
@@ -4195,9 +4196,11 @@ mod tests {
 
         let anthropic = anthropic::build_request(&payload, true);
         assert_eq!(anthropic["max_tokens"], 128);
-        assert!(anthropic["system"].as_str().unwrap().contains("schema"));
+        assert!(anthropic["system"][0]["text"].as_str().unwrap().contains("schema"));
+        assert_eq!(anthropic["system"][0]["cache_control"], json!({"type": "ephemeral"}));
         assert_eq!(anthropic["messages"][0]["content"][1]["type"], "image");
         assert_eq!(anthropic["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(anthropic["tools"][0]["cache_control"], json!({"type": "ephemeral"}));
     }
 
     #[test]

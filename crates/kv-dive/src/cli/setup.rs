@@ -1,18 +1,151 @@
 //! First-run onboarding (`kv-dive init`) and full environment diagnostics (`kv-dive doctor`).
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use crate::cli::modes::platform_protect_secret;
 use kv_audio::asr::{find_sensevoice_assets, has_qwen_asr_assets};
 use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
-use kv_client::KvMemClient;
+use kv_client::{
+    find_provider_preset, infer_provider_preset, KvMemClient, LlmApiMode, ProviderPreset,
+    PROVIDER_PRESETS,
+};
 use kv_core::config::RuntimeConfigSnapshot;
-use kv_core::prefs::{default_user_settings_path, load_preferences, write_default_settings};
+use kv_core::prefs::{
+    default_user_settings_path, load_preferences, save_preferences_patch, write_default_settings,
+    PreferencesPatch,
+};
 use kv_core::runtime::trace::resolve_trace_path;
 use kv_core::types::EngineConfig;
 use serde::Serialize;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[derive(Debug, Clone, Default)]
+pub struct InitOptions {
+    pub yes: bool,
+    pub force: bool,
+    pub settings_path: Option<PathBuf>,
+    pub preset: Option<String>,
+    pub url: Option<String>,
+    pub model: Option<String>,
+    pub api_mode: Option<String>,
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedInitConfig {
+    pub preset_id: Option<&'static str>,
+    pub url: String,
+    pub api_mode: LlmApiMode,
+    pub model: String,
+    pub api_key: Option<String>,
+}
+
+pub(crate) fn resolve_init_provider_non_interactive(
+    opts: &InitOptions,
+    fallback_cfg: &EngineConfig,
+) -> Result<ResolvedInitConfig> {
+    let preset: Option<&'static ProviderPreset> = match opts.preset.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(find_provider_preset(raw).ok_or_else(|| {
+            let valid: Vec<&str> = PROVIDER_PRESETS.iter().map(|p| p.id).collect();
+            anyhow!(
+                "Unknown provider preset '{}'. Available presets: {}",
+                raw,
+                valid.join(", ")
+            )
+        })?),
+        _ => None,
+    };
+
+    let url = opts
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| preset.map(|p| p.default_url.to_string()))
+        .unwrap_or_else(|| fallback_cfg.kvmem_url.clone());
+
+    let api_mode = match opts.api_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => LlmApiMode::parse_strict(raw).ok_or_else(|| {
+            anyhow!(
+                "Unknown --api-mode '{}'. Expected: openai_compatible, openai_responses, or anthropic_messages",
+                raw
+            )
+        })?,
+        None => preset.map(|p| p.api_mode).unwrap_or(fallback_cfg.api_mode),
+    };
+
+    let model = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| preset.map(|p| p.default_model.to_string()))
+        .unwrap_or_else(|| fallback_cfg.model.clone());
+
+    let explicit_key = opts
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let env_key = preset
+        .and_then(|p| p.api_key_env)
+        .and_then(|env_k| std::env::var(env_k).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    Ok(ResolvedInitConfig {
+        preset_id: preset.map(|p| p.id),
+        url,
+        api_mode,
+        model,
+        api_key: explicit_key.or(env_key),
+    })
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{}", prompt);
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+pub(crate) fn apply_init_to_settings_file(
+    settings_path: &Path,
+    resolved: &ResolvedInitConfig,
+    force: bool,
+    has_provider_override: bool,
+) -> Result<bool> {
+    let existed = settings_path.is_file();
+    if !existed || force {
+        write_default_settings(settings_path, true, true)?;
+    } else if !has_provider_override {
+        return Ok(false);
+    }
+
+    let protected_key = match resolved.api_key.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(Some(platform_protect_secret(raw)?)),
+        _ => None,
+    };
+
+    save_preferences_patch(
+        settings_path,
+        &PreferencesPatch {
+            confirm_destructive: Some(true),
+            kvmem_url: Some(resolved.url.clone()),
+            api_mode: Some(resolved.api_mode.as_str().to_string()),
+            model: Some(resolved.model.clone()),
+            api_key: protected_key,
+            ..Default::default()
+        },
+    )?;
+    Ok(true)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorCheck {
@@ -32,33 +165,125 @@ pub struct DoctorReport {
 }
 
 pub async fn run_init(
-    yes: bool,
-    force: bool,
-    custom_path: Option<PathBuf>,
+    opts: InitOptions,
     audio_dir: &Path,
     cfg: &EngineConfig,
 ) -> Result<()> {
-    let settings_path = custom_path.unwrap_or_else(default_user_settings_path);
+    let settings_path = opts
+        .settings_path
+        .clone()
+        .unwrap_or_else(default_user_settings_path);
     println!("KV-Dive v{} — First-Run Setup Wizard", env!("CARGO_PKG_VERSION"));
     println!("  Settings path : {}", settings_path.display());
 
-    let should_write = if settings_path.is_file() && !force {
-        println!("  [OK] Settings file already exists (pass --force to overwrite).");
-        false
-    } else if yes {
-        true
-    } else {
-        print!("  Create settings file with desktop automation enabled? [Y/n]: ");
-        io::stdout().flush()?;
-        let mut ans = String::new();
-        io::stdin().read_line(&mut ans)?;
-        let t = ans.trim().to_ascii_lowercase();
-        t.is_empty() || t == "y" || t == "yes"
-    };
+    let explicit_provider_flags = opts.preset.is_some()
+        || opts.url.is_some()
+        || opts.model.is_some()
+        || opts.api_mode.is_some()
+        || opts.api_key.is_some();
 
-    if should_write {
-        write_default_settings(&settings_path, true, true)?;
-        println!("  [CREATED] {}", settings_path.display());
+    let interactive = !opts.yes && !explicit_provider_flags && io::stdin().is_terminal();
+
+    let mut resolved = resolve_init_provider_non_interactive(&opts, cfg)?;
+    let mut should_apply = true;
+
+    if interactive {
+        println!("\n  Choose a multimodal model backend (zero-GPU cloud APIs or local engine):");
+        for (idx, p) in PROVIDER_PRESETS.iter().enumerate() {
+            let tag = if p.is_local { "Local" } else { "Cloud" };
+            println!(
+                "    [{}] {:<12} ({}) — {} [{}]",
+                idx + 1,
+                p.id,
+                tag,
+                p.display_name,
+                p.default_model
+            );
+        }
+        let choice = prompt_line(
+            "\n  Select provider [1-8, preset name, or Enter to keep current/local default]: ",
+        )?;
+        let selected_preset = if choice.is_empty() {
+            None
+        } else if let Ok(n) = choice.parse::<usize>() {
+            n.checked_sub(1).and_then(|i| PROVIDER_PRESETS.get(i))
+        } else {
+            find_provider_preset(&choice)
+        };
+
+        if let Some(p) = selected_preset {
+            println!("  Selected: {} ({})", p.display_name, p.notes);
+            let url_in = prompt_line(&format!("  Endpoint URL [{}]: ", p.default_url))?;
+            let model_in = prompt_line(&format!("  Model ID [{}]: ", p.default_model))?;
+            let mut key_val = None;
+            if p.requires_api_key {
+                let env_hint = p
+                    .api_key_env
+                    .and_then(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).map(|v| (k, v)));
+                if let Some((env_name, env_secret)) = env_hint {
+                    let ans = prompt_line(&format!(
+                        "  API Key [detected {}, press Enter to use it or paste another]: ",
+                        env_name
+                    ))?;
+                    key_val = Some(if ans.is_empty() { env_secret } else { ans });
+                } else {
+                    let env_lbl = p.api_key_env.unwrap_or("KVMEM_API_KEY");
+                    let ans = prompt_line(&format!(
+                        "  API Key (leave empty to read {} at runtime): ",
+                        env_lbl
+                    ))?;
+                    if !ans.is_empty() {
+                        key_val = Some(ans);
+                    }
+                }
+            }
+            resolved = ResolvedInitConfig {
+                preset_id: Some(p.id),
+                url: if url_in.is_empty() {
+                    p.default_url.to_string()
+                } else {
+                    url_in.trim_end_matches('/').to_string()
+                },
+                api_mode: p.api_mode,
+                model: if model_in.is_empty() {
+                    p.default_model.to_string()
+                } else {
+                    model_in
+                },
+                api_key: key_val,
+            };
+        } else if settings_path.is_file() && !opts.force {
+            println!("  [OK] Keeping existing settings file (pass --force or --preset <id> to update).");
+            should_apply = false;
+        }
+    }
+
+    if should_apply {
+        let wrote = apply_init_to_settings_file(
+            &settings_path,
+            &resolved,
+            opts.force,
+            explicit_provider_flags || resolved.preset_id.is_some(),
+        )?;
+        if wrote {
+            let mode_lbl = resolved.api_mode.display_label();
+            let preset_lbl = resolved.preset_id.unwrap_or("custom");
+            println!(
+                "  [SAVED] {} (preset={}, mode={}, model={})",
+                settings_path.display(),
+                preset_lbl,
+                mode_lbl,
+                resolved.model
+            );
+            if resolved.api_key.is_some() {
+                #[cfg(windows)]
+                println!("  [SEC]   API key encrypted with Windows DPAPI (CurrentUser).");
+                #[cfg(unix)]
+                println!("  [SEC]   Settings file restricted to mode 0600 (owner read/write only).");
+            }
+        } else {
+            println!("  [OK] Settings file already exists (pass --force or --preset <id> to update).");
+        }
     }
 
     // Ensure default workspace directory exists
@@ -72,30 +297,41 @@ pub async fn run_init(
         }
     }
 
-    // Probe LLM endpoint
-    let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
-        .with_api_key(cfg.api_key.clone());
-    if kv.probe_health(Duration::from_secs(2)).await.unwrap_or(false) {
+    // Probe effective LLM endpoint (preferring newly configured provider when written)
+    let probe_url = if should_apply {
+        &resolved.url
+    } else {
+        &cfg.kvmem_url
+    };
+    let probe_mode = if should_apply {
+        resolved.api_mode
+    } else {
+        cfg.api_mode
+    };
+    let probe_key = resolved.api_key.clone().or_else(|| cfg.api_key.clone());
+    let kv = KvMemClient::new_with_api_mode(probe_url, true, false, probe_mode)
+        .with_api_key(probe_key);
+    if kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false) {
         let caps = kv.probe_capabilities().await;
         if caps.has_codesign() {
             println!(
                 "  [OK] LLM endpoint ({}) reachable — KVMem Full-Duplex Co-Design v{} active!",
-                cfg.kvmem_url, caps.codesign_version
+                probe_url, caps.codesign_version
             );
         } else {
             println!(
                 "  [OK] LLM endpoint ({}) reachable ({} mode).",
-                cfg.kvmem_url,
-                cfg.api_mode.display_label()
+                probe_url,
+                probe_mode.display_label()
             );
         }
     } else {
         println!(
             "  [WARN] LLM endpoint ({} · {}) is not reachable yet.",
-            cfg.kvmem_url,
-            cfg.api_mode.display_label()
+            probe_url,
+            probe_mode.display_label()
         );
-        println!("         Start local KVMem or configure DIVE_KVMEM_URL / KVMEM_URL + DIVE_API_MODE (openai_compatible / openai_responses / anthropic_messages).");
+        println!("         Tip: run `kv-dive init --preset openai` / `anthropic` / `dashscope` / `ollama` for zero-GPU or local setup.");
     }
 
     // Check optional local voice assets
@@ -113,14 +349,93 @@ pub async fn run_init(
             "  [INFO] Optional voice assets not yet complete under {}:",
             audio_dir.display()
         );
-        println!("         - Text chat works immediately:  kv-dive --chat");
-        println!("         - MCP server works immediately: kv-dive --mcp");
+        println!("         - Spotlight / chat works now:   kv-dive --chat");
+        println!("         - MCP server works now:         kv-dive mcp-config --client claude-code");
         #[cfg(windows)]
-        println!("         - For voice (`--mic`), run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\setup-win.ps1 (add -UseMirror in CN)");
+        println!("         - For voice (`--mic`), run:     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\setup-win.ps1 (add -UseMirror in CN)");
         #[cfg(not(windows))]
-        println!("         - For voice (`--mic`), run: bash scripts/setup-linux.sh (add --mirror in CN; assets saved under {})", audio_dir.display());
+        println!("         - For voice (`--mic`), run:     bash scripts/setup-linux.sh (add --mirror in CN; assets saved under {})", audio_dir.display());
     }
-    println!("\nNext step: run `kv-dive doctor` to inspect all runtime checks.");
+    println!("\nNext steps:");
+    println!("  1. Verify everything:  kv-dive doctor");
+    println!("  2. Mount as MCP tool:  kv-dive mcp-config --client claude-code");
+    Ok(())
+}
+
+/// Build a redacted, copy-pasteable stdio MCP configuration object for external MCP hosts.
+pub(crate) fn build_mcp_config_value(exe_path: &str, cfg: &EngineConfig) -> serde_json::Value {
+    let mut env = serde_json::Map::new();
+    env.insert("KVMEM_URL".into(), serde_json::json!(cfg.kvmem_url));
+    env.insert("KVMEM_MODEL".into(), serde_json::json!(cfg.model));
+    if cfg.api_mode != LlmApiMode::OpenAiCompatible {
+        env.insert(
+            "DIVE_API_MODE".into(),
+            serde_json::json!(cfg.api_mode.as_str()),
+        );
+    }
+    if !is_loopback_endpoint_url(&cfg.kvmem_url) {
+        let key_var = infer_provider_preset(&cfg.kvmem_url, cfg.api_mode)
+            .and_then(|p| p.api_key_env)
+            .unwrap_or("KVMEM_API_KEY");
+        env.insert(
+            "KVMEM_API_KEY".into(),
+            serde_json::json!(format!("${{{}}}", key_var)),
+        );
+    }
+    env.insert("DIVE_CONFIRM_GATE".into(), serde_json::json!("1"));
+
+    serde_json::json!({
+        "mcpServers": {
+            "kv-dive": {
+                "command": exe_path,
+                "args": ["--mcp"],
+                "env": env
+            }
+        }
+    })
+}
+
+pub fn run_mcp_config(client: &str, cfg: &EngineConfig) -> Result<()> {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "kv-dive".to_string());
+    let json_cfg = build_mcp_config_value(&exe, cfg);
+    let norm = client.trim().to_ascii_lowercase();
+
+    match norm.as_str() {
+        "claude-code" | "claude" => {
+            println!("# 1. Quick CLI registration for Claude Code:");
+            println!(
+                "claude mcp add kv-dive -e KVMEM_URL={} -e KVMEM_MODEL={} -e DIVE_CONFIRM_GATE=1 -- \"{}\" --mcp",
+                cfg.kvmem_url, cfg.model, exe
+            );
+            println!("\n# 2. Or add to ~/.claude.json / .mcp.json:");
+            println!("{}", serde_json::to_string_pretty(&json_cfg)?);
+        }
+        "codex" => {
+            println!("# 1. Quick CLI registration for Codex CLI:");
+            println!("codex mcp add kv-dive -- \"{}\" --mcp", exe);
+            println!("\n# 2. Or add to ~/.codex/config.toml:");
+            println!("[mcp_servers.kv-dive]");
+            println!("command = {:?}", exe);
+            println!("args = [\"--mcp\"]");
+            println!("[mcp_servers.kv-dive.env]");
+            println!("KVMEM_URL = {:?}", cfg.kvmem_url);
+            println!("KVMEM_MODEL = {:?}", cfg.model);
+            if cfg.api_mode != LlmApiMode::OpenAiCompatible {
+                println!("DIVE_API_MODE = {:?}", cfg.api_mode.as_str());
+            }
+            println!("DIVE_CONFIRM_GATE = \"1\"");
+        }
+        "cursor" => {
+            println!("# Add to ~/.cursor/mcp.json (or project .cursor/mcp.json):");
+            println!("{}", serde_json::to_string_pretty(&json_cfg)?);
+        }
+        _ => {
+            println!("{}", serde_json::to_string_pretty(&json_cfg)?);
+        }
+    }
     Ok(())
 }
 
@@ -199,6 +514,9 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     }
 
     // 3. LLM endpoint & vision
+    let provider_lbl = infer_provider_preset(&cfg.kvmem_url, cfg.api_mode)
+        .map(|p| p.id)
+        .unwrap_or("custom");
     let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
         .with_api_key(cfg.api_key.clone());
     if kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false) {
@@ -208,9 +526,11 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
             id: "llm_endpoint".into(),
             status: if vis_ok { "ok".into() } else { "warn".into() },
             summary: format!(
-                "{} reachable (api_mode={}, codesign=v{}, prefill_only={}, interrupt={}, vision_preencode={}, vision={})",
+                "{} reachable (provider={}, api_mode={}, model={}, codesign=v{}, prefill_only={}, interrupt={}, vision_preencode={}, vision={})",
                 cfg.kvmem_url,
+                provider_lbl,
                 cfg.api_mode.as_str(),
+                cfg.model,
                 caps.codesign_version,
                 caps.prefill_only,
                 caps.server_interrupt,
@@ -220,7 +540,7 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
             fix: if vis_ok {
                 None
             } else {
-                Some("Enable multimodal vision (--vision-worker + --mmproj) for visual/canvas grounding".into())
+                Some("Enable multimodal vision (--vision-worker + --mmproj) or switch to a cloud vision preset via `kv-dive init --preset openai`".into())
             },
         });
     } else {
@@ -228,11 +548,13 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
             id: "llm_endpoint".into(),
             status: "fail".into(),
             summary: format!(
-                "LLM endpoint {} unreachable (api_mode={})",
+                "LLM endpoint {} unreachable (provider={}, api_mode={}, model={})",
                 cfg.kvmem_url,
-                cfg.api_mode.as_str()
+                provider_lbl,
+                cfg.api_mode.as_str(),
+                cfg.model
             ),
-            fix: Some("Start local KVMem on 127.0.0.1:18200 or configure DIVE_KVMEM_URL / KVMEM_URL, DIVE_API_MODE, and API key".into()),
+            fix: Some("Run `kv-dive init --preset openai` (or `anthropic` / `dashscope` / `ollama`) for zero-GPU cloud setup, or start local KVMem on 127.0.0.1:18200".into()),
         });
     }
 
@@ -711,5 +1033,72 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(cloud.status, "ok");
+    }
+
+    #[test]
+    fn init_preset_applies_settings_and_mcp_config_redacts_secrets() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kv-init-preset-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("KV-Dive.settings.json");
+
+        let opts = InitOptions {
+            yes: true,
+            force: false,
+            settings_path: Some(path.clone()),
+            preset: Some("dashscope".into()),
+            url: None,
+            model: None,
+            api_mode: None,
+            api_key: Some("test-placeholder-token".into()),
+        };
+        let fallback = EngineConfig::default();
+        let resolved = resolve_init_provider_non_interactive(&opts, &fallback).unwrap();
+        assert_eq!(resolved.preset_id, Some("dashscope"));
+        assert_eq!(
+            resolved.url,
+            "https://dashscope.aliyuncs.com/compatible-mode"
+        );
+        assert_eq!(resolved.model, "qwen-vl-max");
+        assert_eq!(resolved.api_mode, LlmApiMode::OpenAiCompatible);
+
+        assert!(apply_init_to_settings_file(&path, &resolved, false, true).unwrap());
+        let loaded = load_preferences(Some(&dir));
+        assert!(loaded.allow_apps && loaded.allow_system_input);
+        assert_eq!(loaded.confirm_destructive, Some(true));
+        assert_eq!(
+            loaded.kvmem_url.as_deref(),
+            Some("https://dashscope.aliyuncs.com/compatible-mode")
+        );
+        assert_eq!(loaded.model.as_deref(), Some("qwen-vl-max"));
+
+        // Verify mcp-config uses env placeholder and never leaks raw api_key
+        let cloud_cfg = EngineConfig {
+            kvmem_url: "https://api.anthropic.com".into(),
+            api_mode: LlmApiMode::AnthropicMessages,
+            model: "claude-sonnet-4-20250514".into(),
+            api_key: Some("secret-never-print".into()),
+            ..Default::default()
+        };
+        let mcp_json = build_mcp_config_value("/usr/local/bin/kv-dive", &cloud_cfg);
+        let serialized = mcp_json.to_string();
+        assert!(!serialized.contains("secret-never-print"));
+        assert_eq!(
+            mcp_json["mcpServers"]["kv-dive"]["env"]["KVMEM_API_KEY"],
+            "${ANTHROPIC_API_KEY}"
+        );
+        assert_eq!(
+            mcp_json["mcpServers"]["kv-dive"]["env"]["DIVE_API_MODE"],
+            "anthropic_messages"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
