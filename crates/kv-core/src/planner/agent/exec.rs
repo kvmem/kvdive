@@ -284,6 +284,12 @@ pub(crate) fn adjust_drag_end_after_start_refine(
     (end_x, end_y)
 }
 
+/// Build a concise, general-purpose hint when a modifier keyboard shortcut
+/// (e.g. `Ctrl+H`, `Ctrl+F`, `Alt+...`) produced zero visible UI change.
+pub(crate) fn build_noop_shortcut_hint() -> &'static str {
+    "visual_changed=false: this modifier shortcut produced no visible UI, dialog, or window change. The active focus or current editor mode may not bind this shortcut — inspect interactive controls (inspect_window) or click/double-click the target text, canvas element, or toolbar control directly instead of repeating the shortcut."
+}
+
 /// Build an actionable closed-loop hint when `drag_point` produced no visible pixel change.
 pub(crate) fn build_drag_feedback_hint(
     start_x: i32,
@@ -2094,6 +2100,16 @@ pub(super) async fn execute_agent_tool(
                     );
                 }
             }
+            let is_copy_only = !chords.is_empty()
+                && chords
+                    .iter()
+                    .all(|(k, m)| k.eq_ignore_ascii_case("c") && is_ctrl_mod(m));
+            let measure_mod_visual = has_modifier && !is_save && !is_tab_close && !is_copy_only;
+            let before_mod_gray = if measure_mod_visual {
+                capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+            } else {
+                None
+            };
             let (ok, backend_err) = unwrap_backend_bool(backend.send_keys(&w, &chords).await);
             let mut after_title = w.title.clone();
             let mut after_wid = w.id.clone();
@@ -2202,6 +2218,22 @@ pub(super) async fn execute_agent_tool(
                 .map(|aw| !aw.same_identity(&w))
                 .unwrap_or(!after_wid.is_empty() && after_wid != w.id);
             let title_changed = !active_window_changed && after_title != w.title;
+            let mut shortcut_visual_changed: Option<bool> = None;
+            if ok && measure_mod_visual {
+                if title_changed || active_window_changed {
+                    shortcut_visual_changed = Some(true);
+                } else if let Some((bw, bh, ref bgray)) = before_mod_gray {
+                    if let Some((aw, ah, agray)) =
+                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    {
+                        if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
+                            let (block_changed, _) =
+                                super::reanchor::detect_drag_visual_change(bw, bh, bgray, &aligned);
+                            shortcut_visual_changed = Some(block_changed);
+                        }
+                    }
+                }
+            }
             let mut receipt = json!({
                 "ok": ok,
                 "sent": if ok { chords.len() } else { 0 },
@@ -2213,6 +2245,12 @@ pub(super) async fn execute_agent_tool(
                 "active_window_id": after_wid,
                 "active_window_changed": active_window_changed,
             });
+            if let Some(vc) = shortcut_visual_changed {
+                receipt["visual_changed"] = json!(vc);
+                if !vc {
+                    receipt["hint"] = json!(build_noop_shortcut_hint());
+                }
+            }
             if canvas_edit_shortcut {
                 receipt["canvas_edit_shortcut"] = json!(true);
             }
@@ -4976,6 +5014,11 @@ mod tests {
             "non-slider card drag must not tell model to click_point a slider track: {}",
             card_hint
         );
+
+        let shortcut_hint = build_noop_shortcut_hint();
+        assert!(shortcut_hint.contains("visual_changed=false"));
+        assert!(shortcut_hint.contains("inspect_window"));
+        assert!(shortcut_hint.contains("double-click"));
     }
 
     #[test]

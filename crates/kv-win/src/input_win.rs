@@ -309,6 +309,7 @@ fn click_point_raw_button_detailed(
     y: i32,
     button: MouseButton,
 ) -> std::result::Result<(), String> {
+    let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(x, y);
     if !send_mouse_abs_input(x, y, MOUSEEVENTF_MOVE) {
         return Err(SENDINPUT_BLOCKED_ERR.into());
     }
@@ -421,6 +422,7 @@ pub fn click_window_relative_button_sync(
     let hwnd = resolve_foreground_hwnd(target)?;
     let rect = resolve_window_rect(hwnd, target)?;
     let (x, y) = map_window_thousandths(rect, x_thou, y_thou);
+    let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(x, y);
     ensure_point_unprotected(x, y, [x_thou, y_thou])?;
     click_point_raw_button_detailed(x, y, button)
 }
@@ -436,6 +438,7 @@ pub fn drag_window_relative_sync(
     let rect = resolve_window_rect(hwnd, target)?;
     let (sx, sy) = map_window_thousandths(rect, from_x_thou, from_y_thou);
     let (ex, ey) = map_window_thousandths(rect, to_x_thou, to_y_thou);
+    let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_rect(sx, sy, ex, ey);
     ensure_point_unprotected(sx, sy, [from_x_thou, from_y_thou])?;
     ensure_point_unprotected(ex, ey, [to_x_thou, to_y_thou])?;
 
@@ -479,8 +482,11 @@ pub fn stroke_paths_window_relative_sync(
     let hwnd = resolve_foreground_hwnd(target)?;
     let rect = resolve_window_rect(hwnd, target)?;
 
-    // Map all strokes to screen pixels and reject the batch if any point hits a protected area.
+    // Map all strokes to screen pixels first, acquire HUD click-passthrough for the overall
+    // stroke bounding box, then reject the batch if any point hits a protected window.
     let mut pixel_strokes: Vec<Vec<(i32, i32)>> = Vec::with_capacity(strokes.len());
+    let mut all_points: Vec<(i32, i32)> = Vec::new();
+    let mut norm_pairs: Vec<(i32, i32, [i32; 2])> = Vec::new();
     for stroke in strokes {
         if stroke.len() < 2 {
             continue;
@@ -488,8 +494,9 @@ pub fn stroke_paths_window_relative_sync(
         let mut pts = Vec::with_capacity(stroke.len());
         for pt in stroke {
             let (px, py) = map_window_thousandths(rect, pt[0], pt[1]);
-            ensure_point_unprotected(px, py, *pt)?;
             pts.push((px, py));
+            all_points.push((px, py));
+            norm_pairs.push((px, py, *pt));
         }
         pixel_strokes.push(pts);
     }
@@ -497,6 +504,12 @@ pub fn stroke_paths_window_relative_sync(
         return Err(
             "stroke_paths received no valid strokes (each stroke needs at least 2 points)".into(),
         );
+    }
+    let _hud_guard = kv_core::types::points_bounding_box(&all_points).map(|[x1, y1, x2, y2]| {
+        crate::hud_win::with_hud_click_passthrough_for_rect(x1, y1, x2, y2)
+    });
+    for (px, py, norm) in norm_pairs {
+        ensure_point_unprotected(px, py, norm)?;
     }
 
     let total_strokes = pixel_strokes.len();
@@ -624,6 +637,7 @@ pub fn scroll_window_sync(
     let rect = resolve_window_rect(hwnd, target)?;
     let cx = rect[0] + (rect[2] - rect[0]) / 2;
     let cy = rect[1] + (rect[3] - rect[1]) / 2;
+    let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(cx, cy);
     let mv = build_mouse_abs_input(cx, cy, MOUSEEVENTF_MOVE);
     let wheel = build_mouse_wheel_input(delta_lines);
     let sent = unsafe { SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) };

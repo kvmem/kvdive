@@ -851,6 +851,7 @@ fn click_sync(
             if r.right > r.left && r.bottom > r.top {
                 let cx = r.left + (r.right - r.left) / 2;
                 let cy = r.top + (r.bottom - r.top) / 2;
+                let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(cx, cy);
                 let ok = click_point_raw(cx, cy);
                 return Ok((ok, if ok { halo } else { None }));
             }
@@ -1215,6 +1216,7 @@ fn inspect_point_element(el: &IUIAutomationElement) -> Option<PointControlInfo> 
 }
 
 fn element_at_point_sync(auto: &IUIAutomation, x: i32, y: i32) -> Option<String> {
+    let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(x, y);
     let leaf = unsafe { auto.ElementFromPoint(POINT { x, y }).ok()? };
     let leaf_info = inspect_point_element(&leaf)?;
     if is_container_boundary_kind(leaf_info.kind) {

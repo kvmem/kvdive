@@ -1,7 +1,9 @@
 //! Cross-platform HUD state hub + localhost SSE/HTTP server for the shared macOS-style
 //! lightweight web frontend (Windows WebView2, Linux GTK3/WebKit2, and browser fallback).
 
-use crate::types::{ActivityEvent, ActivityKind, ConfirmDecision, HudEvent, WorkerHudStatus};
+use crate::types::{
+    ActivityEvent, ActivityKind, ConfirmDecision, HudEvent, HudKvMetrics, WorkerHudStatus,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,6 +33,10 @@ fn default_thinking_budget() -> u32 {
 
 fn default_fast_route_mode() -> String {
     "slim".into()
+}
+
+fn default_dock_corner() -> String {
+    "top-right".into()
 }
 
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
@@ -68,6 +74,8 @@ pub struct HudSettingsState {
     #[serde(default = "default_fast_route_mode")]
     pub fast_route_mode: String,
     pub sound_enabled: bool,
+    #[serde(default = "default_dock_corner")]
+    pub dock_corner: String,
     pub autostart_supported: bool,
     pub autostart_enabled: bool,
 }
@@ -100,6 +108,7 @@ impl Default for HudSettingsState {
             confirm_destructive: true,
             fast_route_mode: default_fast_route_mode(),
             sound_enabled: true,
+            dock_corner: default_dock_corner(),
             autostart_supported: cfg!(windows),
             autostart_enabled: false,
         }
@@ -123,6 +132,8 @@ pub struct HudSettingsPatch {
     pub fast_route_mode: Option<String>,
     #[serde(default)]
     pub sound_enabled: Option<bool>,
+    #[serde(default)]
+    pub dock_corner: Option<String>,
     #[serde(default)]
     pub autostart_enabled: Option<bool>,
     #[serde(default)]
@@ -179,6 +190,8 @@ pub struct HudHistoryItem {
     pub prompt: String,
     pub reply: String,
     pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub kv_hit_pct: Option<u8>,
     pub steps: Vec<HudStep>,
     pub artifacts: Vec<String>,
 }
@@ -202,6 +215,16 @@ pub struct HudSnapshot {
     pub turn_active: bool,
     pub recently_finished: bool,
     pub audio_level: f32,
+    #[serde(default)]
+    pub mic_level: f32,
+    #[serde(default)]
+    pub kv_hit_pct: Option<u8>,
+    #[serde(default)]
+    pub kv_prompt_tokens: u64,
+    #[serde(default)]
+    pub kv_cached_tokens: u64,
+    #[serde(default)]
+    pub step_count: usize,
     pub steps: Vec<HudStep>,
     pub artifacts: Vec<String>,
     pub history: Vec<HudHistoryItem>,
@@ -253,6 +276,8 @@ struct HudHubInner {
     final_elapsed_ms: Option<u64>,
     finished_at: Option<Instant>,
     audio_level: f32,
+    last_audio_bump: Option<Instant>,
+    kv_metrics: HudKvMetrics,
     steps: VecDeque<HudStep>,
     artifacts: Vec<String>,
     history: VecDeque<HudHistoryItem>,
@@ -281,6 +306,8 @@ impl Default for HudHubInner {
             final_elapsed_ms: None,
             finished_at: None,
             audio_level: 0.0,
+            last_audio_bump: None,
+            kv_metrics: HudKvMetrics::default(),
             steps: VecDeque::new(),
             artifacts: Vec::new(),
             history: VecDeque::new(),
@@ -543,13 +570,13 @@ impl HudHub {
         } else if matches!(ev.state.as_str(), "muted" | "standby" | "takeover") {
             g.turn_started = None;
             g.finished_at = None;
-            g.audio_level = 0.0;
+            if ev.state == "muted" {
+                g.audio_level = 0.0;
+            }
             g.steps.clear();
             g.prompt.clear();
             g.reply.clear();
             g.artifacts.clear();
-        } else if ev.state == "ready" {
-            g.audio_level = 0.0;
         }
         self.bump(&mut g);
     }
@@ -557,8 +584,21 @@ impl HudHub {
     pub fn set_audio_level(&self, level: f32) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let clamped = level.clamp(0.0, 1.0);
-        if (g.audio_level - clamped).abs() >= 0.03 {
-            g.audio_level = clamped;
+        let dropping_to_zero = clamped <= 0.01 && g.audio_level > 0.01;
+        let throttled = g
+            .last_audio_bump
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(80));
+        if dropping_to_zero || (!throttled && (g.audio_level - clamped).abs() >= 0.03) {
+            g.audio_level = if clamped <= 0.01 { 0.0 } else { clamped };
+            g.last_audio_bump = Some(Instant::now());
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_kv_metrics(&self, metrics: HudKvMetrics) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.kv_metrics != metrics {
+            g.kv_metrics = metrics;
             self.bump(&mut g);
         }
     }
@@ -572,6 +612,7 @@ impl HudHub {
         g.reply.clear();
         g.artifacts.clear();
         g.steps.clear();
+        g.kv_metrics = HudKvMetrics::default();
         g.audio_level = 0.0;
         g.turn_started = Some(Instant::now());
         g.final_elapsed_ms = None;
@@ -658,6 +699,7 @@ impl HudHub {
                 prompt: g.prompt.clone(),
                 reply: full_reply,
                 elapsed_ms: Some(elapsed_ms),
+                kv_hit_pct: g.kv_metrics.kv_hit_pct,
                 steps: g.steps.iter().cloned().collect(),
                 artifacts,
             };
@@ -828,6 +870,11 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         turn_active,
         recently_finished,
         audio_level: g.audio_level,
+        mic_level: g.audio_level,
+        kv_hit_pct: g.kv_metrics.kv_hit_pct,
+        kv_prompt_tokens: g.kv_metrics.prompt_tokens,
+        kv_cached_tokens: g.kv_metrics.cached_tokens,
+        step_count: g.steps.len().max(g.kv_metrics.llm_steps),
         steps: g.steps.iter().cloned().collect(),
         artifacts: g.artifacts.clone(),
         history: g.history.iter().cloned().collect(),
@@ -1126,12 +1173,26 @@ mod tests {
         let hub = HudHub::start_with_handle(&tokio::runtime::Handle::current(), sig_tx, None)
             .expect("start hub");
         hub.begin_turn("帮我调研 AI 基础设施趋势");
+        hub.set_audio_level(0.72);
+        hub.set_kv_metrics(HudKvMetrics {
+            kv_hit_pct: Some(97),
+            prompt_tokens: 4000,
+            cached_tokens: 3880,
+            llm_steps: 2,
+        });
         hub.push_activity(&ActivityEvent {
             kind: ActivityKind::Observe,
             elapsed_ms: 350,
             summary: "读取当前界面".into(),
             detail: "检测到浏览器标签页".into(),
         });
+        let mid_snap = hub.snapshot();
+        assert!((mid_snap.mic_level - 0.72).abs() < 0.01);
+        assert_eq!(mid_snap.audio_level, mid_snap.mic_level);
+        assert_eq!(mid_snap.kv_hit_pct, Some(97));
+        assert_eq!(mid_snap.kv_cached_tokens, 3880);
+        assert_eq!(mid_snap.kv_prompt_tokens, 4000);
+        assert_eq!(mid_snap.step_count, 2);
         hub.finish_turn(
             "ready",
             "已完成",
@@ -1173,6 +1234,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap.history.len(), 1);
+        assert_eq!(snap.history[0].kv_hit_pct, Some(97));
+        assert_eq!(snap.kv_hit_pct, Some(97));
+        assert_eq!(snap.settings.dock_corner, "top-right");
         assert_eq!(snap.artifacts, vec!["output/ai_infra.md".to_string()]);
 
         // Action dispatch (submit_prompt + open_file)
@@ -1208,7 +1272,8 @@ mod tests {
                 "thinking_mode": "on",
                 "thinking_effort": "high",
                 "thinking_budget": 2048,
-                "fast_route_mode": "direct"
+                "fast_route_mode": "direct",
+                "dock_corner": "bottom-left"
             }))
             .send()
             .await
@@ -1227,6 +1292,7 @@ mod tests {
                 thinking_effort: Some("high".into()),
                 thinking_budget: Some(2048),
                 fast_route_mode: Some("direct".into()),
+                dock_corner: Some("bottom-left".into()),
                 ..Default::default()
             }))
         );

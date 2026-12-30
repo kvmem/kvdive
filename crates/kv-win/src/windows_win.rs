@@ -54,7 +54,7 @@ const SID_STOPLEVELBROWSER: GUID = GUID::from_u128(0x4C96BE40_915C_11CF_99D3_00A
 
 pub fn is_overlay_title(title: &str) -> bool {
     let t = title.trim();
-    t == "KV-Dive HUD" || t == "KV-Dive Halo" || t == "KV-Dive Aura"
+    t == "KV-Dive HUD" || t == "KV-Dive HUD WebView" || t == "KV-Dive Halo" || t == "KV-Dive Aura"
 }
 
 fn normalized_proc_stem(proc_name: &str) -> String {
