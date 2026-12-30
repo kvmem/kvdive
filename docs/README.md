@@ -1,8 +1,8 @@
 # KV-Dive Documentation
 
-[简体中文](README.zh-CN.md) | English | [Back to the project README](../README.md)
+[简体中文](README.zh-CN.md) | English | [Interactive Showcase](https://kvmem.github.io/kvdive/) | [Back to the project README](../README.md)
 
-KV-Dive is a native Rust desktop agent for Windows and Linux X11. This documentation is organized as a small, versioned reference set that can be read directly from the repository or linked from a future documentation site.
+KV-Dive is a native Rust desktop agent for Windows and Linux X11. This documentation is organized as a small, versioned reference set alongside the live showcase at [kvmem.github.io/kvdive](https://kvmem.github.io/kvdive/).
 
 ## Start here
 
@@ -18,6 +18,7 @@ KV-Dive is a native Rust desktop agent for Windows and Linux X11. This documenta
 
 - [Benchmarks](../benchmarks/README.md) — reproducible suites, scorecard commands, and verifier coverage.
 - [Contributing](../CONTRIBUTING.md) — development setup, test gates, and pull request hygiene.
+- [Code of Conduct](../CODE_OF_CONDUCT.md) — community participation standards.
 - [Releasing](releasing.md) — cross-platform packaging, checksums, and release verification.
 - [Security](../SECURITY.md) — consent gates, emergency stop, and prompt-injection boundaries.
 - [Third-party notices](../THIRD_PARTY_NOTICES.md) — dependency and runtime asset licenses.

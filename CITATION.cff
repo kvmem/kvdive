@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: "KV-Dive: Native Rust Full-Duplex Voice and MCP Desktop Agent"
+message: "If you use KV-Dive in your research, benchmarks, or software, please cite it using the metadata below."
+type: software
+authors:
+  - name: "KV-Dive Contributors"
+repository-code: "https://github.com/kvmem/kvdive"
+url: "https://kvmem.github.io/kvdive/"
+abstract: "A native Rust, local-first full-duplex voice, chat, and 16-tool MCP desktop agent for Windows and Linux X11, co-designed with KVMem prefix caching and OS-level DXGI/XDamage event-driven capture."
+keywords:
+  - computer-use
+  - desktop-agent
+  - mcp
+  - kv-cache
+  - rust
+  - voice-assistant
+  - local-llm
+license: MIT
+version: "0.2.1"
+date-released: "2026-12-30"

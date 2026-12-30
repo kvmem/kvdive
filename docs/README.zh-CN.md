@@ -1,8 +1,8 @@
 # KV-Dive 文档
 
-[English](README.md) | 简体中文 | [返回项目 README](../README.zh-CN.md)
+[English](README.md) | 简体中文 | [交互式展示页](https://kvmem.github.io/kvdive/) | [返回项目 README](../README.zh-CN.md)
 
-KV-Dive 是面向 Windows 与 Linux X11 的原生 Rust 桌面智能体。本目录采用小而稳定的版本化文档结构，既可以直接在仓库中阅读，也可以作为后续文档站点的内容来源。
+KV-Dive 是面向 Windows 与 Linux X11 的原生 Rust 桌面智能体。本目录采用小而稳定的版本化文档结构，与在线交互展示站 [kvmem.github.io/kvdive](https://kvmem.github.io/kvdive/) 同步维护。
 
 ## 从这里开始
 
@@ -18,6 +18,7 @@ KV-Dive 是面向 Windows 与 Linux X11 的原生 Rust 桌面智能体。本目�
 
 - [基准测试](../benchmarks/README.md) — 可复现测试套件、统一评分命令与验证器覆盖范围。
 - [贡献指南](../CONTRIBUTING.md) — 开发环境、测试门禁与 PR 规范。
+- [行为准则](../CODE_OF_CONDUCT.md) — 开源社区参与规范。
 - [发布流程](releasing.md) — 跨平台打包、校验和与发布验收。
 - [安全模型](../SECURITY.md) — 用户确认门禁、急停和提示注入边界。
 - [第三方声明](../THIRD_PARTY_NOTICES.md) — 依赖与运行时资产许可。

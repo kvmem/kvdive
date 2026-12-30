@@ -15,7 +15,7 @@
 <p>
   <strong>English</strong> &nbsp;·&nbsp;
   <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
-  <a href="docs/index.html">Interactive Showcase</a> &nbsp;·&nbsp;
+  <a href="https://kvmem.github.io/kvdive/">Interactive Showcase</a> &nbsp;·&nbsp;
   <a href="docs/deployment.md">Deployment Guide</a> &nbsp;·&nbsp;
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -206,6 +206,6 @@ Full reference in [docs/en/configuration.md](docs/en/configuration.md) and [KV-D
 
 ## Docs, Roadmap & License
 
-- **Guides**: [Interactive Showcase](docs/index.html) · [Deployment Guide](docs/deployment.md) · [Configuration](docs/en/configuration.md) · [Architecture](docs/architecture.md) · [KVMem Protocol](docs/protocol/kvmem-duplex.md) · [Benchmarks](benchmarks/README.md) · [Security](SECURITY.md)
-- **Roadmap**: [v0.3.0 Tracking Issue #42](https://github.com/kvmem/kvdive/issues/42) (zero-GPU provider wizard, pluggable slow brains, macOS MVP) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+- **Guides**: [Interactive Showcase](https://kvmem.github.io/kvdive/) · [Deployment Guide](docs/deployment.md) · [Configuration](docs/en/configuration.md) · [Architecture](docs/architecture.md) · [KVMem Protocol](docs/protocol/kvmem-duplex.md) · [Benchmarks](benchmarks/README.md) · [Security](SECURITY.md)
+- **Community & Roadmap**: [Discussions](https://github.com/kvmem/kvdive/discussions) · [v0.3.0 Tracking Issue #42](https://github.com/kvmem/kvdive/issues/42) (zero-GPU provider wizard, pluggable slow brains, macOS MVP) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 - **License**: [MIT](LICENSE) (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for optional local voice models and upstream crates).

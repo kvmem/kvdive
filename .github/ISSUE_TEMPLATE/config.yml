@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, Setup Help & Show-and-Tell
+    url: https://github.com/kvmem/kvdive/discussions
+    about: Ask usage questions, share demos, or discuss ideas in GitHub Discussions.
+  - name: Interactive Showcase & Documentation
+    url: https://kvmem.github.io/kvdive/
+    about: Browse 1x real-time demos, quick-start guides, and benchmarks.
+  - name: Security Vulnerability Report
+    url: https://github.com/kvmem/kvdive/blob/main/SECURITY.md
+    about: Please report security issues privately instead of opening a public issue.
