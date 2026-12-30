@@ -384,11 +384,11 @@ fn platform_set_autostart_enabled(_enabled: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn platform_protect_secret(plain: &str) -> Result<String> {
+pub(crate) fn platform_protect_secret(plain: &str) -> Result<String> {
     kv_win::protect_secret_dpapi(plain)
 }
 #[cfg(not(windows))]
-fn platform_protect_secret(plain: &str) -> Result<String> {
+pub(crate) fn platform_protect_secret(plain: &str) -> Result<String> {
     Ok(plain.trim().to_string())
 }
 
@@ -437,9 +437,9 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             cfg.model = model.clone();
         }
     }
-    // Re-evaluate mode-scoped API key env vars in case `apiMode` came from settings.json,
-    // and fall back to persisted `prefs.api_key` only if no mode-matching env key is set.
-    let mode_key_vars = cfg.api_mode.api_key_env_vars();
+    // Re-evaluate endpoint/mode-scoped API key env vars in case `kvmemUrl` or `apiMode`
+    // came from settings.json, falling back to persisted `prefs.api_key` only when unset.
+    let mode_key_vars = kv_client::api_key_env_vars_for_endpoint(&cfg.kvmem_url, cfg.api_mode);
     if let Some(env_key) = mode_key_vars
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))

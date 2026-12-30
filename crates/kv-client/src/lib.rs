@@ -3,9 +3,10 @@
 //! co-design protocol layer.
 
 mod anthropic;
-pub mod omni;
 pub mod kvmem;
+pub mod omni;
 mod openai_responses;
+pub mod presets;
 pub mod protocol;
 
 pub use kvmem::{
@@ -16,5 +17,9 @@ pub use kvmem::{
     LANE_AGENT_LIVE, LANE_COMPACT, LANE_COMPACT_LIVE, LANE_FAST, LANE_REVIEW, LANE_SPEC,
     LANE_STEER, LANE_VISION,
 };
-pub use protocol::{is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode};
 pub use omni::AudioChunk;
+pub use presets::{
+    api_key_env_vars_for_endpoint, find_provider_preset, infer_provider_preset, ProviderPreset,
+    PROVIDER_PRESETS,
+};
+pub use protocol::{is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode};

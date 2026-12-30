@@ -32,15 +32,27 @@ Linux 后端面向 X11，编译不需要 C `-dev` 头文件。Windows 使用标�
 
 从 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 下载对应平台的压缩包，使用 `SHA256SUMS.txt` 校验后解压。压缩包包含原生二进制和本地验收所需的运行文档。
 
-## 三、初始化配置
+## 三、初始化配置（60 秒零显卡云端或本地预设）
 
-在仓库或发布目录中运行首次配置向导：
+在仓库或发布目录中运行引导式服务商配置向导：
 
 ```bash
-./target/release/kv-dive init --yes
+# 交互式选择服务商（OpenAI / Anthropic / 百炼 DashScope / OpenRouter / DeepSeek / Ollama / llama-server / KVMem）
+./target/release/kv-dive init
+
+# 或一条命令免交互写入预设
+./target/release/kv-dive init --preset dashscope --yes      # 自动读取 DASHSCOPE_API_KEY
+./target/release/kv-dive init --preset openai --api-key "$OPENAI_API_KEY" --yes
+./target/release/kv-dive init --preset ollama --yes         # 本地 Ollama (:11434)
 ```
 
-Windows 使用 `KV-Dive.cmd init --yes` 或 `kv-dive.exe init --yes`。向导会创建用户配置文件，并在可用时创建 `~/KV-Dive-Workspace`。同时它会探测模型端点，并报告可选语音资产是否就绪。
+也可以直接生成适配 Claude Code / Codex CLI / Cursor 的 MCP 配置命令与 JSON：
+
+```bash
+./target/release/kv-dive mcp-config --client claude-code
+```
+
+Windows 使用 `KV-Dive.cmd init --preset dashscope --yes`（或一键脚本 `scripts\setup-win.ps1 -Preset dashscope -UseMirror`）。API Key 在 Windows 上通过 DPAPI 加密存储、在 Linux 上自动设为 `0600` 权限；Anthropic Messages 协议默认启用 Prompt Caching（`DIVE_ANTHROPIC_CACHE=0` 可关闭）。
 
 配置文件路径如下：
 

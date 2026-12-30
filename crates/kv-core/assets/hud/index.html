@@ -1124,6 +1124,16 @@
   let workerStepsExpanded = false;
   let settingsOpen = false;
   let endpointOpen = false;
+  const PROVIDER_PRESETS = {
+    openai: { url: "https://api.openai.com", apiMode: "openai_responses", model: "gpt-4o" },
+    anthropic: { url: "https://api.anthropic.com", apiMode: "anthropic_messages", model: "claude-sonnet-4-20250514" },
+    dashscope: { url: "https://dashscope.aliyuncs.com/compatible-mode", apiMode: "openai_compatible", model: "qwen-vl-max" },
+    openrouter: { url: "https://openrouter.ai/api/v1", apiMode: "openai_compatible", model: "openai/gpt-4o" },
+    deepseek: { url: "https://api.deepseek.com", apiMode: "openai_compatible", model: "deepseek-chat" },
+    ollama: { url: "http://127.0.0.1:11434", apiMode: "openai_compatible", model: "qwen2.5vl:7b" },
+    "llama-server": { url: "http://127.0.0.1:8080", apiMode: "openai_compatible", model: "local-vlm" },
+    kvmem: { url: "http://127.0.0.1:18200", apiMode: "openai_compatible", model: "qwen4-35b-a3b" }
+  };
   let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", dirty: false };
   let thinkingBudgetDraft = null;
   let settingsSavedMsg = "";
@@ -1773,6 +1783,20 @@
               '<form id="endpoint-form" class="set-group" style="margin-top:6px;">' +
                 '<div class="set-row-col">' +
                   '<div>' +
+                    '<div class="set-field-lbl">快速预设（零显卡云端 / 本地引擎）</div>' +
+                    '<select id="set-ep-preset" class="mac-select">' +
+                      '<option value="">选择服务商自动填充…</option>' +
+                      '<option value="openai">OpenAI (gpt-4o · Responses API)</option>' +
+                      '<option value="anthropic">Anthropic Claude (Sonnet · Messages API)</option>' +
+                      '<option value="dashscope">阿里云百炼 DashScope (qwen-vl-max)</option>' +
+                      '<option value="openrouter">OpenRouter (多模型视觉网关)</option>' +
+                      '<option value="deepseek">DeepSeek API (deepseek-chat)</option>' +
+                      '<option value="ollama">Ollama 本地 (11434 · qwen2.5vl:7b)</option>' +
+                      '<option value="llama-server">llama.cpp / vLLM 本地 (8080)</option>' +
+                      '<option value="kvmem">KVMem 本地旗舰 (18200 · 全双工协同)</option>' +
+                    '</select>' +
+                  '</div>' +
+                  '<div>' +
                     '<div class="set-field-lbl">接口协议</div>' +
                     '<select id="set-ep-mode" class="mac-select">' +
                       '<option value="openai_compatible"' + (apiModeVal === 'openai_compatible' ? ' selected' : '') + '>OpenAI 兼容 / 本地 KVMem</option>' +
@@ -1789,7 +1813,7 @@
                     '<input id="set-ep-model" class="mac-input" type="text" autocomplete="off" placeholder="qwen4-35b-a3b" value="' + escHtml(modelVal) + '" />' +
                   '</div>' +
                   '<div>' +
-                    '<div class="set-field-lbl">API Key（本机 DPAPI 加密存储）</div>' +
+                    '<div class="set-field-lbl">API Key（Win DPAPI / Linux 0600 保护）</div>' +
                     '<input id="set-ep-key" class="mac-input" type="password" autocomplete="off" placeholder="' + escHtml(keyPlaceholder) + '" value="' + escHtml(keyVal) + '" />' +
                   '</div>' +
                   '<div class="set-form-actions">' +
@@ -2113,6 +2137,7 @@
       }
       const epForm = document.getElementById("endpoint-form");
       if (epForm) {
+        const presetEl = document.getElementById("set-ep-preset");
         const modeEl = document.getElementById("set-ep-mode");
         const uEl = document.getElementById("set-ep-url");
         const mEl = document.getElementById("set-ep-model");
@@ -2126,6 +2151,19 @@
             dirty: true,
           };
         };
+        if (presetEl) {
+          presetEl.addEventListener("pointerdown", () => {
+            ensureHostFocusableForControl();
+          });
+          presetEl.addEventListener("change", () => {
+            const p = PROVIDER_PRESETS[presetEl.value];
+            if (!p) return;
+            if (modeEl) modeEl.value = p.apiMode;
+            if (uEl) uEl.value = p.url;
+            if (mEl) mEl.value = p.model;
+            syncDraft();
+          });
+        }
         if (modeEl) {
           modeEl.addEventListener("pointerdown", () => {
             ensureHostFocusableForControl();

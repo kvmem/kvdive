@@ -17,6 +17,7 @@ param(
   [switch]$SkipVoice,
   [switch]$EnableAutostart,
   [switch]$NonInteractive,
+  [string]$Preset = "",
   [string]$EndpointUrl = "",
   [string]$ApiMode = "",
   [string]$Model = "",
@@ -27,6 +28,59 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+if ($Preset) {
+  switch ($Preset.Trim().ToLowerInvariant()) {
+    "openai" {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://api.openai.com" }
+      if (-not $ApiMode) { $ApiMode = "openai_responses" }
+      if (-not $Model) { $Model = "gpt-4o" }
+      if (-not $ApiKey -and $env:OPENAI_API_KEY) { $ApiKey = $env:OPENAI_API_KEY }
+    }
+    { $_ -in @("anthropic", "claude") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://api.anthropic.com" }
+      if (-not $ApiMode) { $ApiMode = "anthropic_messages" }
+      if (-not $Model) { $Model = "claude-sonnet-4-20250514" }
+      if (-not $ApiKey -and $env:ANTHROPIC_API_KEY) { $ApiKey = $env:ANTHROPIC_API_KEY }
+    }
+    { $_ -in @("dashscope", "bailian", "qwen") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://dashscope.aliyuncs.com/compatible-mode" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "qwen-vl-max" }
+      if (-not $ApiKey -and $env:DASHSCOPE_API_KEY) { $ApiKey = $env:DASHSCOPE_API_KEY }
+    }
+    "openrouter" {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://openrouter.ai/api/v1" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "openai/gpt-4o" }
+      if (-not $ApiKey -and $env:OPENROUTER_API_KEY) { $ApiKey = $env:OPENROUTER_API_KEY }
+    }
+    "deepseek" {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://api.deepseek.com" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "deepseek-chat" }
+      if (-not $ApiKey -and $env:DEEPSEEK_API_KEY) { $ApiKey = $env:DEEPSEEK_API_KEY }
+    }
+    "ollama" {
+      if (-not $EndpointUrl) { $EndpointUrl = "http://127.0.0.1:11434" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "qwen2.5vl:7b" }
+    }
+    { $_ -in @("llama-server", "llama.cpp", "vllm") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "http://127.0.0.1:8080" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "local-vlm" }
+    }
+    { $_ -in @("kvmem", "local") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "http://127.0.0.1:18200" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "qwen4-35b-a3b" }
+    }
+    default {
+      throw "Unknown -Preset '$Preset'. Expected: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem"
+    }
+  }
+}
 
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path (Join-Path $repo "kv-dive.exe")) -and (Test-Path (Join-Path $PSScriptRoot "kv-dive.exe"))) {

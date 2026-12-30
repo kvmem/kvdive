@@ -20,6 +20,7 @@ USE_MIRROR=0
 SKIP_VOICE=0
 INSTALL_DEPS=0
 NON_INTERACTIVE=0
+PRESET=""
 ENDPOINT_URL=""
 API_MODE=""
 MODEL=""
@@ -34,6 +35,7 @@ Usage: bash scripts/setup-linux.sh [OPTIONS]
 Options:
   --mirror                Prefer China-friendly mirror (hf-mirror.com) for VAD/ASR models
   --skip-voice            Skip downloading voice assets (~252 MB); Alt+Space text mode still works
+  --preset NAME           Provider preset: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem
   --endpoint-url URL      Multimodal LLM base URL (default: http://127.0.0.1:18200)
   --api-mode MODE         Wire protocol: openai_compatible (default), openai_responses, or anthropic_messages
   --model NAME            Model ID sent to the endpoint (default: qwen4-35b-a3b)
@@ -52,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --skip-voice) SKIP_VOICE=1; shift ;;
     --install-deps) INSTALL_DEPS=1; shift ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
+    --preset) PRESET="${2:-}"; shift 2 ;;
     --endpoint-url) ENDPOINT_URL="${2:-}"; shift 2 ;;
     --api-mode) API_MODE="${2:-}"; shift 2 ;;
     --model) MODEL="${2:-}"; shift 2 ;;
@@ -62,6 +65,61 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Apply built-in provider preset defaults when --preset is passed (explicit flags win)
+if [[ -n "$PRESET" ]]; then
+  case "${PRESET,,}" in
+    openai)
+      : "${ENDPOINT_URL:=https://api.openai.com}"
+      : "${API_MODE:=openai_responses}"
+      : "${MODEL:=gpt-4o}"
+      : "${API_KEY:=${OPENAI_API_KEY:-}}"
+      ;;
+    anthropic|claude)
+      : "${ENDPOINT_URL:=https://api.anthropic.com}"
+      : "${API_MODE:=anthropic_messages}"
+      : "${MODEL:=claude-sonnet-4-20250514}"
+      : "${API_KEY:=${ANTHROPIC_API_KEY:-}}"
+      ;;
+    dashscope|bailian|qwen)
+      : "${ENDPOINT_URL:=https://dashscope.aliyuncs.com/compatible-mode}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=qwen-vl-max}"
+      : "${API_KEY:=${DASHSCOPE_API_KEY:-}}"
+      ;;
+    openrouter)
+      : "${ENDPOINT_URL:=https://openrouter.ai/api/v1}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=openai/gpt-4o}"
+      : "${API_KEY:=${OPENROUTER_API_KEY:-}}"
+      ;;
+    deepseek)
+      : "${ENDPOINT_URL:=https://api.deepseek.com}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=deepseek-chat}"
+      : "${API_KEY:=${DEEPSEEK_API_KEY:-}}"
+      ;;
+    ollama)
+      : "${ENDPOINT_URL:=http://127.0.0.1:11434}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=qwen2.5vl:7b}"
+      ;;
+    llama-server|llama.cpp|vllm)
+      : "${ENDPOINT_URL:=http://127.0.0.1:8080}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=local-vlm}"
+      ;;
+    kvmem|local)
+      : "${ENDPOINT_URL:=http://127.0.0.1:18200}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=qwen4-35b-a3b}"
+      ;;
+    *)
+      echo "Unknown --preset '$PRESET'. Expected: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"

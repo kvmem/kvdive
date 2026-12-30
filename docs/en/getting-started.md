@@ -32,15 +32,27 @@ The Linux backend targets X11 and does not require C `-dev` headers. On Windows,
 
 Download the matching archive from [GitHub Releases](https://github.com/kvmem/kvdive/releases), verify `SHA256SUMS.txt`, and unpack it. The archive contains the native binary, project README files, and the metadata needed for local verification.
 
-## 3. Initialize settings
+## 3. Initialize settings (60-second Zero-GPU or Local preset)
 
-Run the first-run wizard from the repository or release directory:
+Run the guided provider wizard from the repository or release directory:
 
 ```bash
-./target/release/kv-dive init --yes
+# Interactive provider menu (OpenAI, Anthropic, DashScope, OpenRouter, DeepSeek, Ollama, llama-server, KVMem)
+./target/release/kv-dive init
+
+# Or one-line non-interactive setup with any built-in preset
+./target/release/kv-dive init --preset openai --api-key "$OPENAI_API_KEY" --yes
+./target/release/kv-dive init --preset anthropic --yes      # auto-detects ANTHROPIC_API_KEY
+./target/release/kv-dive init --preset ollama --yes         # local Ollama on :11434
 ```
 
-On Windows, use `KV-Dive.cmd init --yes` or `kv-dive.exe init --yes`. The wizard creates a per-user settings file and `~/KV-Dive-Workspace` when available. It also probes the configured endpoint and reports whether optional voice assets are ready.
+You can also generate ready-to-paste MCP client snippets (`--client claude-code|codex|cursor|generic`) immediately:
+
+```bash
+./target/release/kv-dive mcp-config --client claude-code
+```
+
+On Windows, use `KV-Dive.cmd init --preset openai --yes` (or `scripts\setup-win.ps1 -Preset openai -SkipVoice`). API keys are encrypted via Windows DPAPI or stored with `chmod 0600` on Linux, and Anthropic Messages requests automatically enable prompt caching (`DIVE_ANTHROPIC_CACHE=0` to disable).
 
 The settings path is:
 

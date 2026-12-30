@@ -12,7 +12,7 @@ use cli::modes::{
     worker_terminal_env_override,
 };
 use cli::replay::{run_replay, ReplayOptions};
-use cli::setup::{run_doctor, run_init};
+use cli::setup::{run_doctor, run_init, run_mcp_config, InitOptions};
 use cli::{CliArgs, CliCommand};
 use kv_audio::capture::list_inputs;
 use kv_core::config::RuntimeConfigSnapshot;
@@ -92,7 +92,29 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 yes,
                 force,
                 settings_path,
-            } => run_init(yes, force, settings_path, &audio_dir, &cfg).await,
+                preset,
+                url,
+                model,
+                api_mode,
+                api_key,
+            } => {
+                run_init(
+                    InitOptions {
+                        yes,
+                        force,
+                        settings_path,
+                        preset,
+                        url,
+                        model,
+                        api_mode,
+                        api_key,
+                    },
+                    &audio_dir,
+                    &cfg,
+                )
+                .await
+            }
+            CliCommand::McpConfig { client } => run_mcp_config(&client, &cfg),
             CliCommand::Doctor { json } => run_doctor(&cfg, &audio_dir, json).await,
             CliCommand::Replay {
                 last,
