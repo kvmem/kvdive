@@ -1389,7 +1389,85 @@ pub(crate) fn is_relative_or_blank_target(target: &str) -> bool {
         "中间",
         "对齐位置",
     ];
-    ZH_RELATIVE_SUFFIXES.iter().any(|p| lower.ends_with(p))
+    if ZH_RELATIVE_SUFFIXES.iter().any(|p| lower.ends_with(p)) {
+        return true;
+    }
+    is_spreadsheet_cell_target(&lower)
+}
+
+/// Detect spreadsheet / data-grid cell targets whose identity depends on global row/column
+/// headers outside a 480px 1:1 crop. Skipping the secondary 1:1 VLM crop avoids both wasted
+/// 3-5s refine calls and false `target_missing_in_crop` retries on empty or numeric cells,
+/// while keeping explicit chrome controls (`formula bar`, buttons, icons, tabs, menus) refinable.
+fn is_spreadsheet_cell_target(lower: &str) -> bool {
+    const CHROME_EXCLUSIONS: &[&str] = &[
+        "formula bar",
+        "name box",
+        "编辑栏",
+        "名称框",
+        "button",
+        "按钮",
+        "icon",
+        "图标",
+        "menu",
+        "菜单",
+        "tab",
+        "标签",
+        "checkbox",
+        "复选框",
+        "close",
+        "关闭",
+        "save",
+        "保存",
+    ];
+    if CHROME_EXCLUSIONS.iter().any(|ex| lower.contains(ex)) {
+        return false;
+    }
+    const ZH_CELL_HINTS: &[&str] = &[
+        "单元格",
+        "数据格",
+        "表格格",
+        "工作表格",
+        "合计行",
+        "汇总行",
+        "总计行",
+    ];
+    if ZH_CELL_HINTS.iter().any(|h| lower.contains(h)) {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|w| matches!(*w, "cell" | "cells" | "spreadsheet" | "worksheet"))
+    {
+        return true;
+    }
+    let has_grid_ctx = words.iter().any(|w| {
+        matches!(
+            *w,
+            "row" | "col" | "column" | "sheet" | "table" | "total" | "sum" | "grid" | "excel" | "calc"
+        )
+    }) || ["行", "列", "表格", "合计", "总计", "汇总", "公式"]
+        .iter()
+        .any(|zh| lower.contains(zh));
+    if !has_grid_ctx {
+        return false;
+    }
+    words.iter().any(|w| {
+        let bytes = w.as_bytes();
+        if bytes.len() < 2 || bytes.len() > 5 {
+            return false;
+        }
+        let alpha_len = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+        if !(1..=2).contains(&alpha_len) || alpha_len == bytes.len() {
+            return false;
+        }
+        let digits = &bytes[alpha_len..];
+        digits[0] != b'0' && digits.iter().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// Detect explicitly tiny, dense, or ordinal-indexed UI targets that always benefit from 1:1 crop refinement.
@@ -2010,5 +2088,23 @@ mod tests {
                 ("enter".to_string(), vec![]),
             ]
         );
+    }
+
+    #[test]
+    fn spreadsheet_cells_skip_blind_1to1_crop_while_controls_still_refine() {
+        // Spreadsheet / grid cells depend on global row & column headers outside a 480px crop.
+        assert!(!should_refine_target(None, "cell C5", false));
+        assert!(!should_refine_target(None, "Total row Q3_USD cell B6", false));
+        assert!(!should_refine_target(None, "Cloud Ops Q4_USD 单元格", false));
+        assert!(!should_refine_target(None, "B6 in Total row", false));
+        assert!(!should_refine_target(None, "合计行 C6", false));
+
+        // Explicit toolbar/chrome controls and non-cell identifiers must keep 1:1 refinement.
+        assert!(should_refine_target(None, "Formula bar", false));
+        assert!(should_refine_target(None, "Save button", false));
+        assert!(should_refine_target(None, "Cancel button", false));
+        assert!(should_refine_target(None, "Export icon", false));
+        assert!(should_refine_target(None, "H1 heading", false));
+        assert!(should_refine_target(None, "F2 key", false));
     }
 }
