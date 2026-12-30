@@ -15,7 +15,7 @@
 <p>
   <a href="README.md">English</a> &nbsp;·&nbsp;
   <strong>简体中文</strong> &nbsp;·&nbsp;
-  <a href="docs/index.html">交互式展示页</a> &nbsp;·&nbsp;
+  <a href="https://kvmem.github.io/kvdive/">交互式展示页</a> &nbsp;·&nbsp;
   <a href="docs/deployment.zh-CN.md">部署手册</a> &nbsp;·&nbsp;
   <a href="docs/architecture.zh-CN.md">架构设计</a>
 </p>
@@ -206,6 +206,6 @@ flowchart LR
 
 ## 文档、路线图与协议
 
-- **文档**：[交互式展示页](docs/index.html) · [端到端部署手册](docs/deployment.zh-CN.md) · [配置参考](docs/zh-CN/configuration.md) · [架构设计](docs/architecture.zh-CN.md) · [KVMem 全双工协议](docs/protocol/kvmem-duplex.zh-CN.md) · [评测基准](benchmarks/README.md) · [安全说明](SECURITY.md)
-- **路线图**：[v0.3.0 公开路线图 (Issue #42)](https://github.com/kvmem/kvdive/issues/42)（零 GPU 向导、可插拔慢脑、macOS MVP） · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+- **文档**：[交互式展示页](https://kvmem.github.io/kvdive/) · [端到端部署手册](docs/deployment.zh-CN.md) · [配置参考](docs/zh-CN/configuration.md) · [架构设计](docs/architecture.zh-CN.md) · [KVMem 全双工协议](docs/protocol/kvmem-duplex.zh-CN.md) · [评测基准](benchmarks/README.md) · [安全说明](SECURITY.md)
+- **社区与路线图**：[GitHub Discussions](https://github.com/kvmem/kvdive/discussions) · [v0.3.0 公开路线图 (Issue #42)](https://github.com/kvmem/kvdive/issues/42)（零 GPU 向导、可插拔慢脑、macOS MVP） · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
 - **开源协议**：[MIT](LICENSE)（第三方组件与可选本地语音模型许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。

@@ -1,0 +1,43 @@
+name: Feature Request
+description: Propose a new feature, provider preset, platform backend, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Onboarding / Model Providers
+        - MCP Server / Slow-Brain Workers
+        - Voice / Audio / Qwen-Omni
+        - Windows Backend / HUD
+        - Linux Backend / HUD
+        - macOS Support
+        - Safety / Confirm Gate
+        - Benchmarks / Docs
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or pain point would this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal CLI flag, HUD behavior, MCP tool, or API design.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (optional)
+      description: Links to related issues, benchmarks, or design notes.

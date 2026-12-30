@@ -4,10 +4,15 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KV-Dive — Native Rust Full-Duplex Desktop Agent</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080c14'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2310b981'/%3E%3C/svg%3E" />
+  <link rel="canonical" href="https://kvmem.github.io/kvdive/" />
   <meta name="description" content="Single native Rust binary for Windows & Linux. 3.88x faster with KVMem co-design, 0ms mid-flight steer, single-GPU dual brain, and OS visual safety gate." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://kvmem.github.io/kvdive/" />
   <meta property="og:title" content="KV-Dive — Native Rust Full-Duplex Desktop Agent" />
   <meta property="og:description" content="3.88x faster with KVMem co-design, 0ms mid-flight steer, single-GPU dual brain, and 16-tool MCP server for Claude Code & Codex." />
-  <meta property="og:image" content="assets/hero-banner.svg" />
+  <meta property="og:image" content="https://kvmem.github.io/kvdive/assets/hero-banner.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
   <style>
     :root {
       --bg: #080c14;
@@ -223,7 +228,7 @@
       <div class="hero-cta">
         <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">View on GitHub</a>
         <a class="btn" href="#quickstart">3-Line Claude Code / Codex MCP</a>
-        <a class="btn" href="README.zh-CN.md">中文文档</a>
+        <a class="btn" href="https://github.com/kvmem/kvdive/blob/main/README.zh-CN.md">中文文档</a>
       </div>
       <div class="stats-grid">
         <div class="stat-card">
@@ -434,6 +439,8 @@
       <div><strong>KV-Dive</strong> · MIT License · Pure Rust Windows &amp; Linux Desktop Agent</div>
       <div>
         <a href="https://github.com/kvmem/kvdive">GitHub</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvdive/discussions">Discussions</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvdive/blob/main/docs/README.md">Docs</a> &nbsp;·&nbsp;
         <a href="https://github.com/kvmem/kvmem">KVMem Engine</a> &nbsp;·&nbsp;
         <a href="https://github.com/kvmem/kvdive/issues/42">v0.3.0 Roadmap</a>
       </div>
@@ -514,10 +521,21 @@
       el.addEventListener("click", () => { el.classList.toggle("on"); updateWaterfall(); });
     });
 
-    document.getElementById("copyMcpBtn").addEventListener("click", () => {
-      navigator.clipboard.writeText(document.getElementById("mcpSnippet").textContent);
+    document.getElementById("copyMcpBtn").addEventListener("click", async () => {
+      const text = document.getElementById("mcpSnippet").textContent;
       const b = document.getElementById("copyMcpBtn");
-      b.textContent = "Copied!";
+      try {
+        await navigator.clipboard.writeText(text);
+        b.textContent = "Copied!";
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        b.textContent = "Copied!";
+      }
       setTimeout(() => { b.textContent = "Copy JSON"; }, 1600);
     });
   </script>

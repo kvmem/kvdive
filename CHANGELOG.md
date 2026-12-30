@@ -6,16 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+Major performance, reliability, voice, and open-source onboarding release covering OS-native DXGI/XDamage event-driven capture, optional Qwen-Omni audio streaming, hardened UIA/AT-SPI/input safety, and an interactive GitHub Pages showcase.
+
 ### Added
 
+- **OS-Native Event-Driven Visual Pipeline (`#40`)**:
+  - Windows 11 `DXGI Desktop Duplication` (`crates/kv-win/src/dxgi_win.rs`) bound to the display's owning adapter (`0.00 MiB` dGPU VRAM on hybrid laptops, `84.1 -> 33.0 ms` 3.2K capture, automatic GDI fallback) and HUD overlap-aware `DwmFlush()` elision.
+  - Linux X11 `XDamage + XFixes` shadow-buffer capture (`crates/kv-linux/src/damage_linux.rs`) with root-clipped non-composited damage tracking and partial `MIT-SHM` patching.
+  - Unified `Q = 25 ms` event-driven visual settle (`DesktopBackend::begin_visual_watch` / `wait_for_visual_settle`) replacing fixed blind sleeps across Windows and Linux.
+- **Optional Qwen-Omni End-to-End Audio Mode (`#21`)**:
+  - Added `DIVE_OMNI` / `DIVE_OMNI_OUTPUT` direct audio input and streaming WAV playback (`text` or `text+audio`), normalized `input_audio` payloads across OpenAI/`vllm`/DashScope endpoints, and wired `AudioPlayback::stop()` directly into emergency stop, manual takeover, and barge-in.
+- **Open-Source Showcase, GitHub Pages & Community Governance (`#51`, `#52`)**:
+  - Rewrote bilingual `README.md` and `README.zh-CN.md` with a 79-second uncut `1×` 6-act daily workflow hero demo (`docs/assets/demos/00_full_day_workflow_1x.gif`), `3.88×` split-screen speed proof, and 3-line Claude Code / Codex MCP setup.
+  - Launched interactive showcase site (`docs/index.html` at `https://kvmem.github.io/kvdive/`) and added `CODE_OF_CONDUCT.md`, `CITATION.cff`, structured GitHub Issue Forms, and PR template.
 - **Rich Per-Turn Speed/KV Telemetry & Offline `kv-dive replay` (#20, with telemetry design credit to #23)**:
   - Extended `turns.jsonl` (`TurnTraceRecord`) with backward-compatible per-turn LLM call counts, prefill/decode/tool timings, `decode_tok_s`, `kv_evictions`, `tool_steps`, and `anomaly_flags`, plus offline `kv-dive replay` (`--last`, `--slowest`, `--anomalies`, `--json`, `--export-fixture`).
 - **Multi-Protocol LLM Support & Bilingual Docs (#6, #7)**:
   - Added OpenAI Responses API (`/v1/responses`) and Anthropic Messages API (`/v1/messages`) protocol adapters, strict per-provider API key isolation, proxy-aware remote HTTP routing, and bilingual documentation hub (`README.zh-CN.md`, `docs/deployment*.md`, `scripts/setup-linux.sh`).
-- **Composable Dual-Brain Desktop MCP Bridge & Continuous Vector Drawing (#14, #22, #24, #25)**:
-  - Added cross-platform `draw_path` 2D vector drawing engine, pure-vision `canvas_box` detection, authenticated loopback Streamable HTTP `/mcp` desktop bridge (`:18201/mcp`) sharing live eyes/hands with slow-brain workers under `ForegroundGate`, 4-signal stall watchdog with SHA-256 loop fingerprinting, and ruler-free `screenshot(save_path)` export.
-- **KVMem Co-Design, Live Thinking Controls, 3-Tier Fast Dispatch & Visual-Dirty Refresh (#18, #26, #27, #28, #32, #33, #34)**:
-  - Added read-only `dive-agent-anchor` with strict `kv_pin` / `kv_pin_native`, append-only dual-watermark post-turn background compaction with alternating `dive-agent-a/b` CAS switching and trailing `waiting` prefill boundary, append-only `visual_dirty` screenshot refresh, HUD live thinking controls (`adaptive` / `on` / `off` / `server`), 3-tier `FastRouteMode` (`slim` / `direct` / `full`) with live HUD switching, and `kv-dive doctor` local GPU/KVMem diagnostics.
+- **Composable Dual-Brain Desktop MCP Bridge & Continuous Vector Drawing (#14, #22, #24, #25, #38, #39)**:
+  - Added cross-platform `draw_path` 2D vector drawing engine with tri-state feedback, cross-turn `SavedWindowShot` isolation, variable-length cycle guard, pure-vision `canvas_box` detection, authenticated loopback Streamable HTTP `/mcp` desktop bridge (`:18201/mcp`) sharing live eyes/hands with slow-brain workers under `ForegroundGate`, 4-signal stall watchdog with SHA-256 loop fingerprinting, and ruler-free `screenshot(save_path)` export.
+- **KVMem Co-Design, Live Thinking Controls, 3-Tier Fast Dispatch & Visual-Dirty Refresh (#18, #26, #27, #28, #32, #33, #34, #36, #37)**:
+  - Added read-only `dive-agent-anchor` with strict `kv_pin` / `kv_pin_native`, append-only dual-watermark post-turn background compaction with alternating `dive-agent-a/b` CAS switching and trailing `waiting` prefill boundary, append-only `visual_dirty` screenshot refresh, adaptive KV prefix-bust latch, raw-RGB capture path, broader background `vision_preencode`, OpenAI-compatible `prompt_cache_hit_tokens` parsing & `reasoning_budget_tokens` auto-retry, HUD live thinking controls (`adaptive` / `on` / `off` / `server`), 3-tier `FastRouteMode` (`slim` / `direct` / `full`), and `kv-dive doctor` local GPU/KVMem diagnostics.
 - **Session-Based Voice Control (`session` default, plus `ptt` & `continuous`)**:
   - Launches quietly in **Standby** (mic gated to silence, zero accidental wakes); single-tap `Alt+V` (Windows & Linux) or click the HUD mic button to enter a hands-free multi-turn voice session; exit naturally via local 0 ms voice commands (`结束语音` / `退出语音` / `先不用了` / `休眠` / `待命` / `闭麦` / `stop listening`, without hijacking app-close commands or `Cancel`), another `Alt+V` tap, or configurable idle auto-standby (`DIVE_VOICE_IDLE_SEC=180`).
   - Upgraded the HUD `⚙` Settings drawer with 3-way Voice Mode (`语音会话` / `按住说话` / `始终监听`), Speaker Echo Suppression (`回声消除` / `强抑制` / `关闭`), and Idle Auto-Standby selectors.
@@ -25,6 +38,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- **Synchronous Slow-Brain `ForegroundGate` Self-Deadlock (`#49`)**:
+  - Suspended parent foreground ownership via RAII guard during synchronous slow-brain worker delegation, eliminating 20-second self-deadlocks on `:18201` yielding proxy and `/mcp` desktop write calls.
+- **Truthful Input Receipts, UIA/AT-SPI Traversal & Visual Confirm Gate Hardening (`#43`, `#44`, `#45`, `#46`, `#47`, `#48`, `#50`)**:
+  - Removed implicit `paste_text` focus theft and weak per-character retries; added pre-dispatch `send_keys` chord validation, atomic `active_turn` lifecycle gating for MCP writes, and truthful action receipts (`#50`).
+  - Made `inspect_window` counts, truncation reasons, and filter guidance transparent (`#48`); added truthful `launch_app` reuse receipts and narrowed `final_verify` file-creation checks (`#47`); reserved Pass 2 document budgets with standard preorder DFS and honest `Document` write capabilities (`#46`).
+  - Hardened visual `DIVE_CONFIRM_GATE=1` coverage on non-AT-SPI clicks, multi-artifact deliverable checks, and cross-app local file grounding (`#43`); unblocked top browser tab bars from overlay ruler labels and smoothed horizontal drags (`#44`); hardened Linux X11 `PRIMARY` selection handling, short-ASCII Excalidraw input, and `open_file` focus reuse (`#45`).
 - **Input Safety, HUD Settings Stability & Cross-Platform Audio/Focus Polish (#8, #9, #10, #11, #12, #13, #15, #19, #30, #31)**:
   - Unified Win32 `SendInput` synthetic tagging (`dwExtraInfo`) with source-level regression checks, error propagation, and a generic consecutive-failure circuit breaker.
   - Prevented HUD Settings dropdown collapse via SSE freeze during interaction, WebView2 popup focus handling, and soft voice pause (`hud_paused`).

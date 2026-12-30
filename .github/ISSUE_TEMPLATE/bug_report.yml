@@ -1,0 +1,70 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected desktop automation behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any API keys, private paths, or personal screen contents before submitting.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux X11 (Ubuntu / Debian)
+        - Linux X11 (Other distro)
+        - macOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Model Backend
+      options:
+        - Local KVMem (strata-poly / llama-kvmem-server)
+        - Local llama-server / vLLM / Ollama
+        - Cloud API (OpenAI / Anthropic / DeepSeek / DashScope / OpenRouter)
+        - MCP Client (Claude Code / Codex / Cursor)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: KV-Dive Version
+      description: Output of `kv-dive --version` (or git commit SHA if built from source)
+      placeholder: "kv-dive 0.2.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `kv-dive --mic` (or `--chat` / `--mcp`)
+        2. Issue command "..."
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`kv-dive doctor` output / relevant logs (optional)"
+      description: Paste sanitized output from `kv-dive doctor` or `kv-dive replay --last 1`.
+      render: shell
