@@ -1,11 +1,10 @@
 use crate::types::{event_settle_enabled, EVENT_SETTLE_QUIET_MS};
 use super::guardrails::{
-    assemble_literal_char_chords, assemble_send_keys_chords, extract_at_coords,
-    extract_quoted_control_label, find_ctrl_row_at_point, has_gui_lock_file,
-    is_destructive_gui_target, is_file_write_locked, is_transient_nav_title,
-    normalize_control_key, parse_bare_nav_key_for_visual, parse_braced_special_keys,
-    parse_send_keys_chord_value, parse_window_bounds, point_matches_ctrl_map,
-    should_refine_target, visual_click_confirm_label,
+    assemble_send_keys_chords, extract_at_coords, extract_quoted_control_label,
+    find_ctrl_row_at_point, has_gui_lock_file, is_destructive_gui_target, is_file_write_locked,
+    is_transient_nav_title, normalize_control_key, parse_and_validate_send_keys_chords,
+    parse_bare_nav_key_for_visual, parse_braced_special_keys, parse_window_bounds,
+    point_matches_ctrl_map, should_refine_target, visual_click_confirm_label,
 };
 use super::{window_bounds_size, SavedWindowShot};
 use super::reanchor::{
@@ -35,7 +34,7 @@ use crate::types::{
 use kv_client::KvMemClient;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,7 +357,77 @@ fn elevated_input_error(w: &WindowInfo) -> Option<String> {
 }
 
 fn should_route_paste_via_literal_keys(visual_only_window: bool, text: &str) -> bool {
-    visual_only_window && !text.is_empty() && text.chars().count() <= 64
+    // Never route CR/LF/Tab through `\0lit:` because backends translate `\n`/`\r` into
+    // synthetic Enter keypresses (bypassing the single-Enter foreground guard) and `\t`
+    // into synthetic Tab focus jumps; route those atomically via clipboard paste instead.
+    visual_only_window
+        && !text.is_empty()
+        && text.chars().count() <= 64
+        && !text.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+}
+
+async fn query_active_window(backend: &dyn DesktopBackend) -> Option<WindowInfo> {
+    backend
+        .list_windows(true, false)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().find(|x| x.active && !x.id.is_empty()))
+}
+
+enum ForegroundGateResult {
+    Ready(WindowInfo, u64),
+    Cancelled(Option<WindowInfo>),
+    LostFocus(Option<WindowInfo>, String),
+}
+
+/// Wait out any active soft-hold/cancellation gate, then confirm `target` is the active
+/// foreground window (matching full window identity via `same_identity`, not just recycled ID).
+/// If soft-hold activates or completes a hold/resume cycle while `list_windows` awaits, loop and
+/// re-verify foreground after resume so callers never dispatch on stale foreground confirmation.
+async fn confirm_foreground_and_gate(
+    backend: &dyn DesktopBackend,
+    target: &WindowInfo,
+    telemetry: &TurnTelemetry,
+    cancel: &CancellationToken,
+) -> ForegroundGateResult {
+    loop {
+        if cancel.is_cancelled() || !telemetry.gate_action(cancel).await {
+            return ForegroundGateResult::Cancelled(query_active_window(backend).await);
+        }
+        let epoch0 = telemetry.soft_hold_epoch();
+        let fg = match backend.list_windows(true, false).await {
+            Ok(v) => v.into_iter().find(|x| x.active && !x.id.is_empty()),
+            Err(e) => {
+                return ForegroundGateResult::LostFocus(
+                    None,
+                    format!("could not verify active foreground window: {}", e),
+                );
+            }
+        };
+        if cancel.is_cancelled() {
+            return ForegroundGateResult::Cancelled(fg);
+        }
+        if telemetry.is_soft_held() || telemetry.soft_hold_epoch() != epoch0 {
+            continue;
+        }
+        return match fg {
+            Some(aw) if aw.same_identity(target) => ForegroundGateResult::Ready(aw, epoch0),
+            Some(aw) => {
+                let msg = format!(
+                    "target window '{}' (window_id={}) is not active foreground (active window is '{}' / window_id={})",
+                    target.title, target.id, aw.title, aw.id
+                );
+                ForegroundGateResult::LostFocus(Some(aw), msg)
+            }
+            None => ForegroundGateResult::LostFocus(
+                None,
+                format!(
+                    "target window '{}' (window_id={}) is no longer the active foreground window",
+                    target.title, target.id
+                ),
+            ),
+        };
+    }
 }
 
 /// Extract the completed stroke count from a mid-batch `stroke_paths` error such as
@@ -383,6 +452,7 @@ fn unwrap_backend_bool(res: anyhow::Result<bool>) -> (bool, Option<String>) {
         Err(e) => (false, Some(e.to_string())),
     }
 }
+
 const INSPECT_FRAME_TOP_LIMIT: usize = 24;
 const INSPECT_OUTPUT_ROW_LIMIT: usize = 160;
 
@@ -696,6 +766,78 @@ pub(crate) fn build_launch_app_receipt(
     }
     obj
 }
+
+/// Parse an optional `window_id` JSON argument strictly:
+/// - omitted or `null` -> `Ok(None)` (target active foreground window)
+/// - string -> `Ok(Some(s))` (empty string behaves as omitted in `resolve_window_arg`)
+/// - any other JSON type (e.g. numeric `200`, bool, array, object) -> explicit error so
+///   a caller passing `"window_id": 200` never silently falls back to the wrong active window.
+pub(crate) fn parse_optional_window_id(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("window_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(format!(
+            "`window_id` must be a string (e.g. \"{}\"), got {}",
+            other, other
+        )),
+    }
+}
+
+#[derive(Default)]
+pub(super) enum PinnedTarget {
+    #[default]
+    Unpinned,
+    Resolved(Box<WindowInfo>),
+    Failed,
+}
+
+#[derive(Default)]
+pub(super) struct ToolWindowTrace {
+    pub(super) pinned_target: PinnedTarget,
+    pub(super) ctrl_map_fresh_for_win: Option<WindowInfo>,
+    pub(super) target_win: Option<WindowInfo>,
+    pub(super) observed_active: Option<WindowInfo>,
+    pub(super) focus_requested: bool,
+}
+
+fn check_pinned_target(trace: &Option<&mut ToolWindowTrace>, w: &WindowInfo) -> Option<String> {
+    match trace.as_deref().map(|t| &t.pinned_target)? {
+        PinnedTarget::Unpinned => None,
+        PinnedTarget::Failed => Some(
+            "error: target window could not be resolved before execution; re-inspect before retrying"
+                .to_string(),
+        ),
+        PinnedTarget::Resolved(pt) => {
+            if !w.same_identity(pt) {
+                Some(format!(
+                    "error: target window changed from '{}' (window_id={}) to '{}' (window_id={}) before execution; re-inspect before retrying",
+                    pt.title, pt.id, w.title, w.id
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn set_trace_target(trace: &mut Option<&mut ToolWindowTrace>, w: &WindowInfo) {
+    if let Some(t) = trace.as_deref_mut() {
+        t.target_win = Some(w.clone());
+    }
+}
+
+fn set_trace_observed(trace: &mut Option<&mut ToolWindowTrace>, obs: Option<&WindowInfo>) {
+    if let Some(t) = trace.as_deref_mut() {
+        t.observed_active = obs.cloned();
+    }
+}
+
+fn mark_trace_focus_requested(trace: &mut Option<&mut ToolWindowTrace>) {
+    if let Some(t) = trace.as_deref_mut() {
+        t.focus_requested = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_agent_tool(
     backend: &dyn DesktopBackend,
@@ -722,6 +864,7 @@ pub(super) async fn execute_agent_tool(
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
     launched_window_out: Option<&mut Option<WindowInfo>>,
+    mut trace: Option<&mut ToolWindowTrace>,
 ) -> (String, Option<String>, bool) {
     match name {
         "list_windows" => match backend.list_windows(false, false).await {
@@ -791,6 +934,11 @@ pub(super) async fn execute_agent_tool(
                     let post_fg = backend.list_windows(true, false).await.ok();
                     let receipt =
                         build_launch_app_receipt(&w, pre_windows.as_deref(), post_fg.as_deref());
+                    set_trace_target(&mut trace, &w);
+                    let active_after = post_fg
+                        .as_deref()
+                        .and_then(|v| v.iter().find(|x| x.active && !x.id.is_empty()));
+                    set_trace_observed(&mut trace, active_after);
                     if let Some(slot) = launched_window_out {
                         *slot = Some(w);
                     }
@@ -805,7 +953,10 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "window_action" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let act_s = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let act = match act_s {
                 "focus" => WindowAction::Focus,
@@ -881,6 +1032,7 @@ pub(super) async fn execute_agent_tool(
             if matches!(act, WindowAction::Close | WindowAction::CloseAll) && w.is_self_window() {
                 return ("error: protected assistant window".into(), None, true);
             }
+            set_trace_target(&mut trace, &w);
             let pre_close_ids: std::collections::HashSet<String> = if act == WindowAction::Close {
                 backend
                     .list_windows(false, false)
@@ -933,6 +1085,7 @@ pub(super) async fn execute_agent_tool(
                                 "title": w.title,
                             });
                             if let Some(ref aw) = active_win {
+                                set_trace_observed(&mut trace, Some(aw));
                                 obj["active_window_id"] = json!(aw.id);
                                 obj["active_window_title"] = json!(aw.title);
                             }
@@ -959,6 +1112,7 @@ pub(super) async fn execute_agent_tool(
                             }
                             return (obj.to_string(), None, false);
                         }
+                        set_trace_observed(&mut trace, active_win.as_ref());
                         return (
                             json!({
                                 "ok": true,
@@ -972,6 +1126,41 @@ pub(super) async fn execute_agent_tool(
                             false,
                         );
                     }
+                    if ok && act == WindowAction::Focus {
+                        mark_trace_focus_requested(&mut trace);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let obs = query_active_window(backend).await;
+                        set_trace_observed(&mut trace, obs.as_ref());
+                        if obs.as_ref().is_none_or(|aw| !aw.same_identity(&w)) {
+                            let reason = match obs.as_ref() {
+                                Some(aw) => format!(
+                                    "failed to activate target window '{}' (window_id={}); active foreground window is '{}' (window_id={})",
+                                    w.title, w.id, aw.title, aw.id
+                                ),
+                                None => format!(
+                                    "failed to verify activation of target window '{}' (window_id={})",
+                                    w.title, w.id
+                                ),
+                            };
+                            return (
+                                json!({
+                                    "ok": false,
+                                    "window_id": w.id,
+                                    "title": w.title,
+                                    "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                                    "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                                    "error": reason,
+                                })
+                                .to_string(),
+                                None,
+                                true,
+                            );
+                        }
+                    } else if ok && act == WindowAction::Minimize {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let obs = query_active_window(backend).await;
+                        set_trace_observed(&mut trace, obs.as_ref());
+                    }
                     (
                         json!({"ok": ok, "window_id": w.id, "title": w.title}).to_string(),
                         None,
@@ -982,11 +1171,10 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "inspect_window" => {
-            let wid = args
-                .get("window_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v.map(str::trim).filter(|s| !s.is_empty()),
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let filter = args.get("filter").and_then(|v| v.as_str()).unwrap_or("");
             let include_text = args
                 .get("include_text")
@@ -1015,7 +1203,10 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "inspect_dom" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let filter = args.get("filter").and_then(|v| v.as_str()).unwrap_or("");
             let selector = args.get("selector").and_then(|v| v.as_str()).unwrap_or("");
             let max_items = args.get("max_items").and_then(|v| v.as_u64()).unwrap_or(60) as usize;
@@ -1027,7 +1218,10 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "act_control" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let Some(raw_key) = args.get("key").and_then(|v| v.as_str()) else {
                 return ("error: missing key".into(), None, true);
             };
@@ -1042,11 +1236,28 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
+            set_trace_target(&mut trace, &w);
             if !w.active {
-                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                let (focused, focus_err) =
+                    unwrap_backend_bool(backend.window_action(&w, WindowAction::Focus).await);
+                if !focused {
+                    let obs = query_active_window(backend).await;
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    let reason = focus_err.unwrap_or_else(|| {
+                        format!(
+                            "failed to focus target window '{}' (window_id={}) before act_control",
+                            w.title, w.id
+                        )
+                    });
+                    return (format!("error: {}", reason), None, true);
+                }
+                mark_trace_focus_requested(&mut trace);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let before_win = if cfg.verify_enabled && matches!(act, "invoke" | "click") {
@@ -1059,7 +1270,62 @@ pub(super) async fn execute_agent_tool(
             } else {
                 w.clone()
             };
-            let ctrl_row_before = last_ctrl_map.get(key).map(|s| s.as_str()).unwrap_or("");
+            let ctrl_cache_trusted = trace
+                .as_deref()
+                .and_then(|t| t.ctrl_map_fresh_for_win.as_ref())
+                .is_some_and(|cw| cw.same_identity(&w));
+            let cached_ctrl_row = if ctrl_cache_trusted {
+                last_ctrl_map.get(key).map(|s| s.as_str())
+            } else {
+                None
+            };
+            let mut live_ctrl_row: Option<String> = None;
+            if (cfg.confirm_destructive || cfg.verify_enabled)
+                && matches!(act, "invoke" | "click")
+                && cached_ctrl_row.is_none()
+            {
+                if let Ok(snap) = backend.read_uia(&w, 900, 46, false).await {
+                    let win_rect = parse_window_bounds(&before_win);
+                    live_ctrl_row = snap.elements.iter().find(|el| {
+                        normalize_control_key(&el.key) == key
+                    }).map(|el| {
+                        let coord_tag = match (win_rect, el.bounds) {
+                            (Some([wl, wt, wr, wb]), Some([el_l, el_t, el_r, el_b]))
+                                if wr > wl && wb > wt =>
+                            {
+                                let cx = ((((el_l + el_r) / 2 - wl) as f64 * 1000.0)
+                                    / (wr - wl) as f64)
+                                    .round()
+                                    .clamp(0.0, 1000.0) as i32;
+                                let cy = ((((el_t + el_b) / 2 - wt) as f64 * 1000.0)
+                                    / (wb - wt) as f64)
+                                    .round()
+                                    .clamp(0.0, 1000.0) as i32;
+                                format!(" @({},{})", cx, cy)
+                            }
+                            _ => String::new(),
+                        };
+                        let state_tag = if el.kind == "CheckBox" || el.kind == "RadioButton" {
+                            if el.selected {
+                                " [checked]"
+                            } else {
+                                " [unchecked]"
+                            }
+                        } else if el.selected {
+                            " [selected]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "[{}] {} \"{}\"{}{}",
+                            el.key, el.kind, el.name, state_tag, coord_tag
+                        )
+                    });
+                }
+            }
+            let ctrl_row_before = cached_ctrl_row
+                .or(live_ctrl_row.as_deref())
+                .unwrap_or("");
             if cfg.confirm_destructive
                 && matches!(act, "invoke" | "click")
                 && is_destructive_gui_target(ctrl_row_before)
@@ -1126,6 +1392,17 @@ pub(super) async fn execute_agent_tool(
             } else {
                 None
             };
+            match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                ForegroundGateResult::Ready(_, _) => {}
+                ForegroundGateResult::Cancelled(obs) => {
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    return ("error: act_control cancelled before dispatch".into(), None, true);
+                }
+                ForegroundGateResult::LostFocus(obs, reason) => {
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    return (format!("error: {}; skipped act_control", reason), None, true);
+                }
+            }
             let mut fell_back_to_click = false;
             let mut fell_back_to_invoke = false;
             let mut verified_after: Option<WindowInfo> = None;
@@ -1380,7 +1657,11 @@ pub(super) async fn execute_agent_tool(
                 .as_ref()
                 .map(|x| x.id.clone())
                 .unwrap_or_else(|| before_win.id.clone());
-            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            set_trace_observed(&mut trace, after_win.as_ref());
+            let active_window_changed = after_win
+                .as_ref()
+                .map(|aw| !aw.same_identity(&before_win))
+                .unwrap_or(!after_wid.is_empty() && after_wid != before_win.id);
             let (screen_changed, verify_str) = match after_win {
                 Some(ref aw) => {
                     let chk = assess_change(&before_win, aw);
@@ -1417,16 +1698,18 @@ pub(super) async fn execute_agent_tool(
             )
         }
         "send_keys" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
-            if let Some(err) = elevated_input_error(&w) {
+            if let Some(err) = check_pinned_target(&trace, &w) {
                 return (err, None, true);
             }
-            if !w.active {
-                let _ = backend.window_action(&w, WindowAction::Focus).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(err) = elevated_input_error(&w) {
+                return (err, None, true);
             }
             let mut text_arg = args.get("text").and_then(|v| v.as_str());
             let mut raw_chords: Vec<(String, Vec<String>)> = Vec::new();
@@ -1441,14 +1724,64 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
-            if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
-                for c in arr {
-                    raw_chords.extend(parse_send_keys_chord_value(c));
+            // Validate the entire `chords` array BEFORE focusing or dispatching any key.
+            match parse_and_validate_send_keys_chords(args.get("chords")) {
+                Ok(validated) => raw_chords.extend(validated),
+                Err(err) => {
+                    return (format!("error: {}", err), None, true);
                 }
             }
             let chords = assemble_send_keys_chords(text_arg, raw_chords);
             if chords.is_empty() {
                 return ("error: missing text or chords".into(), None, true);
+            }
+            set_trace_target(&mut trace, &w);
+            if !w.active {
+                if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                    let obs = query_active_window(backend).await;
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    return (
+                        json!({
+                            "ok": false,
+                            "sent": 0,
+                            "window_id": w.id,
+                            "cancelled": true,
+                            "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                            "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                            "error": "send_keys cancelled before window focus",
+                        })
+                        .to_string(),
+                        None,
+                        true,
+                    );
+                }
+                let (focused, focus_err) =
+                    unwrap_backend_bool(backend.window_action(&w, WindowAction::Focus).await);
+                if !focused {
+                    let obs = query_active_window(backend).await;
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    let reason = focus_err.unwrap_or_else(|| {
+                        format!(
+                            "failed to focus target window '{}' (window_id={}) before send_keys",
+                            w.title, w.id
+                        )
+                    });
+                    return (
+                        json!({
+                            "ok": false,
+                            "sent": 0,
+                            "window_id": w.id,
+                            "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                            "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                            "error": reason,
+                        })
+                        .to_string(),
+                        None,
+                        true,
+                    );
+                }
+                mark_trace_focus_requested(&mut trace);
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let has_modifier = chords.iter().any(|(_, m)| !m.is_empty());
             let canvas_edit_shortcut = visual_only_window && is_canvas_edit_shortcut(&chords);
@@ -1481,6 +1814,42 @@ pub(super) async fn execute_agent_tool(
                 {
                     let before_clear_gray =
                         capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await;
+                    match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                        ForegroundGateResult::Ready(_, _) => {}
+                        ForegroundGateResult::Cancelled(obs) => {
+                            set_trace_observed(&mut trace, obs.as_ref());
+                            return (
+                                json!({
+                                    "ok": false,
+                                    "sent": 0,
+                                    "window_id": w.id,
+                                    "cancelled": true,
+                                    "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                                    "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                                    "error": "send_keys cancelled before clear prefix dispatch",
+                                })
+                                .to_string(),
+                                None,
+                                true,
+                            );
+                        }
+                        ForegroundGateResult::LostFocus(obs, reason) => {
+                            set_trace_observed(&mut trace, obs.as_ref());
+                            return (
+                                json!({
+                                    "ok": false,
+                                    "sent": 0,
+                                    "window_id": w.id,
+                                    "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                                    "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                                    "error": format!("{}; skipped send_keys", reason),
+                                })
+                                .to_string(),
+                                None,
+                                true,
+                            );
+                        }
+                    }
                     let (clear_sent, clear_err) =
                         unwrap_backend_bool(backend.send_keys(&w, &clear_prefix).await);
                     if !clear_sent {
@@ -1553,12 +1922,49 @@ pub(super) async fn execute_agent_tool(
                             false,
                         );
                     }
-                    // Clear succeeded visually; send remaining chords (if any) and fall through
-                    // to standard post-key settle.
+                    // Clear succeeded visually; re-verify foreground + cancellation before sending
+                    // trailing chords (capture/settle awaited above) and fall through to post-key settle.
                     let (rest_ok, rest_err) = if rest_chords.is_empty() {
                         (clear_sent, None)
                     } else if clear_sent {
-                        unwrap_backend_bool(backend.send_keys(&w, &rest_chords).await)
+                        match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                            ForegroundGateResult::Ready(_, _) => {
+                                unwrap_backend_bool(backend.send_keys(&w, &rest_chords).await)
+                            }
+                            ForegroundGateResult::Cancelled(obs) => {
+                                set_trace_observed(&mut trace, obs.as_ref());
+                                return (
+                                    json!({
+                                        "ok": false,
+                                        "sent": clear_prefix.len(),
+                                        "window_id": w.id,
+                                        "cancelled": true,
+                                        "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                                        "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                                        "error": "send_keys cancelled after clear prefix; skipped trailing chords",
+                                    })
+                                    .to_string(),
+                                    None,
+                                    true,
+                                );
+                            }
+                            ForegroundGateResult::LostFocus(obs, reason) => {
+                                set_trace_observed(&mut trace, obs.as_ref());
+                                return (
+                                    json!({
+                                        "ok": false,
+                                        "sent": clear_prefix.len(),
+                                        "window_id": w.id,
+                                        "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                                        "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                                        "error": format!("{}; skipped trailing send_keys chords", reason),
+                                    })
+                                    .to_string(),
+                                    None,
+                                    true,
+                                );
+                            }
+                        }
                     } else {
                         (false, None)
                     };
@@ -1576,8 +1982,12 @@ pub(super) async fn execute_agent_tool(
                         .as_ref()
                         .map(|x| x.id.clone())
                         .unwrap_or_else(|| w.id.clone());
-                    let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
-                    let title_changed = after_title != w.title;
+                    set_trace_observed(&mut trace, after_win.as_ref());
+                    let active_window_changed = after_win
+                        .as_ref()
+                        .map(|aw| !aw.same_identity(&w))
+                        .unwrap_or(!after_wid.is_empty() && after_wid != w.id);
+                    let title_changed = !active_window_changed && after_title != w.title;
                     let mut receipt = json!({
                         "ok": rest_ok,
                         "sent": if rest_ok { chords.len() } else { clear_prefix.len() },
@@ -1597,9 +2007,46 @@ pub(super) async fn execute_agent_tool(
                     return (receipt.to_string(), None, !rest_ok);
                 }
             }
+            match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                ForegroundGateResult::Ready(_, _) => {}
+                ForegroundGateResult::Cancelled(obs) => {
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    return (
+                        json!({
+                            "ok": false,
+                            "sent": 0,
+                            "window_id": w.id,
+                            "cancelled": true,
+                            "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                            "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                            "error": "send_keys cancelled before key dispatch",
+                        })
+                        .to_string(),
+                        None,
+                        true,
+                    );
+                }
+                ForegroundGateResult::LostFocus(obs, reason) => {
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    return (
+                        json!({
+                            "ok": false,
+                            "sent": 0,
+                            "window_id": w.id,
+                            "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                            "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                            "error": format!("{}; skipped send_keys", reason),
+                        })
+                        .to_string(),
+                        None,
+                        true,
+                    );
+                }
+            }
             let (ok, backend_err) = unwrap_backend_bool(backend.send_keys(&w, &chords).await);
             let mut after_title = w.title.clone();
             let mut after_wid = w.id.clone();
+            let mut after_win: Option<WindowInfo> = None;
             if ok {
                 if is_save {
                     for wait_ms in [150u64, 200, 250] {
@@ -1610,10 +2057,14 @@ pub(super) async fn execute_agent_tool(
                             .ok()
                             .and_then(|v| v.into_iter().find(|x| x.active))
                         {
-                            after_title = aw.title;
-                            after_wid = aw.id;
+                            after_title = aw.title.clone();
+                            after_wid = aw.id.clone();
+                            after_win = Some(aw);
                         }
-                        if after_wid != w.id || after_title != w.title {
+                        let switched = after_win
+                            .as_ref()
+                            .is_some_and(|aw| !aw.same_identity(&w));
+                        if switched || after_title != w.title {
                             break;
                         }
                     }
@@ -1629,10 +2080,14 @@ pub(super) async fn execute_agent_tool(
                             .ok()
                             .and_then(|v| v.into_iter().find(|x| x.active))
                         {
-                            after_title = aw.title;
-                            after_wid = aw.id;
+                            after_title = aw.title.clone();
+                            after_wid = aw.id.clone();
+                            after_win = Some(aw);
                         }
-                        if after_wid != w.id || after_title != w.title {
+                        let switched = after_win
+                            .as_ref()
+                            .is_some_and(|aw| !aw.same_identity(&w));
+                        if switched || after_title != w.title {
                             break;
                         }
                     }
@@ -1646,8 +2101,9 @@ pub(super) async fn execute_agent_tool(
                         .ok()
                         .and_then(|v| v.into_iter().find(|x| x.active))
                     {
-                        after_title = aw.title;
-                        after_wid = aw.id;
+                        after_title = aw.title.clone();
+                        after_wid = aw.id.clone();
+                        after_win = Some(aw);
                     }
                 } else {
                     for wait_ms in [55u64, 80, 105] {
@@ -1658,10 +2114,14 @@ pub(super) async fn execute_agent_tool(
                             .ok()
                             .and_then(|v| v.into_iter().find(|x| x.active))
                         {
-                            after_title = aw.title;
-                            after_wid = aw.id;
+                            after_title = aw.title.clone();
+                            after_wid = aw.id.clone();
+                            after_win = Some(aw);
                         }
-                        if (after_wid != w.id || after_title != w.title)
+                        let switched = after_win
+                            .as_ref()
+                            .is_some_and(|aw| !aw.same_identity(&w));
+                        if (switched || after_title != w.title)
                             && !is_transient_nav_title(&after_title)
                         {
                             break;
@@ -1678,14 +2138,19 @@ pub(super) async fn execute_agent_tool(
                             .ok()
                             .and_then(|v| v.into_iter().find(|x| x.active))
                         {
-                            after_title = aw.title;
-                            after_wid = aw.id;
+                            after_title = aw.title.clone();
+                            after_wid = aw.id.clone();
+                            after_win = Some(aw);
                         }
                     }
                 }
             }
-            let active_window_changed = !after_wid.is_empty() && after_wid != w.id;
-            let title_changed = after_title != w.title;
+            set_trace_observed(&mut trace, after_win.as_ref());
+            let active_window_changed = after_win
+                .as_ref()
+                .map(|aw| !aw.same_identity(&w))
+                .unwrap_or(!after_wid.is_empty() && after_wid != w.id);
+            let title_changed = !active_window_changed && after_title != w.title;
             let mut receipt = json!({
                 "ok": ok,
                 "sent": if ok { chords.len() } else { 0 },
@@ -1709,7 +2174,10 @@ pub(super) async fn execute_agent_tool(
             (receipt.to_string(), None, !ok)
         }
         "paste_text" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let Some(text) = args
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -1728,242 +2196,304 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
+            set_trace_target(&mut trace, &w);
+            let use_literal_keys = should_route_paste_via_literal_keys(visual_only_window, text);
+            let input_method = if use_literal_keys {
+                "literal_keys"
+            } else {
+                "clipboard"
+            };
+            let mut baseline_title = w.title.clone();
+            let make_pre_input_err =
+                |trace_slot: &mut Option<&mut ToolWindowTrace>,
+                 baseline: &str,
+                 obs: Option<WindowInfo>,
+                 cancelled: bool,
+                 err_msg: String| {
+                    set_trace_observed(trace_slot, obs.as_ref());
+                    let mut receipt = json!({
+                        "ok": false,
+                        "window_id": w.id,
+                        "input_method": input_method,
+                        "input_dispatched": false,
+                        "submit_dispatched": false,
+                        "before_title": baseline,
+                        "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                        "title_changed": false,
+                        "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                        "active_window_changed": false,
+                        "visual_changed": Value::Null,
+                        "effect_verified": false,
+                        "fallback_typed": false,
+                        "error": err_msg,
+                    });
+                    if cancelled {
+                        receipt["cancelled"] = json!(true);
+                    }
+                    (receipt.to_string(), None, true)
+                };
             if !w.active {
-                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                // Respect cancellation / soft-hold BEFORE changing OS window focus.
+                if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                    let obs = query_active_window(backend).await;
+                    return make_pre_input_err(
+                        &mut trace,
+                        &baseline_title,
+                        obs,
+                        true,
+                        "paste_text cancelled before window focus".into(),
+                    );
+                }
+                let (focused, focus_err) =
+                    unwrap_backend_bool(backend.window_action(&w, WindowAction::Focus).await);
+                if !focused {
+                    let obs = query_active_window(backend).await;
+                    let reason = focus_err.unwrap_or_else(|| {
+                        format!(
+                            "failed to focus target window '{}' (window_id={}) before paste_text",
+                            w.title, w.id
+                        )
+                    });
+                    return make_pre_input_err(&mut trace, &baseline_title, obs, false, reason);
+                }
+                mark_trace_focus_requested(&mut trace);
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            // Only auto-click a primary Document/Edit when the OS explicitly reports that
-            // focus is on a non-editable window frame (`w.control.is_some()` and not Edit/Document).
-            // When `w.control` is `None` (e.g. Linux X11), trust the live keyboard focus placed by
-            // `Ctrl+T` / `Ctrl+L` / `act_control` so we never steal focus away from an address bar or cell.
-            let known_non_text_focus = w
-                .control
-                .as_deref()
-                .is_some_and(|c| !matches!(c, "ControlType.Edit" | "ControlType.Document"));
-            if known_non_text_focus && !visual_only_window {
-                let snap = match backend.read_uia(&w, 120, 12, false).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return (
-                            format!(
-                                "error: focus is on non-text control ({}) and reading editable controls failed: {}",
-                                w.control.as_deref().unwrap_or("unknown"),
-                                e
-                            ),
-                            None,
-                            true,
-                        );
-                    }
-                };
-                let Some(doc) = snap
-                    .elements
-                    .iter()
-                    .find(|e| crate::grounding::surface::is_fillable_document(e))
-                    .or_else(|| {
-                        snap.elements.iter().find(|e| {
-                            e.enabled && !e.password && e.kind == "Edit" && e.value_writable
-                        })
-                    })
-                else {
-                    return (
-                        format!(
-                            "error: focus is on non-text control ({}) and no fillable Document or Edit was found in window '{}'; click or focus a text field first",
-                            w.control.as_deref().unwrap_or("unknown"),
-                            w.title
-                        ),
-                        None,
+            // Start visual-watch FIRST, then verify action gate + live foreground window identity
+            // right before input dispatch. That guarantees zero awaits between foreground identity
+            // confirmation (`same_identity`) and input dispatch (catching switches or recycled IDs
+            // during watch setup even without a soft-hold), while re-looping for a fresh watch
+            // token whenever a soft-hold ran while creating or confirming the watch.
+            let type_watch_tok = loop {
+                if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                    let obs = query_active_window(backend).await;
+                    return make_pre_input_err(
+                        &mut trace,
+                        &baseline_title,
+                        obs,
                         true,
-                    );
-                };
-                let (clicked, click_err) =
-                    unwrap_backend_bool(backend.click_uia(&w, &doc.key).await);
-                if !clicked {
-                    return (
-                        format!(
-                            "error: failed to focus editable control '{}' before typing{}",
-                            doc.key,
-                            click_err
-                                .map(|e| format!(": {}", e))
-                                .unwrap_or_default()
-                        ),
-                        None,
-                        true,
+                        "paste_text cancelled before input dispatch".into(),
                     );
                 }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-            // Pure visual/canvas windows (0 interactive UIA controls) often ignore clipboard Ctrl+V
-            // while handling direct keystrokes reliably. Route short text directly via `\0lit:`;
-            // otherwise paste and fall back to literal ASCII chords if visual diff shows no change.
-            let mut fallback_typed = false;
-            let mut visual_changed;
-            let mut ok;
-            let mut backend_err: Option<String>;
-            let mut event_settled_type = false;
-            let type_watch_tok = if event_settle_enabled() {
-                backend.begin_visual_watch(Some(&w)).await
-            } else {
-                None
-            };
-            if should_route_paste_via_literal_keys(visual_only_window, text) {
-                let lit = vec![(format!("\0lit:{}", text), vec![])];
-                (ok, backend_err) = unwrap_backend_bool(backend.send_keys(&w, &lit).await);
-                fallback_typed = ok;
-                visual_changed = ok;
-                if ok {
-                    if let Some(tok) = type_watch_tok {
-                        if let Some(out) = backend
-                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 55)
-                            .await
-                        {
-                            event_settled_type = true;
-                            visual_changed = out.observed_change() || ok;
-                        }
-                    }
-                }
-            } else {
-                let probe_visual_paste =
-                    last_visual.is_some_and(|f| f.window_id == w.id) || w.control.is_none();
-                let before_paste_gray = if probe_visual_paste && text.len() <= 64 {
-                    capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                let watch_epoch = telemetry.soft_hold_epoch();
+                let tok = if event_settle_enabled() {
+                    backend.begin_visual_watch(Some(&w)).await
                 } else {
                     None
                 };
-                (ok, backend_err) = unwrap_backend_bool(backend.paste_text(&w, text).await);
-                visual_changed = ok;
-                if let Some((bw, bh, ref bgray)) = before_paste_gray {
-                    if let Some(tok) = type_watch_tok {
-                        if backend
-                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 55)
-                            .await
-                            .is_some()
-                        {
-                            event_settled_type = true;
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(55)).await;
+                match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                    ForegroundGateResult::Ready(aw, ep) => {
+                        if !aw.title.is_empty() {
+                            baseline_title = aw.title;
                         }
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(55)).await;
+                        if tok.is_some() && ep != watch_epoch {
+                            continue;
+                        }
+                        break tok;
                     }
-                    let paste_changed = if let Some((aw, ah, agray)) =
-                        capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                    ForegroundGateResult::Cancelled(obs) => {
+                        return make_pre_input_err(
+                            &mut trace,
+                            &baseline_title,
+                            obs,
+                            true,
+                            "paste_text cancelled before input dispatch".into(),
+                        );
+                    }
+                    ForegroundGateResult::LostFocus(obs, reason) => {
+                        return make_pre_input_err(
+                            &mut trace,
+                            &baseline_title,
+                            obs,
+                            false,
+                            format!("{}; skipped paste_text", reason),
+                        );
+                    }
+                }
+            };
+            // Trust live keyboard focus inside the target window — never click arbitrary
+            // UIA Document/Edit controls (which can steal focus from address bars or multi-field forms).
+            // Pure visual/canvas windows route short single-line text via single-shot `\0lit:`;
+            // standard windows (and multiline/tab text) dispatch clipboard paste once without
+            // weak-MAD character retries.
+            let (input_dispatched, mut backend_err, fallback_typed) = if use_literal_keys {
+                let lit = vec![(format!("\0lit:{}", text), vec![])];
+                let (dispatched, err) = unwrap_backend_bool(backend.send_keys(&w, &lit).await);
+                (dispatched, err, dispatched)
+            } else {
+                let (dispatched, err) = unwrap_backend_bool(backend.paste_text(&w, text).await);
+                (dispatched, err, false)
+            };
+            let mut ok = input_dispatched;
+            let mut submit_dispatched = false;
+            let mut visual_changed: Option<bool> = None;
+            let mut observed_active: Option<WindowInfo>;
+            let mut cancelled_before_submit = false;
+
+            if input_dispatched && submit {
+                if let Some(tok) = type_watch_tok {
+                    if let Some(out) = backend
+                        .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 50)
+                        .await
                     {
-                        if let Some(aligned) = resize_gray_if_needed(agray, aw, ah, bw, bh) {
-                            let ref_frame = LastVisualFrame {
-                                window_id: w.id.clone(),
-                                width: bw,
-                                height: bh,
-                                gray: bgray.clone(),
-                                captured_at: Instant::now(),
-                            };
-                            frame_visual_diff_mad(&ref_frame, &aligned, bw, bh) >= 0.25
-                        } else {
-                            true
-                        }
+                        visual_changed = Some(out.observed_change());
                     } else {
-                        true
-                    };
-                    visual_changed = paste_changed;
-                    if (!ok || !paste_changed) && text.len() <= 64 {
-                        if let Some(chords) = assemble_literal_char_chords(text) {
-                            let (fb_ok, fb_err) =
-                                unwrap_backend_bool(backend.send_keys(&w, &chords).await);
-                            if fb_ok {
-                                ok = true;
-                                backend_err = None;
-                                fallback_typed = true;
-                                tokio::time::sleep(Duration::from_millis(45)).await;
-                                if let Some((aw, ah, agray)) =
-                                    capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                // Confirm action gate + active foreground window right before sending Enter
+                // (restarting if soft-hold activates during foreground verification).
+                match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                    ForegroundGateResult::Ready(aw, _) => {
+                        let enter_watch_tok = if event_settle_enabled() {
+                            backend.begin_visual_watch(Some(&w)).await
+                        } else {
+                            None
+                        };
+                        let (enter_ok, enter_err) = unwrap_backend_bool(
+                            backend.send_keys(&w, &[("enter".into(), vec![])]).await,
+                        );
+                        submit_dispatched = enter_ok;
+                        if !enter_ok {
+                            ok = false;
+                            if backend_err.is_none() {
+                                backend_err = enter_err;
+                            }
+                            // Unconditionally re-query foreground so unavailable queries
+                            // report null rather than a stale pre-Enter observation.
+                            observed_active = query_active_window(backend).await;
+                        } else {
+                            if let Some(etok) = enter_watch_tok {
+                                if let Some(out) = backend
+                                    .wait_for_visual_settle(
+                                        Some(&w),
+                                        etok,
+                                        EVENT_SETTLE_QUIET_MS,
+                                        120,
+                                        70,
+                                    )
+                                    .await
                                 {
-                                    if let Some(aligned) =
-                                        resize_gray_if_needed(agray, aw, ah, bw, bh)
+                                    let post_changed = out.observed_change();
+                                    visual_changed =
+                                        Some(visual_changed == Some(true) || post_changed);
+                                } else if visual_changed == Some(false) {
+                                    visual_changed = None;
+                                }
+                            } else if visual_changed == Some(false) {
+                                visual_changed = None;
+                            }
+                            observed_active = Some(aw);
+                            for (idx, wait_ms) in [70u64, 110, 160, 220].iter().enumerate() {
+                                if idx > 0 || enter_watch_tok.is_none() {
+                                    tokio::time::sleep(Duration::from_millis(*wait_ms)).await;
+                                }
+                                observed_active = query_active_window(backend).await;
+                                if let Some(ref cur) = observed_active {
+                                    let switched = !cur.same_identity(&w);
+                                    let titled = !switched
+                                        && !cur.title.is_empty()
+                                        && cur.title != baseline_title;
+                                    if (switched || titled) && !is_transient_nav_title(&cur.title)
                                     {
-                                        let ref_frame = LastVisualFrame {
-                                            window_id: w.id.clone(),
-                                            width: bw,
-                                            height: bh,
-                                            gray: bgray.clone(),
-                                            captured_at: Instant::now(),
-                                        };
-                                        visual_changed =
-                                            frame_visual_diff_mad(&ref_frame, &aligned, bw, bh)
-                                                >= 0.25;
+                                        break;
                                     }
                                 }
-                            } else if backend_err.is_none() {
-                                backend_err = fb_err;
                             }
                         }
                     }
-                }
-            }
-            let mut after_title = w.title.clone();
-            if ok && submit {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let (enter_ok, enter_err) =
-                    unwrap_backend_bool(backend.send_keys(&w, &[("enter".into(), vec![])]).await);
-                if !enter_ok {
-                    ok = false;
-                    if backend_err.is_none() {
-                        backend_err = enter_err;
+                    ForegroundGateResult::Cancelled(obs) => {
+                        cancelled_before_submit = true;
+                        observed_active = obs;
+                        ok = false;
+                        backend_err = Some(
+                            "paste_text cancelled after input dispatch; skipped submit Enter"
+                                .to_string(),
+                        );
+                    }
+                    ForegroundGateResult::LostFocus(obs, reason) => {
+                        observed_active = obs;
+                        ok = false;
+                        backend_err = Some(format!(
+                            "{} during paste_text; skipped submit Enter",
+                            reason
+                        ));
                     }
                 }
-                if ok {
-                    for wait_ms in [70u64, 110, 160, 220] {
-                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                        after_title = backend
-                            .list_windows(true, false)
-                            .await
-                            .ok()
-                            .and_then(|v| v.into_iter().find(|x| x.active))
-                            .map(|x| x.title)
-                            .unwrap_or_default();
-                        if after_title != w.title && !is_transient_nav_title(&after_title) {
-                            break;
-                        }
-                    }
-                }
-            } else if ok {
-                if !event_settled_type {
-                    if let Some(tok) = type_watch_tok {
-                        if backend
-                            .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 60)
-                            .await
-                            .is_none()
-                        {
-                            tokio::time::sleep(Duration::from_millis(60)).await;
-                        }
+            } else if input_dispatched {
+                if let Some(tok) = type_watch_tok {
+                    if let Some(out) = backend
+                        .wait_for_visual_settle(Some(&w), tok, EVENT_SETTLE_QUIET_MS, 120, 60)
+                        .await
+                    {
+                        visual_changed = Some(out.observed_change());
                     } else {
                         tokio::time::sleep(Duration::from_millis(60)).await;
                     }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
                 }
-                after_title = backend
-                    .list_windows(true, false)
-                    .await
-                    .ok()
-                    .and_then(|v| v.into_iter().find(|x| x.active))
-                    .map(|x| x.title)
-                    .unwrap_or_default();
+                observed_active = query_active_window(backend).await;
+            } else {
+                observed_active = query_active_window(backend).await;
             }
+
+            set_trace_observed(&mut trace, observed_active.as_ref());
+            let active_wid = observed_active.as_ref().map(|aw| aw.id.clone());
+            let active_title = observed_active.as_ref().map(|aw| aw.title.clone());
+            let active_same_target = observed_active
+                .as_ref()
+                .is_some_and(|aw| aw.same_identity(&w));
+            let active_window_changed =
+                input_dispatched && observed_active.is_some() && !active_same_target;
+            let title_changed = input_dispatched
+                && active_same_target
+                && observed_active
+                    .as_ref()
+                    .is_some_and(|aw| !aw.title.is_empty() && aw.title != baseline_title);
+            let effect_verified =
+                ok && (title_changed || active_window_changed || visual_changed == Some(true));
             let mut receipt = json!({
                 "ok": ok,
                 "window_id": w.id,
-                "before_title": w.title,
-                "active_title": after_title,
+                "input_method": input_method,
+                "input_dispatched": input_dispatched,
+                "submit_dispatched": submit_dispatched,
+                "before_title": baseline_title,
+                "active_title": active_title,
+                "title_changed": title_changed,
+                "active_window_id": active_wid,
+                "active_window_changed": active_window_changed,
                 "visual_changed": visual_changed,
-                "fallback_typed": fallback_typed
+                "effect_verified": effect_verified,
+                "fallback_typed": fallback_typed,
             });
+            if cancelled_before_submit {
+                receipt["cancelled"] = json!(true);
+            }
+            if submit_dispatched && !title_changed && !active_window_changed {
+                receipt["hint"] = json!(
+                    "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Check page or window state before pressing Enter again."
+                );
+            }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
             }
             (receipt.to_string(), None, !ok)
         }
         "scroll" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let dir = args
                 .get("direction")
                 .and_then(|v| v.as_str())
@@ -1976,9 +2506,13 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
+            set_trace_target(&mut trace, &w);
             let delta = if dir == "up" { lines } else { -lines };
             let scroll_watch_tok = if event_settle_enabled() {
                 backend.begin_visual_watch(Some(&w)).await
@@ -2042,13 +2576,34 @@ pub(super) async fn execute_agent_tool(
                     Err(e) => (format!("error: {}", e), None, true),
                 }
             } else {
-                let wid = args.get("window_id").and_then(|v| v.as_str());
+                let wid = match parse_optional_window_id(args) {
+                    Ok(v) => v,
+                    Err(e) => return (format!("error: {}", e), None, true),
+                };
                 let Some(w) = resolve_window_arg(backend, wid).await else {
                     return ("error: window not found".into(), None, true);
                 };
+                set_trace_target(&mut trace, &w);
+                let mut screenshot_focus_activated: Option<bool> = None;
                 if !w.active {
-                    let _ = backend.window_action(&w, WindowAction::Focus).await;
+                    if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                        let obs = query_active_window(backend).await;
+                        set_trace_observed(&mut trace, obs.as_ref());
+                        return ("error: screenshot cancelled before focus".into(), None, true);
+                    }
+                    let focused = backend
+                        .window_action(&w, WindowAction::Focus)
+                        .await
+                        .unwrap_or(false);
+                    if focused {
+                        mark_trace_focus_requested(&mut trace);
+                    }
                     tokio::time::sleep(Duration::from_millis(120)).await;
+                    let obs = query_active_window(backend).await;
+                    let activated =
+                        focused && obs.as_ref().is_some_and(|aw| aw.same_identity(&w));
+                    screenshot_focus_activated = Some(activated);
+                    set_trace_observed(&mut trace, obs.as_ref());
                 }
                 if let Some(reg_arr) = args.get("region").and_then(|v| v.as_array()) {
                     if reg_arr.len() == 4 {
@@ -2067,18 +2622,19 @@ pub(super) async fn execute_agent_tool(
                                 .capture_window_region(&w, region, reg_max_edge)
                                 .await
                             {
-                                Ok(url) => (
-                                    json!({
+                                Ok(url) => {
+                                    let mut receipt = json!({
                                         "ok": true,
                                         "window_id": w.id,
                                         "title": w.title,
                                         "region": region,
                                         "coord_space": "GLOBAL normalized_0_to_1000_of_window (this HD zoomed strip carries fine global X/Y grid lines — read coordinates straight off the top/left labels and pass directly to click_point/drag_point without offset math)"
-                                    })
-                                    .to_string(),
-                                    Some(url),
-                                    false,
-                                ),
+                                    });
+                                    if let Some(act) = screenshot_focus_activated {
+                                        receipt["focus_activated"] = json!(act);
+                                    }
+                                    (receipt.to_string(), Some(url), false)
+                                }
                                 Err(e) => (format!("error: {}", e), None, true),
                             };
                         }
@@ -2092,6 +2648,9 @@ pub(super) async fn execute_agent_tool(
                             "title": w.title,
                             "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the bottom X and left/right Y rulers; top edge has 4px ticks so tab bars stay unobstructed; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
                         });
+                        if let Some(act) = screenshot_focus_activated {
+                            receipt["focus_activated"] = json!(act);
+                        }
                         if let Some(wb) = parse_window_bounds(&w) {
                             let ww = (wb[2] - wb[0]).max(1);
                             let wh = (wb[3] - wb[1]).max(1);
@@ -2113,7 +2672,10 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "zoom_region" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let (Some(x), Some(y)) = (
                 args.get("x").and_then(|v| v.as_i64()),
                 args.get("y").and_then(|v| v.as_i64()),
@@ -2173,7 +2735,10 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "click_point" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let (Some(x), Some(y)) = (
                 args.get("x").and_then(|v| v.as_i64()),
                 args.get("y").and_then(|v| v.as_i64()),
@@ -2203,9 +2768,13 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
+            set_trace_target(&mut trace, &w);
             // Cross-turn stale-coordinate guard: in multi-turn sessions, require a fresh
             // screenshot in THIS turn before blind visual clicks (UIA @(x,y) points from
             // this turn's [Visible controls] remain allowed without an extra screenshot).
@@ -2220,7 +2789,20 @@ pub(super) async fn execute_agent_tool(
                 );
             }
             if !w.active && button != MouseButton::Hover {
-                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                let (focused, focus_err) =
+                    unwrap_backend_bool(backend.window_action(&w, WindowAction::Focus).await);
+                if !focused {
+                    let obs = query_active_window(backend).await;
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    let reason = focus_err.unwrap_or_else(|| {
+                        format!(
+                            "failed to focus target window '{}' (window_id={}) before click_point",
+                            w.title, w.id
+                        )
+                    });
+                    return (format!("error: {}", reason), None, true);
+                }
+                mark_trace_focus_requested(&mut trace);
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             let before_win = if cfg.verify_enabled {
@@ -2481,13 +3063,43 @@ pub(super) async fn execute_agent_tool(
                 });
             }
 
-            let click_watch_tok = if !fast_intermediate
-                && button != MouseButton::Hover
-                && event_settle_enabled()
-            {
-                backend.begin_visual_watch(Some(&w)).await
-            } else {
+            let click_watch_tok = if button == MouseButton::Hover {
+                if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                    let obs = query_active_window(backend).await;
+                    set_trace_observed(&mut trace, obs.as_ref());
+                    return ("error: click_point cancelled before click".into(), None, true);
+                }
                 None
+            } else {
+                loop {
+                    if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                        let obs = query_active_window(backend).await;
+                        set_trace_observed(&mut trace, obs.as_ref());
+                        return ("error: click_point cancelled before click".into(), None, true);
+                    }
+                    let watch_epoch = telemetry.soft_hold_epoch();
+                    let tok = if !fast_intermediate && event_settle_enabled() {
+                        backend.begin_visual_watch(Some(&w)).await
+                    } else {
+                        None
+                    };
+                    match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                        ForegroundGateResult::Ready(_, ep) => {
+                            if tok.is_some() && ep != watch_epoch {
+                                continue;
+                            }
+                            break tok;
+                        }
+                        ForegroundGateResult::Cancelled(obs) => {
+                            set_trace_observed(&mut trace, obs.as_ref());
+                            return ("error: click_point cancelled before click".into(), None, true);
+                        }
+                        ForegroundGateResult::LostFocus(obs, reason) => {
+                            set_trace_observed(&mut trace, obs.as_ref());
+                            return (format!("error: {}; skipped click_point", reason), None, true);
+                        }
+                    }
+                }
             };
             let (ok, backend_err) = unwrap_backend_bool(
                 backend
@@ -2526,25 +3138,48 @@ pub(super) async fn execute_agent_tool(
                 }
                 if let Some(ref txt) = compound_text {
                     tokio::time::sleep(Duration::from_millis(65)).await;
-                    let mut chords: Vec<(String, Vec<String>)> =
-                        vec![(format!("\0lit:{}", txt), vec![])];
-                    if compound_enter {
-                        chords.push(("enter".into(), vec![]));
+                    match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                        ForegroundGateResult::Ready(_, _) => {
+                            let mut chords: Vec<(String, Vec<String>)> =
+                                vec![(format!("\0lit:{}", txt), vec![])];
+                            if compound_enter {
+                                chords.push(("enter".into(), vec![]));
+                            }
+                            (typed_ok, typed_err) =
+                                unwrap_backend_bool(backend.send_keys(&w, &chords).await);
+                        }
+                        ForegroundGateResult::Cancelled(_) => {
+                            typed_ok = false;
+                            typed_err = Some(
+                                "click_point cancelled after click; skipped compound typing".into(),
+                            );
+                        }
+                        ForegroundGateResult::LostFocus(_, reason) => {
+                            typed_ok = false;
+                            typed_err = Some(format!(
+                                "{}; skipped compound typing after click_point",
+                                reason
+                            ));
+                        }
                     }
-                    (typed_ok, typed_err) =
-                        unwrap_backend_bool(backend.send_keys(&w, &chords).await);
                 }
             }
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
             let mut visual_changed = typed_ok;
+            let mut fast_intermediate_unmeasured = false;
             if ok {
                 if fast_intermediate && button != MouseButton::Hover && compound_text.is_none() {
                     // Preserve 60 ms inter-click pacing inside batched clicks so consecutive
                     // clicks on shifting/identical coordinates are never coalesced by toolkit
-                    // double-click or tab-reflow timers.
+                    // double-click or tab-reflow timers, while still observing active window
+                    // switches without fabricating `visual_changed: true`.
                     tokio::time::sleep(Duration::from_millis(60)).await;
-                    visual_changed = true;
+                    fast_intermediate_unmeasured = true;
+                    if let Some(cur) = query_active_window(backend).await {
+                        after_title = cur.title.clone();
+                        after_win = Some(cur);
+                    }
                 } else {
                     let event_outcome = if let Some(tok) = click_watch_tok {
                         backend
@@ -2666,7 +3301,11 @@ pub(super) async fn execute_agent_tool(
                 .as_ref()
                 .map(|x| x.id.clone())
                 .unwrap_or_else(|| before_win.id.clone());
-            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            set_trace_observed(&mut trace, after_win.as_ref());
+            let active_window_changed = after_win
+                .as_ref()
+                .map(|aw| !aw.same_identity(&before_win))
+                .unwrap_or(!after_wid.is_empty() && after_wid != before_win.id);
             let hit_screen_pt = screen_pt.or_else(|| {
                 after_win
                     .as_ref()
@@ -2686,6 +3325,11 @@ pub(super) async fn execute_agent_tool(
             } else {
                 None
             };
+            let visual_changed_json = if fast_intermediate_unmeasured && !screen_changed {
+                Value::Null
+            } else {
+                json!(visual_changed || screen_changed)
+            };
             let mut receipt = json!({
                 "ok": ok,
                 "window_id": before_win.id,
@@ -2696,7 +3340,7 @@ pub(super) async fn execute_agent_tool(
                 "active_window_id": after_wid,
                 "active_window_changed": active_window_changed,
                 "title_changed": title_changed,
-                "visual_changed": visual_changed || screen_changed,
+                "visual_changed": visual_changed_json,
                 "screen_changed": screen_changed,
                 "verify": verify_str,
             });
@@ -2722,7 +3366,10 @@ pub(super) async fn execute_agent_tool(
             (receipt.to_string(), None, !ok)
         }
         "drag_point" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let (Some(fx), Some(fy), Some(tx), Some(ty)) = (
                 args.get("from_x").and_then(|v| v.as_i64()),
                 args.get("from_y").and_then(|v| v.as_i64()),
@@ -2734,6 +3381,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
@@ -2744,8 +3394,11 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
+            set_trace_target(&mut trace, &w);
             if !w.active {
-                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                if backend.window_action(&w, WindowAction::Focus).await.unwrap_or(false) {
+                    mark_trace_focus_requested(&mut trace);
+                }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             let before_win = if cfg.verify_enabled {
@@ -3081,7 +3734,11 @@ pub(super) async fn execute_agent_tool(
                 .as_ref()
                 .map(|x| x.id.clone())
                 .unwrap_or_else(|| before_win.id.clone());
-            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
+            set_trace_observed(&mut trace, after_win.as_ref());
+            let active_window_changed = after_win
+                .as_ref()
+                .map(|aw| !aw.same_identity(&before_win))
+                .unwrap_or(!after_wid.is_empty() && after_wid != before_win.id);
             let mut receipt = json!({
                 "ok": ok,
                 "from": [start_x, start_y],
@@ -3119,13 +3776,19 @@ pub(super) async fn execute_agent_tool(
             (receipt.to_string(), None, !ok)
         }
         "draw_path" => {
-            let wid = args.get("window_id").and_then(|v| v.as_str());
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
             let Some(strokes_val) = args.get("strokes") else {
                 return ("error: draw_path missing required `strokes` array".into(), None, true);
             };
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
@@ -3142,8 +3805,11 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
+            set_trace_target(&mut trace, &w);
             if !w.active {
-                let _ = backend.window_action(&w, WindowAction::Focus).await;
+                if backend.window_action(&w, WindowAction::Focus).await.unwrap_or(false) {
+                    mark_trace_focus_requested(&mut trace);
+                }
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             let before_win = if cfg.verify_enabled {
@@ -3297,8 +3963,12 @@ pub(super) async fn execute_agent_tool(
                 .as_ref()
                 .map(|x| x.id.clone())
                 .unwrap_or_else(|| before_win.id.clone());
-            let active_window_changed = !after_wid.is_empty() && after_wid != before_win.id;
-            let title_changed = after_title != before_win.title;
+            set_trace_observed(&mut trace, after_win.as_ref());
+            let active_window_changed = after_win
+                .as_ref()
+                .map(|aw| !aw.same_identity(&before_win))
+                .unwrap_or(!after_wid.is_empty() && after_wid != before_win.id);
+            let title_changed = !active_window_changed && after_title != before_win.title;
             let window_or_meta_changed = active_window_changed || title_changed || assess_confirmed;
             let visual_changed = stroke_changed == Some(true);
             let screen_changed = visual_changed || window_or_meta_changed;
@@ -4033,27 +4703,27 @@ mod tests {
         assert_eq!(parse_bare_nav_key_for_visual("down"), None);
         assert_eq!(parse_bare_nav_key_for_visual("Left side"), None);
         assert_eq!(
-            parse_send_keys_chord_value(&json!("Tab")),
-            vec![("Tab".into(), vec![])]
+            parse_and_validate_send_keys_chords(Some(&json!(["Tab"]))).unwrap(),
+            vec![("tab".into(), vec![])]
         );
         assert_eq!(
-            parse_send_keys_chord_value(&json!("ctrl+s")),
+            parse_and_validate_send_keys_chords(Some(&json!(["ctrl+s"]))).unwrap(),
             vec![("s".into(), vec!["ctrl".into()])]
         );
-        assert_eq!(
-            parse_send_keys_chord_value(&json!({"key": "a", "modifiers": ["ctrl"]})),
-            vec![("a".into(), vec!["ctrl".into()])]
+        assert!(
+            parse_and_validate_send_keys_chords(Some(&json!([{"key": "a", "modifiers": ["ctrl"]}]))).is_err(),
+            "misspelled `modifiers` field must be rejected before dispatch"
+        );
+        assert!(
+            parse_and_validate_send_keys_chords(Some(&json!([{"key": "s", "mods": "ctrl"}]))).is_err(),
+            "non-array `mods` string must be rejected before dispatch"
         );
         assert_eq!(
-            parse_send_keys_chord_value(&json!({"key": "s", "mods": "ctrl"})),
-            vec![("s".into(), vec!["ctrl".into()])]
+            parse_and_validate_send_keys_chords(Some(&json!([{"key": "Ctrl+Shift+S"}]))).unwrap(),
+            vec![("s".into(), vec!["ctrl".into(), "shift".into()])]
         );
         assert_eq!(
-            parse_send_keys_chord_value(&json!({"key": "Ctrl+Shift+S"})),
-            vec![("S".into(), vec!["ctrl".into(), "shift".into()])]
-        );
-        assert_eq!(
-            parse_send_keys_chord_value(&json!("ctrl++")),
+            parse_and_validate_send_keys_chords(Some(&json!(["ctrl++"]))).unwrap(),
             vec![("+".into(), vec!["ctrl".into()])]
         );
         assert_eq!(
@@ -4140,6 +4810,10 @@ mod tests {
         assert!(should_route_paste_via_literal_keys(true, "Hello Canvas"));
         assert!(!should_route_paste_via_literal_keys(false, "Hello Canvas"));
         assert!(!should_route_paste_via_literal_keys(true, ""));
+        // Embedded CR/LF/Tab must route via clipboard paste so `\0lit:` never sends extra Enter/Tab.
+        assert!(!should_route_paste_via_literal_keys(true, "line1\nline2"));
+        assert!(!should_route_paste_via_literal_keys(true, "line1\r"));
+        assert!(!should_route_paste_via_literal_keys(true, "col1\tcol2"));
         let long_text = "a".repeat(80);
         assert!(!should_route_paste_via_literal_keys(true, &long_text));
     }

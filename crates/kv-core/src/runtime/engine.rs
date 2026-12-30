@@ -70,6 +70,7 @@ pub struct TurnTelemetry {
     llm_calls: std::sync::Mutex<Vec<LlmCallProfile>>,
     tool_calls: std::sync::Mutex<Vec<ToolCallProfile>>,
     soft_hold: Arc<AtomicBool>,
+    soft_hold_epoch: Arc<AtomicU64>,
     soft_hold_notify: Arc<Notify>,
     sink: Option<ActivitySink>,
 }
@@ -84,6 +85,20 @@ impl TurnTelemetry {
         soft_hold_notify: Arc<Notify>,
         sink: Option<ActivitySink>,
     ) -> Self {
+        Self::with_sink_and_epoch(
+            soft_hold,
+            Arc::new(AtomicU64::new(0)),
+            soft_hold_notify,
+            sink,
+        )
+    }
+
+    pub(crate) fn with_sink_and_epoch(
+        soft_hold: Arc<AtomicBool>,
+        soft_hold_epoch: Arc<AtomicU64>,
+        soft_hold_notify: Arc<Notify>,
+        sink: Option<ActivitySink>,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
             actions: std::sync::Mutex::new(Vec::new()),
@@ -92,6 +107,7 @@ impl TurnTelemetry {
             llm_calls: std::sync::Mutex::new(Vec::new()),
             tool_calls: std::sync::Mutex::new(Vec::new()),
             soft_hold,
+            soft_hold_epoch,
             soft_hold_notify,
             sink,
         }
@@ -158,6 +174,14 @@ impl TurnTelemetry {
 
     /// Wait while soft-hold is active (user is speaking mid-turn; waiting to classify
     /// backchannel vs cancel/steer). Returns `false` if the turn is cancelled while waiting.
+    pub fn is_soft_held(&self) -> bool {
+        self.soft_hold.load(Ordering::Acquire)
+    }
+
+    pub fn soft_hold_epoch(&self) -> u64 {
+        self.soft_hold_epoch.load(Ordering::Acquire)
+    }
+
     pub async fn gate_action(&self, cancel: &CancellationToken) -> bool {
         loop {
             if cancel.is_cancelled() {
@@ -329,9 +353,11 @@ pub struct DesktopEngine {
     foreground_gate: Arc<ForegroundGate>,
     worker_proxy: Mutex<Option<WorkerPriorityProxy>>,
     async_worker: Arc<AtomicBool>,
-    active_cancel: Mutex<Option<CancellationToken>>,
-    active_telemetry: Mutex<Option<Arc<TurnTelemetry>>>,
+    /// Active foreground turn's cancel token and telemetry, paired under one lock so
+    /// superseding, interrupting, and cleaning up a turn are atomic with zero cross-turn race.
+    active_turn: Mutex<Option<(Arc<CancellationToken>, Arc<TurnTelemetry>)>>,
     soft_hold: Arc<AtomicBool>,
+    soft_hold_epoch: Arc<AtomicU64>,
     soft_hold_notify: Arc<Notify>,
     pending_visual_dirty: Arc<AtomicU8>,
     visual_dirty_epoch: Arc<AtomicU64>,
@@ -379,9 +405,9 @@ impl DesktopEngine {
             foreground_gate,
             worker_proxy: Mutex::new(None),
             async_worker,
-            active_cancel: Mutex::new(None),
-            active_telemetry: Mutex::new(None),
+            active_turn: Mutex::new(None),
             soft_hold: Arc::new(AtomicBool::new(false)),
+            soft_hold_epoch: Arc::new(AtomicU64::new(0)),
             soft_hold_notify: Arc::new(Notify::new()),
             pending_visual_dirty: Arc::new(AtomicU8::new(0)),
             visual_dirty_epoch: Arc::new(AtomicU64::new(0)),
@@ -789,11 +815,14 @@ impl DesktopEngine {
     }
 
     pub async fn is_busy(&self) -> bool {
-        self.active_cancel.lock().await.is_some()
+        self.active_turn.lock().await.is_some()
     }
 
     pub fn set_soft_hold(&self, hold: bool) {
-        self.soft_hold.store(hold, Ordering::Release);
+        let prev = self.soft_hold.swap(hold, Ordering::AcqRel);
+        if hold || prev != hold {
+            self.soft_hold_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if !hold {
             self.soft_hold_notify.notify_waiters();
         }
@@ -801,6 +830,10 @@ impl DesktopEngine {
 
     pub fn is_soft_held(&self) -> bool {
         self.soft_hold.load(Ordering::Acquire)
+    }
+
+    pub fn soft_hold_epoch(&self) -> u64 {
+        self.soft_hold_epoch.load(Ordering::Acquire)
     }
 
     /// Lock-free signal that earlier screenshots in `AgentSession` history may be stale.
@@ -826,11 +859,11 @@ impl DesktopEngine {
     }
 
     pub async fn active_actions_count(&self) -> usize {
-        self.active_telemetry
+        self.active_turn
             .lock()
             .await
             .as_ref()
-            .map(|t| t.actions_count())
+            .map(|(_, t)| t.actions_count())
             .unwrap_or(0)
     }
 
@@ -893,7 +926,7 @@ impl DesktopEngine {
         if !self.cfg.screen_prewarm {
             return false;
         }
-        if self.active_cancel.lock().await.is_some() {
+        if self.active_turn.lock().await.is_some() {
             return false;
         }
         let caps = self.kv.probe_capabilities().await;
@@ -1116,17 +1149,33 @@ impl DesktopEngine {
     pub async fn interrupt(&self, reason: &str) -> u64 {
         let t0 = Instant::now();
         self.foreground_gate.clear_speech_active();
+        let interrupted_turn = {
+            let mut slot = self.active_turn.lock().await;
+            let taken = slot.take();
+            if let Some((ref tok, _)) = taken {
+                self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                tok.cancel();
+            }
+            taken
+        };
+        // Release soft-hold ONLY after cancelling the active turn token so any task parked in
+        // `gate_action` / `confirm_foreground_and_gate` observes cancellation immediately upon
+        // wakeup instead of resuming and dispatching input.
         self.set_soft_hold(false);
         if let Some(h) = self.prewarm_handle.lock().await.take() {
             h.abort();
         }
         *self.prewarmed_screen.lock().await = None;
-        if let Some(tok) = self.active_cancel.lock().await.take() {
-            self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
-            tok.cancel();
-        }
         let _ = self.kv.interrupt_server("fast", reason).await;
-        let receipts = self.active_actions_count().await;
+        if interrupted_turn.is_some() && self.active_turn.lock().await.is_none() {
+            self.kv.set_steering(false).await;
+        }
+        // Read the interrupted turn's own telemetry rather than the shared slot, which may
+        // already be cleared or replaced by a newer turn after awaiting `interrupt_server`.
+        let receipts = interrupted_turn
+            .as_ref()
+            .map(|(_, tel)| tel.actions_count())
+            .unwrap_or(0);
         let mut tr = self.tracker.lock().await;
         tr.set_active_receipts(receipts);
         tr.interrupt();
@@ -1159,7 +1208,11 @@ impl DesktopEngine {
     }
 
     pub async fn reset_session(&self) {
+        if let Some((tok, _)) = self.active_turn.lock().await.take() {
+            tok.cancel();
+        }
         self.set_soft_hold(false);
+        self.kv.set_steering(false).await;
         self.kv.cancel_background().await;
         if let Some(h) = self.bg_compact_handle.lock().await.take() {
             h.abort();
@@ -1263,17 +1316,17 @@ impl DesktopEngine {
             };
         }
 
-        self.set_soft_hold(false);
-        self.kv.cancel_background().await;
-        let cancel = CancellationToken::new();
-        let telemetry = Arc::new(TurnTelemetry::with_sink(
+        let cancel_arc = Arc::new(CancellationToken::new());
+        let cancel = (*cancel_arc).clone();
+        let telemetry = Arc::new(TurnTelemetry::with_sink_and_epoch(
             self.soft_hold.clone(),
+            self.soft_hold_epoch.clone(),
             self.soft_hold_notify.clone(),
             self.activity_sink.clone(),
         ));
         let was_active = {
-            let mut slot = self.active_cancel.lock().await;
-            if let Some(old) = slot.replace(cancel.clone()) {
+            let mut slot = self.active_turn.lock().await;
+            if let Some((old, _)) = slot.replace((cancel_arc.clone(), telemetry.clone())) {
                 self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
                 old.cancel();
                 true
@@ -1281,7 +1334,11 @@ impl DesktopEngine {
                 false
             }
         };
-        *self.active_telemetry.lock().await = Some(telemetry.clone());
+        // Release soft-hold ONLY after atomically publishing the new turn and cancelling any
+        // superseded turn token so a held prior paste/Enter cannot wake and dispatch before
+        // cancellation is visible.
+        self.set_soft_hold(false);
+        self.kv.cancel_background().await;
         let is_steer = classified.mode == TurnMode::Steer || was_active;
         self.kv.set_steering(is_steer).await;
         if was_active {
@@ -1517,27 +1574,26 @@ impl DesktopEngine {
                         if let Some(reason) = self.take_pending_visual_dirty() {
                             agent.mark_visual_dirty(reason);
                         }
-                        let ares = agent
-                            .run_turn_with_audio(
-                                self.backend.as_ref(),
-                                &self.kv,
-                                &cfg,
-                                &classified.prompt,
-                                audio_data_url.as_deref(),
-                                handoff.as_deref(),
-                                handoff_image,
-                                focused.as_ref(),
-                                &others,
-                                None,
-                                recent_turns.as_deref(),
-                                is_steer,
-                                &self.workers,
-                                self.async_worker_enabled(),
-                                Some(&self.live_thinking),
-                                &telemetry,
-                                cancel.clone(),
-                            )
-                            .await;
+                        let ares = Box::pin(agent.run_turn_with_audio(
+                            self.backend.as_ref(),
+                            &self.kv,
+                            &cfg,
+                            &classified.prompt,
+                            audio_data_url.as_deref(),
+                            handoff.as_deref(),
+                            handoff_image,
+                            focused.as_ref(),
+                            &others,
+                            None,
+                            recent_turns.as_deref(),
+                            is_steer,
+                            &self.workers,
+                            self.async_worker_enabled(),
+                            Some(&self.live_thinking),
+                            &telemetry,
+                            cancel.clone(),
+                        ))
+                        .await;
                         TurnOutcome {
                             reply: ares.reply,
                             route: "controls->agent".into(),
@@ -1590,27 +1646,26 @@ impl DesktopEngine {
                 if let Some(reason) = self.take_pending_visual_dirty() {
                     agent.mark_visual_dirty(reason);
                 }
-                let ares = agent
-                    .run_turn_with_audio(
-                        self.backend.as_ref(),
-                        &self.kv,
-                        &cfg,
-                        &classified.prompt,
-                        audio_data_url.as_deref(),
-                        None,
-                        None,
-                        focused.as_ref(),
-                        &others,
-                        prewarmed,
-                        recent_turns.as_deref(),
-                        is_steer,
-                        &self.workers,
-                        self.async_worker_enabled(),
-                        Some(&self.live_thinking),
-                        &telemetry,
-                        cancel.clone(),
-                    )
-                    .await;
+                let ares = Box::pin(agent.run_turn_with_audio(
+                    self.backend.as_ref(),
+                    &self.kv,
+                    &cfg,
+                    &classified.prompt,
+                    audio_data_url.as_deref(),
+                    None,
+                    None,
+                    focused.as_ref(),
+                    &others,
+                    prewarmed,
+                    recent_turns.as_deref(),
+                    is_steer,
+                    &self.workers,
+                    self.async_worker_enabled(),
+                    Some(&self.live_thinking),
+                    &telemetry,
+                    cancel.clone(),
+                ))
+                .await;
                 TurnOutcome {
                     reply: ares.reply,
                     route: format!("{}->agent", route),
@@ -1638,7 +1693,25 @@ impl DesktopEngine {
             }
         };
 
-        let stats = self.kv.take_turn_stats().await;
+        let owns_turn = {
+            let mut slot = self.active_turn.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &cancel_arc))
+            {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        let stats = if owns_turn {
+            let s = self.kv.take_turn_stats().await;
+            self.kv.set_steering(false).await;
+            s
+        } else {
+            kv_client::TurnKvStats::default()
+        };
         outcome.elapsed_ms = t0.elapsed().as_millis() as u64;
         outcome.ttfa_ms = telemetry.ttfa_ms().unwrap_or(if stats.first_ttft_ms > 0 {
             stats.first_ttft_ms
@@ -1655,13 +1728,6 @@ impl DesktopEngine {
         outcome.codesign_active = stats.codesign_active;
         outcome.cancelled = cancel.is_cancelled();
         outcome.profile = telemetry.snapshot_profile();
-
-        {
-            let mut slot = self.active_cancel.lock().await;
-            *slot = None;
-        }
-        *self.active_telemetry.lock().await = None;
-        self.kv.set_steering(false).await;
         if !outcome.cancelled {
             self.tracker.lock().await.complete(&outcome.reply);
             if !matches!(

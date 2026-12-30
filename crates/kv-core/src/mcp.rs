@@ -1,7 +1,8 @@
 use crate::grounding::overlay::annotate_window_ruler_0_to_1000;
 use crate::planner::agent::{
     assemble_send_keys_chords, attach_ui_diff, compile_draw_strokes, format_visible_controls,
-    is_destructive_gui_target, parse_completed_strokes_from_err, parse_window_bounds,
+    is_destructive_gui_target, parse_and_validate_send_keys_chords,
+    parse_completed_strokes_from_err, parse_optional_window_id, parse_window_bounds,
     project_control_rows, resolve_window_arg,
 };
 use crate::planner::worker::{expand_path, open_workspace_file};
@@ -152,6 +153,27 @@ impl McpServer {
             .clone()
     }
 
+    /// Re-check pause state AND active foreground voice turn right before OS focus/input side effects.
+    /// Returns `(reason, is_paused, foreground_active)` so callers report both flags truthfully.
+    fn actuation_block_reason(&self) -> Option<(String, bool, bool)> {
+        let paused = self.is_paused();
+        let fg_active = self
+            .foreground_gate
+            .as_ref()
+            .is_some_and(|g| g.is_active());
+        if let Some(reason) = paused {
+            return Some((format!("desktop bridge paused: {}", reason), true, fg_active));
+        }
+        if fg_active {
+            return Some((
+                "foreground voice turn is active; deferred worker actuation".into(),
+                false,
+                true,
+            ));
+        }
+        None
+    }
+
     /// Parse and process one JSON-RPC 2.0 request/notification line.
     /// Returns `None` for notifications (requests without an `id`), per JSON-RPC 2.0 spec.
     pub async fn handle_rpc_line(&self, raw_line: &str) -> Option<Value> {
@@ -282,6 +304,17 @@ impl McpServer {
                         "paused": true,
                         "reason": reason,
                         "hint": "Session is paused by safety stop or physical takeover. Call `session_resume` to re-enable desktop actuation."
+                    }),
+                    true,
+                );
+            }
+            if self.foreground_gate.as_ref().is_some_and(|g| g.is_active()) {
+                return mcp_tool_json(
+                    json!({
+                        "ok": false,
+                        "paused": false,
+                        "foreground_active": true,
+                        "error": "foreground voice turn is active; deferred worker actuation"
                     }),
                     true,
                 );
@@ -1051,7 +1084,22 @@ impl McpServer {
                 mcp_tool_json(out, !ok)
             }
             "send_keys" => {
-                let wid = args.get("window_id").and_then(|v| v.as_str());
+                let wid = match parse_optional_window_id(args) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_json(json!({"ok": false, "error": e}), true),
+                };
+                let raw_chords = match parse_and_validate_send_keys_chords(args.get("chords")) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_json(json!({"ok": false, "error": e}), true),
+                };
+                let text = args.get("text").and_then(|v| v.as_str());
+                let chords = assemble_send_keys_chords(text, raw_chords);
+                if chords.is_empty() {
+                    return mcp_tool_json(
+                        json!({"ok": false, "error": "provide `text` or `chords`"}),
+                        true,
+                    );
+                }
                 let Some(w) = resolve_window_arg(self.backend.as_ref(), wid).await else {
                     return mcp_tool_json(json!({"ok": false, "error": "window not found"}), true);
                 };
@@ -1061,19 +1109,58 @@ impl McpServer {
                         true,
                     );
                 }
-                let mut raw_chords: Vec<(String, Vec<String>)> = Vec::new();
-                if let Some(arr) = args.get("chords").and_then(|v| v.as_array()) {
-                    for c in arr {
-                        raw_chords.extend(
-                            crate::planner::agent::guardrails::parse_send_keys_chord_value(c),
+                if !w.active {
+                    if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                        return mcp_tool_json(
+                            json!({"ok": false, "window_id": w.id, "dispatched": 0, "paused": is_paused, "foreground_active": fg_active, "error": format!("skipped send_keys focus: {}", reason)}),
+                            true,
+                        );
+                    }
+                    let focused = match self.backend.window_action(&w, WindowAction::Focus).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return mcp_tool_json(
+                                json!({"ok": false, "window_id": w.id, "dispatched": 0, "error": e.to_string()}),
+                                true,
+                            );
+                        }
+                    };
+                    if !focused {
+                        return mcp_tool_json(
+                            json!({"ok": false, "window_id": w.id, "dispatched": 0, "error": "failed to focus target window before send_keys"}),
+                            true,
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                        return mcp_tool_json(
+                            json!({"ok": false, "window_id": w.id, "dispatched": 0, "paused": is_paused, "foreground_active": fg_active, "error": format!("skipped send_keys: {}", reason)}),
+                            true,
                         );
                     }
                 }
-                let text = args.get("text").and_then(|v| v.as_str());
-                let chords = assemble_send_keys_chords(text, raw_chords);
-                if chords.is_empty() {
+                if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
                     return mcp_tool_json(
-                        json!({"ok": false, "error": "provide `text` or `chords`"}),
+                        json!({"ok": false, "window_id": w.id, "dispatched": 0, "paused": is_paused, "foreground_active": fg_active, "error": format!("skipped send_keys: {}", reason)}),
+                        true,
+                    );
+                }
+                let active_ok = self
+                    .backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && !x.id.is_empty()))
+                    .is_some_and(|aw| aw.same_identity(&w));
+                if !active_ok {
+                    return mcp_tool_json(
+                        json!({"ok": false, "window_id": w.id, "dispatched": 0, "error": "target window is not active foreground before send_keys"}),
+                        true,
+                    );
+                }
+                if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                    return mcp_tool_json(
+                        json!({"ok": false, "window_id": w.id, "dispatched": 0, "paused": is_paused, "foreground_active": fg_active, "error": format!("skipped send_keys: {}", reason)}),
                         true,
                     );
                 }
@@ -1093,9 +1180,19 @@ impl McpServer {
                 mcp_tool_json(out, !ok)
             }
             "paste_text" => {
-                let wid = args.get("window_id").and_then(|v| v.as_str());
-                let Some(text) = args.get("text").and_then(|v| v.as_str()) else {
-                    return mcp_tool_json(json!({"ok": false, "error": "missing `text`"}), true);
+                let wid = match parse_optional_window_id(args) {
+                    Ok(v) => v,
+                    Err(e) => return mcp_tool_json(json!({"ok": false, "error": e}), true),
+                };
+                let Some(text) = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return mcp_tool_json(
+                        json!({"ok": false, "error": "missing or empty `text`"}),
+                        true,
+                    );
                 };
                 let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
                 let Some(w) = resolve_window_arg(self.backend.as_ref(), wid).await else {
@@ -1107,31 +1204,172 @@ impl McpServer {
                         true,
                     );
                 }
-                let (mut ok, mut backend_err) = match self.backend.paste_text(&w, text).await {
-                    Ok(b) => (b, None),
-                    Err(e) => (false, Some(e.to_string())),
-                };
-                if ok && submit {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    match self
-                        .backend
-                        .send_keys(&w, &[("enter".into(), vec![])])
-                        .await
-                    {
-                        Ok(b) => ok = b,
+                if !w.active {
+                    if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                        return mcp_tool_json(
+                            json!({
+                                "ok": false,
+                                "window_id": w.id,
+                                "input_dispatched": false,
+                                "submit_dispatched": false,
+                                "paused": is_paused,
+                                "foreground_active": fg_active,
+                                "error": format!("skipped paste_text focus: {}", reason),
+                                "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            }),
+                            true,
+                        );
+                    }
+                    let focused = match self.backend.window_action(&w, WindowAction::Focus).await {
+                        Ok(b) => b,
                         Err(e) => {
+                            return mcp_tool_json(
+                                json!({
+                                    "ok": false,
+                                    "window_id": w.id,
+                                    "input_dispatched": false,
+                                    "submit_dispatched": false,
+                                    "error": e.to_string(),
+                                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                                }),
+                                true,
+                            );
+                        }
+                    };
+                    if !focused {
+                        return mcp_tool_json(
+                            json!({
+                                "ok": false,
+                                "window_id": w.id,
+                                "input_dispatched": false,
+                                "submit_dispatched": false,
+                                "error": "failed to focus target window before paste_text",
+                                "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            }),
+                            true,
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let fg_before = self
+                    .backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && !x.id.is_empty()));
+                if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                    return mcp_tool_json(
+                        json!({
+                            "ok": false,
+                            "window_id": w.id,
+                            "input_dispatched": false,
+                            "submit_dispatched": false,
+                            "paused": is_paused,
+                            "foreground_active": fg_active,
+                            "active_window_id": fg_before.as_ref().map(|aw| aw.id.clone()),
+                            "active_window_changed": false,
+                            "error": format!("skipped paste_text: {}", reason),
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                        }),
+                        true,
+                    );
+                }
+                if fg_before.as_ref().is_none_or(|aw| !aw.same_identity(&w)) {
+                    return mcp_tool_json(
+                        json!({
+                            "ok": false,
+                            "window_id": w.id,
+                            "input_dispatched": false,
+                            "submit_dispatched": false,
+                            "active_window_id": fg_before.as_ref().map(|aw| aw.id.clone()),
+                            "active_window_changed": false,
+                            "error": "target window is not active foreground; skipped paste_text",
+                            "elapsed_ms": t0.elapsed().as_millis() as u64,
+                        }),
+                        true,
+                    );
+                }
+                let (input_dispatched, mut backend_err) =
+                    match self.backend.paste_text(&w, text).await {
+                        Ok(b) => (b, None),
+                        Err(e) => (false, Some(e.to_string())),
+                    };
+                let mut ok = input_dispatched;
+                let mut submit_dispatched = false;
+                let mut submit_block_flags: Option<(bool, bool)> = None;
+                if input_dispatched && submit {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                        ok = false;
+                        submit_block_flags = Some((is_paused, fg_active));
+                        backend_err = Some(format!(
+                            "skipped submit Enter after paste_text: {}",
+                            reason
+                        ));
+                    } else {
+                        let fg_submit = self
+                            .backend
+                            .list_windows(true, false)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|x| x.active && !x.id.is_empty()));
+                        if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason()
+                        {
                             ok = false;
-                            backend_err = Some(e.to_string());
+                            submit_block_flags = Some((is_paused, fg_active));
+                            backend_err = Some(format!(
+                                "skipped submit Enter after paste_text: {}",
+                                reason
+                            ));
+                        } else if fg_submit.as_ref().is_none_or(|aw| !aw.same_identity(&w)) {
+                            ok = false;
+                            backend_err = Some(
+                                "target window lost foreground during paste_text; skipped submit Enter"
+                                    .to_string(),
+                            );
+                        } else {
+                            match self
+                                .backend
+                                .send_keys(&w, &[("enter".into(), vec![])])
+                                .await
+                            {
+                                Ok(b) => {
+                                    submit_dispatched = b;
+                                    if !b {
+                                        ok = false;
+                                    }
+                                }
+                                Err(e) => {
+                                    ok = false;
+                                    backend_err = Some(e.to_string());
+                                }
+                            }
                         }
                     }
                 }
+                let observed = self
+                    .backend
+                    .list_windows(true, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|x| x.active && !x.id.is_empty()));
+                let active_window_changed = input_dispatched
+                    && observed.as_ref().is_some_and(|aw| !aw.same_identity(&w));
                 let mut out = json!({
                     "ok": ok,
                     "window_id": w.id,
                     "chars": text.chars().count(),
                     "submit": submit,
+                    "input_dispatched": input_dispatched,
+                    "submit_dispatched": submit_dispatched,
+                    "active_window_id": observed.as_ref().map(|aw| aw.id.clone()),
+                    "active_window_changed": active_window_changed,
                     "elapsed_ms": t0.elapsed().as_millis() as u64,
                 });
+                if let Some((is_paused, fg_active)) = submit_block_flags {
+                    out["paused"] = json!(is_paused);
+                    out["foreground_active"] = json!(fg_active);
+                }
                 if let Some(err) = backend_err {
                     out["error"] = json!(err);
                 }
