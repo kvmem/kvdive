@@ -6,18 +6,18 @@
   <title>KV-Dive — Native Rust Full-Duplex Desktop Agent</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080c14'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2310b981'/%3E%3C/svg%3E" />
   <link rel="canonical" href="https://kvmem.github.io/kvdive/" />
-  <meta name="description" content="Single native Rust binary for Windows & Linux. 3.88x faster with KVMem co-design, 0ms mid-flight steer, single-GPU dual brain, and OS visual safety gate." />
+  <meta name="description" content="Single native Rust binary for Windows 10/11 &amp; Linux X11. 3.88x faster with KVMem co-design, 96–99% KV reuse, 0ms barge-in steer, HUD 2.0 click-through, declarative routines, and 16-tool MCP server." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://kvmem.github.io/kvdive/" />
   <meta property="og:title" content="KV-Dive — Native Rust Full-Duplex Desktop Agent" />
-  <meta property="og:description" content="3.88x faster with KVMem co-design, 0ms mid-flight steer, single-GPU dual brain, and 16-tool MCP server for Claude Code & Codex." />
+  <meta property="og:description" content="3.88x faster with KVMem, 96–99% KV reuse, 0ms barge-in steer, HUD 2.0 click-through, declarative routines, file undo, and 3-line MCP setup for Claude Code &amp; Codex." />
   <meta property="og:image" content="https://kvmem.github.io/kvdive/assets/hero-banner.svg" />
   <meta name="twitter:card" content="summary_large_image" />
   <style>
     :root {
       --bg: #080c14;
       --surface: rgba(18, 25, 38, 0.72);
-      --surface-solid: #111827;
+      --surface-strong: rgba(15, 22, 35, 0.88);
       --border: rgba(255, 255, 255, 0.10);
       --text: #f8fafc;
       --muted: #94a3b8;
@@ -35,30 +35,39 @@
     body {
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
       background:
-        radial-gradient(900px 520px at 12% -5%, rgba(16, 185, 129, 0.14), transparent 65%),
-        radial-gradient(800px 520px at 88% 8%, rgba(56, 189, 248, 0.12), transparent 65%),
+        radial-gradient(920px 540px at 12% -5%, rgba(16, 185, 129, 0.15), transparent 65%),
+        radial-gradient(840px 520px at 88% 6%, rgba(56, 189, 248, 0.12), transparent 65%),
+        radial-gradient(700px 420px at 50% 42%, rgba(168, 85, 247, 0.06), transparent 70%),
         var(--bg);
       color: var(--text);
       line-height: 1.6;
       -webkit-font-smoothing: antialiased;
     }
     a { color: inherit; text-decoration: none; }
+    code {
+      font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #cbd5e1;
+    }
     .container { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
 
     /* Nav */
     nav {
       position: sticky; top: 0; z-index: 40;
       backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
-      background: rgba(8, 12, 20, 0.72);
+      background: rgba(8, 12, 20, 0.74);
       border-bottom: 1px solid var(--border);
     }
     .nav-inner {
       display: flex; align-items: center; justify-content: space-between;
-      height: 64px;
+      height: 64px; gap: 16px;
     }
     .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -0.02em; }
     .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 14px var(--emerald); }
-    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; color: var(--muted); }
+    .nav-links { display: flex; align-items: center; gap: 20px; font-size: 14px; color: var(--muted); }
     .nav-links a:hover { color: var(--text); }
     .btn {
       display: inline-flex; align-items: center; gap: 8px;
@@ -82,31 +91,52 @@
       margin-bottom: 22px;
     }
     .hero h1 {
-      font-size: clamp(38px, 6vw, 64px); font-weight: 800; letter-spacing: -0.035em;
-      line-height: 1.08; max-width: 900px; margin: 0 auto 20px;
+      font-size: clamp(36px, 5.6vw, 62px); font-weight: 800; letter-spacing: -0.035em;
+      line-height: 1.08; max-width: 920px; margin: 0 auto 20px;
       background: linear-gradient(180deg, #ffffff 35%, #94a3b8 100%);
       -webkit-background-clip: text; -webkit-text-fill-color: transparent;
     }
     .hero p {
-      font-size: 18px; color: var(--muted); max-width: 720px; margin: 0 auto 30px;
+      font-size: 18px; color: var(--muted); max-width: 740px; margin: 0 auto 30px;
     }
     .hero-cta { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-bottom: 44px; }
     .stats-grid {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; max-width: 960px; margin: 0 auto;
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; max-width: 1020px; margin: 0 auto;
     }
     .stat-card {
       background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
       padding: 18px 16px; text-align: left; backdrop-filter: blur(12px);
     }
-    .stat-val { font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
-    .stat-lbl { font-size: 13px; color: var(--muted); margin-top: 2px; }
+    .stat-val { font-size: 26px; font-weight: 800; letter-spacing: -0.025em; line-height: 1.15; }
+    .stat-val-compact { font-size: 19px; line-height: 1.3; padding-top: 3px; }
+    .stat-lbl { font-size: 13px; color: var(--muted); margin-top: 4px; }
 
     /* Sections */
-    section { padding: 56px 0; }
-    .sec-head { margin-bottom: 28px; }
+    section { padding: 54px 0; }
+    .sec-head { margin-bottom: 26px; }
     .sec-eyebrow { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--emerald); margin-bottom: 8px; }
     .sec-title { font-size: clamp(26px, 3.6vw, 36px); font-weight: 800; letter-spacing: -0.025em; margin-bottom: 10px; }
-    .sec-desc { color: var(--muted); max-width: 720px; font-size: 15px; }
+    .sec-desc { color: var(--muted); max-width: 760px; font-size: 15px; }
+
+    /* Spotlight Card (Complex CU + HUD 2.0) */
+    .spotlight-card {
+      display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 24px; align-items: center;
+      background: linear-gradient(145deg, rgba(16, 185, 129, 0.09), rgba(18, 25, 38, 0.82) 48%, rgba(56, 189, 248, 0.08));
+      border: 1px solid rgba(52, 211, 153, 0.30); border-radius: 22px;
+      padding: 22px; backdrop-filter: blur(16px); box-shadow: 0 24px 80px rgba(0, 0, 0, 0.42);
+    }
+    .spotlight-media {
+      background: #070a10; border-radius: 14px; padding: 10px; border: 1px solid rgba(255,255,255,0.08);
+    }
+    .spotlight-media img { width: 100%; border-radius: 10px; display: block; }
+    .spotlight-body h3 { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; margin-bottom: 10px; }
+    .spotlight-body p { font-size: 14px; color: var(--muted); margin-bottom: 16px; }
+    .feature-list { list-style: none; display: flex; flex-direction: column; gap: 10px; margin-bottom: 18px; }
+    .feature-list li {
+      font-size: 13.5px; color: #e2e8f0; padding: 10px 12px; border-radius: 12px;
+      background: rgba(8, 12, 20, 0.65); border: 1px solid var(--border);
+    }
+    .feature-list strong { color: #6ee7b7; }
 
     /* Interactive Demo Switcher */
     .demo-shell {
@@ -117,13 +147,13 @@
       display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 16px;
       border-bottom: 1px solid var(--border); background: rgba(10, 15, 25, 0.7);
     }
-    .demo-tab {
+    .demo-tab, .qs-tab {
       padding: 9px 14px; border-radius: 11px; font-size: 13px; font-weight: 600;
       color: var(--muted); background: transparent; border: 1px solid transparent;
       cursor: pointer; transition: all 0.16s ease;
     }
-    .demo-tab:hover { color: var(--text); background: rgba(255,255,255,0.05); }
-    .demo-tab.active {
+    .demo-tab:hover, .qs-tab:hover { color: var(--text); background: rgba(255,255,255,0.05); }
+    .demo-tab.active, .qs-tab.active {
       color: var(--text); background: rgba(16, 185, 129, 0.16);
       border-color: rgba(52, 211, 153, 0.45);
     }
@@ -167,35 +197,56 @@
     .bar-fill { height: 100%; border-radius: 10px; transition: width 0.35s cubic-bezier(0.22,1,0.36,1), background 0.35s; }
     .bar-legend { display: flex; justify-content: space-between; font-size: 12px; color: var(--dim); }
 
-    /* Two-column Cards */
-    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+    /* Interactive Quickstart Shell */
+    .qs-grid { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 18px; align-items: stretch; }
+    .qs-shell {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
+      overflow: hidden; backdrop-filter: blur(14px); display: flex; flex-direction: column;
+    }
+    .qs-tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 16px;
+      border-bottom: 1px solid var(--border); background: rgba(10, 15, 25, 0.72);
+    }
+    .qs-body { padding: 20px; display: flex; flex-direction: column; gap: 12px; flex: 1; }
+    .qs-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .qs-header h3 { font-size: 18px; margin-bottom: 4px; }
+    .qs-header p { font-size: 13.5px; color: var(--muted); }
+    .qs-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-top: auto; padding-top: 6px; font-size: 13px; color: var(--muted); }
+    .qs-foot a { color: var(--sky); font-weight: 600; }
+    .qs-foot a:hover { text-decoration: underline; }
+
+    /* Cards & Code */
     .card {
-      background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
-      padding: 24px; backdrop-filter: blur(12px);
+      background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
+      padding: 22px; backdrop-filter: blur(12px);
     }
     .card h3 { font-size: 18px; margin-bottom: 10px; }
     .card p { font-size: 14px; color: var(--muted); margin-bottom: 14px; }
     pre {
       background: #070a10; border: 1px solid var(--border); border-radius: 12px;
-      padding: 16px; overflow-x: auto; font-size: 13px; color: #a7f3d0;
+      padding: 16px; overflow-x: auto; font-size: 13px; line-height: 1.55; color: #a7f3d0;
       font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
     }
-    .copy-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 
     /* Benchmark Table */
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
     th, td { text-align: left; padding: 13px 14px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
     .ok { color: #34d399; font-weight: 700; }
+    .table-cta {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+      margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); font-size: 13.5px; color: var(--muted);
+    }
 
     footer {
       border-top: 1px solid var(--border); padding: 34px 0 48px; color: var(--dim);
       font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
     }
+    footer a:hover { color: var(--text); }
 
-    @media (max-width: 860px) {
+    @media (max-width: 900px) {
       .stats-grid { grid-template-columns: repeat(2, 1fr); }
-      .waterfall-card, .grid-2 { grid-template-columns: 1fr; }
+      .spotlight-card, .waterfall-card, .qs-grid { grid-template-columns: 1fr; }
       .nav-links { display: none; }
     }
   </style>
@@ -205,13 +256,14 @@
     <div class="container nav-inner">
       <a class="brand" href="#"><span class="brand-dot"></span>KV-Dive</a>
       <div class="nav-links">
+        <a href="#spotlight">HUD 2.0 &amp; CU</a>
         <a href="#demos">1× Demos</a>
-        <a href="#latency">Latency Stack</a>
         <a href="#quickstart">Quick Start</a>
         <a href="#benchmarks">Benchmarks</a>
+        <a href="https://github.com/kvmem/kvdive/blob/main/docs/performance-tuning.md">Tuning Matrix</a>
       </div>
       <div style="display:flex;gap:10px;">
-        <a class="btn" href="https://github.com/kvmem/kvdive/releases">Releases</a>
+        <a class="btn" href="https://github.com/kvmem/kvdive/blob/main/README.zh-CN.md">中文</a>
         <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">★ Star on GitHub</a>
       </div>
     </div>
@@ -219,33 +271,67 @@
 
   <main class="container">
     <section class="hero">
-      <div class="pill">NATIVE RUST · WINDOWS 10/11 &amp; LINUX X11 · MIT LICENSE</div>
+      <div class="pill">NATIVE RUST · WINDOWS 10/11 &amp; LINUX X11 · ZERO-GPU OR LOCAL KVMEM · MIT</div>
       <h1>Sub-Second, Full-Duplex Desktop Agent in One Rust Binary</h1>
       <p>
-        Built from OS-level DXGI/XDamage capture up to KVMem prefix caching.
-        Run locally on one consumer GPU or give Claude Code &amp; Codex native desktop hands in 30 seconds.
+        Control Windows 10/11 and Linux X11 by voice, chat, declarative routines, or MCP.
+        Start zero-GPU with Anthropic/OpenAI in 30 seconds — or unlock 3.88× local speedups with KVMem co-design.
       </p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">View on GitHub</a>
-        <a class="btn" href="#quickstart">3-Line Claude Code / Codex MCP</a>
-        <a class="btn" href="https://github.com/kvmem/kvdive/blob/main/README.zh-CN.md">中文文档</a>
+        <a class="btn" href="#quickstart">30s Quick Start &amp; MCP</a>
+        <a class="btn" href="https://github.com/kvmem/kvdive/blob/main/docs/performance-tuning.md">Hardware Tuning Matrix</a>
+        <a class="btn" href="https://github.com/kvmem/kvdive/blob/main/README.zh-CN.md">简体中文文档</a>
       </div>
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-val" style="color:var(--emerald)">3.88×</div>
-          <div class="stat-lbl">Faster w/ KVMem (14.5s vs 56.1s)</div>
+          <div class="stat-lbl">KV-Cache Speedup (14.5s vs 56.1s)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val" style="color:var(--sky)">96–99%</div>
+          <div class="stat-lbl">Live KV Prefix Reuse (kverr=0)</div>
         </div>
         <div class="stat-card">
           <div class="stat-val" style="color:var(--purple)">0 ms</div>
           <div class="stat-lbl">Mid-Flight Barge-In &amp; Steer</div>
         </div>
         <div class="stat-card">
-          <div class="stat-val" style="color:var(--sky)">33 ms</div>
-          <div class="stat-lbl">Win11 3.2K DXGI (0 MiB dGPU)</div>
+          <div class="stat-val stat-val-compact" style="color:var(--amber)">Linux 28/28 · Win11 25/29</div>
+          <div class="stat-lbl">Verified Desktop Eval (orphans=0)</div>
         </div>
-        <div class="stat-card">
-          <div class="stat-val" style="color:var(--amber)">467 / 467</div>
-          <div class="stat-lbl">Cross-Platform Rust Tests</div>
+      </div>
+    </section>
+
+    <section id="spotlight">
+      <div class="sec-head">
+        <div class="sec-eyebrow">Complex Computer Use + HUD 2.0 Spotlight</div>
+        <h2 class="sec-title">3 Hard Visual Tasks in 20.1 Seconds — 1× Real Speed</h2>
+        <p class="sec-desc">
+          Pure-pixel canvas grounding, native right-click context menus, and a click-passthrough HUD 2.0 with live mic meter and KV-reuse badge.
+        </p>
+      </div>
+
+      <div class="spotlight-card">
+        <div class="spotlight-media">
+          <img src="assets/demos/06_phase3_complex_hud2_1x.gif" alt="20.1s 1x real-speed KV-Dive Phase 3 complex Computer Use and HUD 2.0 showcase: S05 HUD click-through, V05 pure-canvas node wiring, V06 Kanban drag and right-click context menu" />
+        </div>
+        <div class="spotlight-body">
+          <h3>HUD 2.0 Click-Through + Pure-Canvas Precision</h3>
+          <p>
+            Recorded uncut at 1.0× real speed on Linux X11 with Qwen4-35B-A3B and KVMem co-design — zero DOM hints, zero speedup.
+          </p>
+          <ul class="feature-list">
+            <li><strong>S05 · HUD 2.0 Click-Through:</strong> Top-right translucent HUD streams live mic level &amp; KV hit rate while passing clicks straight through to targets underneath.</li>
+            <li><strong>V05 · Pure-Canvas Node Wiring:</strong> Grounds coordinates, drags nodes, and wires connectors on a pure pixel canvas.</li>
+            <li><strong>V06 · Kanban Drag &amp; Context Menu:</strong> Moves cards across columns and drives native right-click context menus cleanly.</li>
+          </ul>
+          <div class="metric-chips">
+            <span class="chip">20.1s · 3 Tasks @ 1×</span>
+            <span class="chip">HUD Click-Through</span>
+            <span class="chip">Adaptive VAD + ASR Repair</span>
+            <span class="chip">Phase 3: 15/18</span>
+          </div>
         </div>
       </div>
     </section>
@@ -261,12 +347,13 @@
 
       <div class="demo-shell">
         <div class="demo-tabs" id="demoTabs">
-          <button class="demo-tab active" data-id="fullday">79s Full-Day Workflow</button>
-          <button class="demo-tab" data-id="split">3.88× Split-Screen Speedup</button>
-          <button class="demo-tab" data-id="dual">Single-GPU Dual Brain</button>
-          <button class="demo-tab" data-id="arch">4-Node Excalidraw Architecture</button>
-          <button class="demo-tab" data-id="steer">0 ms Mid-Flight Steer</button>
-          <button class="demo-tab" data-id="safety">OS Visual Safety Gate</button>
+          <button type="button" class="demo-tab active" data-id="fullday">79s Full-Day Workflow</button>
+          <button type="button" class="demo-tab" data-id="hud2">20.1s Complex CU + HUD 2.0</button>
+          <button type="button" class="demo-tab" data-id="split">3.88× Split-Screen Speedup</button>
+          <button type="button" class="demo-tab" data-id="dual">Single-GPU Dual Brain</button>
+          <button type="button" class="demo-tab" data-id="arch">4-Node Excalidraw</button>
+          <button type="button" class="demo-tab" data-id="steer">0 ms Mid-Flight Steer</button>
+          <button type="button" class="demo-tab" data-id="safety">OS Visual Safety Gate</button>
         </div>
         <div class="demo-stage">
           <img id="demoImg" src="assets/demos/00_full_day_workflow_1x.gif" alt="KV-Dive 79-second uncut 1x full-day workflow demo" />
@@ -286,12 +373,60 @@
       </div>
     </section>
 
+    <section id="quickstart">
+      <div class="sec-head">
+        <div class="sec-eyebrow">Interactive Quick Start</div>
+        <h2 class="sec-title">Zero-GPU Cloud, Local GPU, MCP, or Routines in 30 Seconds</h2>
+        <p class="sec-desc">
+          Pick a workflow tab below. Ships for Windows 10/11 (WinGet, Scoop, ZIP) and Linux X11 (.deb, AppImage, tarball).
+        </p>
+      </div>
+
+      <div class="qs-grid">
+        <div class="qs-shell">
+          <div class="qs-tabs" id="qsTabs" role="tablist">
+            <button type="button" class="qs-tab active" role="tab" aria-selected="true" data-qs="cloud">30s Zero-GPU Cloud</button>
+            <button type="button" class="qs-tab" role="tab" aria-selected="false" data-qs="local">Local GPU + KVMem</button>
+            <button type="button" class="qs-tab" role="tab" aria-selected="false" data-qs="mcp">3-Line Claude Code / Codex MCP</button>
+            <button type="button" class="qs-tab" role="tab" aria-selected="false" data-qs="routines">Declarative Routines &amp; Undo</button>
+          </div>
+          <div class="qs-body">
+            <div class="qs-header">
+              <div>
+                <h3 id="qsTitle">30-Second Zero-GPU Cloud Setup</h3>
+                <p id="qsDesc">0 MiB VRAM needed. Built-in presets for Anthropic (auto &lt;=3 prompt cache breakpoints), OpenAI, DeepSeek, DashScope, and OpenRouter.</p>
+              </div>
+              <button type="button" class="btn" id="copyQsBtn" style="padding:6px 12px;font-size:12px;white-space:nowrap;">Copy</button>
+            </div>
+            <pre id="qsCode"># Windows: winget install --id KVMem.KVDive -e   (or Scoop / Release ZIP)
+# Linux:   sudo apt install ./kv-dive_&lt;ver&gt;_amd64.deb  (or AppImage)
+
+kv-dive init --preset anthropic --yes   # or: openai | dashscope | deepseek | openrouter
+kv-dive doctor
+kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --chat)</pre>
+            <div class="qs-foot">
+              <span id="qsNote">Works on Windows 10/11 &amp; Linux X11 (macOS deferred in #41).</span>
+              <a id="qsLink" href="https://github.com/kvmem/kvdive/blob/main/README.md">Read README →</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>OS-Level Safety Gate &amp; File Rollback</h3>
+          <p>
+            Destructive clicks freeze behind an orange-red highlight frame + physical-click Confirm Sheet (<code>DIVE_CONFIRM_GATE=1</code>). Workspace edits snapshot automatically for instant <code>kv-dive undo</code> and <code>kv-dive audit</code> inspection.
+          </p>
+          <img src="assets/demos/05_safety_confirm_gate_1x.gif" alt="KV-Dive OS visual confirm gate live demo" style="width:100%;border-radius:12px;border:1px solid rgba(245,158,11,0.45);" />
+        </div>
+      </div>
+    </section>
+
     <section id="latency">
       <div class="sec-head">
         <div class="sec-eyebrow">Interactive Latency Breakdown</div>
         <h2 class="sec-title">Where Does a 4.2 s Desktop Step Go?</h2>
         <p class="sec-desc">
-          Toggle each KV-Dive optimization layer to inspect measured latency reductions from a stock screenshot-loop agent down to sub-second interactive control.
+          Toggle each KV-Dive + KVMem co-design optimization to inspect measured latency reductions from a stock screenshot loop down to sub-second control.
         </p>
       </div>
 
@@ -299,29 +434,29 @@
         <div class="toggle-list" id="optToggles">
           <div class="opt-toggle on" data-ms="1850">
             <div>
-              <div class="opt-title">KVMem Pinned Prefix &amp; 64K Sparse Paging</div>
-              <div class="opt-sub">95–97% KV hit across multi-step visual loops; 0 inter-task cold recomputes</div>
+              <div class="opt-title">KVMem Pinned Prefix (<code>kv_pin</code> #595) &amp; 64K Sparse Paging</div>
+              <div class="opt-sub">94–99% KV hit across multi-step loops; 0 inter-task cold recomputes</div>
             </div>
             <div class="opt-save">-1,850 ms</div>
           </div>
           <div class="opt-toggle on" data-ms="780">
             <div>
-              <div class="opt-title">Speculative SpeechStart Prefill + Vision Pre-Encode</div>
-              <div class="opt-sub">Overlaps screen prefill &amp; ViT encoding while you finish speaking (0 ms vision hit)</div>
+              <div class="opt-title">Speculative <code>/v1/vision/preencode</code> (#598) + SpeechStart Prefill</div>
+              <div class="opt-sub">Cuts chat-blocking vision encode latency by -63.1% before chat arrives</div>
             </div>
             <div class="opt-save">-780 ms</div>
           </div>
           <div class="opt-toggle on" data-ms="510">
             <div>
               <div class="opt-title">Native DXGI / XDamage + 25 ms Event-Driven Settle</div>
-              <div class="opt-sub">Replaces fixed blind sleeps &amp; slow GDI BitBlt (84 ms → 33 ms on 3.2K Win11)</div>
+              <div class="opt-sub">Replaces blind sleeps &amp; slow GDI BitBlt (84.1 ms → 33.0 ms on 3.2K Win11)</div>
             </div>
             <div class="opt-save">-510 ms</div>
           </div>
           <div class="opt-toggle on" data-ms="260">
             <div>
-              <div class="opt-title">Native Rust UIA / AT-SPI2 Fast Path (Zero Python)</div>
-              <div class="opt-sub">Skips full-screen raster when structured controls answer directly</div>
+              <div class="opt-title">Native Rust UIA / AT-SPI2 Fast Path + PolyStrata View Reuse (#601)</div>
+              <div class="opt-sub">Structured control fast path with minimal allocator churn per step</div>
             </div>
             <div class="opt-save">-260 ms</div>
           </div>
@@ -343,106 +478,84 @@
       </div>
     </section>
 
-    <section id="quickstart">
-      <div class="sec-head">
-        <div class="sec-eyebrow">30-Second Onboarding</div>
-        <h2 class="sec-title">Zero Local GPU Required to Start</h2>
-        <p class="sec-desc">
-          Connect any OpenAI, Anthropic, or DeepSeek API key — or point directly at a local KVMem / llama-server / vLLM endpoint.
-        </p>
-      </div>
-      <div class="grid-2">
-        <div class="card">
-          <div class="copy-row">
-            <h3>Give Claude Code / Codex Desktop Hands</h3>
-            <button class="btn" id="copyMcpBtn" style="padding:6px 12px;font-size:12px;">Copy JSON</button>
-          </div>
-          <p>Expose all 16 native desktop automation &amp; safety tools over standard stdio MCP.</p>
-          <pre id="mcpSnippet">{
-  "mcpServers": {
-    "kv-dive": {
-      "command": "/path/to/kv-dive",
-      "args": ["--mcp"],
-      "env": {
-        "KVMEM_URL": "https://api.openai.com",
-        "KVMEM_MODEL": "gpt-4o",
-        "KVMEM_API_KEY": "sk-...",
-        "DIVE_CONFIRM_GATE": "1"
-      }
-    }
-  }
-}</pre>
-        </div>
-        <div class="card">
-          <h3>OS-Level Safety Boundaries Built In</h3>
-          <p>High-risk clicks trigger an orange-red highlight frame + frosted-glass Confirm Sheet that ignores synthetic self-clicks. Physical mouse movement pauses any active run immediately.</p>
-          <img src="assets/demos/05_safety_confirm_gate_1x.gif" alt="KV-Dive OS visual confirm gate live demo" style="width:100%;border-radius:12px;border:1px solid rgba(245,158,11,0.45);" />
-        </div>
-      </div>
-    </section>
-
     <section id="benchmarks">
       <div class="sec-head">
-        <div class="sec-eyebrow">Transparent Scorecard</div>
-        <h2 class="sec-title">Real Desktop Benchmarks (Zero Hardcoded App Names)</h2>
+        <div class="sec-eyebrow">Transparent Cross-Platform Scorecard</div>
+        <h2 class="sec-title">Verified Real-Desktop Benchmarks (<code>kverr=0</code>, <code>orphans=0</code>)</h2>
         <p class="sec-desc">
-          Verified on Ubuntu 22.04 (RTX 4070 Ti SUPER 16 GB &amp; RTX 4090 24 GB) and Windows 11 (RTX 5060 8 GB laptop) with orphan auditing and zero KV errors.
+          Measured on real Linux X11 (RTX 4070 Ti SUPER 16 GB &amp; RTX 4090 24 GB) and Windows 11 (RTX 5060 8 GB) with zero hardcoded app names.
         </p>
       </div>
       <div class="card" style="overflow-x:auto;">
         <table>
           <thead>
             <tr>
-              <th>Suite / Measurement</th>
-              <th>Scope</th>
+              <th>Tier / Suite</th>
+              <th>Hardware &amp; Setup</th>
               <th>Result</th>
               <th>Measured Detail</th>
             </tr>
           </thead>
           <tbody>
             <tr>
+              <td><strong>Linux Clean &amp; Colloquial Eval</strong></td>
+              <td>RTX 4070 Ti SUPER 16 GB · <code>Qwen4-35B-A3B</code></td>
+              <td class="ok">28/28 · 38/39</td>
+              <td>100% clean desktop · 97.4% dirty colloquial · Glimmer Opt3 123.6 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>Phase 3 Complex Computer Use</strong></td>
+              <td>RTX 4090 24 GB · <code>Qwen4-35B-A3B</code></td>
+              <td class="ok">15/18</td>
+              <td>web 4/4 (50.4s · 1.05s/step), complex 5/6, visual 3/4, safety 3/4 · Glimmer 254.8 tok/s</td>
+            </tr>
+            <tr>
+              <td><strong>Windows 11 8 GB Local GPU</strong></td>
+              <td>RTX 5060 8 GB · <code>--concurrency 1</code></td>
+              <td class="ok">25/29 (86.2%)</td>
+              <td>safety+windows 8/8 (100%), research 9/9 (100%), 94–96% KV reuse, DXGI 33.0 ms</td>
+            </tr>
+            <tr>
               <td><strong>1× Split-Screen Financial Sheet</strong></td>
-              <td>Same RTX 4090 · <code>Qwen4-35B-A3B</code></td>
+              <td>RTX 4090 24 GB · KVMem vs stateless</td>
               <td class="ok">3.88× faster</td>
-              <td>14.46 s (KV 97%) vs 56.12 s stateless (KV 0%)</td>
+              <td>14.5 s (97% KV hit) vs 56.1 s stateless (0% hit)</td>
             </tr>
             <tr>
-              <td><strong>Unified 6-Suite Linux Eval</strong></td>
-              <td>51 tasks (9 unseen held-out)</td>
-              <td class="ok">48/51 (94.1%)</td>
-              <td>Held-out 9/9 (100%), duplex 16/16, safety 8/8, visual-hf 6/6</td>
-            </tr>
-            <tr>
-              <td><strong>Windows 11 3.2K DXGI Capture</strong></td>
-              <td>3200×2000 @ 165 Hz hybrid laptop</td>
-              <td class="ok">33.0 ms (2.55×)</td>
-              <td>Down from 84.1 ms GDI; 0.00 MiB RTX 5060 VRAM overhead</td>
+              <td><strong>Tiered Thinking A/B (Issue #17)</strong></td>
+              <td>RTX 4090 24 GB · <code>LOW=0 / HIGH=384</code></td>
+              <td class="ok">-14.7% faster</td>
+              <td>D01..D04 4/4 in 58.8s (1013.8 ms/step) vs 68.95s (LOW=32); solves X02 multi-tab arithmetic</td>
             </tr>
             <tr>
               <td><strong>SIGKILL Mid-Drag Key Reaper</strong></td>
               <td>Linux X11 fault injection</td>
-              <td class="ok">5/5 · 4.20 ms</td>
-              <td>Zero stuck modifiers even on hard process kill</td>
+              <td class="ok">5/5 · 4.2 ms</td>
+              <td>Zero stuck modifiers even after hard process kill</td>
             </tr>
             <tr>
               <td><strong>Known Open Boundaries</strong></td>
               <td>Transparent roadmap</td>
-              <td style="color:var(--amber);font-weight:700;">In progress</td>
-              <td>macOS backend (#41), Wayland compositor, 80+ step pixel games (2/5)</td>
+              <td style="color:var(--amber);font-weight:700;">Deferred / Open</td>
+              <td>Native macOS explicitly deferred (#41); Linux Wayland pending; 80+ step pixel games (2/5)</td>
             </tr>
           </tbody>
         </table>
+        <div class="table-cta">
+          <span>Need exact flags for 0 GB Cloud, 8 GB, 16 GB, or 24 GB GPUs + KVMem #595–#601 synergy?</span>
+          <a class="btn" href="https://github.com/kvmem/kvdive/blob/main/docs/performance-tuning.md">Open Hardware &amp; KVMem Tuning Guide →</a>
+        </div>
       </div>
     </section>
 
     <footer>
-      <div><strong>KV-Dive</strong> · MIT License · Pure Rust Windows &amp; Linux Desktop Agent</div>
+      <div><strong>KV-Dive</strong> · MIT License · Pure Rust Windows 10/11 &amp; Linux X11 Desktop Agent</div>
       <div>
-        <a href="https://github.com/kvmem/kvdive">GitHub</a> &nbsp;·&nbsp;
-        <a href="https://github.com/kvmem/kvdive/discussions">Discussions</a> &nbsp;·&nbsp;
-        <a href="https://github.com/kvmem/kvdive/blob/main/docs/README.md">Docs</a> &nbsp;·&nbsp;
-        <a href="https://github.com/kvmem/kvmem">KVMem Engine</a> &nbsp;·&nbsp;
-        <a href="https://github.com/kvmem/kvdive/issues/42">v0.3.0 Roadmap</a>
+        <a href="https://github.com/kvmem/kvdive/blob/main/README.md">README (EN)</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvdive/blob/main/README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvdive/blob/main/docs/performance-tuning.md">Performance Tuning</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvdive/releases">Releases</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvmem">KVMem Engine</a>
       </div>
     </footer>
   </main>
@@ -455,6 +568,12 @@
         desc: "Chrome GitHub lookup → Impress 0 ms mid-flight steer → Background SVG report dispatched → Parallel 8-dept Calc formulas with live HUD yielding → Open finished SVG dashboard in Chrome → Excalidraw visual safety gate & cancel.",
         chips: ["79s Uncut 1×", "4 Real Apps", "0 ms Steer", "Safety Gate"]
       },
+      hud2: {
+        img: "assets/demos/06_phase3_complex_hud2_1x.gif",
+        title: "20.1s Complex Computer Use + HUD 2.0 — 3 Back-to-Back Visual Tasks @ 1×",
+        desc: "Top-right HUD 2.0 click-through (S05) with live mic meter and KV badge → pure-canvas node wiring (V05) → Kanban column drag and native right-click context menu (V06), all at 1.0× real speed.",
+        chips: ["20.1s @ 1×", "HUD Click-Through", "Canvas Wiring", "Kanban Context Menu"]
+      },
       split: {
         img: "assets/demos/04_split_kvmem_speedup_1x.gif",
         title: "14.5 s vs 56.1 s — Same GPU, Same Model, Same 8-Dept Financial Sheet",
@@ -464,7 +583,7 @@
       dual: {
         img: "assets/demos/01_dual_brain_parallel_1x.gif",
         title: "Single-GPU Dual Brain: Live Calc Editing + Background SVG Chart Report",
-        desc: "Dispatches a background slow-brain worker to analyze 3 raw CSV/Markdown files into a 15.4 KB executive SVG dashboard, while the foreground mouse edits 8-row Calc formulas in parallel with live HUD yielding.",
+        desc: "Dispatches a background slow-brain worker to analyze 3 raw CSV/Markdown files into an executive SVG dashboard, while the foreground mouse edits 8-row Calc formulas in parallel with live HUD yielding.",
         chips: ["19.3s Live Calc", "62.4s SVG Report", "Single RTX 4090", "Yielding Proxy"]
       },
       arch: {
@@ -487,15 +606,87 @@
       }
     };
 
+    const QUICKSTART = {
+      cloud: {
+        title: "30-Second Zero-GPU Cloud Setup",
+        desc: "0 MiB VRAM needed. Built-in presets for Anthropic (auto <=3 prompt cache breakpoints), OpenAI, DeepSeek, DashScope, and OpenRouter.",
+        code: `# Windows: winget install --id KVMem.KVDive -e   (or Scoop / Release ZIP)
+# Linux:   sudo apt install ./kv-dive_<ver>_amd64.deb  (or AppImage)
+
+kv-dive init --preset anthropic --yes   # or: openai | dashscope | deepseek | openrouter
+kv-dive doctor
+kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --chat)`,
+        note: "Works on Windows 10/11 & Linux X11 (macOS deferred in #41).",
+        linkText: "Read README →",
+        linkHref: "https://github.com/kvmem/kvdive/blob/main/README.md"
+      },
+      local: {
+        title: "Local GPU + KVMem Co-Design (8 GB / 16 GB / 24 GB)",
+        desc: "Unlock 3.88× faster multi-step loops, 94–99% KV prefix reuse, and -63.1% vision pre-encode latency with KVMem.",
+        code: `# 24 GB GPU example (RTX 4090) — see tuning guide for 8 GB & 16 GB profiles
+KVMEM_DROP_DEAD_GGUF_CACHE=1 KVMEM_MLOCK_HOST_SLAB=1 KVMEM_STALE_VISION_KEEP_RECENT=4 \\
+  kvmem serve --model qwen4-35b-a3b.gguf --mmproj mmproj.gguf \\
+  --host 127.0.0.1 --port 18200 --mtp-drafts 3 --retained-sessions 16
+
+kv-dive init --preset kvmem --yes
+DIVE_CONFIRM_GATE=1 kv-dive --mic`,
+        note: "Opt-in tiered thinking: DIVE_TIERED_THINKING=1 DIVE_TIERED_THINK_LOW=0 DIVE_TIERED_THINK_HIGH=384",
+        linkText: "Open Performance Tuning Matrix →",
+        linkHref: "https://github.com/kvmem/kvdive/blob/main/docs/performance-tuning.md"
+      },
+      mcp: {
+        title: "3-Line Claude Code / Codex / Cursor MCP Install",
+        desc: "Safely merges KV-Dive's 16 native desktop tools into your coding agent config (creates a timestamped .bak backup first).",
+        code: `kv-dive init --preset anthropic --yes
+kv-dive mcp-config --client claude-code --install --dry-run
+kv-dive mcp-config --client claude-code --install   # also: codex | cursor | windsurf`,
+        note: "Exposes desktop_do, inspect_window, act_control, click_point, drag_point, screenshot & safety gates.",
+        linkText: "See All 16 MCP Tools →",
+        linkHref: "https://github.com/kvmem/kvdive/blob/main/README.md#1-3-line-claude-code--codex-mcp-setup"
+      },
+      routines: {
+        title: "Declarative Routines, File Rollback & Audit Trail",
+        desc: "Run repeatable parameterized desktop routines, restore pre-edit workspace snapshots safely, and inspect sanitized JSONL logs.",
+        code: `kv-dive routine list                     # inspect built-in & custom routines
+kv-dive routine run morning-briefing     # run a parameterized workflow end-to-end
+kv-dive undo --list                      # list pre-edit workspace rollback snapshots
+kv-dive undo --dry-run                   # preview restore before touching disk
+kv-dive audit --tail 20                  # inspect sanitized JSONL audit trail`,
+        note: "Pair with kv-dive replay --anomalies to diagnose KV hits and step latency.",
+        linkText: "Explore Full Docs →",
+        linkHref: "https://github.com/kvmem/kvdive/blob/main/docs/README.md"
+      }
+    };
+
     document.querySelectorAll(".demo-tab").forEach(btn => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".demo-tab").forEach(b => b.classList.remove("active"));
         btn.classList.add("active");
         const d = DEMOS[btn.dataset.id];
         document.getElementById("demoImg").src = d.img;
+        document.getElementById("demoImg").alt = d.title;
         document.getElementById("demoTitle").textContent = d.title;
         document.getElementById("demoDesc").textContent = d.desc;
         document.getElementById("demoChips").innerHTML = d.chips.map(c => `<span class="chip">${c}</span>`).join("");
+      });
+    });
+
+    document.querySelectorAll(".qs-tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".qs-tab").forEach(b => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
+        btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
+        const q = QUICKSTART[btn.dataset.qs];
+        document.getElementById("qsTitle").textContent = q.title;
+        document.getElementById("qsDesc").textContent = q.desc;
+        document.getElementById("qsCode").textContent = q.code;
+        document.getElementById("qsNote").textContent = q.note;
+        const link = document.getElementById("qsLink");
+        link.textContent = q.linkText;
+        link.href = q.linkHref;
       });
     });
 
@@ -521,9 +712,9 @@
       el.addEventListener("click", () => { el.classList.toggle("on"); updateWaterfall(); });
     });
 
-    document.getElementById("copyMcpBtn").addEventListener("click", async () => {
-      const text = document.getElementById("mcpSnippet").textContent;
-      const b = document.getElementById("copyMcpBtn");
+    document.getElementById("copyQsBtn").addEventListener("click", async () => {
+      const text = document.getElementById("qsCode").textContent;
+      const b = document.getElementById("copyQsBtn");
       try {
         await navigator.clipboard.writeText(text);
         b.textContent = "Copied!";
@@ -536,7 +727,7 @@
         document.body.removeChild(ta);
         b.textContent = "Copied!";
       }
-      setTimeout(() => { b.textContent = "Copy JSON"; }, 1600);
+      setTimeout(() => { b.textContent = "Copy"; }, 1600);
     });
   </script>
 </body>
