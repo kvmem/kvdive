@@ -351,6 +351,7 @@ pub struct BackgroundWorkerManager {
     completion_sink: Mutex<Option<WorkerCompletionSink>>,
     proxy_base_url: Mutex<Option<String>>,
     mcp_bridge: Mutex<Option<(String, String)>>,
+    foreground_gate: std::sync::Mutex<Option<Arc<crate::planner::worker_proxy::ForegroundGate>>>,
 }
 
 impl Default for BackgroundWorkerManager {
@@ -378,7 +379,24 @@ impl BackgroundWorkerManager {
             completion_sink: Mutex::new(None),
             proxy_base_url: Mutex::new(None),
             mcp_bridge: Mutex::new(None),
+            foreground_gate: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn set_foreground_gate(&self, gate: Arc<crate::planner::worker_proxy::ForegroundGate>) {
+        if let Ok(mut g) = self.foreground_gate.lock() {
+            *g = Some(gate);
+        }
+    }
+
+    /// Temporarily suspend the calling foreground turn's `ForegroundGate` slot while
+    /// synchronously awaiting a delegated slow-brain worker so the worker's proxied
+    /// LLM calls and MCP desktop writes do not self-deadlock for 20s per step.
+    pub fn suspend_foreground(
+        &self,
+    ) -> Option<crate::planner::worker_proxy::ForegroundSuspendGuard> {
+        let gate = self.foreground_gate.lock().ok()?.as_ref()?.clone();
+        Some(gate.suspend_foreground())
     }
 
     pub async fn set_proxy_base_url(&self, url: Option<String>) {

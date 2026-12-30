@@ -388,6 +388,9 @@ impl DesktopEngine {
         });
         let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
         let fast_route_mode = AtomicU8::new(cfg.effective_fast_route_mode().as_u8());
+        let foreground_gate = Arc::new(ForegroundGate::new());
+        let workers = Arc::new(BackgroundWorkerManager::new());
+        workers.set_foreground_gate(Arc::clone(&foreground_gate));
         Self {
             backend,
             kv,
@@ -398,8 +401,8 @@ impl DesktopEngine {
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
             agent: Arc::new(Mutex::new(AgentSession::new())),
-            workers: Arc::new(BackgroundWorkerManager::new()),
-            foreground_gate: Arc::new(ForegroundGate::new()),
+            workers,
+            foreground_gate,
             worker_proxy: Mutex::new(None),
             async_worker,
             active_turn: Mutex::new(None),
