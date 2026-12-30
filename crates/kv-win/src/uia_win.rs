@@ -297,7 +297,7 @@ impl UiaWorker {
         key: &str,
         select_only: bool,
     ) -> Result<(bool, Option<HaloTarget>)> {
-        let Some(hwnd) = id_to_hwnd(&target.id) else {
+        let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
         if !self.wait_until_not_busy(240).await {
@@ -306,7 +306,7 @@ impl UiaWorker {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(UiaCmd::Invoke {
-                hwnd: hwnd.0 as isize,
+                hwnd: hwnd_raw,
                 key: key.to_string(),
                 select_only,
                 reply,
@@ -324,7 +324,7 @@ impl UiaWorker {
         key: &str,
         text: &str,
     ) -> Result<(bool, Option<HaloTarget>)> {
-        let Some(hwnd) = id_to_hwnd(&target.id) else {
+        let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
         if !self.wait_until_not_busy(240).await {
@@ -333,7 +333,7 @@ impl UiaWorker {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(UiaCmd::SetValue {
-                hwnd: hwnd.0 as isize,
+                hwnd: hwnd_raw,
                 key: key.to_string(),
                 text: text.to_string(),
                 reply,
@@ -350,7 +350,7 @@ impl UiaWorker {
         target: &WindowInfo,
         key: &str,
     ) -> Result<(bool, Option<HaloTarget>)> {
-        let Some(hwnd) = id_to_hwnd(&target.id) else {
+        let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
         if !self.wait_until_not_busy(240).await {
@@ -359,7 +359,7 @@ impl UiaWorker {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(UiaCmd::Click {
-                hwnd: hwnd.0 as isize,
+                hwnd: hwnd_raw,
                 key: key.to_string(),
                 reply,
             })
