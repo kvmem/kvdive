@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod config;
 pub mod folder;
 pub mod grounding;
@@ -5,6 +6,7 @@ pub mod hud_hub;
 pub mod mcp;
 pub mod planner;
 pub mod prefs;
+pub mod routine;
 pub mod runtime;
 pub mod shell_guard;
 pub mod types;

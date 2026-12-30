@@ -9,6 +9,7 @@ use kv_client::{
     find_provider_preset, infer_provider_preset, KvMemClient, LlmApiMode, ProviderPreset,
     PROVIDER_PRESETS,
 };
+use kv_core::audit::{format_utc_iso8601, now_epoch_ms, AuditActionKind, AuditLogger, AuditOutcome};
 use kv_core::config::RuntimeConfigSnapshot;
 use kv_core::planner::worker_adapter::{
     detect_installed_workers, probe_local_capabilities, resolve_adapter_kind, worker_preset_config,
@@ -385,6 +386,139 @@ pub async fn run_init(
     Ok(())
 }
 
+/// Supported external MCP host clients for `kv-dive mcp-config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpClientKind {
+    ClaudeCode,
+    Codex,
+    Cursor,
+    Windsurf,
+    Generic,
+}
+
+impl McpClientKind {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude-code" | "claude" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "cursor" => Ok(Self::Cursor),
+            "windsurf" => Ok(Self::Windsurf),
+            "generic" | "" => Ok(Self::Generic),
+            other => Err(anyhow!(
+                "Unknown --client '{}'. Supported clients: claude-code, codex, cursor, windsurf, generic",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::Generic => "generic",
+        }
+    }
+
+    pub fn is_toml(&self) -> bool {
+        matches!(self, Self::Codex)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct McpConfigOptions {
+    pub client: String,
+    pub install: bool,
+    pub dry_run: bool,
+    pub config_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpInstallStatus {
+    Created,
+    Updated,
+    Unchanged,
+}
+
+impl McpInstallStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Created => "CREATED",
+            Self::Updated => "UPDATED",
+            Self::Unchanged => "UNCHANGED",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct McpInstallResult {
+    pub client: McpClientKind,
+    pub target_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub status: McpInstallStatus,
+    pub dry_run: bool,
+    pub merged_content: String,
+    pub next_steps: Vec<String>,
+}
+
+fn user_home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("Could not determine home directory (HOME / USERPROFILE unset)"))
+}
+
+pub(crate) fn default_mcp_client_config_path(client: McpClientKind) -> Result<PathBuf> {
+    match client {
+        McpClientKind::ClaudeCode => Ok(user_home_dir()?.join(".claude.json")),
+        McpClientKind::Codex => {
+            if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+                return Ok(PathBuf::from(codex_home).join("config.toml"));
+            }
+            Ok(user_home_dir()?.join(".codex").join("config.toml"))
+        }
+        McpClientKind::Cursor => Ok(user_home_dir()?.join(".cursor").join("mcp.json")),
+        McpClientKind::Windsurf => Ok(user_home_dir()?
+            .join(".codeium")
+            .join("windsurf")
+            .join("mcp_config.json")),
+        McpClientKind::Generic => Err(anyhow!(
+            "--install with --client generic requires --config-path <FILE> (or choose --client claude-code|codex|cursor|windsurf)"
+        )),
+    }
+}
+
+fn mcp_next_steps(client: McpClientKind, target: &Path) -> Vec<String> {
+    match client {
+        McpClientKind::ClaudeCode => vec![
+            format!("Verify entry in {}", target.display()),
+            "Run `claude mcp list` to confirm `kv-dive` is connected".into(),
+            "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
+        ],
+        McpClientKind::Codex => vec![
+            format!("Verify [mcp_servers.kv-dive] in {}", target.display()),
+            "Run `codex mcp list` to confirm `kv-dive` is registered".into(),
+            "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
+        ],
+        McpClientKind::Cursor => vec![
+            format!("Verify `kv-dive` in {}", target.display()),
+            "Restart Cursor (or reload MCP servers in Settings -> MCP) and verify the 16 kv-dive tools appear".into(),
+            "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
+        ],
+        McpClientKind::Windsurf => vec![
+            format!("Verify `kv-dive` in {}", target.display()),
+            "Reload MCP servers in Windsurf Cascade settings and confirm `kv-dive` tools are active".into(),
+            "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
+        ],
+        McpClientKind::Generic => vec![
+            format!("Verify `kv-dive` in {}", target.display()),
+            "Reload your MCP host and run `kv-dive doctor` to confirm readiness".into(),
+        ],
+    }
+}
+
 /// Build a redacted, copy-pasteable stdio MCP configuration object for external MCP hosts.
 pub(crate) fn build_mcp_config_value(exe_path: &str, cfg: &EngineConfig) -> serde_json::Value {
     let mut env = serde_json::Map::new();
@@ -418,44 +552,380 @@ pub(crate) fn build_mcp_config_value(exe_path: &str, cfg: &EngineConfig) -> serd
     })
 }
 
-pub fn run_mcp_config(client: &str, cfg: &EngineConfig) -> Result<()> {
+fn toml_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("{:?}", s))
+}
+
+pub(crate) fn render_codex_mcp_toml_block(exe_path: &str, cfg: &EngineConfig) -> String {
+    let mut lines = vec![
+        "[mcp_servers.kv-dive]".to_string(),
+        format!("command = {}", toml_quote(exe_path)),
+        r#"args = ["--mcp"]"#.to_string(),
+        String::new(),
+        "[mcp_servers.kv-dive.env]".to_string(),
+        format!("KVMEM_URL = {}", toml_quote(&cfg.kvmem_url)),
+        format!("KVMEM_MODEL = {}", toml_quote(&cfg.model)),
+    ];
+    if cfg.api_mode != LlmApiMode::OpenAiCompatible {
+        lines.push(format!("DIVE_API_MODE = {}", toml_quote(cfg.api_mode.as_str())));
+    }
+    if !is_loopback_endpoint_url(&cfg.kvmem_url) {
+        let key_var = infer_provider_preset(&cfg.kvmem_url, cfg.api_mode)
+            .and_then(|p| p.api_key_env)
+            .unwrap_or("KVMEM_API_KEY");
+        lines.push(format!(
+            "KVMEM_API_KEY = {}",
+            toml_quote(&format!("${{{}}}", key_var))
+        ));
+    }
+    lines.push(r#"DIVE_CONFIRM_GATE = "1""#.to_string());
+    lines.join("\n")
+}
+
+/// Safely merge only the `kv-dive` server entry into an existing JSON MCP config file,
+/// preserving all unrelated top-level keys and all other entries inside `mcpServers`.
+pub(crate) fn merge_json_mcp_config(
+    existing: Option<&str>,
+    exe_path: &str,
+    cfg: &EngineConfig,
+) -> Result<String> {
+    let mut root = match existing {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parsed: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| anyhow!("Existing JSON config is invalid and was not modified: {}", e))?;
+            match parsed {
+                serde_json::Value::Object(map) => map,
+                _ => {
+                    return Err(anyhow!(
+                        "Existing JSON config root must be an object; refusing to overwrite"
+                    ));
+                }
+            }
+        }
+        _ => serde_json::Map::new(),
+    };
+
+    let server_entry = build_mcp_config_value(exe_path, cfg)["mcpServers"]["kv-dive"].clone();
+    let servers = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let servers_map = servers.as_object_mut().ok_or_else(|| {
+        anyhow!("Existing config field 'mcpServers' is not a JSON object; refusing to overwrite")
+    })?;
+    servers_map.insert("kv-dive".to_string(), server_entry);
+
+    let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(root))?;
+    Ok(format!("{}\n", pretty))
+}
+
+fn parse_toml_header_line(line: &str) -> Result<Option<String>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return Ok(None);
+    }
+    // Strip trailing comment outside quotes
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut end_idx = trimmed.len();
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            end_idx = idx;
+            break;
+        }
+    }
+    let code = trimmed[..end_idx].trim();
+    if code.starts_with("[[") {
+        if !code.ends_with("]]") {
+            return Err(anyhow!("Malformed TOML array-of-tables header: {}", trimmed));
+        }
+        return Ok(Some(code[2..code.len() - 2].trim().to_string()));
+    }
+    if !code.ends_with(']') {
+        return Err(anyhow!("Malformed TOML table header: {}", trimmed));
+    }
+    Ok(Some(code[1..code.len() - 1].trim().to_string()))
+}
+
+fn is_kvdive_toml_header(header: &str) -> bool {
+    let norm = header.trim();
+    for key in ["mcp_servers.kv-dive", r#"mcp_servers."kv-dive""#, "mcp_servers.'kv-dive'"] {
+        if norm == key || norm.starts_with(&format!("{}.", key)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Surgically merge `[mcp_servers.kv-dive]` and `[mcp_servers.kv-dive.env]` into a Codex CLI
+/// `config.toml` file, preserving user comments, top-level keys, and all other MCP servers.
+pub(crate) fn merge_codex_toml_config(
+    existing: Option<&str>,
+    exe_path: &str,
+    cfg: &EngineConfig,
+) -> Result<String> {
+    let new_block = render_codex_mcp_toml_block(exe_path, cfg);
+    let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
+        return Ok(format!("{}\n", new_block));
+    };
+
+    let mut sections: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut current_header: Option<String> = None;
+    let mut current_lines: Vec<String> = Vec::new();
+
+    for line in raw.lines() {
+        if let Some(hdr) = parse_toml_header_line(line)? {
+            if current_header.is_some() || !current_lines.is_empty() {
+                sections.push((current_header.take(), std::mem::take(&mut current_lines)));
+            }
+            current_header = Some(hdr);
+            current_lines.push(line.to_string());
+        } else {
+            current_lines.push(line.to_string());
+        }
+    }
+    if current_header.is_some() || !current_lines.is_empty() {
+        sections.push((current_header, current_lines));
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut insert_pos: Option<usize> = None;
+    for (hdr, mut lines) in sections {
+        if hdr.as_deref().is_some_and(is_kvdive_toml_header) {
+            if insert_pos.is_none() {
+                insert_pos = Some(kept.len());
+            }
+            continue;
+        }
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        while lines.first().is_some_and(|l| l.trim().is_empty()) {
+            lines.remove(0);
+        }
+        if !lines.is_empty() {
+            kept.push(lines.join("\n"));
+        }
+    }
+
+    match insert_pos {
+        Some(pos) => kept.insert(pos, new_block),
+        None => kept.push(new_block),
+    }
+
+    Ok(format!("{}\n", kept.join("\n\n")))
+}
+
+fn make_timestamped_backup_path(target: &Path) -> PathBuf {
+    let fname = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let ts = format_utc_iso8601(now_epoch_ms()).replace(':', "");
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let base = parent.join(format!("{}.{}.bak", fname, ts));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1..1000u32 {
+        let candidate = parent.join(format!("{}.{}-{}.bak", fname, ts, n));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{}.{}.bak", fname, now_epoch_ms()))
+}
+
+fn write_atomic_config_file(target: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_name = format!(
+        ".kvdive-mcp-{}-{}.tmp",
+        std::process::id(),
+        now_epoch_ms()
+    );
+    let tmp_path = target.parent().unwrap_or_else(|| Path::new(".")).join(tmp_name);
+    std::fs::write(&tmp_path, content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::rename(&tmp_path, target).is_err() {
+        std::fs::write(target, content.as_bytes())?;
+        let _ = std::fs::remove_file(&tmp_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
+/// Core testable installer for `kv-dive mcp-config --install [--dry-run]`.
+pub(crate) fn install_mcp_config_to_path(
+    client: McpClientKind,
+    target_path: &Path,
+    exe_path: &str,
+    cfg: &EngineConfig,
+    dry_run: bool,
+) -> Result<McpInstallResult> {
+    let existed = target_path.is_file();
+    let existing_content = if existed {
+        Some(std::fs::read_to_string(target_path)?)
+    } else {
+        None
+    };
+
+    let merged = if client.is_toml() {
+        merge_codex_toml_config(existing_content.as_deref(), exe_path, cfg)?
+    } else {
+        merge_json_mcp_config(existing_content.as_deref(), exe_path, cfg)?
+    };
+
+    let unchanged = existing_content.as_deref() == Some(merged.as_str());
+    let status = if unchanged {
+        McpInstallStatus::Unchanged
+    } else if existed {
+        McpInstallStatus::Updated
+    } else {
+        McpInstallStatus::Created
+    };
+
+    let mut backup_path = None;
+    if !dry_run && !unchanged {
+        if existed {
+            let bak = make_timestamped_backup_path(target_path);
+            std::fs::copy(target_path, &bak)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&bak, std::fs::Permissions::from_mode(0o600));
+            }
+            backup_path = Some(bak);
+        }
+        write_atomic_config_file(target_path, &merged)?;
+    }
+
+    Ok(McpInstallResult {
+        client,
+        target_path: target_path.to_path_buf(),
+        backup_path,
+        status,
+        dry_run,
+        merged_content: merged,
+        next_steps: mcp_next_steps(client, target_path),
+    })
+}
+
+pub fn run_mcp_config(opts: McpConfigOptions, cfg: &EngineConfig) -> Result<()> {
+    let client = McpClientKind::parse(&opts.client)?;
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "kv-dive".to_string());
-    let json_cfg = build_mcp_config_value(&exe, cfg);
-    let norm = client.trim().to_ascii_lowercase();
 
-    match norm.as_str() {
-        "claude-code" | "claude" => {
-            println!("# 1. Quick CLI registration for Claude Code:");
+    if opts.install || opts.dry_run {
+        let target = match opts.config_path {
+            Some(p) => p,
+            None => default_mcp_client_config_path(client)?,
+        };
+        let res = install_mcp_config_to_path(client, &target, &exe, cfg, opts.dry_run)?;
+
+        if !opts.dry_run && res.status != McpInstallStatus::Unchanged {
+            let audit = AuditLogger::default_logger();
+            let _ = audit.record(
+                AuditActionKind::McpInstall,
+                format!(
+                    "{} MCP config for {} ({})",
+                    res.status.as_str(),
+                    res.client.as_str(),
+                    res.target_path.display()
+                ),
+                Some(res.target_path.display().to_string()),
+                AuditOutcome::Ok,
+                None,
+            );
+        }
+
+        let tag = if res.dry_run {
+            format!("DRY-RUN {}", res.status.as_str())
+        } else {
+            res.status.as_str().to_string()
+        };
+        println!(
+            "[{}] MCP client '{}' -> {}",
+            tag,
+            res.client.as_str(),
+            res.target_path.display()
+        );
+        if let Some(ref bak) = res.backup_path {
+            println!("  Backup saved : {}", bak.display());
+        } else if res.dry_run && res.status == McpInstallStatus::Updated {
+            println!("  Backup plan  : timestamped .bak copy will be created before updating");
+        }
+        if res.dry_run {
+            println!("\nMerged configuration preview:\n{}", res.merged_content);
+            println!("(Dry-run only — no files were created or modified.)");
+        } else {
+            println!("\nNext steps:");
+            for (idx, step) in res.next_steps.iter().enumerate() {
+                println!("  {}. {}", idx + 1, step);
+            }
+        }
+        return Ok(());
+    }
+
+    let json_cfg = build_mcp_config_value(&exe, cfg);
+    match client {
+        McpClientKind::ClaudeCode => {
+            println!("# 1. Auto-install into ~/.claude.json (with .bak backup):");
+            println!("kv-dive mcp-config --client claude-code --install");
+            println!("\n# 2. Or register via Claude Code CLI:");
             println!(
                 "claude mcp add kv-dive -e KVMEM_URL={} -e KVMEM_MODEL={} -e DIVE_CONFIRM_GATE=1 -- \"{}\" --mcp",
                 cfg.kvmem_url, cfg.model, exe
             );
-            println!("\n# 2. Or add to ~/.claude.json / .mcp.json:");
+            println!("\n# 3. Or add to ~/.claude.json / .mcp.json:");
             println!("{}", serde_json::to_string_pretty(&json_cfg)?);
         }
-        "codex" => {
-            println!("# 1. Quick CLI registration for Codex CLI:");
+        McpClientKind::Codex => {
+            println!("# 1. Auto-install into ~/.codex/config.toml (with .bak backup):");
+            println!("kv-dive mcp-config --client codex --install");
+            println!("\n# 2. Or register via Codex CLI:");
             println!("codex mcp add kv-dive -- \"{}\" --mcp", exe);
-            println!("\n# 2. Or add to ~/.codex/config.toml:");
-            println!("[mcp_servers.kv-dive]");
-            println!("command = {:?}", exe);
-            println!("args = [\"--mcp\"]");
-            println!("[mcp_servers.kv-dive.env]");
-            println!("KVMEM_URL = {:?}", cfg.kvmem_url);
-            println!("KVMEM_MODEL = {:?}", cfg.model);
-            if cfg.api_mode != LlmApiMode::OpenAiCompatible {
-                println!("DIVE_API_MODE = {:?}", cfg.api_mode.as_str());
-            }
-            println!("DIVE_CONFIRM_GATE = \"1\"");
+            println!("\n# 3. Or add to ~/.codex/config.toml:");
+            println!("{}", render_codex_mcp_toml_block(&exe, cfg));
         }
-        "cursor" => {
-            println!("# Add to ~/.cursor/mcp.json (or project .cursor/mcp.json):");
+        McpClientKind::Cursor => {
+            println!("# 1. Auto-install into ~/.cursor/mcp.json (with .bak backup):");
+            println!("kv-dive mcp-config --client cursor --install");
+            println!("\n# 2. Or add to ~/.cursor/mcp.json (or project .cursor/mcp.json):");
             println!("{}", serde_json::to_string_pretty(&json_cfg)?);
         }
-        _ => {
+        McpClientKind::Windsurf => {
+            println!("# 1. Auto-install into ~/.codeium/windsurf/mcp_config.json (with .bak backup):");
+            println!("kv-dive mcp-config --client windsurf --install");
+            println!("\n# 2. Or add to ~/.codeium/windsurf/mcp_config.json:");
+            println!("{}", serde_json::to_string_pretty(&json_cfg)?);
+        }
+        McpClientKind::Generic => {
             println!("{}", serde_json::to_string_pretty(&json_cfg)?);
         }
     }
@@ -1158,6 +1628,237 @@ mod tests {
             mcp_json["mcpServers"]["kv-dive"]["env"]["DIVE_API_MODE"],
             "anthropic_messages"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mk_mcp_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kv-mcp-install-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn mcp_install_json_clients_fresh_merge_idempotent_and_dry_run() {
+        let cfg = EngineConfig {
+            kvmem_url: "http://127.0.0.1:18200".into(),
+            model: "local-vl".into(),
+            ..Default::default()
+        };
+
+        for (client, fname) in [
+            (McpClientKind::ClaudeCode, ".claude.json"),
+            (McpClientKind::Cursor, "mcp.json"),
+            (McpClientKind::Windsurf, "mcp_config.json"),
+        ] {
+            let dir = mk_mcp_test_dir(client.as_str());
+            let target = dir.join("nested").join(fname);
+
+            // 1. Dry-run on missing file writes nothing
+            let dry = install_mcp_config_to_path(
+                client,
+                &target,
+                "/usr/bin/kv-dive",
+                &cfg,
+                true,
+            )
+            .unwrap();
+            assert_eq!(dry.status, McpInstallStatus::Created);
+            assert!(dry.dry_run);
+            assert!(!target.exists());
+            assert!(dry.backup_path.is_none());
+
+            // 2. Fresh install creates file with 0600 on Unix
+            let fresh = install_mcp_config_to_path(
+                client,
+                &target,
+                "/usr/bin/kv-dive",
+                &cfg,
+                false,
+            )
+            .unwrap();
+            assert_eq!(fresh.status, McpInstallStatus::Created);
+            assert!(target.is_file());
+            assert!(fresh.backup_path.is_none());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            // 3. Re-install with identical config is idempotent (Unchanged, no .bak)
+            let idem = install_mcp_config_to_path(
+                client,
+                &target,
+                "/usr/bin/kv-dive",
+                &cfg,
+                false,
+            )
+            .unwrap();
+            assert_eq!(idem.status, McpInstallStatus::Unchanged);
+            assert!(idem.backup_path.is_none());
+
+            // 4. Existing file with other servers + unrelated keys: preserves them and writes .bak
+            let existing = serde_json::json!({
+                "theme": "dark",
+                "numStartups": 7,
+                "mcpServers": {
+                    "filesystem": { "command": "npx", "args": ["-y", "fs-mcp"] }
+                }
+            });
+            std::fs::write(&target, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+
+            let merged = install_mcp_config_to_path(
+                client,
+                &target,
+                "/usr/bin/kv-dive",
+                &cfg,
+                false,
+            )
+            .unwrap();
+            assert_eq!(merged.status, McpInstallStatus::Updated);
+            let bak = merged.backup_path.expect("expected timestamped .bak backup");
+            assert!(bak.is_file());
+            assert!(bak.to_string_lossy().ends_with(".bak"));
+
+            let parsed: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+            assert_eq!(parsed["theme"], "dark");
+            assert_eq!(parsed["numStartups"], 7);
+            assert_eq!(parsed["mcpServers"]["filesystem"]["command"], "npx");
+            assert_eq!(parsed["mcpServers"]["kv-dive"]["command"], "/usr/bin/kv-dive");
+            assert_eq!(parsed["mcpServers"]["kv-dive"]["args"][0], "--mcp");
+
+            // 5. Invalid JSON fails closed without clobbering
+            std::fs::write(&target, "{ broken json").unwrap();
+            assert!(install_mcp_config_to_path(
+                client,
+                &target,
+                "/usr/bin/kv-dive",
+                &cfg,
+                false
+            )
+            .is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "{ broken json");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn mcp_install_codex_toml_fresh_existing_idempotent_and_dry_run() {
+        let dir = mk_mcp_test_dir("codex");
+        let target = dir.join("config.toml");
+        let cfg = EngineConfig {
+            kvmem_url: "https://api.openai.com/v1".into(),
+            api_mode: LlmApiMode::OpenAiResponses,
+            model: "gpt-4o".into(),
+            ..Default::default()
+        };
+
+        // 1. Dry-run writes zero files
+        let dry = install_mcp_config_to_path(
+            McpClientKind::Codex,
+            &target,
+            "/opt/bin/kv-dive",
+            &cfg,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.status, McpInstallStatus::Created);
+        assert!(!target.exists());
+        assert!(dry.merged_content.contains("[mcp_servers.kv-dive]"));
+        assert!(dry.merged_content.contains("DIVE_API_MODE = \"openai_responses\""));
+        assert!(dry.merged_content.contains("KVMEM_API_KEY = \"${OPENAI_API_KEY}\""));
+
+        // 2. Fresh write
+        let created = install_mcp_config_to_path(
+            McpClientKind::Codex,
+            &target,
+            "/opt/bin/kv-dive",
+            &cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(created.status, McpInstallStatus::Created);
+        assert!(target.is_file());
+
+        // 3. Idempotent re-install
+        let idem = install_mcp_config_to_path(
+            McpClientKind::Codex,
+            &target,
+            "/opt/bin/kv-dive",
+            &cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(idem.status, McpInstallStatus::Unchanged);
+        assert!(idem.backup_path.is_none());
+
+        // 4. Existing TOML with comments, top-level keys, other servers, and old kv-dive block
+        let existing_toml = r#"# User Codex configuration
+model = "o3"
+
+[mcp_servers.github]
+command = "gh"
+args = ["mcp"]
+
+[mcp_servers.kv-dive]
+command = "/old/path/kv-dive"
+args = ["--mcp"]
+
+[mcp_servers.kv-dive.env]
+KVMEM_URL = "http://127.0.0.1:18200"
+
+[mcp_servers.docs]
+command = "docs-mcp"
+"#;
+        std::fs::write(&target, existing_toml).unwrap();
+
+        let updated = install_mcp_config_to_path(
+            McpClientKind::Codex,
+            &target,
+            "/new/path/kv-dive",
+            &cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(updated.status, McpInstallStatus::Updated);
+        let bak = updated.backup_path.expect("expected .bak backup");
+        assert!(bak.is_file());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), existing_toml);
+
+        let final_toml = std::fs::read_to_string(&target).unwrap();
+        assert!(final_toml.contains("# User Codex configuration"));
+        assert!(final_toml.contains("model = \"o3\""));
+        assert!(final_toml.contains("[mcp_servers.github]"));
+        assert!(final_toml.contains("[mcp_servers.docs]"));
+        assert!(final_toml.contains("command = \"/new/path/kv-dive\""));
+        assert!(!final_toml.contains("/old/path/kv-dive"));
+        assert_eq!(final_toml.matches("[mcp_servers.kv-dive]").count(), 1);
+        assert_eq!(final_toml.matches("[mcp_servers.kv-dive.env]").count(), 1);
+
+        // Second run on the merged file is strictly idempotent
+        let idem2 = install_mcp_config_to_path(
+            McpClientKind::Codex,
+            &target,
+            "/new/path/kv-dive",
+            &cfg,
+            false,
+        )
+        .unwrap();
+        assert_eq!(idem2.status, McpInstallStatus::Unchanged);
+        assert!(idem2.backup_path.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
