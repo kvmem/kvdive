@@ -1448,7 +1448,7 @@ fn is_spreadsheet_cell_target(lower: &str) -> bool {
     let has_grid_ctx = words.iter().any(|w| {
         matches!(
             *w,
-            "row" | "col" | "column" | "sheet" | "table" | "total" | "sum" | "grid" | "excel" | "calc"
+            "row" | "col" | "column" | "sheet" | "table" | "total" | "sum" | "grid"
         )
     }) || ["行", "列", "表格", "合计", "总计", "汇总", "公式"]
         .iter()
