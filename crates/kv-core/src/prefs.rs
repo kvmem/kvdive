@@ -320,6 +320,7 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
                 .map_err(|e| anyhow!("create settings dir failed: {e}"))?;
         }
     }
+    #[cfg(unix)]
     let has_secret = obj
         .get("apiKey")
         .and_then(|v| v.as_str())
