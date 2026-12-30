@@ -575,14 +575,13 @@ pub(crate) async fn attach_ui_diff_with_options(
                 .as_deref()
                 .is_some_and(|tid| tid == active_win.id)
     };
-    // Detect departure from a confirmed input target even if focus returned to the prior
-    // session window A after focusing & pasting into target window B. Restricted to tools
-    // with `input_dispatched: true` so background `window_action(close)` receipts keep their
-    // own target's `dialog_controls` intact.
-    let departed_confirmed_target = receipt_ok
-        && obj.get("input_dispatched").and_then(|v| v.as_bool()) == Some(true)
-        && target_wid.is_some()
-        && !matches_tool_target;
+    // Detect departure from a confirmed input/action target even if focus returned to the prior
+    // session window A after targeting window B. Exclude `window_action(close)` receipts so
+    // background close results keep their own target's `dialog_controls` intact.
+    let is_window_close_receipt =
+        obj.get("action").and_then(|v| v.as_str()) == Some("close");
+    let departed_confirmed_target =
+        receipt_ok && !is_window_close_receipt && target_wid.is_some() && !matches_tool_target;
     let window_context_changed = session_window_switched || departed_confirmed_target;
     // Distinguish a tool focusing its own inactive target window (`session_window_switched`
     // with `matches_tool_target == true`) from focus switching AWAY from the tool's target.
@@ -594,9 +593,9 @@ pub(crate) async fn attach_ui_diff_with_options(
         last_ctrl_map.clear();
     }
 
-    let non_submit_visual_no_change =
-        obj.get("visual_changed").and_then(|v| v.as_bool()) == Some(false)
-            && obj.get("submit_dispatched").and_then(|v| v.as_bool()) != Some(true);
+    let hold_clean_for_verify = || {
+        hold_guard.is_none_or(|(t, exp)| !t.is_soft_held() && t.soft_hold_epoch() == exp)
+    };
     let mut receipt_mutated = false;
     if switched_away_from_target {
         receipt_mutated = true;
@@ -617,7 +616,7 @@ pub(crate) async fn attach_ui_diff_with_options(
             obj.remove("hint");
         }
         if receipt_ok
-            && !non_submit_visual_no_change
+            && hold_clean_for_verify()
             && obj.get("effect_verified").and_then(|v| v.as_bool()) == Some(false)
         {
             obj.insert("effect_verified".into(), json!(true));
@@ -681,7 +680,7 @@ pub(crate) async fn attach_ui_diff_with_options(
                         obj.remove("hint");
                     }
                     if receipt_ok
-                        && !non_submit_visual_no_change
+                        && hold_clean_for_verify()
                         && obj.get("effect_verified").and_then(|v| v.as_bool()) == Some(false)
                     {
                         obj.insert("effect_verified".into(), json!(true));
@@ -829,14 +828,11 @@ pub(crate) async fn attach_ui_diff_with_options(
     if !changed.is_empty() {
         obj.insert("ui_changed".into(), json!(changed));
     }
-    let hold_clean_after_uia = hold_guard
-        .is_none_or(|(t, exp)| !t.is_soft_held() && t.soft_hold_epoch() == exp);
     if receipt_ok
         && baseline_pre_step
-        && hold_clean_after_uia
+        && hold_clean_for_verify()
         && had_baseline
         && (!added.is_empty() || !changed.is_empty())
-        && !non_submit_visual_no_change
         && obj.get("effect_verified").and_then(|v| v.as_bool()) == Some(false)
     {
         obj.insert("effect_verified".into(), json!(true));

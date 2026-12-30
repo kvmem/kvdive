@@ -52,7 +52,7 @@ fn canonical_modifier_name(raw: &str) -> Option<&'static str> {
         "ctrl" | "control" => Some("ctrl"),
         "alt" | "option" | "menu" => Some("alt"),
         "shift" => Some("shift"),
-        "win" | "meta" | "super" | "cmd" => Some("win"),
+        "win" | "meta" | "super" | "cmd" | "command" => Some("win"),
         _ => None,
     }
 }
@@ -62,7 +62,7 @@ fn canonical_named_key(raw: &str, is_windows: bool) -> Option<&'static str> {
         "ctrl" | "control" => Some("ctrl"),
         "alt" | "option" | "menu" => Some("alt"),
         "shift" => Some("shift"),
-        "win" | "meta" | "super" | "cmd" => Some("win"),
+        "win" | "meta" | "super" | "cmd" | "command" => Some("win"),
         "enter" | "return" => Some("enter"),
         "escape" | "esc" => Some("escape"),
         "tab" => Some("tab"),
@@ -368,7 +368,10 @@ fn parse_chord_key_and_inline_mods(
     if trimmed == "+" {
         return Ok(("+".to_string(), Vec::new()));
     }
-    if let Some(prefix) = trimmed.strip_suffix("++") {
+    if let Some(prefix) = trimmed
+        .strip_suffix('+')
+        .and_then(|rest| rest.trim_end().strip_suffix('+'))
+    {
         if prefix.trim().is_empty() {
             return Err(format!(
                 "chords[{idx}] has malformed key '{}': expected a valid key or modifier+key combo",
@@ -1568,6 +1571,20 @@ mod tests {
             ])))
             .unwrap(),
             vec![("l".into(), vec!["ctrl".into()])]
+        );
+        // "command" alias (PR #45) and spaced "ctrl + +" remain accepted
+        assert_eq!(
+            parse_and_validate_send_keys_chords(Some(&json!([
+                {"key": "Command+R"},
+                {"key": "c", "mods": ["command"]},
+                {"key": "ctrl + +"}
+            ])))
+            .unwrap(),
+            vec![
+                ("r".into(), vec!["win".into()]),
+                ("c".into(), vec!["win".into()]),
+                ("+".into(), vec!["ctrl".into()]),
+            ]
         );
     }
 

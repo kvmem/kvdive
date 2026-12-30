@@ -1167,6 +1167,9 @@ impl DesktopEngine {
         }
         *self.prewarmed_screen.lock().await = None;
         let _ = self.kv.interrupt_server("fast", reason).await;
+        if interrupted_turn.is_some() && self.active_turn.lock().await.is_none() {
+            self.kv.set_steering(false).await;
+        }
         // Read the interrupted turn's own telemetry rather than the shared slot, which may
         // already be cleared or replaced by a newer turn after awaiting `interrupt_server`.
         let receipts = interrupted_turn
@@ -1209,6 +1212,7 @@ impl DesktopEngine {
             tok.cancel();
         }
         self.set_soft_hold(false);
+        self.kv.set_steering(false).await;
         self.kv.cancel_background().await;
         if let Some(h) = self.bg_compact_handle.lock().await.take() {
             h.abort();

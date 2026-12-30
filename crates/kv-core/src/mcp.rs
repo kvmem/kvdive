@@ -308,6 +308,17 @@ impl McpServer {
                     true,
                 );
             }
+            if self.foreground_gate.as_ref().is_some_and(|g| g.is_active()) {
+                return mcp_tool_json(
+                    json!({
+                        "ok": false,
+                        "paused": false,
+                        "foreground_active": true,
+                        "error": "foreground voice turn is active; deferred worker actuation"
+                    }),
+                    true,
+                );
+            }
             self.seq.fetch_add(1, Ordering::SeqCst);
             if let Some(ref hook) = self.clear_cancel_hook {
                 hook();
@@ -1127,6 +1138,12 @@ impl McpServer {
                             true,
                         );
                     }
+                }
+                if let Some((reason, is_paused, fg_active)) = self.actuation_block_reason() {
+                    return mcp_tool_json(
+                        json!({"ok": false, "window_id": w.id, "dispatched": 0, "paused": is_paused, "foreground_active": fg_active, "error": format!("skipped send_keys: {}", reason)}),
+                        true,
+                    );
                 }
                 let active_ok = self
                     .backend

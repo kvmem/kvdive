@@ -2913,7 +2913,7 @@ impl AgentSession {
                                 focused_after,
                             );
 
-                            last_region = None;
+                            let prev_last_region = last_region.take();
                             if let Some(wid) = wid_opt {
                                 let identity_changed = window_identity_changed(
                                     last_active_win.as_ref(),
@@ -2926,7 +2926,14 @@ impl AgentSession {
                                     focused_after == Some(false) && wid == last_active_win_id;
                                 let cached_visual_other_win = last_visual
                                     .as_ref()
-                                    .is_some_and(|lv| lv.window_id != wid)
+                                    .is_some_and(|lv| {
+                                        window_identity_changed(
+                                            last_visual_win.as_ref(),
+                                            &lv.window_id,
+                                            launched_window_info.as_ref(),
+                                            wid,
+                                        )
+                                    })
                                     || prior_shot
                                         .as_ref()
                                         .is_some_and(|s| s.window.id != wid)
@@ -2936,7 +2943,7 @@ impl AgentSession {
                                     || just_zoomed_win
                                         .as_ref()
                                         .is_some_and(|(zw, _)| zw != wid)
-                                    || last_region
+                                    || prev_last_region
                                         .as_ref()
                                         .is_some_and(|(_, rw, _)| !rw.is_empty() && rw != wid);
                                 let should_invalidate = identity_changed
@@ -7100,9 +7107,16 @@ fn assess_cycle_candidate(
     let paste_cycle_has_undo = latest.iter().any(|op| {
         op.tool == "send_keys" && {
             let low = op.key.to_ascii_lowercase();
-            (low.contains("\"z\"") && low.contains("ctrl"))
+            let has_ctrl = low.contains("ctrl") || low.contains("control");
+            (has_ctrl && (low.contains("\"z\"") || low.contains("\"x\"")))
                 || low.contains("ctrl+z")
+                || low.contains("control+z")
+                || low.contains("ctrl+x")
+                || low.contains("control+x")
                 || low.contains("\"backspace\"")
+                || low.contains("\"bs\"")
+                || low.contains("\"bksp\"")
+                || low.contains("\"back_space\"")
                 || low.contains("\"delete\"")
                 || low.contains("\"del\"")
         }
@@ -7934,6 +7948,68 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
     }
 }
 
+fn raw_chords_have_cmd_r(arr: &[Value]) -> bool {
+    let mut pending_cmd = false;
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let toks: Vec<String> = s
+                .split('+')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if toks.len() == 1 && matches!(toks[0].as_str(), "cmd" | "command") {
+                pending_cmd = true;
+                continue;
+            }
+            let has_cmd = toks.iter().any(|t| matches!(t.as_str(), "cmd" | "command"));
+            let key_is_r = toks.last().is_some_and(|t| t == "r");
+            let mods_ok = toks[..toks.len().saturating_sub(1)]
+                .iter()
+                .all(|t| matches!(t.as_str(), "cmd" | "command" | "shift"));
+            if key_is_r && mods_ok && (has_cmd || pending_cmd) {
+                return true;
+            }
+            pending_cmd = false;
+        } else if let Some(obj) = item.as_object() {
+            let key_raw = obj
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let mut toks: Vec<String> = key_raw
+                .split('+')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let key = toks.pop().unwrap_or_default();
+            let mut mods = toks;
+            if let Some(marr) = obj.get("mods").and_then(|v| v.as_array()) {
+                for m in marr {
+                    if let Some(ms) = m.as_str() {
+                        mods.push(ms.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+            if matches!(key.as_str(), "cmd" | "command") && mods.is_empty() {
+                pending_cmd = true;
+                continue;
+            }
+            let has_cmd = mods.iter().any(|t| matches!(t.as_str(), "cmd" | "command"));
+            let mods_ok = mods
+                .iter()
+                .all(|t| matches!(t.as_str(), "cmd" | "command" | "shift"));
+            if key == "r" && mods_ok && (has_cmd || pending_cmd) {
+                return true;
+            }
+            pending_cmd = false;
+        } else {
+            pending_cmd = false;
+        }
+    }
+    false
+}
+
 /// Detect browser refresh shortcuts (`F5`, `Ctrl+R`, `Ctrl+Shift+R`, `Cmd+R`) inside `send_keys` args
 /// so the agent cannot spam reloads indefinitely on a network/proxy-stalled page.
 fn is_browser_reload_send_keys(args: &Value) -> bool {
@@ -7941,13 +8017,7 @@ fn is_browser_reload_send_keys(args: &Value) -> bool {
         let raw_has_cmd_r = args
             .get("chords")
             .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter().any(|c| {
-                    let s = c.to_string().to_ascii_lowercase();
-                    (s.contains("cmd") || s.contains("command"))
-                        && (s.contains("\"r\"") || s.contains("+r"))
-                })
-            });
+            .is_some_and(|arr| raw_chords_have_cmd_r(arr));
         return parsed.iter().any(|(k, mods)| {
             let is_f5 = k.eq_ignore_ascii_case("f5")
                 && (mods.is_empty()
@@ -7969,15 +8039,22 @@ fn is_browser_reload_send_keys(args: &Value) -> bool {
     if chords.is_empty() {
         return false;
     }
+    if raw_chords_have_cmd_r(chords) {
+        return true;
+    }
     chords.iter().any(|c| {
         if let Some(s) = c.as_str() {
             let low = s.trim().to_ascii_lowercase();
             return low == "f5"
                 || low == "ctrl+r"
+                || low == "control+r"
                 || low == "ctrl+shift+r"
-                || low == "cmd+r"
-                || low == "cmd+shift+r"
-                || low == "ctrl+f5";
+                || low == "control+shift+r"
+                || low == "shift+ctrl+r"
+                || low == "shift+control+r"
+                || low == "ctrl+f5"
+                || low == "control+f5"
+                || low == "shift+f5";
         }
         let key = c
             .get("key")
@@ -7985,27 +8062,28 @@ fn is_browser_reload_send_keys(args: &Value) -> bool {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        let mods: Vec<String> = c
+            .get("mods")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         if key == "f5" {
-            return true;
+            return mods.is_empty()
+                || (mods.len() == 1
+                    && matches!(mods[0].as_str(), "ctrl" | "control" | "shift"));
         }
         if key == "r" {
-            let has_ctrl_or_cmd = c
-                .get("mods")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter().any(|m| {
-                        matches!(
-                            m.as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_lowercase()
-                                .as_str(),
-                            "ctrl" | "control" | "cmd" | "meta" | "super"
-                        )
-                    })
-                })
-                .unwrap_or(false);
-            return has_ctrl_or_cmd;
+            let is_ctrl = |m: &str| matches!(m, "ctrl" | "control");
+            return (mods.len() == 1 && is_ctrl(&mods[0]))
+                || (mods.len() == 2
+                    && ((is_ctrl(&mods[0]) && mods[1] == "shift")
+                        || (mods[0] == "shift" && is_ctrl(&mods[1]))));
         }
         false
     })
@@ -10549,6 +10627,18 @@ mod tests {
         ));
         assert!(!is_browser_reload_send_keys(
             &json!({"chords": [{"key": "Cmd+C"}, {"key": "Win+R"}]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "Cmd+Return"}, {"key": "Win+R"}]})
+        ));
+        assert!(!is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "Cmd+Right"}, {"key": "Win+R"}]})
+        ));
+        assert!(is_browser_reload_send_keys(
+            &json!({"chords": ["command", "r"]})
+        ));
+        assert!(is_browser_reload_send_keys(
+            &json!({"chords": [{"key": "Command+R"}]})
         ));
         // Verified `paste_text("x") -> Ctrl+Z` undo loop must NOT be exempted from cycle guard
         let mut paste_undo: Vec<CycleStepRecord> = Vec::new();

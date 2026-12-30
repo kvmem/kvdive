@@ -1236,6 +1236,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
@@ -2350,6 +2353,11 @@ pub(super) async fn execute_agent_tool(
                 // (restarting if soft-hold activates during foreground verification).
                 match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
                     ForegroundGateResult::Ready(aw, _) => {
+                        let enter_watch_tok = if event_settle_enabled() {
+                            backend.begin_visual_watch(Some(&w)).await
+                        } else {
+                            None
+                        };
                         let (enter_ok, enter_err) = unwrap_backend_bool(
                             backend.send_keys(&w, &[("enter".into(), vec![])]).await,
                         );
@@ -2363,9 +2371,31 @@ pub(super) async fn execute_agent_tool(
                             // report null rather than a stale pre-Enter observation.
                             observed_active = query_active_window(backend).await;
                         } else {
+                            if let Some(etok) = enter_watch_tok {
+                                if let Some(out) = backend
+                                    .wait_for_visual_settle(
+                                        Some(&w),
+                                        etok,
+                                        EVENT_SETTLE_QUIET_MS,
+                                        120,
+                                        70,
+                                    )
+                                    .await
+                                {
+                                    let post_changed = out.observed_change();
+                                    visual_changed =
+                                        Some(visual_changed == Some(true) || post_changed);
+                                } else if visual_changed == Some(false) {
+                                    visual_changed = None;
+                                }
+                            } else if visual_changed == Some(false) {
+                                visual_changed = None;
+                            }
                             observed_active = Some(aw);
-                            for wait_ms in [70u64, 110, 160, 220] {
-                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            for (idx, wait_ms) in [70u64, 110, 160, 220].iter().enumerate() {
+                                if idx > 0 || enter_watch_tok.is_none() {
+                                    tokio::time::sleep(Duration::from_millis(*wait_ms)).await;
+                                }
                                 observed_active = query_active_window(backend).await;
                                 if let Some(ref cur) = observed_active {
                                     let switched = !cur.same_identity(&w);
@@ -2429,11 +2459,8 @@ pub(super) async fn execute_agent_tool(
                 && observed_active
                     .as_ref()
                     .is_some_and(|aw| !aw.title.is_empty() && aw.title != baseline_title);
-            let non_submit_visual_no_change =
-                visual_changed == Some(false) && !submit_dispatched;
-            let effect_verified = ok
-                && !non_submit_visual_no_change
-                && (title_changed || active_window_changed || visual_changed == Some(true));
+            let effect_verified =
+                ok && (title_changed || active_window_changed || visual_changed == Some(true));
             let mut receipt = json!({
                 "ok": ok,
                 "window_id": w.id,
@@ -2479,6 +2506,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
@@ -3033,35 +3063,41 @@ pub(super) async fn execute_agent_tool(
                 });
             }
 
-            let click_watch_tok = loop {
+            let click_watch_tok = if button == MouseButton::Hover {
                 if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
                     let obs = query_active_window(backend).await;
                     set_trace_observed(&mut trace, obs.as_ref());
                     return ("error: click_point cancelled before click".into(), None, true);
                 }
-                let watch_epoch = telemetry.soft_hold_epoch();
-                let tok = if !fast_intermediate
-                    && button != MouseButton::Hover
-                    && event_settle_enabled()
-                {
-                    backend.begin_visual_watch(Some(&w)).await
-                } else {
-                    None
-                };
-                match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
-                    ForegroundGateResult::Ready(_, ep) => {
-                        if tok.is_some() && ep != watch_epoch {
-                            continue;
-                        }
-                        break tok;
-                    }
-                    ForegroundGateResult::Cancelled(obs) => {
+                None
+            } else {
+                loop {
+                    if cancel.is_cancelled() || !telemetry.gate_action(&cancel).await {
+                        let obs = query_active_window(backend).await;
                         set_trace_observed(&mut trace, obs.as_ref());
                         return ("error: click_point cancelled before click".into(), None, true);
                     }
-                    ForegroundGateResult::LostFocus(obs, reason) => {
-                        set_trace_observed(&mut trace, obs.as_ref());
-                        return (format!("error: {}; skipped click_point", reason), None, true);
+                    let watch_epoch = telemetry.soft_hold_epoch();
+                    let tok = if !fast_intermediate && event_settle_enabled() {
+                        backend.begin_visual_watch(Some(&w)).await
+                    } else {
+                        None
+                    };
+                    match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                        ForegroundGateResult::Ready(_, ep) => {
+                            if tok.is_some() && ep != watch_epoch {
+                                continue;
+                            }
+                            break tok;
+                        }
+                        ForegroundGateResult::Cancelled(obs) => {
+                            set_trace_observed(&mut trace, obs.as_ref());
+                            return ("error: click_point cancelled before click".into(), None, true);
+                        }
+                        ForegroundGateResult::LostFocus(obs, reason) => {
+                            set_trace_observed(&mut trace, obs.as_ref());
+                            return (format!("error: {}; skipped click_point", reason), None, true);
+                        }
                     }
                 }
             };
@@ -3750,6 +3786,9 @@ pub(super) async fn execute_agent_tool(
             let Some(w) = resolve_window_arg(backend, wid).await else {
                 return ("error: window not found".into(), None, true);
             };
+            if let Some(err) = check_pinned_target(&trace, &w) {
+                return (err, None, true);
+            }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
             }
