@@ -101,6 +101,9 @@ pub enum CliCommand {
         /// Optional API key (stored via Windows DPAPI or Linux chmod 0600)
         #[arg(long)]
         api_key: Option<String>,
+        /// Optional slow-brain CLI adapter preset: claude-code, codex, opencode, dsh
+        #[arg(long)]
+        worker: Option<String>,
     },
     /// Print ready-to-paste MCP client configuration for Claude Code, Codex CLI, Cursor, or generic stdio MCP
     McpConfig {
@@ -150,14 +153,18 @@ mod tests {
         assert_eq!(b.run.as_deref(), Some("open calc"));
         assert!(b.warm);
 
-        let c = CliArgs::try_parse_from(["kv-dive", "init", "--preset", "openai", "--yes"]).unwrap();
+        let c = CliArgs::try_parse_from([
+            "kv-dive", "init", "--preset", "openai", "--worker", "claude-code", "--yes",
+        ])
+        .unwrap();
         assert!(matches!(
             c.command,
             Some(CliCommand::Init {
                 yes: true,
                 preset: Some(ref p),
+                worker: Some(ref w),
                 ..
-            }) if p == "openai"
+            }) if p == "openai" && w == "claude-code"
         ));
 
         let m = CliArgs::try_parse_from(["kv-dive", "mcp-config", "--client", "claude-code"]).unwrap();

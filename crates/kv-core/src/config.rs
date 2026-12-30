@@ -43,8 +43,10 @@ pub struct RuntimeConfigSnapshot {
     pub stream_asr: bool,
     pub asr_backend: String,
     pub worker_configured: bool,
+    pub worker_adapter: Option<String>,
     pub worker_concurrency: usize,
     pub async_worker: bool,
+    pub local_tools: Vec<String>,
     pub trace_enabled: bool,
     pub trace_path: Option<String>,
     pub warnings: Vec<String>,
@@ -192,8 +194,15 @@ impl RuntimeConfigSnapshot {
             stream_asr: env_bool("DIVE_STREAM_ASR", true),
             asr_backend: std::env::var("DIVE_ASR_BACKEND").unwrap_or_else(|_| "auto".into()),
             worker_configured: cfg.worker.is_some(),
+            worker_adapter: cfg
+                .worker
+                .as_ref()
+                .map(|w| crate::planner::worker_adapter::resolve_adapter_kind(w).as_str().to_string()),
             worker_concurrency,
             async_worker: cfg.async_worker,
+            local_tools: crate::planner::worker_adapter::probe_local_capabilities()
+                .tools
+                .clone(),
             trace_enabled: trace_path.is_some(),
             trace_path: trace_path.map(|p| p.to_string_lossy().into_owned()),
             warnings,

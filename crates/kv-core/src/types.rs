@@ -307,6 +307,123 @@ fn default_worker_timeout() -> u64 {
     240
 }
 
+/// Slow-brain CLI adapter preset controlling argument templates, MCP bridge wiring,
+/// proxy isolation, and live structured event stream parsing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkerAdapterKind {
+    /// Detect from `KVDIVE_WORKER_ADAPTER` or the configured `cmd` basename.
+    #[default]
+    Auto,
+    /// DSH CLI (`--json` NDJSON event stream + local KVMem priority proxy).
+    #[serde(alias = "dsh_cli")]
+    Dsh,
+    /// Claude Code CLI (`-p --output-format stream-json --verbose`, temp `0600` `--mcp-config`, stdin prompt).
+    #[serde(alias = "claude_code", alias = "claude")]
+    ClaudeCode,
+    /// OpenAI Codex CLI (`exec --json -`, `-c mcp_servers.kvdive.*` with env bearer token, stdin prompt).
+    #[serde(alias = "codex_cli", alias = "codex-cli")]
+    Codex,
+    /// OpenCode CLI (`run --format json`, env MCP bridge).
+    #[serde(alias = "open_code", alias = "open-code")]
+    OpenCode,
+    /// Arbitrary external CLI agent (plain text or generic JSONL + env-var MCP bridge).
+    Generic,
+}
+
+impl WorkerAdapterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dsh => "dsh",
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Generic => "generic",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "dsh" | "dsh-kvmem" | "dsh_cli" => Some(Self::Dsh),
+            "claude-code" | "claude_code" | "claude" => Some(Self::ClaudeCode),
+            "codex" | "codex-cli" | "codex_cli" => Some(Self::Codex),
+            "opencode" | "open-code" | "open_code" => Some(Self::OpenCode),
+            "generic" | "custom" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or_default()
+    }
+}
+
+/// Controls whether `OPENAI_BASE_URL` is pointed at KV-Dive's local KVMem priority proxy.
+/// Independent of `:18201/mcp` desktop bridge injection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerProxyPolicy {
+    /// Inject `OPENAI_BASE_URL` for local OpenAI-compatible workers (`dsh`, `generic`),
+    /// while leaving cloud-native agents (`claude-code`, `codex`, `opencode`) on their
+    /// own authenticated model backend.
+    #[default]
+    Auto,
+    /// Always export `OPENAI_BASE_URL` to the local KVMem priority proxy (unless overridden in `env`).
+    Always,
+    /// Never export `OPENAI_BASE_URL` (MCP desktop bridge remains active).
+    Never,
+}
+
+impl WorkerProxyPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "true",
+            Self::Never => "false",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "true" | "1" | "always" | "on" | "yes" => Some(Self::Always),
+            "false" | "0" | "never" | "off" | "no" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerProxyPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        match val {
+            serde_json::Value::Bool(true) => Ok(Self::Always),
+            serde_json::Value::Bool(false) => Ok(Self::Never),
+            serde_json::Value::String(ref s) => Ok(Self::parse_strict(s).unwrap_or_default()),
+            serde_json::Value::Null => Ok(Self::Auto),
+            _ => Ok(Self::Auto),
+        }
+    }
+}
+
+/// Controls how task prompts are delivered to the slow-brain child process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerPromptTransport {
+    /// Let the adapter decide (`stdin` for Claude Code / Codex, `{prompt}` arg for DSH / Generic).
+    #[default]
+    Auto,
+    /// Pass task prompt via CLI arguments (`{prompt}` placeholder or appended trailing arg).
+    Arg,
+    /// Pipe task prompt cleanly over UTF-8 stdin and close EOF (avoids Windows `.cmd` length/newline limits).
+    Stdin,
+}
+
 /// Optional external CLI agent ("slow brain") for deep research, multi-file coding,
 /// HTML/report generation, and shell workflows while KV-Dive handles low-latency voice
 /// control and live desktop interaction. Configured via user settings or env vars.
@@ -325,6 +442,14 @@ pub struct WorkerConfig {
     pub show_terminal: bool,
     #[serde(default, rename = "proxyPort")]
     pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub adapter: WorkerAdapterKind,
+    #[serde(default, rename = "useKvmemProxy", alias = "use_kvmem_proxy")]
+    pub use_kvmem_proxy: WorkerProxyPolicy,
+    #[serde(default, rename = "promptTransport", alias = "prompt_transport")]
+    pub prompt_transport: WorkerPromptTransport,
+    #[serde(default, rename = "enableMcpBridge", alias = "enable_mcp_bridge")]
+    pub enable_mcp_bridge: Option<bool>,
 }
 
 pub const DEFAULT_THINKING_BUDGET: u32 = 256;
@@ -683,6 +808,14 @@ impl EngineConfig {
                     .ok()
                     .and_then(|v| v.parse::<u16>().ok())
                     .filter(|&p| p > 0);
+                let adapter = std::env::var("KVDIVE_WORKER_ADAPTER")
+                    .ok()
+                    .and_then(|v| WorkerAdapterKind::parse_strict(&v))
+                    .unwrap_or_default();
+                let use_kvmem_proxy = std::env::var("KVDIVE_WORKER_USE_PROXY")
+                    .ok()
+                    .and_then(|v| WorkerProxyPolicy::parse_strict(&v))
+                    .unwrap_or_default();
                 WorkerConfig {
                     cmd,
                     args,
@@ -691,6 +824,10 @@ impl EngineConfig {
                     env: HashMap::new(),
                     show_terminal: false,
                     proxy_port,
+                    adapter,
+                    use_kvmem_proxy,
+                    prompt_transport: WorkerPromptTransport::Auto,
+                    enable_mcp_bridge: None,
                 }
             });
         let fast_route_mode = FastRouteMode::from_env();
@@ -756,6 +893,16 @@ impl EngineConfig {
                         .ok()
                         .and_then(|v| v.parse::<u16>().ok())
                         .filter(|&p| p > 0);
+                }
+                if let Ok(raw) = std::env::var("KVDIVE_WORKER_ADAPTER") {
+                    if let Some(parsed) = WorkerAdapterKind::parse_strict(&raw) {
+                        wc.adapter = parsed;
+                    }
+                }
+                if let Ok(raw) = std::env::var("KVDIVE_WORKER_USE_PROXY") {
+                    if let Some(parsed) = WorkerProxyPolicy::parse_strict(&raw) {
+                        wc.use_kvmem_proxy = parsed;
+                    }
                 }
             }
             self.worker = w;

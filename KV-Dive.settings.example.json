@@ -18,10 +18,14 @@
     }
   },
   "worker": {
+    "adapter": "auto",
     "cmd": "",
-    "args": ["{prompt}"],
+    "args": [],
     "workdir": "~/KV-Dive-Workspace",
-    "timeoutSec": 240,
+    "timeoutSec": 300,
+    "useKvmemProxy": "auto",
+    "promptTransport": "auto",
+    "enableMcpBridge": true,
     "showTerminal": false,
     "env": {}
   }

@@ -10,12 +10,15 @@ use kv_client::{
     PROVIDER_PRESETS,
 };
 use kv_core::config::RuntimeConfigSnapshot;
+use kv_core::planner::worker_adapter::{
+    detect_installed_workers, probe_local_capabilities, resolve_adapter_kind, worker_preset_config,
+};
 use kv_core::prefs::{
     default_user_settings_path, load_preferences, save_preferences_patch, write_default_settings,
     PreferencesPatch,
 };
 use kv_core::runtime::trace::resolve_trace_path;
-use kv_core::types::EngineConfig;
+use kv_core::types::{EngineConfig, WorkerAdapterKind, WorkerConfig};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +34,7 @@ pub struct InitOptions {
     pub model: Option<String>,
     pub api_mode: Option<String>,
     pub api_key: Option<String>,
+    pub worker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,7 @@ pub(crate) struct ResolvedInitConfig {
     pub api_mode: LlmApiMode,
     pub model: String,
     pub api_key: Option<String>,
+    pub worker_preset: Option<WorkerAdapterKind>,
 }
 
 pub(crate) fn resolve_init_provider_non_interactive(
@@ -98,12 +103,23 @@ pub(crate) fn resolve_init_provider_non_interactive(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let worker_preset = match opts.worker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(WorkerAdapterKind::parse_strict(raw).ok_or_else(|| {
+            anyhow!(
+                "Unknown --worker adapter '{}'. Expected: claude-code, codex, opencode, dsh, or generic",
+                raw
+            )
+        })?),
+        None => None,
+    };
+
     Ok(ResolvedInitConfig {
         preset_id: preset.map(|p| p.id),
         url,
         api_mode,
         model,
         api_key: explicit_key.or(env_key),
+        worker_preset,
     })
 }
 
@@ -133,6 +149,10 @@ pub(crate) fn apply_init_to_settings_file(
         _ => None,
     };
 
+    let worker_cfg: Option<WorkerConfig> = resolved
+        .worker_preset
+        .map(|kind| worker_preset_config(kind, None));
+
     save_preferences_patch(
         settings_path,
         &PreferencesPatch {
@@ -141,6 +161,7 @@ pub(crate) fn apply_init_to_settings_file(
             api_mode: Some(resolved.api_mode.as_str().to_string()),
             model: Some(resolved.model.clone()),
             api_key: protected_key,
+            worker: worker_cfg,
             ..Default::default()
         },
     )?;
@@ -180,7 +201,8 @@ pub async fn run_init(
         || opts.url.is_some()
         || opts.model.is_some()
         || opts.api_mode.is_some()
-        || opts.api_key.is_some();
+        || opts.api_key.is_some()
+        || opts.worker.is_some();
 
     let interactive = !opts.yes && !explicit_provider_flags && io::stdin().is_terminal();
 
@@ -251,6 +273,7 @@ pub async fn run_init(
                     model_in
                 },
                 api_key: key_val,
+                worker_preset: resolved.worker_preset,
             };
         } else if settings_path.is_file() && !opts.force {
             println!("  [OK] Keeping existing settings file (pass --force or --preset <id> to update).");
@@ -617,8 +640,11 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
         });
     }
 
-    // 6. Slow-brain worker
+    // 6. Slow-brain worker & installed CLI detection
+    let detected_workers = detect_installed_workers();
+    let local_caps = probe_local_capabilities();
     if let Some(ref w) = cfg.worker {
+        let adapter_kind = resolve_adapter_kind(w);
         let expanded = if let Some(rest) = w.cmd.strip_prefix("~/").or_else(|| w.cmd.strip_prefix("~\\")) {
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -627,11 +653,21 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
         } else {
             PathBuf::from(&w.cmd)
         };
-        let exists = expanded.is_file() || !w.cmd.contains(std::path::MAIN_SEPARATOR);
+        let on_path = detected_workers.iter().any(|d| d.binary == w.cmd);
+        let exists = expanded.is_file() || on_path || !w.cmd.contains(std::path::MAIN_SEPARATOR);
         checks.push(DoctorCheck {
             id: "slow_brain_worker".into(),
             status: if exists { "ok".into() } else { "warn".into() },
-            summary: format!("Configured: {} (timeout={}s, proxy_port={:?})", w.cmd, w.timeout_sec, w.proxy_port),
+            summary: format!(
+                "Configured: {} (adapter={}, proxy={}, mcp_bridge={}, timeout={}s, proxy_port={:?}, local_tools=[{}])",
+                w.cmd,
+                adapter_kind.as_str(),
+                w.use_kvmem_proxy.as_str(),
+                w.enable_mcp_bridge.unwrap_or(true),
+                w.timeout_sec,
+                w.proxy_port,
+                local_caps.tools.join(", ")
+            ),
             fix: if exists {
                 None
             } else {
@@ -639,11 +675,30 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
             },
         });
     } else {
+        let detected_summary = if detected_workers.is_empty() {
+            "none found on PATH".to_string()
+        } else {
+            detected_workers
+                .iter()
+                .map(|d| format!("{} ({})", d.adapter.as_str(), d.binary))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         checks.push(DoctorCheck {
             id: "slow_brain_worker".into(),
             status: "ok".into(),
-            summary: "Not configured (optional; fast-brain & local tools handle desktop tasks)".into(),
-            fix: None,
+            summary: format!(
+                "Not configured (optional; detected CLIs: {}; local_tools=[{}])",
+                detected_summary,
+                local_caps.tools.join(", ")
+            ),
+            fix: detected_workers.first().map(|d| {
+                format!(
+                    "Optional: enable {} as slow brain via `kv-dive init --worker {} --yes`",
+                    d.adapter.as_str(),
+                    d.adapter.as_str()
+                )
+            }),
         });
     }
 
@@ -1058,10 +1113,12 @@ mod tests {
             model: None,
             api_mode: None,
             api_key: Some("test-placeholder-token".into()),
+            worker: Some("claude-code".into()),
         };
         let fallback = EngineConfig::default();
         let resolved = resolve_init_provider_non_interactive(&opts, &fallback).unwrap();
         assert_eq!(resolved.preset_id, Some("dashscope"));
+        assert_eq!(resolved.worker_preset, Some(WorkerAdapterKind::ClaudeCode));
         assert_eq!(
             resolved.url,
             "https://dashscope.aliyuncs.com/compatible-mode"
@@ -1073,6 +1130,9 @@ mod tests {
         let loaded = load_preferences(Some(&dir));
         assert!(loaded.allow_apps && loaded.allow_system_input);
         assert_eq!(loaded.confirm_destructive, Some(true));
+        let w = loaded.worker.expect("worker preset should be persisted");
+        assert_eq!(w.cmd, "claude");
+        assert_eq!(w.adapter, WorkerAdapterKind::ClaudeCode);
         assert_eq!(
             loaded.kvmem_url.as_deref(),
             Some("https://dashscope.aliyuncs.com/compatible-mode")
