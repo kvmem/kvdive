@@ -293,7 +293,11 @@ pub enum PreviewAction {
     Resume,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TurnOutcome {
     pub reply: String,
     pub route: String,
@@ -329,6 +333,16 @@ pub struct TurnOutcome {
     pub turn_mode: String,
     #[serde(default)]
     pub profile: TurnProfile,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tier_fast_calls: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tier_strong_calls: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tier_escalations: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub recovery_interventions: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub extended_steps_used: usize,
 }
 
 struct LiveConfigOverrides {
@@ -342,6 +356,7 @@ struct LiveConfigOverrides {
 pub struct DesktopEngine {
     backend: Arc<dyn DesktopBackend>,
     kv: KvMemClient,
+    fast_kv: Option<KvMemClient>,
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
@@ -378,6 +393,19 @@ impl DesktopEngine {
             cfg.api_mode,
         )
         .with_api_key(cfg.api_key.clone());
+        let fast_kv = if cfg.tiered.is_dual_model_enabled() {
+            let fast_url = cfg.tiered.effective_fast_url(&cfg.kvmem_url);
+            let fast_mode = cfg.tiered.effective_fast_api_mode(cfg.api_mode);
+            let fast_key = cfg
+                .tiered
+                .effective_fast_api_key(&cfg.kvmem_url, cfg.api_key.as_deref());
+            Some(
+                KvMemClient::new_with_api_mode(fast_url, cfg.kvcache_enabled, false, fast_mode)
+                    .with_api_key(fast_key),
+            )
+        } else {
+            None
+        };
         let async_worker = Arc::new(AtomicBool::new(cfg.async_worker));
         let live_cfg = std::sync::RwLock::new(LiveConfigOverrides {
             kvmem_url: cfg.kvmem_url.clone(),
@@ -394,6 +422,7 @@ impl DesktopEngine {
         Self {
             backend,
             kv,
+            fast_kv,
             cfg,
             live_cfg,
             live_thinking,
@@ -1248,28 +1277,9 @@ impl DesktopEngine {
         };
         if raw.is_empty() {
             return TurnOutcome {
-                reply: String::new(),
                 route: "empty".into(),
-                steps: vec![],
-                verify: None,
-                file_result: None,
-                compact_calls: 0,
-                compact_final_hits: 0,
-                visual_calls: 0,
-                agent_calls: 0,
-                elapsed_ms: 0,
-                ttfa_ms: 0,
-                actions_dispatched: 0,
-                action_timestamps_ms: vec![],
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                kv_evictions: 0,
-                speculative_hit: false,
-                prewarm_hit: false,
-                codesign_active: false,
-                cancelled: false,
                 turn_mode: "empty".into(),
-                profile: TurnProfile::default(),
+                ..Default::default()
             };
         }
 
@@ -1277,6 +1287,9 @@ impl DesktopEngine {
         let _ = self.ensure_worker_proxy().await;
         let _fg_permit = self.foreground_gate.enter_foreground();
         self.kv.begin_turn_stats().await;
+        if let Some(ref fkv) = self.fast_kv {
+            fkv.begin_turn_stats().await;
+        }
 
         let classified = {
             let mut tr = self.tracker.lock().await;
@@ -1291,28 +1304,14 @@ impl DesktopEngine {
             self.set_soft_hold(false);
             let stats = self.kv.take_turn_stats().await;
             return TurnOutcome {
-                reply: String::new(),
                 route: "backchannel".into(),
-                steps: vec![],
-                verify: None,
-                file_result: None,
-                compact_calls: 0,
-                compact_final_hits: 0,
-                visual_calls: 0,
-                agent_calls: 0,
                 elapsed_ms: t0.elapsed().as_millis() as u64,
-                ttfa_ms: 0,
-                actions_dispatched: 0,
-                action_timestamps_ms: vec![],
                 prompt_tokens: stats.prompt_tokens,
                 cached_tokens: stats.cached_tokens,
                 kv_evictions: stats.evictions,
-                speculative_hit: false,
-                prewarm_hit: false,
                 codesign_active: stats.codesign_active,
-                cancelled: false,
                 turn_mode: classified.mode.as_str().into(),
-                profile: TurnProfile::default(),
+                ..Default::default()
             };
         }
 
@@ -1456,26 +1455,12 @@ impl DesktopEngine {
                 TurnOutcome {
                     reply,
                     route,
-                    steps: vec![],
                     verify,
                     file_result,
-                    compact_calls: 0,
-                    compact_final_hits: 0,
-                    visual_calls: 0,
-                    agent_calls: 0,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
-                    ttfa_ms: 0,
-                    actions_dispatched: 0,
-                    action_timestamps_ms: vec![],
-                    prompt_tokens: 0,
-                    cached_tokens: 0,
-                    kv_evictions: 0,
-                    speculative_hit: false,
-                    prewarm_hit: false,
-                    codesign_active: false,
                     cancelled: cancel.is_cancelled(),
                     turn_mode: classified.mode.as_str().into(),
-                    profile: TurnProfile::default(),
+                    ..Default::default()
                 }
             }
             FastOutcome::Controls { window } => {
@@ -1528,24 +1513,14 @@ impl DesktopEngine {
                             route: "controls".into(),
                             steps: vec!["compact".into()],
                             verify,
-                            file_result: None,
                             compact_calls,
                             compact_final_hits,
                             visual_calls,
-                            agent_calls: 0,
                             elapsed_ms: t0.elapsed().as_millis() as u64,
-                            ttfa_ms: 0,
-                            actions_dispatched: 0,
-                            action_timestamps_ms: vec![],
-                            prompt_tokens: 0,
-                            cached_tokens: 0,
-                            kv_evictions: 0,
-                            speculative_hit: false,
                             prewarm_hit,
-                            codesign_active: false,
                             cancelled: cancel.is_cancelled(),
                             turn_mode: classified.mode.as_str().into(),
-                            profile: TurnProfile::default(),
+                            ..Default::default()
                         }
                     }
                     CompactOutcome::Delegate {
@@ -1574,9 +1549,10 @@ impl DesktopEngine {
                         if let Some(reason) = self.take_pending_visual_dirty() {
                             agent.mark_visual_dirty(reason);
                         }
-                        let ares = Box::pin(agent.run_turn_with_audio(
+                        let ares = Box::pin(agent.run_turn_with_tiered(
                             self.backend.as_ref(),
                             &self.kv,
+                            self.fast_kv.as_ref(),
                             &cfg,
                             &classified.prompt,
                             audio_data_url.as_deref(),
@@ -1598,25 +1574,20 @@ impl DesktopEngine {
                             reply: ares.reply,
                             route: "controls->agent".into(),
                             steps: ares.steps,
-                            verify: None,
-                            file_result: None,
                             compact_calls,
                             compact_final_hits,
                             visual_calls,
                             agent_calls: ares.calls,
                             elapsed_ms: t0.elapsed().as_millis() as u64,
-                            ttfa_ms: 0,
-                            actions_dispatched: 0,
-                            action_timestamps_ms: vec![],
-                            prompt_tokens: 0,
-                            cached_tokens: 0,
-                            kv_evictions: 0,
-                            speculative_hit: false,
                             prewarm_hit,
-                            codesign_active: false,
                             cancelled: cancel.is_cancelled(),
                             turn_mode: classified.mode.as_str().into(),
-                            profile: TurnProfile::default(),
+                            tier_fast_calls: ares.metrics.tier_fast_calls,
+                            tier_strong_calls: ares.metrics.tier_strong_calls,
+                            tier_escalations: ares.metrics.tier_escalations,
+                            recovery_interventions: ares.metrics.recovery_interventions,
+                            extended_steps_used: ares.metrics.extended_steps_used,
+                            ..Default::default()
                         }
                     }
                 }
@@ -1646,9 +1617,10 @@ impl DesktopEngine {
                 if let Some(reason) = self.take_pending_visual_dirty() {
                     agent.mark_visual_dirty(reason);
                 }
-                let ares = Box::pin(agent.run_turn_with_audio(
+                let ares = Box::pin(agent.run_turn_with_tiered(
                     self.backend.as_ref(),
                     &self.kv,
+                    self.fast_kv.as_ref(),
                     &cfg,
                     &classified.prompt,
                     audio_data_url.as_deref(),
@@ -1670,25 +1642,17 @@ impl DesktopEngine {
                     reply: ares.reply,
                     route: format!("{}->agent", route),
                     steps: ares.steps,
-                    verify: None,
-                    file_result: None,
-                    compact_calls: 0,
-                    compact_final_hits: 0,
-                    visual_calls: 0,
                     agent_calls: ares.calls,
                     elapsed_ms: t0.elapsed().as_millis() as u64,
-                    ttfa_ms: 0,
-                    actions_dispatched: 0,
-                    action_timestamps_ms: vec![],
-                    prompt_tokens: 0,
-                    cached_tokens: 0,
-                    kv_evictions: 0,
-                    speculative_hit: false,
                     prewarm_hit,
-                    codesign_active: false,
                     cancelled: cancel.is_cancelled(),
                     turn_mode: classified.mode.as_str().into(),
-                    profile: TurnProfile::default(),
+                    tier_fast_calls: ares.metrics.tier_fast_calls,
+                    tier_strong_calls: ares.metrics.tier_strong_calls,
+                    tier_escalations: ares.metrics.tier_escalations,
+                    recovery_interventions: ares.metrics.recovery_interventions,
+                    extended_steps_used: ares.metrics.extended_steps_used,
+                    ..Default::default()
                 }
             }
         };
@@ -1706,7 +1670,16 @@ impl DesktopEngine {
             }
         };
         let stats = if owns_turn {
-            let s = self.kv.take_turn_stats().await;
+            let mut s = self.kv.take_turn_stats().await;
+            if let Some(ref fkv) = self.fast_kv {
+                let fs = fkv.take_turn_stats().await;
+                s.prompt_tokens = s.prompt_tokens.saturating_add(fs.prompt_tokens);
+                s.cached_tokens = s.cached_tokens.saturating_add(fs.cached_tokens);
+                s.evictions = s.evictions.saturating_add(fs.evictions);
+                if s.first_ttft_ms == 0 && fs.first_ttft_ms > 0 {
+                    s.first_ttft_ms = fs.first_ttft_ms;
+                }
+            }
             self.kv.set_steering(false).await;
             s
         } else {
@@ -1815,6 +1788,11 @@ impl DesktopEngine {
             tool_ms: outcome.profile.tool_total_ms,
             decode_tok_s: outcome.profile.decode_tok_s,
             kv_evictions: outcome.kv_evictions,
+            tier_fast_calls: outcome.tier_fast_calls,
+            tier_strong_calls: outcome.tier_strong_calls,
+            tier_escalations: outcome.tier_escalations,
+            recovery_interventions: outcome.recovery_interventions,
+            extended_steps_used: outcome.extended_steps_used,
             tool_steps,
             anomaly_flags,
             spoken_preview: include_txt.then(|| raw.chars().take(120).collect()),

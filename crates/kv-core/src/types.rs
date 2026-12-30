@@ -662,6 +662,141 @@ impl FastRouteMode {
     }
 }
 
+/// Default base agent step budget before progress-aware extensions.
+pub const DEFAULT_AGENT_BASE_STEPS: usize = 28;
+/// Default ceiling for dynamically extended agent turns (`DIVE_MAX_EXTENDED_STEPS`).
+pub const DEFAULT_MAX_EXTENDED_STEPS: usize = 48;
+/// Hard upper bound for `DIVE_MAX_EXTENDED_STEPS`.
+pub const MAX_ALLOWED_EXTENDED_STEPS: usize = 96;
+
+fn default_max_extended_steps() -> usize {
+    DEFAULT_MAX_EXTENDED_STEPS
+}
+
+/// Clamp `max_extended_steps` into `[DEFAULT_AGENT_BASE_STEPS..=MAX_ALLOWED_EXTENDED_STEPS]`.
+pub fn clamp_max_extended_steps(steps: usize) -> usize {
+    steps.clamp(DEFAULT_AGENT_BASE_STEPS, MAX_ALLOWED_EXTENDED_STEPS)
+}
+
+/// Optional dual-tier routing configuration (Issue #17):
+/// 1. Dual-endpoint / dual-model routing (`fastModel`, `fastUrl`, `fastApiKey`, `fastApiMode`)
+///    routes routine low-ambiguity UI steps to a lightweight model while escalating planning,
+///    errors, visual ambiguity, recovery, `final_verify` retries, and high-risk steps to the
+///    primary strong model.
+/// 2. Single-server adaptive thinking-budget tiering (`tieredThinking` / `DIVE_TIERED_THINKING=1`)
+///    drops thinking budget on routine consecutive UI steps and raises it on complex/recovery steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieredRoutingConfig {
+    #[serde(
+        default,
+        rename = "fastModel",
+        alias = "fast_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_model: Option<String>,
+    #[serde(
+        default,
+        rename = "fastUrl",
+        alias = "fast_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_url: Option<String>,
+    #[serde(
+        default,
+        rename = "fastApiKey",
+        alias = "fast_api_key",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_api_key: Option<String>,
+    #[serde(
+        default,
+        rename = "fastApiMode",
+        alias = "fast_api_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_api_mode: Option<LlmApiMode>,
+    #[serde(default, rename = "tieredThinking", alias = "tiered_thinking")]
+    pub tiered_thinking: bool,
+    #[serde(
+        default,
+        rename = "tieredThinkLow",
+        alias = "tiered_think_low",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tiered_think_low: Option<u32>,
+    #[serde(
+        default,
+        rename = "tieredThinkHigh",
+        alias = "tiered_think_high",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tiered_think_high: Option<u32>,
+}
+
+impl TieredRoutingConfig {
+    /// Returns `true` when dual-model / dual-endpoint routing is configured.
+    pub fn is_dual_model_enabled(&self) -> bool {
+        self.fast_model
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .fast_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Resolve effective fast endpoint URL, inheriting `primary_url` when only `fast_model` is set.
+    pub fn effective_fast_url<'a>(&'a self, primary_url: &'a str) -> &'a str {
+        self.fast_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(primary_url)
+    }
+
+    /// Resolve effective fast model name, inheriting `primary_model` when only `fast_url` is set.
+    pub fn effective_fast_model<'a>(&'a self, primary_model: &'a str) -> &'a str {
+        self.fast_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(primary_model)
+    }
+
+    /// Resolve effective fast wire protocol, inheriting `primary_mode` when unset.
+    pub fn effective_fast_api_mode(&self, primary_mode: LlmApiMode) -> LlmApiMode {
+        self.fast_api_mode.unwrap_or(primary_mode)
+    }
+
+    /// Resolve effective fast API key (explicit `fast_api_key`, or `primary_key` only when
+    /// sharing the exact same endpoint URL).
+    pub fn effective_fast_api_key(
+        &self,
+        primary_url: &str,
+        primary_key: Option<&str>,
+    ) -> Option<String> {
+        if let Some(k) = self
+            .fast_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(k.to_string());
+        }
+        let eff_url = self.effective_fast_url(primary_url);
+        if eff_url == primary_url {
+            primary_key.map(|s| s.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when either dual-model routing or single-server tiered thinking is active.
+    pub fn is_active(&self) -> bool {
+        self.is_dual_model_enabled() || self.tiered_thinking
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model: String,
@@ -696,6 +831,10 @@ pub struct EngineConfig {
     #[serde(default = "default_thinking_budget", alias = "adaptive_think_budget")]
     pub thinking_budget: u32,
     #[serde(default)]
+    pub tiered: TieredRoutingConfig,
+    #[serde(default = "default_max_extended_steps")]
+    pub max_extended_steps: usize,
+    #[serde(default)]
     pub worker: Option<WorkerConfig>,
     #[serde(default)]
     pub async_worker: bool,
@@ -728,6 +867,8 @@ impl Default for EngineConfig {
             thinking_mode: ThinkingMode::default(),
             thinking_effort: None,
             thinking_budget: DEFAULT_THINKING_BUDGET,
+            tiered: TieredRoutingConfig::default(),
+            max_extended_steps: DEFAULT_MAX_EXTENDED_STEPS,
             worker: None,
             async_worker: false,
         }
@@ -832,6 +973,43 @@ impl EngineConfig {
             });
         let fast_route_mode = FastRouteMode::from_env();
         let fast_enabled = fast_route_mode.uses_fast_router();
+        let env_opt = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let fast_model = env_opt("DIVE_FAST_MODEL");
+        let fast_url = env_opt("DIVE_FAST_URL").map(|s| s.trim_end_matches('/').to_string());
+        let fast_api_key = env_opt("DIVE_FAST_API_KEY");
+        let fast_api_mode =
+            env_opt("DIVE_FAST_API_MODE").and_then(|s| LlmApiMode::parse_strict(&s));
+        let tiered_thinking = std::env::var("DIVE_TIERED_THINKING")
+            .ok()
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+            })
+            .unwrap_or(false);
+        let tiered_think_low = env_opt("DIVE_TIERED_THINK_LOW")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.min(64));
+        let tiered_think_high = env_opt("DIVE_TIERED_THINK_HIGH")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(128, 4096));
+        let tiered = TieredRoutingConfig {
+            fast_model,
+            fast_url,
+            fast_api_key,
+            fast_api_mode,
+            tiered_thinking,
+            tiered_think_low,
+            tiered_think_high,
+        };
+        let max_extended_steps = env_opt("DIVE_MAX_EXTENDED_STEPS")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(clamp_max_extended_steps)
+            .unwrap_or(DEFAULT_MAX_EXTENDED_STEPS);
         Self {
             model,
             kvmem_url,
@@ -858,6 +1036,8 @@ impl EngineConfig {
             thinking_mode,
             thinking_effort,
             thinking_budget,
+            tiered,
+            max_extended_steps,
             worker: env_worker,
             async_worker: std::env::var("DIVE_ASYNC_WORKER")
                 .map(|v| v == "1")

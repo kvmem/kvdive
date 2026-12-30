@@ -581,6 +581,46 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
         });
     }
 
+    // 3b. Optional dual-model fast-tier endpoint probe (Issue #17)
+    if cfg.tiered.is_dual_model_enabled() {
+        let fast_url = cfg.tiered.effective_fast_url(&cfg.kvmem_url);
+        let fast_model = cfg.tiered.effective_fast_model(&cfg.model);
+        let fast_mode = cfg.tiered.effective_fast_api_mode(cfg.api_mode);
+        let fast_key = cfg
+            .tiered
+            .effective_fast_api_key(&cfg.kvmem_url, cfg.api_key.as_deref());
+        let fast_kv = KvMemClient::new_with_api_mode(fast_url, true, false, fast_mode)
+            .with_api_key(fast_key);
+        if fast_kv
+            .probe_health(Duration::from_secs(3))
+            .await
+            .unwrap_or(false)
+        {
+            checks.push(DoctorCheck {
+                id: "llm_fast_endpoint".into(),
+                status: "ok".into(),
+                summary: format!(
+                    "Fast-tier endpoint {} reachable (api_mode={}, fast_model={}, tiered_thinking={})",
+                    fast_url,
+                    fast_mode.as_str(),
+                    fast_model,
+                    cfg.tiered.tiered_thinking
+                ),
+                fix: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "llm_fast_endpoint".into(),
+                status: "warn".into(),
+                summary: format!(
+                    "Fast-tier endpoint {} unreachable (fast_model={}); runtime will fall back to primary strong model",
+                    fast_url, fast_model
+                ),
+                fix: Some("Verify DIVE_FAST_URL / fastUrl is running or unset fastModel/fastUrl to use single-endpoint mode".into()),
+            });
+        }
+    }
+
     // 4. Audio / VAD / ASR
     let silero_ok = audio_dir.join("silero_vad.onnx").is_file();
     let lib_path = find_sherpa_lib(audio_dir);
