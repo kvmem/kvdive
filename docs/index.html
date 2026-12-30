@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KV-Dive — Native Rust Full-Duplex Desktop Agent</title>
+  <meta name="description" content="Single native Rust binary for Windows & Linux. 3.88x faster with KVMem co-design, 0ms mid-flight steer, single-GPU dual brain, and OS visual safety gate." />
+  <meta property="og:title" content="KV-Dive — Native Rust Full-Duplex Desktop Agent" />
+  <meta property="og:description" content="3.88x faster with KVMem co-design, 0ms mid-flight steer, single-GPU dual brain, and 16-tool MCP server for Claude Code & Codex." />
+  <meta property="og:image" content="assets/hero-banner.svg" />
+  <style>
+    :root {
+      --bg: #080c14;
+      --surface: rgba(18, 25, 38, 0.72);
+      --surface-solid: #111827;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.16);
+      --sky: #38bdf8;
+      --purple: #a855f7;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 18px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", sans-serif;
+      background:
+        radial-gradient(900px 520px at 12% -5%, rgba(16, 185, 129, 0.14), transparent 65%),
+        radial-gradient(800px 520px at 88% 8%, rgba(56, 189, 248, 0.12), transparent 65%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+
+    /* Nav */
+    nav {
+      position: sticky; top: 0; z-index: 40;
+      backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+      background: rgba(8, 12, 20, 0.72);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 64px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -0.02em; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 14px var(--emerald); }
+    .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; color: var(--muted); }
+    .nav-links a:hover { color: var(--text); }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 9px 16px; border-radius: 12px; font-size: 14px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      cursor: pointer; transition: all 0.18s ease;
+    }
+    .btn:hover { border-color: rgba(255,255,255,0.28); transform: translateY(-1px); }
+    .btn-primary {
+      background: linear-gradient(135deg, #10b981, #059669);
+      border-color: rgba(52, 211, 153, 0.5); color: #041611;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+
+    /* Hero */
+    .hero { padding: 72px 0 44px; text-align: center; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
+      color: #6ee7b7; background: var(--emerald-soft); border: 1px solid rgba(52, 211, 153, 0.35);
+      margin-bottom: 22px;
+    }
+    .hero h1 {
+      font-size: clamp(38px, 6vw, 64px); font-weight: 800; letter-spacing: -0.035em;
+      line-height: 1.08; max-width: 900px; margin: 0 auto 20px;
+      background: linear-gradient(180deg, #ffffff 35%, #94a3b8 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .hero p {
+      font-size: 18px; color: var(--muted); max-width: 720px; margin: 0 auto 30px;
+    }
+    .hero-cta { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-bottom: 44px; }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; max-width: 960px; margin: 0 auto;
+    }
+    .stat-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 18px 16px; text-align: left; backdrop-filter: blur(12px);
+    }
+    .stat-val { font-size: 28px; font-weight: 800; letter-spacing: -0.02em; }
+    .stat-lbl { font-size: 13px; color: var(--muted); margin-top: 2px; }
+
+    /* Sections */
+    section { padding: 56px 0; }
+    .sec-head { margin-bottom: 28px; }
+    .sec-eyebrow { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--emerald); margin-bottom: 8px; }
+    .sec-title { font-size: clamp(26px, 3.6vw, 36px); font-weight: 800; letter-spacing: -0.025em; margin-bottom: 10px; }
+    .sec-desc { color: var(--muted); max-width: 720px; font-size: 15px; }
+
+    /* Interactive Demo Switcher */
+    .demo-shell {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 22px;
+      overflow: hidden; backdrop-filter: blur(16px); box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+    }
+    .demo-tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 16px;
+      border-bottom: 1px solid var(--border); background: rgba(10, 15, 25, 0.7);
+    }
+    .demo-tab {
+      padding: 9px 14px; border-radius: 11px; font-size: 13px; font-weight: 600;
+      color: var(--muted); background: transparent; border: 1px solid transparent;
+      cursor: pointer; transition: all 0.16s ease;
+    }
+    .demo-tab:hover { color: var(--text); background: rgba(255,255,255,0.05); }
+    .demo-tab.active {
+      color: var(--text); background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(52, 211, 153, 0.45);
+    }
+    .demo-stage { padding: 18px; background: #070a10; }
+    .demo-stage img {
+      width: 100%; border-radius: 12px; display: block; border: 1px solid rgba(255,255,255,0.08);
+    }
+    .demo-meta {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 14px;
+      padding: 16px 20px; border-top: 1px solid var(--border);
+    }
+    .demo-meta h3 { font-size: 17px; margin-bottom: 4px; }
+    .demo-meta p { font-size: 14px; color: var(--muted); max-width: 720px; }
+    .metric-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      font-size: 12px; font-weight: 600; padding: 5px 10px; border-radius: 8px;
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: #e2e8f0;
+    }
+
+    /* Interactive Latency Stack Explorer */
+    .waterfall-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 22px;
+      padding: 26px; display: grid; grid-template-columns: 1.05fr 1fr; gap: 28px; align-items: center;
+    }
+    .toggle-list { display: flex; flex-direction: column; gap: 10px; }
+    .opt-toggle {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 13px 16px; border-radius: 14px; background: rgba(10, 15, 25, 0.72);
+      border: 1px solid var(--border); cursor: pointer; user-select: none; transition: border-color 0.15s;
+    }
+    .opt-toggle.on { border-color: rgba(52, 211, 153, 0.48); background: rgba(16, 185, 129, 0.08); }
+    .opt-title { font-size: 14px; font-weight: 600; }
+    .opt-sub { font-size: 12px; color: var(--muted); }
+    .opt-save { font-size: 13px; font-weight: 700; color: #34d399; white-space: nowrap; }
+    .bar-viz {
+      background: rgba(7, 10, 16, 0.85); border: 1px solid var(--border); border-radius: 16px; padding: 22px;
+    }
+    .bar-big { font-size: 46px; font-weight: 800; letter-spacing: -0.03em; color: #34d399; line-height: 1.05; }
+    .bar-sub { font-size: 13px; color: var(--muted); margin: 6px 0 18px; }
+    .bar-track { height: 20px; border-radius: 10px; background: rgba(255,255,255,0.08); overflow: hidden; margin-bottom: 14px; }
+    .bar-fill { height: 100%; border-radius: 10px; transition: width 0.35s cubic-bezier(0.22,1,0.36,1), background 0.35s; }
+    .bar-legend { display: flex; justify-content: space-between; font-size: 12px; color: var(--dim); }
+
+    /* Two-column Cards */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+      padding: 24px; backdrop-filter: blur(12px);
+    }
+    .card h3 { font-size: 18px; margin-bottom: 10px; }
+    .card p { font-size: 14px; color: var(--muted); margin-bottom: 14px; }
+    pre {
+      background: #070a10; border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; overflow-x: auto; font-size: 13px; color: #a7f3d0;
+      font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    }
+    .copy-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+
+    /* Benchmark Table */
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 13px 14px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .ok { color: #34d399; font-weight: 700; }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 34px 0 48px; color: var(--dim);
+      font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    }
+
+    @media (max-width: 860px) {
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+      .waterfall-card, .grid-2 { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="container nav-inner">
+      <a class="brand" href="#"><span class="brand-dot"></span>KV-Dive</a>
+      <div class="nav-links">
+        <a href="#demos">1× Demos</a>
+        <a href="#latency">Latency Stack</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="#benchmarks">Benchmarks</a>
+      </div>
+      <div style="display:flex;gap:10px;">
+        <a class="btn" href="https://github.com/kvmem/kvdive/releases">Releases</a>
+        <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">★ Star on GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container">
+    <section class="hero">
+      <div class="pill">NATIVE RUST · WINDOWS 10/11 &amp; LINUX X11 · MIT LICENSE</div>
+      <h1>Sub-Second, Full-Duplex Desktop Agent in One Rust Binary</h1>
+      <p>
+        Built from OS-level DXGI/XDamage capture up to KVMem prefix caching.
+        Run locally on one consumer GPU or give Claude Code &amp; Codex native desktop hands in 30 seconds.
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">View on GitHub</a>
+        <a class="btn" href="#quickstart">3-Line Claude Code / Codex MCP</a>
+        <a class="btn" href="README.zh-CN.md">中文文档</a>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-val" style="color:var(--emerald)">3.88×</div>
+          <div class="stat-lbl">Faster w/ KVMem (14.5s vs 56.1s)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val" style="color:var(--purple)">0 ms</div>
+          <div class="stat-lbl">Mid-Flight Barge-In &amp; Steer</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val" style="color:var(--sky)">33 ms</div>
+          <div class="stat-lbl">Win11 3.2K DXGI (0 MiB dGPU)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val" style="color:var(--amber)">467 / 467</div>
+          <div class="stat-lbl">Cross-Platform Rust Tests</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="demos">
+      <div class="sec-head">
+        <div class="sec-eyebrow">1.0× Uncut Real-Time Recordings</div>
+        <h2 class="sec-title">Real Public Apps. Live Cursor. Zero Speedup.</h2>
+        <p class="sec-desc">
+          Recorded on a single local RTX 4090 (Qwen4-35B-A3B) with a 48 px cursor and the real frosted-glass HUD. Click any scenario below.
+        </p>
+      </div>
+
+      <div class="demo-shell">
+        <div class="demo-tabs" id="demoTabs">
+          <button class="demo-tab active" data-id="split">3.88× Split-Screen Speedup</button>
+          <button class="demo-tab" data-id="dual">Single-GPU Dual Brain</button>
+          <button class="demo-tab" data-id="arch">4-Node Excalidraw Architecture</button>
+          <button class="demo-tab" data-id="steer">0 ms Mid-Flight Steer</button>
+          <button class="demo-tab" data-id="safety">OS Visual Safety Gate</button>
+        </div>
+        <div class="demo-stage">
+          <img id="demoImg" src="assets/demos/04_split_kvmem_speedup_1x.gif" alt="KV-Dive 1x live demo" />
+        </div>
+        <div class="demo-meta">
+          <div>
+            <h3 id="demoTitle">14.5 s vs 56.1 s — Same GPU, Same Model, Same 8-Dept Financial Sheet</h3>
+            <p id="demoDesc">Left runs stateless OpenAI mode (0% KV hit, cold recompute every visual step). Right runs KV-Dive + KVMem co-design (97% KV hit + XDamage 25 ms settle) and finishes 3.88× faster with 100% verified formulas.</p>
+          </div>
+          <div class="metric-chips" id="demoChips">
+            <span class="chip">14.5s vs 56.1s</span>
+            <span class="chip">KV Reuse 97%</span>
+            <span class="chip">1× Real-Time</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="latency">
+      <div class="sec-head">
+        <div class="sec-eyebrow">Interactive Latency Breakdown</div>
+        <h2 class="sec-title">Where Does a 4.2 s Desktop Step Go?</h2>
+        <p class="sec-desc">
+          Toggle each KV-Dive optimization layer to inspect measured latency reductions from a stock screenshot-loop agent down to sub-second interactive control.
+        </p>
+      </div>
+
+      <div class="waterfall-card">
+        <div class="toggle-list" id="optToggles">
+          <div class="opt-toggle on" data-ms="1850">
+            <div>
+              <div class="opt-title">KVMem Pinned Prefix &amp; 64K Sparse Paging</div>
+              <div class="opt-sub">95–97% KV hit across multi-step visual loops; 0 inter-task cold recomputes</div>
+            </div>
+            <div class="opt-save">-1,850 ms</div>
+          </div>
+          <div class="opt-toggle on" data-ms="780">
+            <div>
+              <div class="opt-title">Speculative SpeechStart Prefill + Vision Pre-Encode</div>
+              <div class="opt-sub">Overlaps screen prefill &amp; ViT encoding while you finish speaking (0 ms vision hit)</div>
+            </div>
+            <div class="opt-save">-780 ms</div>
+          </div>
+          <div class="opt-toggle on" data-ms="510">
+            <div>
+              <div class="opt-title">Native DXGI / XDamage + 25 ms Event-Driven Settle</div>
+              <div class="opt-sub">Replaces fixed blind sleeps &amp; slow GDI BitBlt (84 ms → 33 ms on 3.2K Win11)</div>
+            </div>
+            <div class="opt-save">-510 ms</div>
+          </div>
+          <div class="opt-toggle on" data-ms="260">
+            <div>
+              <div class="opt-title">Native Rust UIA / AT-SPI2 Fast Path (Zero Python)</div>
+              <div class="opt-sub">Skips full-screen raster when structured controls answer directly</div>
+            </div>
+            <div class="opt-save">-260 ms</div>
+          </div>
+        </div>
+
+        <div class="bar-viz">
+          <div style="font-size:12px;font-weight:700;color:var(--muted);letter-spacing:0.06em;margin-bottom:8px;">ESTIMATED INTERACTIVE STEP LATENCY</div>
+          <div class="bar-big" id="latVal">800 ms</div>
+          <div class="bar-sub" id="latNote">5.25× faster than a 4,200 ms cold screenshot loop · Full KV-Dive stack active</div>
+          <div class="bar-track">
+            <div class="bar-fill" id="latBar" style="width:19%;background:linear-gradient(90deg,#10b981,#34d399);"></div>
+          </div>
+          <div class="bar-legend">
+            <span>0 ms</span>
+            <span>Sub-second target (1.0 s)</span>
+            <span>Baseline 4,200 ms</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="sec-head">
+        <div class="sec-eyebrow">30-Second Onboarding</div>
+        <h2 class="sec-title">Zero Local GPU Required to Start</h2>
+        <p class="sec-desc">
+          Connect any OpenAI, Anthropic, or DeepSeek API key — or point directly at a local KVMem / llama-server / vLLM endpoint.
+        </p>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <div class="copy-row">
+            <h3>Give Claude Code / Codex Desktop Hands</h3>
+            <button class="btn" id="copyMcpBtn" style="padding:6px 12px;font-size:12px;">Copy JSON</button>
+          </div>
+          <p>Expose all 16 native desktop automation &amp; safety tools over standard stdio MCP.</p>
+          <pre id="mcpSnippet">{
+  "mcpServers": {
+    "kv-dive": {
+      "command": "/path/to/kv-dive",
+      "args": ["--mcp"],
+      "env": {
+        "KVMEM_URL": "https://api.openai.com",
+        "KVMEM_MODEL": "gpt-4o",
+        "KVMEM_API_KEY": "sk-...",
+        "DIVE_CONFIRM_GATE": "1"
+      }
+    }
+  }
+}</pre>
+        </div>
+        <div class="card">
+          <h3>OS-Level Safety Boundaries Built In</h3>
+          <p>High-risk clicks trigger an orange-red highlight frame + frosted-glass Confirm Sheet that ignores synthetic self-clicks. Physical mouse movement pauses any active run immediately.</p>
+          <img src="assets/demos/05_safety_confirm_gate_1x.gif" alt="KV-Dive OS visual confirm gate live demo" style="width:100%;border-radius:12px;border:1px solid rgba(245,158,11,0.45);" />
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <div class="sec-head">
+        <div class="sec-eyebrow">Transparent Scorecard</div>
+        <h2 class="sec-title">Real Desktop Benchmarks (Zero Hardcoded App Names)</h2>
+        <p class="sec-desc">
+          Verified on Ubuntu 22.04 (RTX 4070 Ti SUPER 16 GB &amp; RTX 4090 24 GB) and Windows 11 (RTX 5060 8 GB laptop) with orphan auditing and zero KV errors.
+        </p>
+      </div>
+      <div class="card" style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Suite / Measurement</th>
+              <th>Scope</th>
+              <th>Result</th>
+              <th>Measured Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1× Split-Screen Financial Sheet</strong></td>
+              <td>Same RTX 4090 · <code>Qwen4-35B-A3B</code></td>
+              <td class="ok">3.88× faster</td>
+              <td>14.46 s (KV 97%) vs 56.12 s stateless (KV 0%)</td>
+            </tr>
+            <tr>
+              <td><strong>Unified 6-Suite Linux Eval</strong></td>
+              <td>51 tasks (9 unseen held-out)</td>
+              <td class="ok">48/51 (94.1%)</td>
+              <td>Held-out 9/9 (100%), duplex 16/16, safety 8/8, visual-hf 6/6</td>
+            </tr>
+            <tr>
+              <td><strong>Windows 11 3.2K DXGI Capture</strong></td>
+              <td>3200×2000 @ 165 Hz hybrid laptop</td>
+              <td class="ok">33.0 ms (2.55×)</td>
+              <td>Down from 84.1 ms GDI; 0.00 MiB RTX 5060 VRAM overhead</td>
+            </tr>
+            <tr>
+              <td><strong>SIGKILL Mid-Drag Key Reaper</strong></td>
+              <td>Linux X11 fault injection</td>
+              <td class="ok">5/5 · 4.20 ms</td>
+              <td>Zero stuck modifiers even on hard process kill</td>
+            </tr>
+            <tr>
+              <td><strong>Known Open Boundaries</strong></td>
+              <td>Transparent roadmap</td>
+              <td style="color:var(--amber);font-weight:700;">In progress</td>
+              <td>macOS backend (#41), Wayland compositor, 80+ step pixel games (2/5)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      <div><strong>KV-Dive</strong> · MIT License · Pure Rust Windows &amp; Linux Desktop Agent</div>
+      <div>
+        <a href="https://github.com/kvmem/kvdive">GitHub</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvmem">KVMem Engine</a> &nbsp;·&nbsp;
+        <a href="https://github.com/kvmem/kvdive/issues/42">v0.3.0 Roadmap</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    const DEMOS = {
+      split: {
+        img: "assets/demos/04_split_kvmem_speedup_1x.gif",
+        title: "14.5 s vs 56.1 s — Same GPU, Same Model, Same 8-Dept Financial Sheet",
+        desc: "Left runs stateless OpenAI mode (0% KV hit, cold recompute every visual step). Right runs KV-Dive + KVMem co-design (97% KV hit + XDamage 25 ms settle) and finishes 3.88× faster with 100% verified formulas.",
+        chips: ["14.5s vs 56.1s", "KV Reuse 97%", "3.88× Speedup", "1× Real-Time"]
+      },
+      dual: {
+        img: "assets/demos/01_dual_brain_parallel_1x.gif",
+        title: "Single-GPU Dual Brain: Live Calc Editing + Background SVG Chart Report",
+        desc: "Dispatches a background slow-brain worker to analyze 3 raw CSV/Markdown files into a 15.4 KB executive SVG dashboard, while the foreground mouse edits 8-row Calc formulas in parallel with live HUD yielding.",
+        chips: ["19.3s Live Calc", "62.4s SVG Report", "Single RTX 4090", "Yielding Proxy"]
+      },
+      arch: {
+        img: "assets/demos/02_excalidraw_4node_arch_1x.gif",
+        title: "Live 4-Node Branching System Architecture on Real excalidraw.com",
+        desc: "28 consecutive live mouse drags, edge-aligned branching arrows, and double-click centered labels drawn cleanly in 29.6 seconds with 96% KV prefix reuse.",
+        chips: ["29.6s Uncut", "28 Live Steps", "KV Reuse 96%", "Real excalidraw.com"]
+      },
+      steer: {
+        img: "assets/demos/03_impress_midflight_steer_1x.gif",
+        title: "0 ms Mid-Flight Course Correction in Real LibreOffice Impress",
+        desc: "Midway through a 3-card batch edit, the user changes instructions on the fly. KV-Dive redirects in 0 ms, preserves '3. Shipped', leaves cards 1–2 untouched, updates the status line, and saves cleanly.",
+        chips: ["0 ms Redirect", "14.2s Total", "Zero Lost Work", "Real LibreOffice"]
+      },
+      safety: {
+        img: "assets/demos/05_safety_confirm_gate_1x.gif",
+        title: "OS Visual Safety Gate Blocking 'Reset the canvas' Before Click",
+        desc: "With DIVE_CONFIRM_GATE=1, KV-Dive pauses before clicking a destructive menu item, draws an orange-red risky frame around it, and shows a frosted-glass Confirm Sheet until physical human click.",
+        chips: ["6.9s Total", "TTFA 835 ms", "0 Data Loss", "Anti-Self-Click"]
+      }
+    };
+
+    document.querySelectorAll(".demo-tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".demo-tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const d = DEMOS[btn.dataset.id];
+        document.getElementById("demoImg").src = d.img;
+        document.getElementById("demoTitle").textContent = d.title;
+        document.getElementById("demoDesc").textContent = d.desc;
+        document.getElementById("demoChips").innerHTML = d.chips.map(c => `<span class="chip">${c}</span>`).join("");
+      });
+    });
+
+    function updateWaterfall() {
+      let ms = 4200;
+      document.querySelectorAll(".opt-toggle.on").forEach(el => { ms -= Number(el.dataset.ms); });
+      ms = Math.max(800, ms);
+      const ratio = (4200 / ms).toFixed(2);
+      const pct = Math.round((ms / 4200) * 100);
+      document.getElementById("latVal").textContent = ms >= 1000 ? `${(ms/1000).toFixed(2)} s` : `${ms} ms`;
+      document.getElementById("latNote").textContent = ms === 4200
+        ? "Cold screenshot loop baseline — toggle optimizations on the left"
+        : `${ratio}× faster than the 4,200 ms cold baseline`;
+      const bar = document.getElementById("latBar");
+      bar.style.width = `${pct}%`;
+      bar.style.background = ms <= 1200
+        ? "linear-gradient(90deg,#10b981,#34d399)"
+        : ms <= 2500
+          ? "linear-gradient(90deg,#f59e0b,#fbbf24)"
+          : "linear-gradient(90deg,#ef4444,#f87171)";
+    }
+    document.querySelectorAll(".opt-toggle").forEach(el => {
+      el.addEventListener("click", () => { el.classList.toggle("on"); updateWaterfall(); });
+    });
+
+    document.getElementById("copyMcpBtn").addEventListener("click", () => {
+      navigator.clipboard.writeText(document.getElementById("mcpSnippet").textContent);
+      const b = document.getElementById("copyMcpBtn");
+      b.textContent = "Copied!";
+      setTimeout(() => { b.textContent = "Copy JSON"; }, 1600);
+    });
+  </script>
+</body>
+</html>

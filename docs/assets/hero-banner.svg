@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 390" width="1280" height="390" role="img" aria-label="KV-Dive — Native Rust Full-Duplex Voice and MCP Desktop Agent">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090e18" />
+      <stop offset="55%" stop-color="#0d1524" />
+      <stop offset="100%" stop-color="#0a121d" />
+    </linearGradient>
+    <radialGradient id="g1" cx="14%" cy="10%" r="48%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="g2" cx="88%" cy="85%" r="50%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#cbd5e1" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="390" rx="20" fill="url(#bg)" />
+  <rect width="1280" height="390" rx="20" fill="url(#g1)" />
+  <rect width="1280" height="390" rx="20" fill="url(#g2)" />
+  <rect x="1" y="1" width="1278" height="388" rx="19" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5" />
+
+  <!-- Subtle dot grid on right -->
+  <g fill="#94a3b8" fill-opacity="0.12">
+    <circle cx="800" cy="40" r="1.5"/><circle cx="840" cy="40" r="1.5"/><circle cx="880" cy="40" r="1.5"/><circle cx="920" cy="40" r="1.5"/><circle cx="960" cy="40" r="1.5"/><circle cx="1000" cy="40" r="1.5"/><circle cx="1040" cy="40" r="1.5"/><circle cx="1080" cy="40" r="1.5"/><circle cx="1120" cy="40" r="1.5"/><circle cx="1160" cy="40" r="1.5"/><circle cx="1200" cy="40" r="1.5"/><circle cx="1240" cy="40" r="1.5"/>
+    <circle cx="800" cy="80" r="1.5"/><circle cx="840" cy="80" r="1.5"/><circle cx="880" cy="80" r="1.5"/><circle cx="920" cy="80" r="1.5"/><circle cx="960" cy="80" r="1.5"/><circle cx="1000" cy="80" r="1.5"/><circle cx="1040" cy="80" r="1.5"/><circle cx="1080" cy="80" r="1.5"/><circle cx="1120" cy="80" r="1.5"/><circle cx="1160" cy="80" r="1.5"/><circle cx="1200" cy="80" r="1.5"/><circle cx="1240" cy="80" r="1.5"/>
+    <circle cx="800" cy="350" r="1.5"/><circle cx="840" cy="350" r="1.5"/><circle cx="880" cy="350" r="1.5"/><circle cx="920" cy="350" r="1.5"/><circle cx="960" cy="350" r="1.5"/><circle cx="1000" cy="350" r="1.5"/><circle cx="1040" cy="350" r="1.5"/><circle cx="1080" cy="350" r="1.5"/><circle cx="1120" cy="350" r="1.5"/><circle cx="1160" cy="350" r="1.5"/><circle cx="1200" cy="350" r="1.5"/><circle cx="1240" cy="350" r="1.5"/>
+  </g>
+
+  <!-- Top left pill -->
+  <rect x="48" y="38" width="332" height="32" rx="16" fill="#10b981" fill-opacity="0.14" stroke="#34d399" stroke-opacity="0.45" stroke-width="1" />
+  <circle cx="66" cy="54" r="4.5" fill="#34d399" />
+  <text x="80" y="59" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif" font-size="12.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.8">NATIVE RUST · WINDOWS &amp; LINUX · MCP</text>
+
+  <!-- Title & subtitle -->
+  <text x="48" y="142" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif" font-size="68" font-weight="800" fill="url(#titleGrad)" letter-spacing="-2">KV-Dive</text>
+  <text x="48" y="184" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif" font-size="22" font-weight="600" fill="#e2e8f0">Sub-second, full-duplex voice &amp; MCP desktop agent.</text>
+  <text x="48" y="216" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif" font-size="16" fill="#94a3b8">Single binary · Zero Python · Works with Cloud APIs, Claude Code MCP, or Local KVMem.</text>
+
+  <!-- Terminal command pill -->
+  <rect x="48" y="252" width="628" height="94" rx="14" fill="#070b12" fill-opacity="0.92" stroke="#334155" stroke-opacity="0.7" stroke-width="1" />
+  <circle cx="70" cy="274" r="4.5" fill="#ef4444" fill-opacity="0.8" />
+  <circle cx="86" cy="274" r="4.5" fill="#f59e0b" fill-opacity="0.8" />
+  <circle cx="102" cy="274" r="4.5" fill="#10b981" fill-opacity="0.8" />
+  <text x="122" y="278" font-family="ui-monospace,'SF Mono',Menlo,Consolas,monospace" font-size="11.5" fill="#64748b">30-second quickstart — zero local GPU required</text>
+  <text x="68" y="310" font-family="ui-monospace,'SF Mono',Menlo,Consolas,monospace" font-size="15.5" font-weight="600" fill="#34d399">$ kv-dive --mcp</text>
+  <text x="236" y="310" font-family="ui-monospace,'SF Mono',Menlo,Consolas,monospace" font-size="14.5" fill="#94a3b8"># Give Claude Code / Codex 16 native desktop tools</text>
+  <text x="68" y="333" font-family="ui-monospace,'SF Mono',Menlo,Consolas,monospace" font-size="14" fill="#38bdf8">$ kv-dive --mic</text>
+  <text x="236" y="333" font-family="ui-monospace,'SF Mono',Menlo,Consolas,monospace" font-size="14" fill="#64748b"># Frosted-glass HUD + Alt+Space Spotlight + 0-VRAM voice</text>
+
+  <!-- Right-side 2x2 Frosted Metric Cards -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif">
+    <!-- Card 1 -->
+    <rect x="720" y="42" width="250" height="142" rx="16" fill="#111927" fill-opacity="0.88" stroke="#10b981" stroke-opacity="0.45" stroke-width="1.2" />
+    <text x="742" y="72" font-size="11.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.8">KVMEM CO-DESIGN</text>
+    <text x="742" y="126" font-size="44" font-weight="800" fill="#34d399" letter-spacing="-1">3.88×</text>
+    <text x="742" y="158" font-size="13.5" fill="#94a3b8">14.5s vs 56.1s · 97% KV hit</text>
+
+    <!-- Card 2 -->
+    <rect x="988" y="42" width="250" height="142" rx="16" fill="#111927" fill-opacity="0.88" stroke="#a855f7" stroke-opacity="0.45" stroke-width="1.2" />
+    <text x="1010" y="72" font-size="11.5" font-weight="700" fill="#d8b4fe" letter-spacing="0.8">FULL-DUPLEX CONTROL</text>
+    <text x="1010" y="126" font-size="44" font-weight="800" fill="#c084fc" letter-spacing="-1">0 ms</text>
+    <text x="1010" y="158" font-size="13.5" fill="#94a3b8">Mid-flight barge-in &amp; steer</text>
+
+    <!-- Card 3 -->
+    <rect x="720" y="204" width="250" height="142" rx="16" fill="#111927" fill-opacity="0.88" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2" />
+    <text x="742" y="234" font-size="11.5" font-weight="700" fill="#7dd3fc" letter-spacing="0.8">OS CAPTURE PIPELINE</text>
+    <text x="742" y="288" font-size="44" font-weight="800" fill="#38bdf8" letter-spacing="-1">33 ms</text>
+    <text x="742" y="320" font-size="13.5" fill="#94a3b8">Win11 3.2K DXGI · 0 MiB dGPU</text>
+
+    <!-- Card 4 -->
+    <rect x="988" y="204" width="250" height="142" rx="16" fill="#111927" fill-opacity="0.88" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.2" />
+    <text x="1010" y="234" font-size="11.5" font-weight="700" fill="#fde68a" letter-spacing="0.8">HARD SAFETY GATE</text>
+    <text x="1010" y="288" font-size="44" font-weight="800" fill="#fbbf24" letter-spacing="-1">4.2 ms</text>
+    <text x="1010" y="320" font-size="13.5" fill="#94a3b8">Confirm Sheet + SIGKILL reaper</text>
+  </g>
+</svg>
