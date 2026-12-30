@@ -256,24 +256,26 @@
 
       <div class="demo-shell">
         <div class="demo-tabs" id="demoTabs">
-          <button class="demo-tab active" data-id="split">3.88× Split-Screen Speedup</button>
+          <button class="demo-tab active" data-id="fullday">79s Full-Day Workflow</button>
+          <button class="demo-tab" data-id="split">3.88× Split-Screen Speedup</button>
           <button class="demo-tab" data-id="dual">Single-GPU Dual Brain</button>
           <button class="demo-tab" data-id="arch">4-Node Excalidraw Architecture</button>
           <button class="demo-tab" data-id="steer">0 ms Mid-Flight Steer</button>
           <button class="demo-tab" data-id="safety">OS Visual Safety Gate</button>
         </div>
         <div class="demo-stage">
-          <img id="demoImg" src="assets/demos/04_split_kvmem_speedup_1x.gif" alt="KV-Dive 1x live demo" />
+          <img id="demoImg" src="assets/demos/00_full_day_workflow_1x.gif" alt="KV-Dive 79-second uncut 1x full-day workflow demo" />
         </div>
         <div class="demo-meta">
           <div>
-            <h3 id="demoTitle">14.5 s vs 56.1 s — Same GPU, Same Model, Same 8-Dept Financial Sheet</h3>
-            <p id="demoDesc">Left runs stateless OpenAI mode (0% KV hit, cold recompute every visual step). Right runs KV-Dive + KVMem co-design (97% KV hit + XDamage 25 ms settle) and finishes 3.88× faster with 100% verified formulas.</p>
+            <h3 id="demoTitle">79s Uncut Daily Workflow — 4 Real Apps, 6 Continuous Acts, 1 Local GPU</h3>
+            <p id="demoDesc">Chrome GitHub lookup → Impress 0 ms mid-flight steer → Background SVG report dispatched → Parallel 8-dept Calc formulas with live HUD yielding → Open finished SVG dashboard in Chrome → Excalidraw visual safety gate &amp; cancel.</p>
           </div>
           <div class="metric-chips" id="demoChips">
-            <span class="chip">14.5s vs 56.1s</span>
-            <span class="chip">KV Reuse 97%</span>
-            <span class="chip">1× Real-Time</span>
+            <span class="chip">79s Uncut 1×</span>
+            <span class="chip">4 Real Apps</span>
+            <span class="chip">0 ms Steer</span>
+            <span class="chip">Safety Gate</span>
           </div>
         </div>
       </div>
@@ -440,6 +442,12 @@
 
   <script>
     const DEMOS = {
+      fullday: {
+        img: "assets/demos/00_full_day_workflow_1x.gif",
+        title: "79s Uncut Daily Workflow — 4 Real Apps, 6 Continuous Acts, 1 Local GPU",
+        desc: "Chrome GitHub lookup → Impress 0 ms mid-flight steer → Background SVG report dispatched → Parallel 8-dept Calc formulas with live HUD yielding → Open finished SVG dashboard in Chrome → Excalidraw visual safety gate & cancel.",
+        chips: ["79s Uncut 1×", "4 Real Apps", "0 ms Steer", "Safety Gate"]
+      },
       split: {
         img: "assets/demos/04_split_kvmem_speedup_1x.gif",
         title: "14.5 s vs 56.1 s — Same GPU, Same Model, Same 8-Dept Financial Sheet",
