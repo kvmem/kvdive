@@ -7,7 +7,7 @@ use crate::uia_tree::{
 use crate::windows_win::{id_to_hwnd, window_rect_dpi, window_title};
 use anyhow::{anyhow, Result};
 use kv_core::types::{HaloStyle, HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -178,7 +178,7 @@ impl UiaWorker {
                                 &key,
                                 select_only,
                                 cache_hwnd,
-                                &cache,
+                                &mut cache,
                             );
                             let _ = reply.send(res);
                         }
@@ -194,7 +194,7 @@ impl UiaWorker {
                                 &key,
                                 &text,
                                 cache_hwnd,
-                                &cache,
+                                &mut cache,
                             );
                             let _ = reply.send(res);
                         }
@@ -204,7 +204,7 @@ impl UiaWorker {
                                 HWND(hwnd as *mut core::ffi::c_void),
                                 &key,
                                 cache_hwnd,
-                                &cache,
+                                &mut cache,
                             );
                             let _ = reply.send(res);
                         }
@@ -249,6 +249,20 @@ impl UiaWorker {
             .flatten()
     }
 
+    async fn wait_until_not_busy(&self, max_wait_ms: u64) -> bool {
+        if !self.busy.load(Ordering::Acquire) {
+            return true;
+        }
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        while self.busy.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        true
+    }
+
     pub async fn read_tree(
         &self,
         target: &WindowInfo,
@@ -256,7 +270,7 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
-        if self.busy.load(Ordering::Acquire) {
+        if !self.wait_until_not_busy(240).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
@@ -270,7 +284,8 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(2400), rx)
+        let timeout_ms = if max_elements <= 360 { 1100 } else { 2400 };
+        tokio::time::timeout(Duration::from_millis(timeout_ms), rx)
             .await
             .map_err(|_| anyhow!("UIA read timed out"))?
             .map_err(|_| anyhow!("UIA read canceled"))?
@@ -285,6 +300,9 @@ impl UiaWorker {
         let Some(hwnd) = id_to_hwnd(&target.id) else {
             return Ok((false, None));
         };
+        if !self.wait_until_not_busy(240).await {
+            return Err(anyhow!("UIA worker busy"));
+        }
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(UiaCmd::Invoke {
@@ -294,7 +312,10 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        rx.await.map_err(|_| anyhow!("UIA invoke canceled"))?
+        tokio::time::timeout(Duration::from_millis(1800), rx)
+            .await
+            .map_err(|_| anyhow!("UIA invoke timed out"))?
+            .map_err(|_| anyhow!("UIA invoke canceled"))?
     }
 
     pub async fn set_value(
@@ -306,6 +327,9 @@ impl UiaWorker {
         let Some(hwnd) = id_to_hwnd(&target.id) else {
             return Ok((false, None));
         };
+        if !self.wait_until_not_busy(240).await {
+            return Err(anyhow!("UIA worker busy"));
+        }
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(UiaCmd::SetValue {
@@ -315,7 +339,10 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        rx.await.map_err(|_| anyhow!("UIA set_value canceled"))?
+        tokio::time::timeout(Duration::from_millis(1800), rx)
+            .await
+            .map_err(|_| anyhow!("UIA set_value timed out"))?
+            .map_err(|_| anyhow!("UIA set_value canceled"))?
     }
 
     pub async fn click(
@@ -326,6 +353,9 @@ impl UiaWorker {
         let Some(hwnd) = id_to_hwnd(&target.id) else {
             return Ok((false, None));
         };
+        if !self.wait_until_not_busy(240).await {
+            return Err(anyhow!("UIA worker busy"));
+        }
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.tx
             .send(UiaCmd::Click {
@@ -334,7 +364,10 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        rx.await.map_err(|_| anyhow!("UIA click canceled"))?
+        tokio::time::timeout(Duration::from_millis(1800), rx)
+            .await
+            .map_err(|_| anyhow!("UIA click timed out"))?
+            .map_err(|_| anyhow!("UIA click canceled"))?
     }
 }
 
@@ -560,12 +593,16 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
     }
 
     fn children(&mut self, node: &Self::Node) -> (Vec<Self::Node>, bool) {
+        const MAX_TREE_SIBLINGS: usize = 600;
         let mut out = Vec::new();
         if let Ok(mut cur) = unsafe { self.walker.GetFirstChildElement(node) } {
             loop {
                 out.push(cur.clone());
+                if out.len() >= MAX_TREE_SIBLINGS {
+                    return (out, true);
+                }
                 #[allow(clippy::manual_is_multiple_of)]
-                if out.len() % 8 == 0 && self.is_expired() {
+                if out.len() % 4 == 0 && self.is_expired() {
                     return (out, true);
                 }
                 match unsafe { self.walker.GetNextSiblingElement(&cur) } {
@@ -606,7 +643,8 @@ fn read_tree_sync(
     cache_hwnd: &mut isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<UiaTreeSnapshot> {
-    let deadline = Instant::now() + Duration::from_millis(1200);
+    let walk_ms = if max_elements <= 360 { 550 } else { 1200 };
+    let deadline = Instant::now() + Duration::from_millis(walk_ms);
     let root = unsafe { auto.ElementFromHandle(hwnd)? };
     let walker: IUIAutomationTreeWalker = unsafe { auto.ControlViewWalker()? };
 
@@ -638,7 +676,7 @@ fn find_cached_or_walk(
     hwnd: HWND,
     key: &str,
     cache_hwnd: isize,
-    cache: &HashMap<String, IUIAutomationElement>,
+    cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Option<IUIAutomationElement> {
     if cache_hwnd == hwnd.0 as isize {
         if let Some(el) = cache.get(key) {
@@ -647,24 +685,43 @@ fn find_cached_or_walk(
             }
         }
     }
+    const MAX_WALK_VISITED: usize = 1200;
+    const MAX_WALK_SIBLINGS: usize = 512;
+    let deadline = Instant::now() + Duration::from_millis(750);
     let root = unsafe { auto.ElementFromHandle(hwnd).ok()? };
     let walker = unsafe { auto.ControlViewWalker().ok()? };
     let mut stack = vec![(root, 0usize)];
+    let mut seen_rids: HashSet<String> = HashSet::with_capacity(256);
     let mut visited = 0usize;
     while let Some((node, depth)) = stack.pop() {
         visited += 1;
-        if visited > 2500 {
+        #[allow(clippy::manual_is_multiple_of)]
+        if visited > MAX_WALK_VISITED || (visited % 4 == 0 && Instant::now() >= deadline) {
             break;
         }
-        if runtime_id_string(&node).as_deref() == Some(key) {
-            return Some(node);
+        if let Some(rid) = runtime_id_string(&node) {
+            if rid == key {
+                if cache_hwnd == hwnd.0 as isize {
+                    cache.insert(rid, node.clone());
+                }
+                return Some(node);
+            }
+            if !seen_rids.insert(rid) {
+                continue;
+            }
         }
         if depth >= 42 {
             continue;
         }
         if let Ok(mut cur) = unsafe { walker.GetFirstChildElement(&node) } {
+            let mut sibs = 0usize;
             loop {
+                sibs += 1;
                 stack.push((cur.clone(), depth + 1));
+                #[allow(clippy::manual_is_multiple_of)]
+                if sibs >= MAX_WALK_SIBLINGS || (sibs % 8 == 0 && Instant::now() >= deadline) {
+                    break;
+                }
                 match unsafe { walker.GetNextSiblingElement(&cur) } {
                     Ok(next) => cur = next,
                     Err(_) => break,
@@ -711,7 +768,7 @@ fn invoke_sync(
     key: &str,
     select_only: bool,
     cache_hwnd: isize,
-    cache: &HashMap<String, IUIAutomationElement>,
+    cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<(bool, Option<HaloTarget>)> {
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
@@ -758,7 +815,7 @@ fn set_value_sync(
     key: &str,
     text: &str,
     cache_hwnd: isize,
-    cache: &HashMap<String, IUIAutomationElement>,
+    cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<(bool, Option<HaloTarget>)> {
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
@@ -782,7 +839,7 @@ fn click_sync(
     hwnd: HWND,
     key: &str,
     cache_hwnd: isize,
-    cache: &HashMap<String, IUIAutomationElement>,
+    cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<(bool, Option<HaloTarget>)> {
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));

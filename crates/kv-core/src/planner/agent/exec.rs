@@ -1177,6 +1177,32 @@ pub(super) async fn execute_agent_tool(
                                 true,
                             );
                         }
+                    } else if !ok && act == WindowAction::Focus {
+                        let obs = query_active_window(backend).await;
+                        set_trace_observed(&mut trace, obs.as_ref());
+                        let reason = match obs.as_ref() {
+                            Some(aw) if !aw.same_identity(&w) => format!(
+                                "failed to focus target window '{}' (window_id={}); active foreground window is '{}' (window_id={}) — a modal dialog or popup may be blocking this window; inspect or dismiss the active window first",
+                                w.title, w.id, aw.title, aw.id
+                            ),
+                            _ => format!(
+                                "failed to focus target window '{}' (window_id={})",
+                                w.title, w.id
+                            ),
+                        };
+                        return (
+                            json!({
+                                "ok": false,
+                                "window_id": w.id,
+                                "title": w.title,
+                                "active_window_id": obs.as_ref().map(|aw| aw.id.clone()),
+                                "active_title": obs.as_ref().map(|aw| aw.title.clone()),
+                                "error": reason,
+                            })
+                            .to_string(),
+                            None,
+                            true,
+                        );
                     } else if ok && act == WindowAction::Minimize {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         let obs = query_active_window(backend).await;
@@ -1270,11 +1296,15 @@ pub(super) async fn execute_agent_tool(
                 if !focused {
                     let obs = query_active_window(backend).await;
                     set_trace_observed(&mut trace, obs.as_ref());
-                    let reason = focus_err.unwrap_or_else(|| {
-                        format!(
+                    let reason = focus_err.unwrap_or_else(|| match obs.as_ref() {
+                        Some(aw) if !aw.same_identity(&w) => format!(
+                            "failed to focus target window '{}' (window_id={}) before act_control; active foreground window is '{}' (window_id={}) — a modal dialog may be blocking it",
+                            w.title, w.id, aw.title, aw.id
+                        ),
+                        _ => format!(
                             "failed to focus target window '{}' (window_id={}) before act_control",
                             w.title, w.id
-                        )
+                        ),
                     });
                     return (format!("error: {}", reason), None, true);
                 }
@@ -1305,7 +1335,7 @@ pub(super) async fn execute_agent_tool(
                 && matches!(act, "invoke" | "click")
                 && cached_ctrl_row.is_none()
             {
-                if let Ok(snap) = backend.read_uia(&w, 900, 46, false).await {
+                if let Ok(snap) = backend.read_uia(&w, 360, 28, false).await {
                     let win_rect = parse_window_bounds(&before_win);
                     live_ctrl_row = snap.elements.iter().find(|el| {
                         normalize_control_key(&el.key) == key
@@ -2815,11 +2845,15 @@ pub(super) async fn execute_agent_tool(
                 if !focused {
                     let obs = query_active_window(backend).await;
                     set_trace_observed(&mut trace, obs.as_ref());
-                    let reason = focus_err.unwrap_or_else(|| {
-                        format!(
+                    let reason = focus_err.unwrap_or_else(|| match obs.as_ref() {
+                        Some(aw) if !aw.same_identity(&w) => format!(
+                            "failed to focus target window '{}' (window_id={}) before click_point; active foreground window is '{}' (window_id={}) — a modal dialog may be blocking it",
+                            w.title, w.id, aw.title, aw.id
+                        ),
+                        _ => format!(
                             "failed to focus target window '{}' (window_id={}) before click_point",
                             w.title, w.id
-                        )
+                        ),
                     });
                     return (format!("error: {}", reason), None, true);
                 }
@@ -4504,6 +4538,10 @@ mod tests {
     fn normalize_control_key_strips_display_brackets() {
         assert_eq!(normalize_control_key("[0/1/1]"), "0/1/1");
         assert_eq!(normalize_control_key("  [ 0/2 ]  "), "0/2");
+        assert_eq!(
+            normalize_control_key("[42/1049584/4/6/1/354] Button \"Text\""),
+            "42/1049584/4/6/1/354"
+        );
         assert_eq!(normalize_control_key("0/1/1"), "0/1/1");
         assert_eq!(normalize_control_key("[]"), "");
     }

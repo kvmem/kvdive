@@ -971,11 +971,11 @@ pub fn send_keys_sync(
                     } else if !send_unicode_scalar(ch) {
                         return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
-                    // >= 1 frame (18ms) prevents Win11 WinUI 3 TextInputHost from overwriting
-                    // pending VK_PACKET slots before TranslateMessage drains the previous char.
-                    std::thread::sleep(Duration::from_millis(18));
+                    // 10ms (>= 1 Windows 15.6ms timer frame) prevents Win11 WinUI 3 TextInputHost
+                    // from overwriting pending VK_PACKET slots while avoiding 2-tick (31ms) stalls.
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(28));
+                std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
         }
@@ -990,7 +990,7 @@ pub fn send_keys_sync(
                     if !send_unicode_scalar(ch) {
                         return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
-                    std::thread::sleep(Duration::from_millis(24));
+                    std::thread::sleep(Duration::from_millis(14));
                     continue;
                 }
             }
@@ -1014,11 +1014,11 @@ pub fn send_keys_sync(
                     } else if !send_unicode_scalar(ch) {
                         return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
-                    // >= 1 frame (18ms) prevents Win11 WinUI 3 TextInputHost from overwriting
-                    // pending VK_PACKET slots before TranslateMessage drains the previous char.
-                    std::thread::sleep(Duration::from_millis(18));
+                    // 10ms (>= 1 Windows 15.6ms timer frame) prevents Win11 WinUI 3 TextInputHost
+                    // from overwriting pending VK_PACKET slots while avoiding 2-tick (31ms) stalls.
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                std::thread::sleep(Duration::from_millis(28));
+                std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
             return Err(format!(
@@ -1037,7 +1037,7 @@ pub fn send_keys_sync(
             pressed_mods.push(m);
         }
         if !pressed_mods.is_empty() {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(20));
         }
         if !send_vk_event(main_vk, false) {
             for &pm in pressed_mods.iter().rev() {
@@ -1045,10 +1045,11 @@ pub fn send_keys_sync(
             }
             return Err(SENDINPUT_BLOCKED_ERR.into());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let hold_ms = if pressed_mods.is_empty() { 8 } else { 20 };
+        std::thread::sleep(Duration::from_millis(hold_ms));
         let up_ok = send_vk_event(main_vk, true);
         if !pressed_mods.is_empty() {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(20));
             for &m in pressed_mods.iter().rev() {
                 let _ = send_vk_event(m, true);
             }
@@ -1056,7 +1057,8 @@ pub fn send_keys_sync(
         if !up_ok {
             return Err(SENDINPUT_BLOCKED_ERR.into());
         }
-        std::thread::sleep(Duration::from_millis(45));
+        let gap_ms = if pressed_mods.is_empty() { 14 } else { 30 };
+        std::thread::sleep(Duration::from_millis(gap_ms));
     }
     Ok(())
 }

@@ -1567,14 +1567,16 @@ pub(super) fn extract_quoted_control_label(row: &str) -> String {
     row.trim().chars().take(48).collect()
 }
 
-/// Strip optional `[...]` display brackets copied from `inspect_window` output.
+/// Strip optional `[...]` display brackets (and trailing row metadata such as `Button "Text"`)
+/// copied from `inspect_window` output.
 pub(super) fn normalize_control_key(raw: &str) -> &str {
     let s = raw.trim();
-    if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
-        s[1..s.len() - 1].trim()
-    } else {
-        s
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            return rest[..close].trim();
+        }
     }
+    s
 }
 
 #[cfg(test)]

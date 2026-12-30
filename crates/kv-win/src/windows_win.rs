@@ -10,10 +10,7 @@ use windows::core::{w, Interface, GUID, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IServiceProvider, CLSCTX_LOCAL_SERVER,
@@ -545,72 +542,15 @@ fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<Stri
 }
 
 pub fn sample_window_luma_grid(hwnd: HWND, gw: i32, gh: i32) -> Option<String> {
-    unsafe {
-        let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let result = (|| -> Option<String> {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() {
-                return None;
-            }
-            let w = r.right - r.left;
-            let h = r.bottom - r.top;
-            if w < 8 || h < 8 {
-                return None;
-            }
-            let scr = GetDC(HWND::default());
-            if scr.is_invalid() {
-                return None;
-            }
-            let mem = CreateCompatibleDC(scr);
-            let bmp = CreateCompatibleBitmap(scr, gw, gh);
-            let old = SelectObject(mem, bmp);
-            let mut out = None;
-            SetStretchBltMode(mem, HALFTONE);
-            if StretchBlt(mem, 0, 0, gw, gh, scr, r.left, r.top, w, h, SRCCOPY).as_bool() {
-                let mut bi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: gw,
-                        biHeight: -gh,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut bgra = vec![0u8; (gw * gh * 4) as usize];
-                if GetDIBits(
-                    mem,
-                    bmp,
-                    0,
-                    gh as u32,
-                    Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
-                    &mut bi,
-                    DIB_RGB_COLORS,
-                ) != 0
-                {
-                    let mut luma = Vec::with_capacity((gw * gh) as usize);
-                    #[allow(clippy::chunks_exact_to_as_chunks)]
-                    for px in bgra.chunks_exact(4) {
-                        let y = ((px[2] as u32 * 77 + px[1] as u32 * 150 + px[0] as u32 * 29) >> 8)
-                            as u8;
-                        luma.push(y);
-                    }
-                    out = Some(base64::engine::general_purpose::STANDARD.encode(luma));
-                }
-            }
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem);
-            ReleaseDC(HWND::default(), scr);
-            out
-        })();
-        if !prev.is_invalid() {
-            let _ = SetThreadDpiAwarenessContext(prev);
-        }
-        result
+    let [l, t, r, b] = crate::capture_win::clamped_window_rect(hwnd)
+        .or_else(|| window_rect_dpi(hwnd).map(|rc| [rc.left, rc.top, rc.right, rc.bottom]))?;
+    let w = r - l;
+    let h = b - t;
+    if w < 8 || h < 8 {
+        return None;
     }
+    let luma = crate::capture_win::sample_region_luma(l, t, w, h, gw, gh)?;
+    Some(base64::engine::general_purpose::STANDARD.encode(luma))
 }
 
 /// Keep titled visible windows and untitled interactive modal dialogs (e.g. Electron/Qt/Office
