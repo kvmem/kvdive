@@ -5,4 +5,5 @@ pub mod fast;
 pub mod loop_engine;
 pub mod verify;
 pub mod worker;
+pub mod worker_adapter;
 pub mod worker_proxy;

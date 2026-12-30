@@ -50,6 +50,7 @@ pub struct PreferencesPatch {
     pub thinking_mode: Option<String>,
     pub thinking_effort: Option<Option<String>>,
     pub thinking_budget: Option<u32>,
+    pub worker: Option<WorkerConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +314,11 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
             serde_json::Value::Number(clamp_thinking_budget(budget).into()),
         );
     }
+    if let Some(ref worker) = patch.worker {
+        if let Ok(val) = serde_json::to_value(worker) {
+            obj.insert("worker".into(), val);
+        }
+    }
 
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -534,6 +540,7 @@ mod tests {
                 thinking_mode: Some("on".into()),
                 thinking_effort: Some(Some("HIGH".into())),
                 thinking_budget: Some(4096),
+                ..Default::default()
             },
         )
         .expect("save patch");

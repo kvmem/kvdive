@@ -51,9 +51,29 @@ KV-Dive 使用一个 JSON 用户配置文件和环境变量。配置文件适合
 | `DIVE_TRACE` | `1` | 设为 `0` 后关闭隐私安全的逐轮 JSONL 追踪。 |
 | `DIVE_TRACE_PATH` | 平台数据目录 | 覆盖追踪文件路径。 |
 | `KVDIVE_WORKER_CMD` | 未设置 | 启用可选的外部慢脑。 |
+| `KVDIVE_WORKER_ADAPTER` | `auto` | 指定慢脑适配器（`auto`、`dsh`、`claude-code`、`codex`、`opencode`、`generic`）。 |
+| `KVDIVE_WORKER_USE_PROXY` | `auto` | 控制是否把 `OPENAI_BASE_URL` 指向本地 KVMem 让路代理（`auto` / `true` / `false`），与 `:18201/mcp` 桌面桥接解耦。 |
 | `DIVE_ASYNC_WORKER` | 交互模式下为 `1` | 设为 `0` 后同步等待慢脑任务。 |
 
 包含视觉、VAD、缓存和基准测试控制项的完整变量清单仍保留在[项目 README](../../README.zh-CN.md)中。
+
+## 可插拔慢脑适配器（WorkerAdapter）
+
+KV-Dive 支持一键接入 **Claude Code**、**OpenAI Codex CLI**、**OpenCode**、**DSH** 或任意自定义 CLI 作为后台慢脑（可直接运行 `kv-dive init --worker claude-code --yes`，或在 `settings.json` 中改 `worker` 字段）。云端慢脑在 `useKvmemProxy: "auto"` 下不会劫持自身模型端点，同时自动接入 `:18201/mcp` 桌面桥接：
+
+```json
+// Claude Code（自动生成 0600 临时 --mcp-config、stream-json 实时进度、stdin 传递提示词）
+{ "worker": { "adapter": "claude-code", "cmd": "claude", "workdir": "~/KV-Dive-Workspace" } }
+
+// OpenAI Codex CLI（codex exec --json -、环境变量传递 MCP Token、stdin 传递提示词）
+{ "worker": { "adapter": "codex", "cmd": "codex", "workdir": "~/KV-Dive-Workspace" } }
+
+// OpenCode CLI
+{ "worker": { "adapter": "opencode", "cmd": "opencode", "workdir": "~/KV-Dive-Workspace" } }
+
+// DSH + 本地 KVMem 让路代理（完全兼容旧配置）
+{ "worker": { "adapter": "dsh", "cmd": "dsh", "args": ["--json", "{prompt}"], "workdir": "~/KV-Dive-Workspace" } }
+```
 
 ## 服务商示例
 

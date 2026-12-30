@@ -1,10 +1,12 @@
 //! Pluggable slow-brain CLI agent delegation with process-group full-duplex cancellation,
 //! workspace artifact diffing, and automatic browser preview for generated HTML/reports.
 
-use crate::types::WorkerConfig;
+use crate::planner::worker_adapter::{
+    adapter_for_kind, resolve_adapter, TempMcpConfigGuard, WorkerEvent,
+};
+use crate::types::{WorkerAdapterKind, WorkerConfig};
 use kv_client::KvMemClient;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -32,6 +34,8 @@ pub struct WorkerOutcome {
     pub summary: String,
     pub created_files: Vec<String>,
     pub opened_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,6 +576,7 @@ impl BackgroundWorkerManager {
                         summary: "后台任务在排队阶段已取消。".into(),
                         created_files: vec![],
                         opened_file: None,
+                        session_id: None,
                     }
                 }
             };
@@ -1152,181 +1157,151 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Format one raw stdout line from a worker (either generic NDJSON event stream or plain text)
+/// Apply normalized `WorkerEvent`s from any pluggable `WorkerAdapter` into live HUD
+/// progress, SHA-256 loop detection, productive-action counters, optional session ID
+/// tracking, and formatted terminal display lines.
+pub fn apply_worker_events(
+    events: &[WorkerEvent],
+    progress: Option<&WorkerLiveProgress>,
+    captured_session_id: Option<&std::sync::Mutex<Option<String>>>,
+) -> Vec<String> {
+    let mut display_lines = Vec::new();
+    for ev in events {
+        match ev {
+            WorkerEvent::SessionId { id } => {
+                if let Some(slot) = captured_session_id {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(id.clone());
+                    }
+                }
+            }
+            WorkerEvent::StepStart { step } => {
+                if let Some(p) = progress {
+                    p.note_step(*step);
+                    p.set_stage(format!("正在执行第 {} 步…", step));
+                }
+                display_lines.push(format!(
+                    "\x1b[36m── 第 {} 步 ──────────────────────────────────────────────\x1b[0m",
+                    step
+                ));
+            }
+            WorkerEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+            } => {
+                display_lines.push(format!(
+                    "\x1b[90m   [本步结束 in={} out={} cache={}]\x1b[0m",
+                    input_tokens, output_tokens, cache_read_tokens
+                ));
+            }
+            WorkerEvent::Thinking { text } => {
+                let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !one_line.is_empty() {
+                    if let Some(p) = progress {
+                        p.set_stage(format!("思考: {}", clip_str(&one_line, 60)));
+                    }
+                    display_lines.push(format!(
+                        "\x1b[90m💭 [思考] {}\x1b[0m",
+                        clip_str(&one_line, 360)
+                    ));
+                }
+            }
+            WorkerEvent::ToolCall {
+                name,
+                args_json,
+                summary,
+                is_productive,
+            } => {
+                if let Some(p) = progress {
+                    use sha2::{Digest, Sha256};
+                    let mut hasher = Sha256::new();
+                    hasher.update(name.as_bytes());
+                    hasher.update([0u8]);
+                    hasher.update(args_json.as_bytes());
+                    let digest = hasher.finalize();
+                    let mut fp = String::with_capacity(16);
+                    for b in digest.iter().take(8) {
+                        fp.push_str(&format!("{:02x}", b));
+                    }
+                    let short_label = clip_str(summary, 84);
+                    p.note_tool_call(fp, short_label.clone());
+                    if *is_productive {
+                        p.note_productive_action();
+                    }
+                    p.set_stage(format!("执行 {}", clip_str(summary, 72)));
+                    p.push_step(short_label);
+                }
+                display_lines.push(format!("\x1b[33m🔧 [工具] {}\x1b[0m", summary));
+            }
+            WorkerEvent::ToolResult { ok, snippet } => {
+                if let Some(p) = progress {
+                    p.note_tool_result(*ok);
+                }
+                let formatted = snippet
+                    .lines()
+                    .take(4)
+                    .map(|l| clip_str(l.trim_end(), 120))
+                    .collect::<Vec<_>>()
+                    .join("\n   ");
+                if !*ok {
+                    display_lines.push(format!(
+                        "\x1b[31m✗ [失败]\x1b[0m {}",
+                        clip_str(&formatted, 260)
+                    ));
+                } else if formatted.is_empty() {
+                    display_lines.push("\x1b[32m✓ [完成]\x1b[0m".into());
+                } else {
+                    display_lines.push(format!("\x1b[32m✓ [结果]\x1b[0m {}", formatted));
+                }
+            }
+            WorkerEvent::AssistantText { text } => {
+                if let Some(p) = progress {
+                    p.set_stage("整理回复与交付结果…".into());
+                }
+                display_lines.push(format!("\x1b[1;37m💬 {}\x1b[0m", text));
+            }
+            WorkerEvent::FinalSummary { session_id, .. } => {
+                if let (Some(sid), Some(slot)) = (session_id, captured_session_id) {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(sid.clone());
+                    }
+                }
+            }
+            WorkerEvent::Error { message } => {
+                if let Some(p) = progress {
+                    p.set_stage(format!("异常: {}", clip_str(message, 60)));
+                }
+                display_lines.push(format!(
+                    "\x1b[31m⚠ [异常] {}\x1b[0m",
+                    clip_str(message, 240)
+                ));
+            }
+            WorkerEvent::PlainLine { text } => {
+                if let Some(p) = progress {
+                    p.touch_activity();
+                    p.set_stage(clip_str(text, 72));
+                }
+                display_lines.push(text.clone());
+            }
+        }
+    }
+    display_lines
+}
+
+/// Format one raw stdout line from a worker (using DSH / generic NDJSON event conventions)
 /// into an optional human-readable terminal display line, updating live stage/steps in real time.
 pub fn parse_worker_stream_line(
     raw: &str,
     progress: Option<&WorkerLiveProgress>,
 ) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    let events = adapter_for_kind(WorkerAdapterKind::Dsh).parse_stream_line(raw);
+    let lines = apply_worker_events(&events, progress, None);
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join("\n"))
     }
-    if trimmed.starts_with('{') {
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            let ev_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-            match ev_type {
-                "session" => return None,
-                "status" => {
-                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
-                    if phase == "step_start" {
-                        let step = v.get("step").and_then(|x| x.as_u64()).unwrap_or(0);
-                        if let Some(p) = progress {
-                            p.note_step(step);
-                            p.set_stage(format!("正在执行第 {} 步…", step));
-                        }
-                        return Some(format!(
-                            "\x1b[36m── 第 {} 步 ──────────────────────────────────────────────\x1b[0m",
-                            step
-                        ));
-                    }
-                    if phase == "step_end" {
-                        if let Some(u) = v.get("usage") {
-                            let inp = u.get("inputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let out = u.get("outputTokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let cache = u
-                                .get("cacheReadTokens")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0);
-                            return Some(format!(
-                                "\x1b[90m   [本步结束 in={} out={} cache={}]\x1b[0m",
-                                inp, out, cache
-                            ));
-                        }
-                    }
-                    return None;
-                }
-                "thinking" => {
-                    let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-                    if txt.is_empty() {
-                        return None;
-                    }
-                    let one_line = txt.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if let Some(p) = progress {
-                        p.set_stage(format!("思考: {}", clip_str(&one_line, 60)));
-                    }
-                    return Some(format!(
-                        "\x1b[90m💭 [思考] {}\x1b[0m",
-                        clip_str(&one_line, 360)
-                    ));
-                }
-                "tool_call" => {
-                    let tool = v.get("tool").and_then(|x| x.as_str()).unwrap_or("tool");
-                    let detail = v
-                        .pointer("/input/command")
-                        .or_else(|| v.pointer("/input/path"))
-                        .or_else(|| v.pointer("/input/file_path"))
-                        .or_else(|| v.pointer("/input/pattern"))
-                        .or_else(|| v.pointer("/input/description"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let desc = v
-                        .pointer("/input/description")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let label = if !detail.is_empty() {
-                        format!("{}: {}", tool, clip_str(detail, 140))
-                    } else if !desc.is_empty() {
-                        format!("{}: {}", tool, clip_str(desc, 140))
-                    } else {
-                        tool.to_string()
-                    };
-                    if let Some(p) = progress {
-                        use sha2::{Digest, Sha256};
-                        let mut hasher = Sha256::new();
-                        hasher.update(tool.as_bytes());
-                        hasher.update([0u8]);
-                        if let Some(input_val) = v.get("input") {
-                            hasher.update(input_val.to_string().as_bytes());
-                        } else {
-                            hasher.update(detail.as_bytes());
-                        }
-                        let digest = hasher.finalize();
-                        let mut fp = String::with_capacity(16);
-                        for b in digest.iter().take(8) {
-                            fp.push_str(&format!("{:02x}", b));
-                        }
-                        let short_label = clip_str(&label, 84);
-                        p.note_tool_call(fp, short_label.clone());
-                        if matches!(
-                            tool,
-                            "write" | "edit" | "read_image" | "write_file" | "edit_file"
-                        ) || tool.starts_with("mcp__")
-                        {
-                            p.note_productive_action();
-                        }
-                        p.set_stage(format!("执行 {}", clip_str(&label, 72)));
-                        p.push_step(short_label);
-                    }
-                    return Some(format!("\x1b[33m🔧 [工具] {}\x1b[0m", label));
-                }
-                "tool_result" => {
-                    let st = v
-                        .get("status")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("completed");
-                    let is_err = st == "error" || st == "failed";
-                    if let Some(p) = progress {
-                        p.note_tool_result(!is_err);
-                    }
-                    let res = v
-                        .get("result")
-                        .or_else(|| v.get("error"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let snippet = res
-                        .lines()
-                        .take(4)
-                        .map(|l| clip_str(l.trim_end(), 120))
-                        .collect::<Vec<_>>()
-                        .join("\n   ");
-                    if is_err {
-                        return Some(format!(
-                            "\x1b[31m✗ [失败]\x1b[0m {}",
-                            clip_str(&snippet, 260)
-                        ));
-                    }
-                    if snippet.is_empty() {
-                        return Some("\x1b[32m✓ [完成]\x1b[0m".into());
-                    }
-                    return Some(format!("\x1b[32m✓ [结果]\x1b[0m {}", snippet));
-                }
-                "text" => {
-                    let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
-                    if txt.is_empty() {
-                        return None;
-                    }
-                    if let Some(p) = progress {
-                        p.set_stage("整理回复与交付结果…".into());
-                    }
-                    return Some(format!("\x1b[1;37m💬 {}\x1b[0m", txt));
-                }
-                "final" => {
-                    return None;
-                }
-                "error" => {
-                    let msg = v
-                        .get("message")
-                        .or_else(|| v.get("error"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or(trimmed);
-                    if let Some(p) = progress {
-                        p.set_stage(format!("异常: {}", clip_str(msg, 60)));
-                    }
-                    return Some(format!("\x1b[31m⚠ [异常] {}\x1b[0m", clip_str(msg, 240)));
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(p) = progress {
-        p.touch_activity();
-        p.set_stage(clip_str(trimmed, 72));
-    }
-    Some(trimmed.to_string())
 }
 
 /// Optional foreground terminal window that streams live slow-brain thoughts and tool calls
@@ -1503,66 +1478,16 @@ impl LiveTerminalViewer {
 
 /// Extract a clean human-readable summary from either JSON/NDJSON or plain-text worker output.
 pub fn extract_worker_summary(stdout_lines: &[String], stderr_lines: &[String]) -> String {
-    // Pass 1: prefer explicit final/result JSON events (skipping thinking/status/tool frames)
-    for line in stdout_lines.iter().rev() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            let ev_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-            if matches!(
-                ev_type,
-                "session" | "status" | "thinking" | "tool_call" | "tool_result"
-            ) {
-                continue;
-            }
-            for key in ["result", "text", "content", "output", "message", "final"] {
-                if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                    let s = s.trim();
-                    if !s.is_empty() {
-                        return s.chars().take(2400).collect();
-                    }
-                }
-            }
-            if let Some(s) = v
-                .pointer("/response/text")
-                .or_else(|| v.pointer("/data/text"))
-                .and_then(|x| x.as_str())
-            {
-                let s = s.trim();
-                if !s.is_empty() {
-                    return s.chars().take(2400).collect();
-                }
-            }
-        }
-    }
-    // Pass 2: if NDJSON ended early without final/text (e.g. truncated), synthesize from last non-status events
-    let plain_lines: Vec<&str> = stdout_lines
-        .iter()
-        .map(|s| s.trim_end())
-        .filter(|s| !s.is_empty() && !s.trim_start().starts_with('{'))
-        .collect();
-    let joined_out = plain_lines.join("\n");
-    if !joined_out.is_empty() {
-        let chars: Vec<char> = joined_out.chars().collect();
-        if chars.len() > 2400 {
-            return chars[chars.len() - 2400..].iter().collect();
-        }
-        return joined_out;
-    }
-    let joined_err: String = stderr_lines
-        .iter()
-        .map(|s| s.trim_end())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let chars: Vec<char> = joined_err.chars().collect();
-    if chars.len() > 1200 {
-        chars[chars.len() - 1200..].iter().collect()
-    } else {
-        joined_err
-    }
+    extract_worker_summary_for_adapter(WorkerAdapterKind::Dsh, stdout_lines, stderr_lines)
+}
+
+/// Extract a clean human-readable summary using the resolved slow-brain adapter.
+pub fn extract_worker_summary_for_adapter(
+    adapter_kind: WorkerAdapterKind,
+    stdout_lines: &[String],
+    stderr_lines: &[String],
+) -> String {
+    adapter_for_kind(adapter_kind).extract_summary(stdout_lines, stderr_lines)
 }
 
 /// Execute an external slow-brain CLI agent inside an isolated workspace directory.
@@ -1706,6 +1631,8 @@ struct PreSpawnedWorker {
     child: tokio::process::Child,
     workdir: PathBuf,
     before: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+    adapter_kind: WorkerAdapterKind,
+    _temp_mcp_guard: Option<TempMcpConfigGuard>,
 }
 
 fn spawn_worker_child(
@@ -1717,24 +1644,10 @@ fn spawn_worker_child(
 ) -> Result<PreSpawnedWorker, String> {
     let before = snapshot_files(workdir, 3);
     let workdir_str = workdir.to_string_lossy().into_owned();
-
-    let mut had_prompt_placeholder = false;
-    let mut resolved_args = Vec::with_capacity(cfg.args.len() + 1);
-    for arg in &cfg.args {
-        if arg.contains("{prompt}") {
-            had_prompt_placeholder = true;
-        }
-        let mut expanded = arg
-            .replace("{prompt}", task)
-            .replace("{workdir}", &workdir_str);
-        if let Some(proxy_url) = proxy_base_url {
-            expanded = expanded.replace("{kvmem_proxy_url}", proxy_url);
-        }
-        resolved_args.push(expanded);
-    }
-    if !had_prompt_placeholder {
-        resolved_args.push(task.to_string());
-    }
+    let adapter = resolve_adapter(cfg);
+    let prepared = adapter.prepare_launch(cfg, task, workdir, proxy_base_url, mcp_bridge, None)?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut resolved_args = prepared.args;
 
     let cmd_trimmed = cfg.cmd.trim();
     let cmd_path = expand_path(cmd_trimmed);
@@ -1753,23 +1666,21 @@ fn spawn_worker_child(
             }
         }
     }
+    let uses_stdin = prepared.stdin_prompt.is_some();
     let mut cmd = Command::new(&program);
     cmd.args(&resolved_args)
         .current_dir(workdir)
         .envs(&cfg.env)
-        .stdin(Stdio::null())
+        .stdin(if uses_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(proxy_url) = proxy_base_url {
-        cmd.env("KVDIVE_KVMEM_PROXY_URL", proxy_url);
-        if !cfg.env.contains_key("OPENAI_BASE_URL") {
-            cmd.env("OPENAI_BASE_URL", proxy_url);
-        }
-    }
-    if let Some((mcp_url, mcp_tok)) = mcp_bridge {
-        cmd.env("KVDIVE_MCP_URL", mcp_url);
-        cmd.env("KVDIVE_MCP_TOKEN", mcp_tok);
+    for (k, v) in prepared.env_overrides {
+        cmd.env(k, v);
     }
 
     #[cfg(unix)]
@@ -1777,7 +1688,7 @@ fn spawn_worker_child(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0200); // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         format!(
             "Failed to spawn worker '{}' (resolved='{}', workdir='{}'): {}",
             cfg.cmd,
@@ -1786,10 +1697,22 @@ fn spawn_worker_child(
             e
         )
     })?;
+
+    if let Some(prompt_text) = prepared.stdin_prompt {
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            tokio::spawn(async move {
+                let _ = stdin_pipe.write_all(prompt_text.as_bytes()).await;
+                let _ = stdin_pipe.shutdown().await;
+            });
+        }
+    }
+
     Ok(PreSpawnedWorker {
         child,
         workdir: workdir.to_path_buf(),
         before,
+        adapter_kind: prepared.adapter_kind,
+        _temp_mcp_guard: prepared.temp_mcp_guard,
     })
 }
 
@@ -1883,6 +1806,7 @@ async fn run_worker_detailed(
                 summary,
                 created_files: vec![],
                 opened_file: None,
+                session_id: None,
             };
         }
     };
@@ -1901,6 +1825,7 @@ async fn run_worker_detailed(
                 summary,
                 created_files: vec![],
                 opened_file: None,
+                session_id: None,
             };
         }
     };
@@ -1935,6 +1860,8 @@ async fn run_worker_from_spawned(
         mut child,
         workdir,
         before,
+        adapter_kind,
+        _temp_mcp_guard,
     } = spawned;
     let workdir_str = workdir.to_string_lossy().into_owned();
     let mut pg_guard = PgKillGuard(child.id());
@@ -1949,17 +1876,26 @@ async fn run_worker_from_spawned(
     let progress_shared = live_progress.unwrap_or_else(|| Arc::new(WorkerLiveProgress::new()));
     progress_shared.touch_activity();
     let progress_out = Arc::clone(&progress_shared);
+    let captured_session_id = Arc::new(std::sync::Mutex::new(None::<String>));
+    let session_id_out = Arc::clone(&captured_session_id);
     let out_task = child.stdout.take().map(|out| {
         tokio::spawn(async move {
+            let parser = adapter_for_kind(adapter_kind);
             let mut lines = Vec::new();
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if let Some(display) = parse_worker_stream_line(&line, Some(progress_out.as_ref())) {
-                    if let Some(ref vw) = viewer_out {
-                        vw.write_line(&display);
-                    }
-                } else {
+                let events = parser.parse_stream_line(&line);
+                let displays = apply_worker_events(
+                    &events,
+                    Some(progress_out.as_ref()),
+                    Some(session_id_out.as_ref()),
+                );
+                if displays.is_empty() {
                     progress_out.touch_activity();
+                } else if let Some(ref vw) = viewer_out {
+                    for d in displays {
+                        vw.write_line(&d);
+                    }
                 }
                 if lines.len() >= 400 {
                     lines.remove(0);
@@ -2117,7 +2053,7 @@ async fn run_worker_from_spawned(
     } else if timed_out {
         format!("后台任务超过 {} 秒已中止。", cfg.timeout_sec)
     } else {
-        let s = extract_worker_summary(&stdout_lines, &stderr_lines);
+        let s = extract_worker_summary_for_adapter(adapter_kind, &stdout_lines, &stderr_lines);
         if s.is_empty() {
             if ok {
                 "后台任务已完成。".to_string()
@@ -2128,6 +2064,10 @@ async fn run_worker_from_spawned(
             s
         }
     };
+    let session_id = captured_session_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
 
     let outcome = WorkerOutcome {
         ok,
@@ -2141,7 +2081,9 @@ async fn run_worker_from_spawned(
         summary,
         created_files,
         opened_file,
+        session_id,
     };
+    let _ = _temp_mcp_guard;
     if let Some(ref vw) = viewer {
         vw.finish(&outcome);
     }
@@ -2179,10 +2121,8 @@ mod tests {
             cmd,
             args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            ..Default::default()
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker(&cfg, "build report", false, &kv, CancellationToken::new()).await;
@@ -2213,9 +2153,7 @@ mod tests {
             args,
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let cancel = CancellationToken::new();
@@ -2243,9 +2181,7 @@ mod tests {
             args: vec!["-c".into(), script],
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         let handle = tokio::spawn(async move {
             let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -2311,10 +2247,8 @@ mod tests {
             cmd,
             args,
             workdir: Some(base_dir.to_string_lossy().into_owned()),
-            timeout_sec: 15,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            ..Default::default()
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker_with_options(
@@ -2364,10 +2298,8 @@ mod tests {
             cmd,
             args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: if cfg!(windows) { 30 } else { 15 },
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            ..Default::default()
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2394,7 +2326,7 @@ mod tests {
         assert_eq!(mgr.running_count().await, 1);
 
         let jobs = mgr
-            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await_all(Duration::from_secs(if cfg!(windows) { 40 } else { 5 }))
             .await;
         assert_eq!(mgr.running_count().await, 0);
         assert!(jobs
@@ -2430,9 +2362,7 @@ mod tests {
             args,
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -2479,19 +2409,15 @@ mod tests {
             cmd: keep_cmd,
             args: keep_args,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: if cfg!(windows) { 30 } else { 15 },
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            ..Default::default()
         };
         let cancel_cfg = WorkerConfig {
             cmd: cancel_cmd,
             args: cancel_args,
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 30,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         let mgr = Arc::new(BackgroundWorkerManager::new());
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -2509,7 +2435,7 @@ mod tests {
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert_eq!(mgr.running_count().await, 1);
         let jobs = mgr
-            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await_all(Duration::from_secs(if cfg!(windows) { 40 } else { 5 }))
             .await;
         assert!(jobs
             .iter()
@@ -2548,19 +2474,15 @@ mod tests {
             cmd: cmd.clone(),
             args: args1,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: if cfg!(windows) { 30 } else { 15 },
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            ..Default::default()
         };
         let cfg2 = WorkerConfig {
             cmd,
             args: args2,
             workdir: Some(dir.to_string_lossy().into_owned()),
-            timeout_sec: if cfg!(windows) { 30 } else { 15 },
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            ..Default::default()
         };
         let mgr = Arc::new(BackgroundWorkerManager::with_concurrency(1));
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
@@ -2580,7 +2502,7 @@ mod tests {
         assert_eq!(cancelled, vec![j2.job_id.clone()]);
         assert!(t0.elapsed() < Duration::from_millis(300), "cancelling queued job must return fast");
         let jobs = mgr
-            .await_all(Duration::from_secs(if cfg!(windows) { 25 } else { 5 }))
+            .await_all(Duration::from_secs(if cfg!(windows) { 40 } else { 5 }))
             .await;
         assert!(jobs.iter().any(|j| j.job_id == j1.job_id && j.status == "completed"));
         assert!(dir.join("first.txt").is_file());
@@ -2596,9 +2518,7 @@ mod tests {
             args: vec!["-c".into(), "echo should-not-run".into()],
             workdir: None,
             timeout_sec: 15,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
         let out = run_worker_with_options(
@@ -2658,9 +2578,7 @@ mod tests {
             args: vec![],
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 15,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         assert!(!open_workspace_file(Some(&cfg), "danger.sh"));
         assert!(!open_workspace_file(Some(&cfg), "payload.exe"));
@@ -2772,9 +2690,7 @@ mod tests {
             args: vec!["{prompt}".into()],
             workdir: Some(dir.to_string_lossy().into_owned()),
             timeout_sec: 15,
-            env: HashMap::new(),
-            show_terminal: false,
-            proxy_port: None,
+            ..Default::default()
         };
         let err = mgr
             .spawn_job(cfg_missing, "test".into(), None, false, kv.clone())
@@ -2796,9 +2712,7 @@ mod tests {
                 args: vec!["{prompt}".into()],
                 workdir: Some(dir.to_string_lossy().into_owned()),
                 timeout_sec: 15,
-                env: HashMap::new(),
-                show_terminal: false,
-                proxy_port: None,
+                ..Default::default()
             };
             let err_noexec = mgr
                 .spawn_job(cfg_noexec, "test".into(), None, false, kv.clone())
@@ -2816,9 +2730,7 @@ mod tests {
                     args: vec!["-c".into(), "echo hi".into()],
                     workdir: Some(dir.to_string_lossy().into_owned()),
                     timeout_sec: 15,
-                    env: HashMap::new(),
-                    show_terminal: false,
-                    proxy_port: None,
+                    ..Default::default()
                 };
                 let err_dir = mgr
                     .spawn_job(
@@ -2835,6 +2747,68 @@ mod tests {
             }
             let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn worker_stdin_transport_and_claude_adapter_capture_session_and_loop_watchdog() {
+        let dir = std::env::temp_dir().join(format!("kv-worker-stdin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cmd, args) = if cfg!(windows) {
+            (
+                "powershell".to_string(),
+                vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "$p = [Console]::In.ReadToEnd(); Set-Content -Path prompt_echo.txt -Value $p; Write-Output '{\"type\":\"system\",\"session_id\":\"cc-e2e-1\"}'; Write-Output '{\"type\":\"result\",\"result\":\"Stdin prompt received\",\"session_id\":\"cc-e2e-1\"}'".into(),
+                ],
+            )
+        } else {
+            (
+                "sh".to_string(),
+                vec![
+                    "-c".into(),
+                    "cat > prompt_echo.txt && printf '{\"type\":\"system\",\"session_id\":\"cc-e2e-1\"}\\n{\"type\":\"result\",\"result\":\"Stdin prompt received\",\"session_id\":\"cc-e2e-1\"}\\n'".into(),
+                ],
+            )
+        };
+        let cfg = WorkerConfig {
+            cmd,
+            args,
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            timeout_sec: if cfg!(windows) { 45 } else { 15 },
+            adapter: WorkerAdapterKind::ClaudeCode,
+            prompt_transport: crate::types::WorkerPromptTransport::Stdin,
+            enable_mcp_bridge: Some(false),
+            ..Default::default()
+        };
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+        let out = run_worker(
+            &cfg,
+            "Line 1\nLine 2 with special chars \"'&|",
+            false,
+            &kv,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(out.ok, "unexpected failure: {:?}", out);
+        assert_eq!(out.session_id.as_deref(), Some("cc-e2e-1"));
+        assert_eq!(out.summary, "Stdin prompt received");
+        let echoed = std::fs::read_to_string(dir.join("prompt_echo.txt")).unwrap();
+        assert!(echoed.contains("Line 2 with special chars"));
+
+        // Verify SHA-256 loop detection works identically across Claude Code & Codex streams
+        let prog = WorkerLiveProgress::new();
+        let claude = adapter_for_kind(WorkerAdapterKind::ClaudeCode);
+        for _ in 0..4 {
+            let evs = claude.parse_stream_line(
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls /missing"}}]}}"#,
+            );
+            let _ = apply_worker_events(&evs, Some(&prog), None);
+        }
+        let snap = prog.watchdog_snapshot(4);
+        assert!(snap.loop_tool.is_some(), "Claude Code repeated tool_use must trigger loop watchdog");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

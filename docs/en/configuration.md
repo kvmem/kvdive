@@ -51,9 +51,29 @@ Environment variables are useful for a single run and for keeping secrets out of
 | `DIVE_TRACE` | `1` | Set to `0` to disable privacy-safe per-turn JSONL tracing. |
 | `DIVE_TRACE_PATH` | platform data directory | Override the trace file location. |
 | `KVDIVE_WORKER_CMD` | unset | Enable the optional external worker. |
+| `KVDIVE_WORKER_ADAPTER` | `auto` | Force slow-brain adapter (`auto`, `dsh`, `claude-code`, `codex`, `opencode`, `generic`). |
+| `KVDIVE_WORKER_USE_PROXY` | `auto` | Control `OPENAI_BASE_URL` KVMem proxy injection (`auto`, `true`, `false`); independent of `:18201/mcp`. |
 | `DIVE_ASYNC_WORKER` | `1` in interactive mode | Set to `0` to wait synchronously for worker turns. |
 
 The full environment list, including visual, VAD, cache, and benchmark controls, remains in the [project README](../../README.md).
+
+## Pluggable slow-brain worker adapters
+
+KV-Dive supports plugging in **Claude Code**, **OpenAI Codex CLI**, **OpenCode**, **DSH**, or any custom CLI as its background slow brain (`kv-dive init --worker claude-code --yes`, or edit `worker` in `settings.json`). Cloud-native adapters (`claude-code`, `codex`, `opencode`) keep their own LLM backend under `useKvmemProxy: "auto"` while automatically receiving the authenticated `:18201/mcp` desktop bridge:
+
+```json
+// Claude Code (auto-creates 0600 temp --mcp-config, stream-json progress, stdin prompt)
+{ "worker": { "adapter": "claude-code", "cmd": "claude", "workdir": "~/KV-Dive-Workspace" } }
+
+// OpenAI Codex CLI (codex exec --json -, env bearer token for :18201/mcp, stdin prompt)
+{ "worker": { "adapter": "codex", "cmd": "codex", "workdir": "~/KV-Dive-Workspace" } }
+
+// OpenCode CLI
+{ "worker": { "adapter": "opencode", "cmd": "opencode", "workdir": "~/KV-Dive-Workspace" } }
+
+// DSH + Local KVMem yielding proxy (backward compatible)
+{ "worker": { "adapter": "dsh", "cmd": "dsh", "args": ["--json", "{prompt}"], "workdir": "~/KV-Dive-Workspace" } }
+```
 
 ## Provider examples
 

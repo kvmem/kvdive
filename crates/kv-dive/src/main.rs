@@ -97,6 +97,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 model,
                 api_mode,
                 api_key,
+                worker,
             } => {
                 run_init(
                     InitOptions {
@@ -108,6 +109,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
                         model,
                         api_mode,
                         api_key,
+                        worker,
                     },
                     &audio_dir,
                     &cfg,
