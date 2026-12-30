@@ -1398,9 +1398,9 @@ pub(crate) fn is_relative_or_blank_target(target: &str) -> bool {
 /// Detect spreadsheet / data-grid cell targets whose identity depends on global row/column
 /// headers outside a 480px 1:1 crop. Skipping the secondary 1:1 VLM crop avoids both wasted
 /// 3-5s refine calls and false `target_missing_in_crop` retries on empty or numeric cells,
-/// while keeping explicit chrome controls (`formula bar`, buttons, icons, tabs, menus) refinable.
+/// while keeping explicit toolbar controls (`formula bar`, buttons, icons, tabs, menus) refinable.
 fn is_spreadsheet_cell_target(lower: &str) -> bool {
-    const CHROME_EXCLUSIONS: &[&str] = &[
+    const TOOLBAR_EXCLUSIONS: &[&str] = &[
         "formula bar",
         "name box",
         "编辑栏",
@@ -1420,7 +1420,7 @@ fn is_spreadsheet_cell_target(lower: &str) -> bool {
         "save",
         "保存",
     ];
-    if CHROME_EXCLUSIONS.iter().any(|ex| lower.contains(ex)) {
+    if TOOLBAR_EXCLUSIONS.iter().any(|ex| lower.contains(ex)) {
         return false;
     }
     const ZH_CELL_HINTS: &[&str] = &[
