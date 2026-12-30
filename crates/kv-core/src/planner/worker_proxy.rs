@@ -67,6 +67,39 @@ impl ForegroundGate {
         }
     }
 
+    /// Temporarily yield one active foreground turn slot while a foreground turn is
+    /// synchronously blocked awaiting its own delegated slow-brain worker.
+    ///
+    /// Without suspending this slot, the delegated worker's proxied LLM calls
+    /// (`WorkerPriorityProxy`) and MCP desktop write calls (`McpServer`) would
+    /// self-deadlock on `ForegroundGate` for `MAX_FG_YIELD_WAIT` (20s) per step.
+    /// Concurrent `SpeechStart` or a new foreground turn still activates the gate.
+    pub fn suspend_foreground(self: &Arc<Self>) -> ForegroundSuspendGuard {
+        let mut did_suspend = false;
+        let mut cur = self.active_turns.load(Ordering::SeqCst);
+        while let Some(next) = cur.checked_sub(1) {
+            match self.active_turns.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    did_suspend = true;
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        if did_suspend {
+            self.notify.notify_waiters();
+        }
+        ForegroundSuspendGuard {
+            gate: Arc::clone(self),
+            did_suspend,
+        }
+    }
+
     /// Mark that the user has begun speaking (`SpeechStart`), with a bounded safety expiry
     /// so a missed audio event can never stall background workers indefinitely.
     pub fn mark_speech_active(&self, ttl: Duration) {
@@ -122,6 +155,21 @@ impl Drop for ForegroundPermit {
         let prev = self.gate.active_turns.fetch_sub(1, Ordering::SeqCst);
         if prev <= 1 {
             self.gate.notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII guard that restores a suspended foreground turn slot on drop (even on
+/// cancellation or panic).
+pub struct ForegroundSuspendGuard {
+    gate: Arc<ForegroundGate>,
+    did_suspend: bool,
+}
+
+impl Drop for ForegroundSuspendGuard {
+    fn drop(&mut self) {
+        if self.did_suspend {
+            self.gate.active_turns.fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -1135,5 +1183,102 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notif.status().as_u16(), 202);
+    }
+
+    #[tokio::test]
+    async fn suspend_foreground_prevents_sync_worker_self_deadlock_and_restores_on_drop() {
+        let upstream = spawn_mock_upstream(move |_path, _hdrs, _body| {
+            let reply = json!({
+                "id": "chatcmpl-sync",
+                "choices": [{"message": {"role": "assistant", "content": "fast"}}]
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .into_bytes()
+        })
+        .await;
+
+        let gate = Arc::new(ForegroundGate::new());
+        let proxy = WorkerPriorityProxy::start(upstream, None, Arc::clone(&gate))
+            .await
+            .unwrap();
+
+        // Simulate a foreground turn synchronously awaiting its own delegated worker.
+        let permit = gate.enter_foreground();
+        assert!(gate.is_active());
+
+        let suspend = gate.suspend_foreground();
+        assert!(
+            !gate.is_active(),
+            "suspended foreground turn should not block its own synchronous worker"
+        );
+
+        let t0 = Instant::now();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("{}/chat/completions", proxy.base_url()))
+            .json(&json!({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "run bash"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sync worker must not hit 20s self-deadlock, elapsed={:?}",
+            elapsed
+        );
+        let stats = proxy.stats();
+        assert_eq!(stats.forwarded_requests, 1);
+        assert_eq!(stats.yielded_requests, 0);
+
+        drop(suspend);
+        assert!(
+            gate.is_active(),
+            "dropping suspend guard must restore foreground protection"
+        );
+        drop(permit);
+        assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn suspend_foreground_preserves_concurrent_speech_second_turn_and_never_underflows() {
+        let gate = Arc::new(ForegroundGate::new());
+
+        // Suspending while idle is a safe no-op and never underflows active_turns.
+        {
+            let idle_suspend = gate.suspend_foreground();
+            assert!(!gate.is_active());
+            drop(idle_suspend);
+            assert!(!gate.is_active());
+        }
+
+        let turn1 = gate.enter_foreground();
+        let suspend1 = gate.suspend_foreground();
+        assert!(!gate.is_active());
+
+        // Concurrent user speech still activates the gate.
+        gate.mark_speech_active(Duration::from_secs(5));
+        assert!(gate.is_active());
+        gate.clear_speech_active();
+        assert!(!gate.is_active());
+
+        // A concurrent steering/interrupt foreground turn still activates the gate,
+        // and out-of-order drops leave active_turns cleanly at 0.
+        let turn2 = gate.enter_foreground();
+        assert!(gate.is_active());
+        drop(suspend1);
+        assert!(gate.is_active());
+        drop(turn1);
+        assert!(gate.is_active());
+        drop(turn2);
+        assert!(!gate.is_active());
     }
 }
