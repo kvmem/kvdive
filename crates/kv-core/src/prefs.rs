@@ -291,7 +291,7 @@ pub fn default_settings_write_path(existing: Option<&Path>) -> PathBuf {
 /// Atomically merge `patch` into `target_path`, preserving all existing JSON keys.
 pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> Result<()> {
     let mut obj = match std::fs::read_to_string(target_path) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(raw) => match serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
             Ok(serde_json::Value::Object(map)) => map,
             _ => serde_json::Map::new(),
         },
@@ -620,7 +620,7 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
     let mut first_parse_error: Option<(PathBuf, String)> = None;
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            match serde_json::from_str::<RawSettings>(&raw) {
+            match serde_json::from_str::<RawSettings>(raw.trim_start_matches('\u{feff}')) {
                 Ok(parsed) => {
                     // Strictly require boolean true (never string "true")
                     let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
@@ -1046,6 +1046,37 @@ mod tests {
         let cleared = load_preferences(Some(&dir));
         assert!(cleared.asr_api_key.is_none());
         assert!(cleared.asr_hotwords.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_and_patches_utf8_bom_settings_json_cleanly() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-bom-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("KV-Dive.settings.json");
+        fs::write(
+            &path,
+            "\u{feff}{\"allowDesktopApps\":true,\"allowSystemInput\":true,\"asrLang\":\"zh\"}",
+        )
+        .unwrap();
+
+        let loaded = load_preferences(Some(&dir));
+        assert!(loaded.parse_error.is_none());
+        assert!(loaded.allow_apps);
+        assert!(loaded.allow_system_input);
+        assert_eq!(loaded.asr_lang.as_deref(), Some("zh"));
+
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                asr_hotwords: Some(vec!["KV-Dive".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("patch BOM file");
+        let after = load_preferences(Some(&dir));
+        assert!(after.allow_apps, "existing keys must survive BOM patch");
+        assert_eq!(after.asr_hotwords, vec!["KV-Dive"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }
