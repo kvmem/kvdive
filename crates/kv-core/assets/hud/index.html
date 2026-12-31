@@ -1333,6 +1333,7 @@
     deepseek: { url: "https://api.deepseek.com", apiMode: "openai_compatible", model: "deepseek-chat" },
     ollama: { url: "http://127.0.0.1:11434", apiMode: "openai_compatible", model: "qwen2.5vl:7b" },
     "llama-server": { url: "http://127.0.0.1:8080", apiMode: "openai_compatible", model: "local-vlm" },
+    "minicpm-o": { url: "http://127.0.0.1:18088", apiMode: "openai_compatible", model: "minicpm-o-5.5" },
     kvmem: { url: "http://127.0.0.1:18200", apiMode: "openai_compatible", model: "qwen4-35b-a3b" }
   };
   let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", dirty: false };
@@ -2154,6 +2155,7 @@
                       '<option value="deepseek">DeepSeek API (deepseek-chat)</option>' +
                       '<option value="ollama">Ollama 本地 (11434 · qwen2.5vl:7b)</option>' +
                       '<option value="llama-server">llama.cpp / vLLM 本地 (8080)</option>' +
+                      '<option value="minicpm-o">MiniCPM-o 5.5 本地 (18088 · Omni 视听桥接)</option>' +
                       '<option value="kvmem">KVMem 本地旗舰 (18200 · 全双工协同)</option>' +
                     '</select>' +
                   '</div>' +

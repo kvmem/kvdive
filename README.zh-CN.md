@@ -73,7 +73,7 @@
 ### 1. 三行安装：给 Claude Code / Codex 装上桌面手脚（MCP）
 
 ```bash
-kv-dive init --preset dashscope --yes                  # 8 种预设：anthropic / openai / dashscope / deepseek / openrouter / ollama / llama-server / kvmem
+kv-dive init --preset dashscope --yes                  # 9 种预设：anthropic / openai / dashscope / deepseek / openrouter / ollama / llama-server / minicpm-o / kvmem
 kv-dive mcp-config --client claude-code --install      # 也支持 codex / cursor / windsurf（自动留 .bak 备份，可先加 --dry-run 预览）
 kv-dive doctor
 ```

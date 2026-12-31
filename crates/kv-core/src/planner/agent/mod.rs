@@ -5164,7 +5164,7 @@ impl AgentSession {
                     // repeat detection (`repeat_count`) and the dedicated zero-match filter nudge
                     // rather than raw identical-output counting, so distinct keywords are never
                     // falsely hard-stopped or given unrelated `open_file` nudges.
-                    let track_same_out = !(tc.name == "inspect_window" && !is_err);
+                    let track_same_out = tc.name != "inspect_window" || is_err;
                     if track_same_out
                         && tc.name == last_tool_name
                         && out_text == last_out
@@ -5315,7 +5315,7 @@ impl AgentSession {
                         .and_then(|v| v.get("overlay_popup_detected"))
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
-                    if (repeat_count >= 2 && !(tc.name == "inspect_window" && !is_err))
+                    if (repeat_count >= 2 && (tc.name != "inspect_window" || is_err))
                         || exact_sig_streak >= 4
                         || two_cycle_detected_cycles >= 3
                         || visual_noop_streak >= 4

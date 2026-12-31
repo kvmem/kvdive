@@ -223,9 +223,10 @@ pub async fn run_init(
                 p.default_model
             );
         }
-        let choice = prompt_line(
-            "\n  Select provider [1-8, preset name, or Enter to keep current/local default]: ",
-        )?;
+        let choice = prompt_line(&format!(
+            "\n  Select provider [1-{}, preset name, or Enter to keep current/local default]: ",
+            PROVIDER_PRESETS.len()
+        ))?;
         let selected_preset = if choice.is_empty() {
             None
         } else if let Ok(n) = choice.parse::<usize>() {
