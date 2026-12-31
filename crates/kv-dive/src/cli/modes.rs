@@ -482,6 +482,35 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             }
         }
     }
+    if !env_is_set(&["DIVE_FAST_MODEL"]) {
+        if let Some(ref fm) = prefs.fast_model {
+            cfg.tiered.fast_model = Some(fm.clone());
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_URL"]) {
+        if let Some(ref fu) = prefs.fast_url {
+            cfg.tiered.fast_url = Some(fu.clone());
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_API_MODE"]) {
+        if let Some(ref mode_str) = prefs.fast_api_mode {
+            if let Some(parsed) = LlmApiMode::parse_strict(mode_str) {
+                cfg.tiered.fast_api_mode = Some(parsed);
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_API_KEY"]) {
+        if let Some(ref raw_key) = prefs.fast_api_key {
+            if let Some(plain) = platform_unprotect_secret(raw_key) {
+                cfg.tiered.fast_api_key = Some(plain);
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_TIERED_THINKING"]) {
+        if let Some(tt) = prefs.tiered_thinking {
+            cfg.tiered.tiered_thinking = tt;
+        }
+    }
     cfg
 }
 

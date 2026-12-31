@@ -558,6 +558,11 @@ mod tests {
             tool_ms: 150,
             decode_tok_s: 38.5,
             kv_evictions: 0,
+            tier_fast_calls: 0,
+            tier_strong_calls: 0,
+            tier_escalations: 0,
+            recovery_interventions: 0,
+            extended_steps_used: 0,
             tool_steps: vec![ToolStepTrace {
                 name: "click_point".into(),
                 duration_ms: 90,

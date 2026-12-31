@@ -16645,3 +16645,536 @@ async fn e2e_noop_modifier_shortcut_reports_visual_changed_false_and_streams_kv_
         *streamed
     );
 }
+
+#[tokio::test]
+async fn e2e_subgoal_progressing_32_step_task_extends_and_succeeds() {
+    let dir = std::env::temp_dir().join(format!("kvdive-e2e-32step-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut replies: Vec<MockReply> = Vec::with_capacity(33);
+    for i in 0..32 {
+        let fpath = dir.join(format!("step_{:02}.txt", i));
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("w_{}", i),
+            "write_file".into(),
+            json!({
+                "path": fpath.to_string_lossy().to_string(),
+                "content": format!("milestone {}", i)
+            }),
+        )]));
+    }
+    replies.push(MockReply::Content("全部 32 步跨应用任务已完成。".into()));
+
+    let (url, _rec) = spawn_mock_kvmem(replies).await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace Hub")],
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.shell_actions = true;
+    cfg.worker = None;
+    cfg.max_extended_steps = 48;
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("依次写出 32 个阶段文件并确认完成").await;
+
+    assert_eq!(out.steps.len(), 32, "all 32 tool steps must execute");
+    assert!(
+        out.extended_steps_used >= 5,
+        "expected >= 5 extended iterations beyond base 28, got {}",
+        out.extended_steps_used
+    );
+    assert!(
+        out.reply.contains("全部 32 步"),
+        "unexpected reply: {}",
+        out.reply
+    );
+    assert!(dir.join("step_31.txt").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_subgoal_stagnant_looping_task_terminates_without_burning_extension() {
+    let mut replies: Vec<MockReply> = Vec::with_capacity(32);
+    for i in 0..30 {
+        replies.push(MockReply::ToolCalls(vec![(
+            format!("k_{}", i),
+            "send_keys".into(),
+            json!({"chords": [{"key": "f2"}]}),
+        )]));
+    }
+    replies.push(MockReply::Content("状态未变化，已停止。".into()));
+
+    let (url, _rec) = spawn_mock_kvmem(replies).await;
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Static Screen")],
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.verify_enabled = true;
+    cfg.max_extended_steps = 48;
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("持续按 F2 直到页面刷新").await;
+
+    assert_eq!(
+        out.extended_steps_used, 0,
+        "stagnant looping task must never burn extended step budget"
+    );
+    assert!(
+        out.steps.len() <= 10,
+        "stagnant loop must terminate early, executed {} steps",
+        out.steps.len()
+    );
+}
+
+#[tokio::test]
+async fn e2e_recovery_zero_change_shortcut_triggers_strategy_switch_hint() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "k1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "f2"}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "k2".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "f2"}]}),
+        )]),
+        MockReply::Content("检测到快捷键无响应，改用其他方式。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Editor View")],
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.verify_enabled = true;
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("按 F2 重命名当前项").await;
+
+    assert!(
+        out.recovery_interventions >= 1,
+        "expected >= 1 recovery intervention, got {}",
+        out.recovery_interventions
+    );
+    let reqs = rec.lock().unwrap();
+    let saw_strategy_switch = reqs.iter().any(|r| {
+        r.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m["content"].as_str().is_some_and(|s| {
+                    s.contains("[RECOVERY — STRATEGY SWITCH]") && s.contains("double-click")
+                })
+            })
+    });
+    assert!(
+        saw_strategy_switch,
+        "expected [RECOVERY — STRATEGY SWITCH] cue in planner context"
+    );
+}
+
+#[tokio::test]
+async fn e2e_recovery_modal_focus_steal_triggers_dialog_recovery_hint() {
+    let mut main_win = browser_win("Main Workspace");
+    main_win.id = "100".into();
+    main_win.bounds = Some("0,0,1280,800".into());
+
+    let mut small_modal = browser_win("Unexpected Alert");
+    small_modal.id = "900".into();
+    small_modal.active = true;
+    small_modal.bounds = Some("440,300,820,480".into());
+
+    let empty_modal_uia = UiaTreeSnapshot {
+        window_id: "900".into(),
+        title: "Unexpected Alert".into(),
+        bounds: "440,300,820,480".into(),
+        truncated: false,
+        elements: vec![],
+    };
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "p1".into(),
+            "paste_text".into(),
+            json!({"window_id": "100", "text": "hello", "submit": false}),
+        )]),
+        MockReply::Content("检测到弹窗抢占焦点，先处理弹窗。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![main_win],
+        uia_snapshots: VecDeque::from(vec![
+            UiaTreeSnapshot {
+                window_id: "100".into(),
+                title: "Main Workspace".into(),
+                bounds: "0,0,1280,800".into(),
+                truncated: false,
+                elements: vec![
+                    UiaElement {
+                        key: "0/1".into(),
+                        kind: "Edit".into(),
+                        name: "Body".into(),
+                        enabled: true,
+                        value_writable: true,
+                        inside_doc: true,
+                        bounds: Some([100, 100, 600, 200]),
+                        ..Default::default()
+                    },
+                    UiaElement {
+                        key: "0/2".into(),
+                        kind: "Button".into(),
+                        name: "Apply".into(),
+                        enabled: true,
+                        invoke_pattern: true,
+                        inside_doc: true,
+                        bounds: Some([100, 220, 200, 260]),
+                        ..Default::default()
+                    },
+                    UiaElement {
+                        key: "0/3".into(),
+                        kind: "Button".into(),
+                        name: "Reset".into(),
+                        enabled: true,
+                        invoke_pattern: true,
+                        inside_doc: true,
+                        bounds: Some([220, 220, 320, 260]),
+                        ..Default::default()
+                    },
+                ],
+            },
+            empty_modal_uia,
+        ]),
+        switch_active_window_on_paste: Some(small_modal),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("在正文里输入 hello").await;
+
+    assert!(
+        out.recovery_interventions >= 1,
+        "expected modal focus-steal recovery intervention"
+    );
+    let reqs = rec.lock().unwrap();
+    let saw_modal_cue = reqs.iter().any(|r| {
+        r.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m["content"].as_str().is_some_and(|s| {
+                    s.contains("[RECOVERY — MODAL/FOCUS]")
+                        && s.contains("Unexpected Alert")
+                        && s.contains("Escape")
+                })
+            })
+    });
+    assert!(
+        saw_modal_cue,
+        "expected [RECOVERY — MODAL/FOCUS] cue naming the stealing dialog"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_worker_artifact_manifest_surfaces_verified_paths_and_sizes() {
+    let dir = std::env::temp_dir().join(format!("kvdive-e2e-wmanifest-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "dw1".into(),
+            "delegate_worker".into(),
+            json!({
+                "task": "generate deliverables",
+                "workdir": dir.to_string_lossy().to_string(),
+                "open_output": false
+            }),
+        )]),
+        MockReply::Content("已确认产物清单并完成。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.worker = Some(WorkerConfig {
+        cmd: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "mkdir -p sub && printf 'hello manifest' > summary.md && printf 'k,v\\n1,2\\n' > sub/metrics.csv && echo done".into(),
+        ],
+        workdir: Some(dir.to_string_lossy().to_string()),
+        timeout_sec: 30,
+        ..Default::default()
+    });
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("让后台助手生成汇总文件并核对结果").await;
+    assert_eq!(out.steps, vec!["delegate_worker"]);
+
+    let reqs = rec.lock().unwrap();
+    let saw_manifest = reqs.iter().any(|r| {
+        r.body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m["content"].as_str().is_some_and(|s| {
+                    s.contains("[WORKER ARTIFACTS")
+                        && s.contains("summary.md (14 B)")
+                        && s.contains("sub/metrics.csv (8 B)")
+                })
+            })
+    });
+    assert!(
+        saw_manifest,
+        "expected [WORKER ARTIFACTS] manifest with verified relative paths and byte sizes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_tiered_dual_endpoint_routes_escalates_and_deescalates() {
+    let dir = std::env::temp_dir().join(format!("kvdive-e2e-tiered-dual-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing_file = dir.join("does_not_exist.txt");
+    let out1 = dir.join("ok1.txt");
+    let out2 = dir.join("ok2.txt");
+
+    // Fast endpoint handles step 0 (triggers tool error) and step 3 (after de-escalation!).
+    let (fast_url, fast_rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "r0".into(),
+            "read_file".into(),
+            json!({"path": missing_file.to_string_lossy().to_string()}),
+        )]),
+        MockReply::Content("双层路由恢复并已降级回快速层完成。".into()),
+    ])
+    .await;
+
+    // Strong endpoint handles step 1 (error escalation) and step 2 (hysteresis verification).
+    let (strong_url, strong_rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "w1".into(),
+            "write_file".into(),
+            json!({"path": out1.to_string_lossy().to_string(), "content": "one"}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "w2".into(),
+            "write_file".into(),
+            json!({"path": out2.to_string_lossy().to_string(), "content": "two"}),
+        )]),
+    ])
+    .await;
+
+    let normal_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Workspace".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Edit".into(),
+                name: "Draft".into(),
+                enabled: true,
+                value_writable: true,
+                inside_doc: true,
+                bounds: Some([80, 80, 600, 140]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "0/2".into(),
+                kind: "Button".into(),
+                name: "Check".into(),
+                enabled: true,
+                invoke_pattern: true,
+                inside_doc: true,
+                bounds: Some([80, 160, 180, 200]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "0/3".into(),
+                kind: "Button".into(),
+                name: "Done".into(),
+                enabled: true,
+                invoke_pattern: true,
+                inside_doc: true,
+                bounds: Some([200, 160, 300, 200]),
+                ..Default::default()
+            },
+        ],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        uia_snapshots: VecDeque::from(vec![normal_uia]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = strong_url;
+    cfg.model = "strong-35b".into();
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.shell_actions = true;
+    cfg.worker = None;
+    cfg.tiered = TieredRoutingConfig {
+        fast_model: Some("fast-7b".into()),
+        fast_url: Some(fast_url),
+        ..Default::default()
+    };
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("检查草稿").await;
+
+    assert_eq!(out.tier_fast_calls, 2);
+    assert_eq!(out.tier_strong_calls, 2);
+    assert_eq!(out.tier_escalations, 1);
+
+    let f_reqs = fast_rec.lock().unwrap();
+    let s_reqs = strong_rec.lock().unwrap();
+    assert_eq!(f_reqs.len(), 2);
+    assert_eq!(s_reqs.len(), 2);
+    assert!(f_reqs.iter().all(|r| r.body["model"] == json!("fast-7b")));
+    assert!(s_reqs.iter().all(|r| r.body["model"] == json!("strong-35b")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_tiered_single_server_adaptive_thinking_budget() {
+    let dir = std::env::temp_dir().join(format!("kvdive-e2e-tiered-think-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let missing_file = dir.join("missing.txt");
+    let out1 = dir.join("a.txt");
+    let out2 = dir.join("b.txt");
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Step 0 (Fast -> low budget 32)
+        MockReply::ToolCalls(vec![(
+            "r0".into(),
+            "read_file".into(),
+            json!({"path": missing_file.to_string_lossy().to_string()}),
+        )]),
+        // Step 1 (Escalated on error -> high budget 384)
+        MockReply::ToolCalls(vec![(
+            "w1".into(),
+            "write_file".into(),
+            json!({"path": out1.to_string_lossy().to_string(), "content": "a"}),
+        )]),
+        // Step 2 (Strong hysteresis -> high budget 384)
+        MockReply::ToolCalls(vec![(
+            "w2".into(),
+            "write_file".into(),
+            json!({"path": out2.to_string_lossy().to_string(), "content": "b"}),
+        )]),
+        // Step 3 (De-escalated back to Fast -> low budget 32)
+        MockReply::Content("单机分层思考预算切换验证通过。".into()),
+    ])
+    .await;
+
+    let normal_uia = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Workspace".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "0/1".into(),
+                kind: "Edit".into(),
+                name: "Input".into(),
+                enabled: true,
+                value_writable: true,
+                inside_doc: true,
+                bounds: Some([80, 80, 600, 140]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "0/2".into(),
+                kind: "Button".into(),
+                name: "Run".into(),
+                enabled: true,
+                invoke_pattern: true,
+                inside_doc: true,
+                bounds: Some([80, 160, 180, 200]),
+                ..Default::default()
+            },
+            UiaElement {
+                key: "0/3".into(),
+                kind: "Button".into(),
+                name: "Close".into(),
+                enabled: true,
+                invoke_pattern: true,
+                inside_doc: true,
+                bounds: Some([200, 160, 300, 200]),
+                ..Default::default()
+            },
+        ],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Workspace")],
+        uia_snapshots: VecDeque::from(vec![normal_uia]),
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.model = "qwen4-35b-a3b".into();
+    cfg.kvcache_enabled = false;
+    cfg.fast_route_mode = FastRouteMode::Direct;
+    cfg.fast_enabled = false;
+    cfg.shell_actions = true;
+    cfg.worker = None;
+    cfg.tiered = TieredRoutingConfig {
+        tiered_thinking: true,
+        tiered_think_low: Some(32),
+        tiered_think_high: Some(384),
+        ..Default::default()
+    };
+
+    let engine = DesktopEngine::new(backend, cfg);
+    let out = engine.run("查看状态").await;
+
+    assert_eq!(out.tier_fast_calls, 2);
+    assert_eq!(out.tier_strong_calls, 2);
+    assert_eq!(out.tier_escalations, 1);
+
+    let reqs = rec.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[0].body["reasoning_budget_tokens"], json!(32));
+    assert_eq!(reqs[1].body["reasoning_budget_tokens"], json!(384));
+    assert_eq!(reqs[2].body["reasoning_budget_tokens"], json!(384));
+    assert_eq!(reqs[3].body["reasoning_budget_tokens"], json!(32));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -38,6 +38,11 @@ pub struct Preferences {
     pub thinking_mode: Option<String>,
     pub thinking_effort: Option<String>,
     pub thinking_budget: Option<u32>,
+    pub fast_model: Option<String>,
+    pub fast_url: Option<String>,
+    pub fast_api_key: Option<String>,
+    pub fast_api_mode: Option<String>,
+    pub tiered_thinking: Option<bool>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
     /// Populated when a settings file exists on disk but failed JSON deserialization.
@@ -63,6 +68,11 @@ pub struct PreferencesPatch {
     pub thinking_mode: Option<String>,
     pub thinking_effort: Option<Option<String>>,
     pub thinking_budget: Option<u32>,
+    pub fast_model: Option<Option<String>>,
+    pub fast_url: Option<Option<String>>,
+    pub fast_api_key: Option<Option<String>>,
+    pub fast_api_mode: Option<Option<String>>,
+    pub tiered_thinking: Option<bool>,
     pub worker: Option<WorkerConfig>,
 }
 
@@ -106,6 +116,16 @@ struct RawSettings {
     thinking_effort: Option<String>,
     #[serde(default, rename = "thinkingBudget", alias = "thinking_budget")]
     thinking_budget: Option<u32>,
+    #[serde(default, rename = "fastModel", alias = "fast_model")]
+    fast_model: Option<String>,
+    #[serde(default, rename = "fastUrl", alias = "fast_url")]
+    fast_url: Option<String>,
+    #[serde(default, rename = "fastApiKey", alias = "fast_api_key")]
+    fast_api_key: Option<String>,
+    #[serde(default, rename = "fastApiMode", alias = "fast_api_mode")]
+    fast_api_mode: Option<String>,
+    #[serde(default, rename = "tieredThinking", alias = "tiered_thinking")]
+    tiered_thinking: Option<bool>,
 }
 
 fn default_settings_dirs() -> Vec<PathBuf> {
@@ -335,6 +355,67 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
             serde_json::Value::Number(clamp_thinking_budget(budget).into()),
         );
     }
+    if let Some(ref fm_opt) = patch.fast_model {
+        obj.remove("fast_model");
+        match fm_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                obj.insert("fastModel".into(), serde_json::Value::String(m.to_string()));
+            }
+            None => {
+                obj.remove("fastModel");
+            }
+        }
+    }
+    if let Some(ref fu_opt) = patch.fast_url {
+        obj.remove("fast_url");
+        match fu_opt
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => {
+                obj.insert("fastUrl".into(), serde_json::Value::String(u.to_string()));
+            }
+            None => {
+                obj.remove("fastUrl");
+            }
+        }
+    }
+    if let Some(ref fk_opt) = patch.fast_api_key {
+        obj.remove("fast_api_key");
+        match fk_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => {
+                obj.insert(
+                    "fastApiKey".into(),
+                    serde_json::Value::String(k.to_string()),
+                );
+            }
+            None => {
+                obj.remove("fastApiKey");
+            }
+        }
+    }
+    if let Some(ref mode_opt) = patch.fast_api_mode {
+        obj.remove("fast_api_mode");
+        match mode_opt
+            .as_deref()
+            .and_then(kv_client::LlmApiMode::parse_strict)
+        {
+            Some(parsed) => {
+                obj.insert(
+                    "fastApiMode".into(),
+                    serde_json::Value::String(parsed.as_str().into()),
+                );
+            }
+            None => {
+                obj.remove("fastApiMode");
+            }
+        }
+    }
+    if let Some(tt) = patch.tiered_thinking {
+        obj.remove("tiered_thinking");
+        obj.insert("tieredThinking".into(), serde_json::Value::Bool(tt));
+    }
     if let Some(ref worker) = patch.worker {
         if let Ok(val) = serde_json::to_value(worker) {
             obj.insert("worker".into(), val);
@@ -351,7 +432,11 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     let has_secret = obj
         .get("apiKey")
         .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
+        .is_some_and(|s| !s.trim().is_empty())
+        || obj
+            .get("fastApiKey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
     let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
     let tmp_path = target_path.with_extension("json.tmp");
     std::fs::write(&tmp_path, pretty.as_bytes())
@@ -446,6 +531,23 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         .as_deref()
                         .and_then(normalize_dock_corner)
                         .map(str::to_string);
+                    let fast_model = parsed
+                        .fast_model
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let fast_url = parsed
+                        .fast_url
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty());
+                    let fast_api_key = parsed
+                        .fast_api_key
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let fast_api_mode = parsed
+                        .fast_api_mode
+                        .as_deref()
+                        .and_then(kv_client::LlmApiMode::parse_strict)
+                        .map(|m| m.as_str().to_string());
                     let mut hints = Vec::new();
                     for (role, app) in &parsed.default_apps {
                         hints.push(format!(
@@ -474,6 +576,11 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         thinking_mode,
                         thinking_effort,
                         thinking_budget,
+                        fast_model,
+                        fast_url,
+                        fast_api_key,
+                        fast_api_mode,
+                        tiered_thinking: parsed.tiered_thinking,
                         prompt_hint: hints.join(" "),
                         source_path: Some(path),
                         parse_error: None,
@@ -658,6 +765,35 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(raw_norm["fastRouteMode"], "slim");
         assert!(raw_norm.get("fast_route_mode").is_none());
+
+        // Tiered routing settings roundtrip and protect fastApiKey with 0600 permissions
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                fast_model: Some(Some("compact-vlm-7b".into())),
+                fast_url: Some(Some("http://127.0.0.1:18210/".into())),
+                fast_api_key: Some(Some("fast-secret-token".into())),
+                fast_api_mode: Some(Some("openai_compatible".into())),
+                tiered_thinking: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("save tiered patch");
+        let loaded_tiered = load_preferences(Some(&dir));
+        assert_eq!(loaded_tiered.fast_model.as_deref(), Some("compact-vlm-7b"));
+        assert_eq!(
+            loaded_tiered.fast_url.as_deref(),
+            Some("http://127.0.0.1:18210")
+        );
+        assert_eq!(
+            loaded_tiered.fast_api_key.as_deref(),
+            Some("fast-secret-token")
+        );
+        assert_eq!(
+            loaded_tiered.fast_api_mode.as_deref(),
+            Some("openai_compatible")
+        );
+        assert_eq!(loaded_tiered.tiered_thinking, Some(true));
         let _ = fs::remove_dir_all(&dir);
     }
 

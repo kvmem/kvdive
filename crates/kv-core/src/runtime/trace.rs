@@ -13,6 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TRACE_BYTES: u64 = 10 * 1024 * 1024;
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolStepTrace {
     pub name: String,
@@ -50,6 +54,16 @@ pub struct TurnTraceRecord {
     pub decode_tok_s: f64,
     #[serde(default)]
     pub kv_evictions: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tier_fast_calls: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tier_strong_calls: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tier_escalations: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub recovery_interventions: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub extended_steps_used: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_steps: Vec<ToolStepTrace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,6 +373,11 @@ mod tests {
             tool_ms: 145,
             decode_tok_s: 42.3,
             kv_evictions: 0,
+            tier_fast_calls: 0,
+            tier_strong_calls: 0,
+            tier_escalations: 0,
+            recovery_interventions: 0,
+            extended_steps_used: 0,
             tool_steps: vec![
                 ToolStepTrace {
                     name: "click_point".into(),
@@ -395,7 +414,68 @@ mod tests {
         assert!(flags.contains(&"LOW_KV_HIT".to_string()));
         assert!(flags.contains(&"SLOW_TTFA".to_string()));
         assert!(flags.contains(&"NO_PREWARM".to_string()));
+        assert_eq!(loaded[1].tier_fast_calls, 0);
+        assert_eq!(loaded[1].tier_strong_calls, 0);
+        assert_eq!(loaded[1].tier_escalations, 0);
+        assert_eq!(loaded[1].recovery_interventions, 0);
+        assert_eq!(loaded[1].extended_steps_used, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tier_and_recovery_trace_fields_omit_when_zero_and_roundtrip_when_nonzero() {
+        let zero_rec = TurnTraceRecord {
+            ts_epoch_ms: 1_700_000_001_000,
+            version: "0.2.1".into(),
+            route: "agent".into(),
+            turn_mode: "normal".into(),
+            elapsed_ms: 500,
+            ttfa_ms: 120,
+            actions: 1,
+            kv_hit_pct: 90.0,
+            prompt_tokens: 1000,
+            cached_tokens: 900,
+            prewarm_hit: true,
+            cancelled: false,
+            spoken_chars: 6,
+            reply_chars: 10,
+            llm_calls: 1,
+            llm_ms: 300,
+            prefill_ms: 100,
+            decode_ms: 200,
+            tool_ms: 80,
+            decode_tok_s: 40.0,
+            kv_evictions: 0,
+            tier_fast_calls: 0,
+            tier_strong_calls: 0,
+            tier_escalations: 0,
+            recovery_interventions: 0,
+            extended_steps_used: 0,
+            tool_steps: vec![],
+            anomaly_flags: vec![],
+            spoken_preview: None,
+            reply_preview: None,
+        };
+        let zero_json = serde_json::to_string(&zero_rec).unwrap();
+        assert!(!zero_json.contains("tier_fast_calls"));
+        assert!(!zero_json.contains("tier_strong_calls"));
+        assert!(!zero_json.contains("tier_escalations"));
+        assert!(!zero_json.contains("recovery_interventions"));
+        assert!(!zero_json.contains("extended_steps_used"));
+
+        let mut rich_rec = zero_rec;
+        rich_rec.tier_fast_calls = 5;
+        rich_rec.tier_strong_calls = 2;
+        rich_rec.tier_escalations = 1;
+        rich_rec.recovery_interventions = 2;
+        rich_rec.extended_steps_used = 6;
+        let rich_json = serde_json::to_string(&rich_rec).unwrap();
+        let parsed: TurnTraceRecord = serde_json::from_str(&rich_json).unwrap();
+        assert_eq!(parsed.tier_fast_calls, 5);
+        assert_eq!(parsed.tier_strong_calls, 2);
+        assert_eq!(parsed.tier_escalations, 1);
+        assert_eq!(parsed.recovery_interventions, 2);
+        assert_eq!(parsed.extended_steps_used, 6);
     }
 
     #[test]
