@@ -9,18 +9,27 @@ use kv_audio::{
     EchoSuppressMode, ResolvedAudioGuard, VoiceEvent, VoiceMode, VoicePipeline,
 };
 use kv_client::{KvMemClient, LlmApiMode};
-use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState, HudVoiceTestState};
+use kv_core::audit::{AuditActionKind, AuditLogger, AuditOutcome, SnapshotStore};
+use kv_core::hud_hub::{
+    HudRoutineParamView, HudRoutineView, HudSettingsPatch, HudSettingsState, HudUndoFeedback,
+    HudUndoSnapshotView, HudVoiceTestState,
+};
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
     default_settings_write_path, load_preferences, normalize_asr_backend, normalize_asr_lang,
     normalize_dock_corner, parse_hotwords_str, save_preferences_patch, Preferences,
     PreferencesPatch,
 };
+use kv_core::routine::{
+    expand_user_path, list_all_routines, resolve_routine, resolve_routine_by_id_or_path,
+    ResolvedStep,
+};
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction, VisualDirtyReason};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
 use kv_core::types::{
-    clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, FastRouteMode,
-    HudEvent, HudKvMetrics, ThinkingMode, WorkerHudStatus,
+    clamp_thinking_budget, normalize_thinking_effort, ActivityEvent, ActivityKind, ConfirmDecision,
+    ConfirmRequest, DesktopBackend, EngineConfig, FastRouteMode, HudEvent, HudKvMetrics,
+    ThinkingMode, WorkerHudStatus,
 };
 #[cfg(target_os = "macos")]
 use crate::mac::{HudHandle, HudSignal};
@@ -41,7 +50,7 @@ mod platform_audio {
         probe_default_render_endpoint, MediaGuardMode, PlaybackGateEvent, SpeakerPlaybackMonitor,
     };
 }
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1479,6 +1488,336 @@ impl RuntimeSettingsCtx {
     }
 }
 
+fn load_hud_routines() -> Vec<HudRoutineView> {
+    list_all_routines(None)
+        .into_iter()
+        .take(24)
+        .map(|(r, src, _)| HudRoutineView {
+            id: r.id,
+            name: r.name,
+            description: r.description,
+            source: src.label().to_string(),
+            confirm_before_run: r.confirm_before_run,
+            triggers: r.triggers,
+            params: r
+                .params
+                .into_iter()
+                .map(|p| HudRoutineParamView {
+                    name: p.name,
+                    description: p.description,
+                    default_value: p.default.unwrap_or_default(),
+                    required: p.required,
+                })
+                .collect(),
+            step_count: r.steps.len(),
+        })
+        .collect()
+}
+
+fn load_hud_undo_snapshots() -> Vec<HudUndoSnapshotView> {
+    let store = SnapshotStore::default_store();
+    store
+        .list_snapshots()
+        .unwrap_or_default()
+        .into_iter()
+        .take(8)
+        .map(|m| {
+            let files = m
+                .files
+                .iter()
+                .take(4)
+                .map(|f| {
+                    std::path::Path::new(&f.original_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(f.original_path.as_str())
+                        .to_string()
+                })
+                .collect();
+            HudUndoSnapshotView {
+                id: m.id,
+                created_utc: m.created_utc,
+                reason: m.reason,
+                file_count: m.files.len(),
+                total_bytes: m.total_bytes,
+                files,
+            }
+        })
+        .collect()
+}
+
+fn sync_hud_panels(hud: &HudHandle) {
+    hud.set_routines(load_hud_routines());
+    hud.set_undo_snapshots(load_hud_undo_snapshots());
+}
+
+fn handle_hud_undo(hud: &HudHandle, id: Option<String>) {
+    let store = SnapshotStore::default_store();
+    match store.restore_snapshot(id.as_deref(), false) {
+        Ok(report) => {
+            let count = report.items.len();
+            let audit = AuditLogger::default_logger();
+            let _ = audit.record(
+                AuditActionKind::SnapshotRestore,
+                format!(
+                    "HUD restored {} file(s) from snapshot {}",
+                    count, report.snapshot_id
+                ),
+                report
+                    .items
+                    .first()
+                    .map(|i| i.original_path.display().to_string()),
+                AuditOutcome::Ok,
+                Some(report.snapshot_id.clone()),
+            );
+            println!(
+                "[HUD 撤销] 已从快照 {} 恢复 {} 个文件",
+                report.snapshot_id, count
+            );
+            kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+            hud.set_undo_snapshots(load_hud_undo_snapshots());
+            hud.set_undo_feedback(Some(HudUndoFeedback {
+                ok: true,
+                message: format!("已恢复 {} 个文件（{}）", count, report.snapshot_id),
+                snapshot_id: report.snapshot_id,
+                restored_count: count,
+            }));
+        }
+        Err(e) => {
+            eprintln!("[HUD 撤销] 失败：{}", e);
+            hud.set_undo_feedback(Some(HudUndoFeedback {
+                ok: false,
+                message: format!("撤销失败：{}", e),
+                snapshot_id: id.unwrap_or_default(),
+                restored_count: 0,
+            }));
+        }
+    }
+}
+
+fn spawn_hud_routine_task(
+    engine: Arc<DesktopEngine>,
+    hud: HudHandle,
+    id: String,
+    params: BTreeMap<String, String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        let (routine, _src) = match resolve_routine_by_id_or_path(&id, None) {
+            Ok(pair) => pair,
+            Err(e) => {
+                hud.begin_turn(&format!("工作流：{}", id));
+                hud.finish_turn(
+                    "error",
+                    "工作流未找到",
+                    &format!("无法加载工作流 `{}`：{}", id, e),
+                    t0.elapsed().as_millis() as u64,
+                );
+                return;
+            }
+        };
+        let resolved = match resolve_routine(&routine, &params) {
+            Ok(r) => r,
+            Err(e) => {
+                hud.begin_turn(&format!("工作流：{}", routine.name));
+                hud.finish_turn(
+                    "error",
+                    "参数校验失败",
+                    &format!("工作流 `{}` 参数无效：{}", routine.name, e),
+                    t0.elapsed().as_millis() as u64,
+                );
+                return;
+            }
+        };
+
+        println!("[HUD 工作流] 启动 {} ({})", resolved.name, resolved.id);
+        hud.begin_turn(&format!("工作流：{}", resolved.name));
+
+        let audit = AuditLogger::default_logger();
+        let _ = audit.record(
+            AuditActionKind::RoutineStart,
+            format!("HUD started routine '{}' ({})", resolved.name, resolved.id),
+            Some(resolved.id.clone()),
+            AuditOutcome::Ok,
+            None,
+        );
+
+        let mut summary_lines: Vec<String> = Vec::new();
+        let mut artifacts: Vec<String> = Vec::new();
+        let mut last_snapshot_id: Option<String> = None;
+
+        for (idx, step) in resolved.steps.iter().enumerate() {
+            let step_no = idx + 1;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            match step {
+                ResolvedStep::Snapshot { paths } => {
+                    let expanded: Vec<PathBuf> = paths.iter().map(|p| expand_user_path(p)).collect();
+                    let store = SnapshotStore::default_store();
+                    match store.create_snapshot(
+                        &expanded,
+                        &format!("hud_routine:{}", resolved.id),
+                        true,
+                    ) {
+                        Ok(out) => {
+                            let sid = out.manifest.id.clone();
+                            last_snapshot_id = Some(sid.clone());
+                            hud.push_activity(&ActivityEvent {
+                                kind: ActivityKind::Info,
+                                elapsed_ms,
+                                summary: format!("步骤 {} · 已创建文件备份", step_no),
+                                detail: format!("快照 {}（{} 个文件）", sid, out.manifest.files.len()),
+                            });
+                            summary_lines.push(format!(
+                                "- 步骤 {}：已备份 {} 个文件（快照 `{}`）",
+                                step_no,
+                                out.manifest.files.len(),
+                                sid
+                            ));
+                            hud.set_undo_snapshots(load_hud_undo_snapshots());
+                        }
+                        Err(_) => {
+                            hud.push_activity(&ActivityEvent {
+                                kind: ActivityKind::Info,
+                                elapsed_ms,
+                                summary: format!("步骤 {} · 目标文件尚未生成，跳过备份", step_no),
+                                detail: String::new(),
+                            });
+                        }
+                    }
+                }
+                ResolvedStep::Confirm { message } => {
+                    if engine.confirm_destructive() {
+                        let dec = hud
+                            .request_confirmation(&ConfirmRequest {
+                                action_label: format!("确认执行工作流：{}", resolved.name),
+                                detail: message.clone(),
+                                timeout_secs: 30,
+                                target: None,
+                            })
+                            .await;
+                        if dec != ConfirmDecision::Confirmed {
+                            hud.finish_turn(
+                                "ready",
+                                "已取消工作流",
+                                &format!("用户取消了工作流「{}」。", resolved.name),
+                                t0.elapsed().as_millis() as u64,
+                            );
+                            return;
+                        }
+                    }
+                }
+                ResolvedStep::AgentStep {
+                    prompt,
+                    timeout_sec,
+                } => {
+                    hud.push_activity(&ActivityEvent {
+                        kind: ActivityKind::Thinking,
+                        elapsed_ms,
+                        summary: format!("步骤 {} · 执行桌面任务", step_no),
+                        detail: prompt.chars().take(120).collect(),
+                    });
+                    match tokio::time::timeout(
+                        Duration::from_secs(*timeout_sec),
+                        engine.run(prompt),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            sync_outcome_kv_metrics(&hud, &res);
+                            if res.cancelled {
+                                hud.finish_turn(
+                                    "ready",
+                                    "已停止",
+                                    &format!("工作流「{}」在步骤 {} 已停止。", resolved.name, step_no),
+                                    t0.elapsed().as_millis() as u64,
+                                );
+                                return;
+                            }
+                            if !res.reply.trim().is_empty() {
+                                summary_lines.push(res.reply.trim().to_string());
+                            }
+                        }
+                        Err(_) => {
+                            let _ = engine.interrupt("routine_step_timeout").await;
+                            hud.finish_turn(
+                                "error",
+                                "步骤超时",
+                                &format!(
+                                    "工作流「{}」步骤 {} 超时（{}s）。",
+                                    resolved.name, step_no, timeout_sec
+                                ),
+                                t0.elapsed().as_millis() as u64,
+                            );
+                            return;
+                        }
+                    }
+                }
+                ResolvedStep::CheckFile {
+                    path,
+                    must_exist,
+                    non_empty,
+                } => {
+                    let expanded = expand_user_path(path);
+                    let exists = expanded.exists();
+                    let size = std::fs::metadata(&expanded).map(|m| m.len()).unwrap_or(0);
+                    let ok = if *must_exist {
+                        exists && (!*non_empty || size > 0)
+                    } else {
+                        !exists
+                    };
+                    if ok {
+                        if exists {
+                            artifacts.push(expanded.display().to_string());
+                        }
+                        summary_lines.push(format!(
+                            "- 校验通过：`{}`（{} bytes）",
+                            expanded.display(),
+                            size
+                        ));
+                    } else {
+                        hud.finish_turn_with_artifacts(
+                            "error",
+                            "文件校验未通过",
+                            &format!(
+                                "工作流「{}」校验失败：目标文件 `{}` 不满足要求（exists={}, bytes={}）。",
+                                resolved.name,
+                                expanded.display(),
+                                exists,
+                                size
+                            ),
+                            t0.elapsed().as_millis() as u64,
+                            &artifacts,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        let final_reply = if summary_lines.is_empty() {
+            format!("工作流「{}」已完成。", resolved.name)
+        } else {
+            summary_lines.join("\n")
+        };
+        let _ = audit.record(
+            AuditActionKind::RoutineComplete,
+            format!("HUD completed routine '{}' ({})", resolved.name, resolved.id),
+            Some(resolved.id.clone()),
+            AuditOutcome::Ok,
+            last_snapshot_id,
+        );
+        hud.set_undo_snapshots(load_hud_undo_snapshots());
+        hud.finish_turn_with_artifacts(
+            "ready",
+            "工作流完成",
+            &final_reply,
+            t0.elapsed().as_millis() as u64,
+            &artifacts,
+        );
+        kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+    })
+}
+
 enum ChatEvent {
     StdinLine(String),
     StdinEof,
@@ -1506,6 +1845,7 @@ pub async fn run_chat_mode(
     let mut settings_ctx = RuntimeSettingsCtx::new(&prefs);
     hud_state(&hud, "transcribing", "KV-Dive 启动中", "正在预热模型…");
     settings_ctx.sync_to_hud(&engine, &hud, None);
+    sync_hud_panels(&hud);
     let warm_ms = engine.warm().await;
     let ep_ok = settings_ctx.probe_endpoint(&engine).await;
     settings_ctx.sync_to_hud(&engine, &hud, None);
@@ -1740,6 +2080,28 @@ pub async fn run_chat_mode(
                     | HudSignal::HudInteracting(_)
                     | HudSignal::StartVoiceTest
                     | HudSignal::CancelVoiceTest => {}
+                    HudSignal::RefreshPanels => {
+                        sync_hud_panels(&hud);
+                    }
+                    HudSignal::UndoSnapshot(id) => {
+                        handle_hud_undo(&hud, id);
+                    }
+                    HudSignal::RunRoutine { id, params } => {
+                        if let Some(h) = active_task.take() {
+                            if !h.is_finished() {
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                let _ = engine.interrupt("hud_routine_start").await;
+                                drain_or_abort(h, 200).await;
+                            }
+                        }
+                        clear_os_input_cancel();
+                        active_task = Some(spawn_hud_routine_task(
+                            engine.clone(),
+                            hud.clone(),
+                            id,
+                            params,
+                        ));
+                    }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
                         if let Err(e) = platform_set_autostart_enabled(next) {
@@ -1882,6 +2244,7 @@ pub async fn run_mic_mode(
         "正在预热模型与语音识别…",
     );
     settings_ctx.sync_to_hud(&engine, &hud, None);
+    sync_hud_panels(&hud);
     println!("KV-Dive Rust 原生语音助手启动中…");
 
     let omni_direct_audio = engine.current_api_mode() == LlmApiMode::OpenAiCompatible
@@ -2415,6 +2778,28 @@ pub async fn run_mic_mode(
                             v.set_voice_test_mode(false);
                         }
                         hud.set_voice_test(None);
+                    }
+                    HudSignal::RefreshPanels => {
+                        sync_hud_panels(&hud);
+                    }
+                    HudSignal::UndoSnapshot(id) => {
+                        handle_hud_undo(&hud, id);
+                    }
+                    HudSignal::RunRoutine { id, params } => {
+                        if let Some(h) = active_task.take() {
+                            if !h.is_finished() {
+                                engine.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
+                                let _ = engine.interrupt("hud_routine_start").await;
+                                drain_or_abort(h, 200).await;
+                            }
+                        }
+                        clear_os_input_cancel();
+                        active_task = Some(spawn_hud_routine_task(
+                            engine.clone(),
+                            hud.clone(),
+                            id,
+                            params,
+                        ));
                     }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
@@ -3064,6 +3449,9 @@ pub async fn run_mcp_mode(
                 | HudSignal::UpdateSettings(_)
                 | HudSignal::StartVoiceTest
                 | HudSignal::CancelVoiceTest
+                | HudSignal::RunRoutine { .. }
+                | HudSignal::UndoSnapshot(_)
+                | HudSignal::RefreshPanels
                 | HudSignal::ProbeHealth
                 | HudSignal::CancelWorkers
                 | HudSignal::PowerResume

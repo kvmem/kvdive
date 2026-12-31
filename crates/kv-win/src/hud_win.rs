@@ -4951,6 +4951,27 @@ impl HudHandle {
         }
     }
 
+    /// Push discovered built-in and custom routines to the HUD quick-workflow panel.
+    pub fn set_routines(&self, routines: Vec<kv_core::hud_hub::HudRoutineView>) {
+        if let Some(ref hub) = self.hub {
+            hub.set_routines(routines);
+        }
+    }
+
+    /// Push recent pre-edit rollback snapshots to the HUD Undo panel.
+    pub fn set_undo_snapshots(&self, snapshots: Vec<kv_core::hud_hub::HudUndoSnapshotView>) {
+        if let Some(ref hub) = self.hub {
+            hub.set_undo_snapshots(snapshots);
+        }
+    }
+
+    /// Push inline restore feedback to the HUD Undo panel.
+    pub fn set_undo_feedback(&self, feedback: Option<kv_core::hud_hub::HudUndoFeedback>) {
+        if let Some(ref hub) = self.hub {
+            hub.set_undo_feedback(feedback);
+        }
+    }
+
     /// Configure global voice hotkeys in the Windows keyboard hook:
     /// `"off"` (disabled), `"session"` / `"continuous"` (`Alt+V` tap toggle + `DIVE_PTT_KEY` hold-to-talk),
     /// or `"ptt"` (both `DIVE_PTT_KEY` and `Alt+V` hold-to-talk).

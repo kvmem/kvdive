@@ -76,6 +76,9 @@ mod stub {
         pub fn set_hud_paused(&self, _paused: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
         pub fn set_voice_test(&self, _state: Option<kv_core::hud_hub::HudVoiceTestState>) {}
+        pub fn set_routines(&self, _routines: Vec<kv_core::hud_hub::HudRoutineView>) {}
+        pub fn set_undo_snapshots(&self, _snapshots: Vec<kv_core::hud_hub::HudUndoSnapshotView>) {}
+        pub fn set_undo_feedback(&self, _feedback: Option<kv_core::hud_hub::HudUndoFeedback>) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn ptt_shortcut_label(&self) -> Option<String> {

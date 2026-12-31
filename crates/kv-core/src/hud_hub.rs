@@ -5,7 +5,7 @@ use crate::types::{
     ActivityEvent, ActivityKind, ConfirmDecision, HudEvent, HudKvMetrics, WorkerHudStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -214,6 +214,12 @@ pub enum HudSignal {
     UpdateSettings(Box<HudSettingsPatch>),
     StartVoiceTest,
     CancelVoiceTest,
+    RunRoutine {
+        id: String,
+        params: BTreeMap<String, String>,
+    },
+    UndoSnapshot(Option<String>),
+    RefreshPanels,
     ProbeHealth,
     PowerResume,
     Quit,
@@ -247,6 +253,61 @@ pub struct HudConfirmView {
     pub action_label: String,
     pub detail: String,
     pub remaining_secs: u64,
+}
+
+/// Compact parameter metadata for one HUD routine card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudRoutineParamView {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub default_value: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Summary of a built-in or user routine surfaced inside the HUD drawer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudRoutineView {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub confirm_before_run: bool,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub params: Vec<HudRoutineParamView>,
+    #[serde(default)]
+    pub step_count: usize,
+}
+
+/// Summary of one pre-edit file rollback snapshot surfaced in the HUD Undo panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudUndoSnapshotView {
+    pub id: String,
+    pub created_utc: String,
+    #[serde(default)]
+    pub reason: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+/// Inline status banner returned after executing an Undo snapshot restore from the HUD.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudUndoFeedback {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub snapshot_id: String,
+    #[serde(default)]
+    pub restored_count: usize,
 }
 
 /// Live result / state of the in-Settings 3-second voice & ASR self-test.
@@ -304,6 +365,12 @@ pub struct HudSnapshot {
     pub hud_paused: bool,
     #[serde(default)]
     pub voice_test: Option<HudVoiceTestState>,
+    #[serde(default)]
+    pub routines: Vec<HudRoutineView>,
+    #[serde(default)]
+    pub undo_snapshots: Vec<HudUndoSnapshotView>,
+    #[serde(default)]
+    pub undo_feedback: Option<HudUndoFeedback>,
     pub settings: HudSettingsState,
 }
 
@@ -324,6 +391,16 @@ pub enum HudUiAction {
     UpdateSettings(Box<HudSettingsPatch>),
     StartVoiceTest,
     CancelVoiceTest,
+    RunRoutine {
+        id: String,
+        #[serde(default)]
+        params: BTreeMap<String, String>,
+    },
+    UndoSnapshot {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    RefreshPanels,
     ProbeHealth,
     Quit,
 }
@@ -360,6 +437,9 @@ struct HudHubInner {
     hud_paused: bool,
     hud_interacting_requested: bool,
     voice_test: Option<HudVoiceTestState>,
+    routines: Vec<HudRoutineView>,
+    undo_snapshots: Vec<HudUndoSnapshotView>,
+    undo_feedback: Option<HudUndoFeedback>,
     settings: HudSettingsState,
 }
 
@@ -391,6 +471,9 @@ impl Default for HudHubInner {
             hud_paused: false,
             hud_interacting_requested: false,
             voice_test: None,
+            routines: Vec::new(),
+            undo_snapshots: Vec::new(),
+            undo_feedback: None,
             settings: HudSettingsState::default(),
         }
     }
@@ -890,6 +973,30 @@ impl HudHub {
         }
     }
 
+    pub fn set_routines(&self, routines: Vec<HudRoutineView>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.routines != routines {
+            g.routines = routines;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_undo_snapshots(&self, snapshots: Vec<HudUndoSnapshotView>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.undo_snapshots != snapshots {
+            g.undo_snapshots = snapshots;
+            self.bump(&mut g);
+        }
+    }
+
+    pub fn set_undo_feedback(&self, feedback: Option<HudUndoFeedback>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.undo_feedback != feedback {
+            g.undo_feedback = feedback;
+            self.bump(&mut g);
+        }
+    }
+
     pub fn is_drawer_open(&self) -> bool {
         self.inner
             .lock()
@@ -966,6 +1073,9 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         sound_enabled: g.sound_enabled,
         hud_paused: g.hud_paused,
         voice_test: g.voice_test.clone(),
+        routines: g.routines.clone(),
+        undo_snapshots: g.undo_snapshots.clone(),
+        undo_feedback: g.undo_feedback.clone(),
         settings: g.settings.clone(),
     }
 }
@@ -1159,6 +1269,26 @@ async fn handle_http_conn(
                     }
                     HudUiAction::CancelVoiceTest => {
                         let _ = signal_tx.send(HudSignal::CancelVoiceTest);
+                    }
+                    HudUiAction::RunRoutine { id, params } => {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            let _ = signal_tx.send(HudSignal::RunRoutine {
+                                id: trimmed.to_string(),
+                                params,
+                            });
+                        }
+                    }
+                    HudUiAction::UndoSnapshot { id } => {
+                        let cleaned = id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let _ = signal_tx.send(HudSignal::UndoSnapshot(cleaned));
+                    }
+                    HudUiAction::RefreshPanels => {
+                        let _ = signal_tx.send(HudSignal::RefreshPanels);
                     }
                     HudUiAction::ProbeHealth => {
                         let _ = signal_tx.send(HudSignal::ProbeHealth);
@@ -1561,6 +1691,98 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sig_vtc, HudSignal::CancelVoiceTest);
+
+        // Routines + Undo panels actions & state snapshot roundtrip
+        hub.set_routines(vec![HudRoutineView {
+            id: "morning-briefing".into(),
+            name: "Morning Briefing".into(),
+            description: "Compile notes".into(),
+            source: "builtin".into(),
+            confirm_before_run: false,
+            triggers: vec!["morning briefing".into()],
+            params: vec![HudRoutineParamView {
+                name: "focus_topic".into(),
+                description: "Topic".into(),
+                default_value: "Q4".into(),
+                required: false,
+            }],
+            step_count: 2,
+        }]);
+        hub.set_undo_snapshots(vec![HudUndoSnapshotView {
+            id: "snap-1-0001".into(),
+            created_utc: "2026-12-31T06:00:00Z".into(),
+            reason: "hud_routine:morning-briefing".into(),
+            file_count: 1,
+            total_bytes: 512,
+            files: vec!["briefing.md".into()],
+        }]);
+        hub.set_undo_feedback(Some(HudUndoFeedback {
+            ok: true,
+            message: "已恢复 1 个文件".into(),
+            snapshot_id: "snap-1-0001".into(),
+            restored_count: 1,
+        }));
+        let snap_panels: HudSnapshot = client
+            .get(&state_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(snap_panels.routines.len(), 1);
+        assert_eq!(snap_panels.routines[0].id, "morning-briefing");
+        assert_eq!(snap_panels.undo_snapshots.len(), 1);
+        assert_eq!(snap_panels.undo_feedback.unwrap().restored_count, 1);
+
+        let r_run = client
+            .post(&action_url)
+            .json(&serde_json::json!({
+                "type": "run_routine",
+                "id": "morning-briefing",
+                "params": { "focus_topic": "AI" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_run.status(), 200);
+        let sig_run = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig_run,
+            HudSignal::RunRoutine {
+                id: "morning-briefing".into(),
+                params: BTreeMap::from([("focus_topic".into(), "AI".into())]),
+            }
+        );
+
+        let r_undo = client
+            .post(&action_url)
+            .json(&serde_json::json!({ "type": "undo_snapshot", "id": "snap-1-0001" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_undo.status(), 200);
+        let sig_undo = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig_undo, HudSignal::UndoSnapshot(Some("snap-1-0001".into())));
+
+        let r_ref = client
+            .post(&action_url)
+            .json(&serde_json::json!({ "type": "refresh_panels" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ref.status(), 200);
+        let sig_ref = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig_ref, HudSignal::RefreshPanels);
 
         hub.shutdown();
     }

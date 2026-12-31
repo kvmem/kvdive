@@ -16,6 +16,7 @@ param(
   [switch]$UseMirror,
   [switch]$SkipVoice,
   [switch]$EnableAutostart,
+  [switch]$NoShortcuts,
   [switch]$NonInteractive,
   [string]$Preset = "",
   [string]$EndpointUrl = "",
@@ -55,7 +56,19 @@ if ($Preset) {
       if (-not $Model) { $Model = "openai/gpt-4o" }
       if (-not $ApiKey -and $env:OPENROUTER_API_KEY) { $ApiKey = $env:OPENROUTER_API_KEY }
     }
-    "deepseek" {
+    { $_ -in @("gemini", "google", "aistudio") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://generativelanguage.googleapis.com/v1beta/openai" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "gemini-2.5-flash" }
+      if (-not $ApiKey -and $env:GEMINI_API_KEY) { $ApiKey = $env:GEMINI_API_KEY }
+    }
+    { $_ -in @("zhipu", "glm", "bigmodel") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "https://open.bigmodel.cn/api/paas/v4" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "glm-4v-flash" }
+      if (-not $ApiKey -and $env:ZHIPU_API_KEY) { $ApiKey = $env:ZHIPU_API_KEY }
+    }
+    { $_ -in @("deepseek", "ds") } {
       if (-not $EndpointUrl) { $EndpointUrl = "https://api.deepseek.com" }
       if (-not $ApiMode) { $ApiMode = "openai_compatible" }
       if (-not $Model) { $Model = "deepseek-chat" }
@@ -71,13 +84,18 @@ if ($Preset) {
       if (-not $ApiMode) { $ApiMode = "openai_compatible" }
       if (-not $Model) { $Model = "local-vlm" }
     }
+    { $_ -in @("minicpm-o", "minicpm") } {
+      if (-not $EndpointUrl) { $EndpointUrl = "http://127.0.0.1:18088" }
+      if (-not $ApiMode) { $ApiMode = "openai_compatible" }
+      if (-not $Model) { $Model = "minicpm-o-5.5" }
+    }
     { $_ -in @("kvmem", "local") } {
       if (-not $EndpointUrl) { $EndpointUrl = "http://127.0.0.1:18200" }
       if (-not $ApiMode) { $ApiMode = "openai_compatible" }
       if (-not $Model) { $Model = "qwen4-35b-a3b" }
     }
     default {
-      throw "Unknown -Preset '$Preset'. Expected: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem"
+      throw "Unknown -Preset '$Preset'. Expected: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o"
     }
   }
 }
@@ -231,6 +249,7 @@ if (-not $settings.Contains("soundEnabled")) { $settings["soundEnabled"] = $true
 if (-not $settings.Contains("voiceMode")) { $settings["voiceMode"] = "session" }
 if (-not $settings.Contains("echoSuppress")) { $settings["echoSuppress"] = "aec" }
 if (-not $settings.Contains("voiceIdleSec")) { $settings["voiceIdleSec"] = 180 }
+if (-not $settings.Contains("asrLang")) { $settings["asrLang"] = "zh" }
 
 if ($EndpointUrl) {
   $settings["kvmemUrl"] = $EndpointUrl.TrimEnd("/")
@@ -263,8 +282,29 @@ $bin = @(
 
 if ($EnableAutostart -and $bin) {
   $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-  Set-ItemProperty -Path $runKey -Name "KV-Dive" -Value "`"$bin`" --mic"
-  Write-Host "[OK] Registered Windows sign-in autostart (HKCU\...\Run\KV-Dive)" -ForegroundColor Green
+  Set-ItemProperty -Path $runKey -Name "KV-Dive" -Value "`"$bin`" --mic --no-console"
+  Write-Host "[OK] Registered console-free Windows sign-in autostart (HKCU\...\Run\KV-Dive)" -ForegroundColor Green
+}
+
+if (-not $NoShortcuts -and $bin) {
+  try {
+    $wsh = New-Object -ComObject WScript.Shell
+    $workDir = Split-Path -Parent $bin
+    foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
+      if ($dir -and (Test-Path $dir)) {
+        $lnkPath = Join-Path $dir "KV-Dive.lnk"
+        $lnk = $wsh.CreateShortcut($lnkPath)
+        $lnk.TargetPath = $bin
+        $lnk.Arguments = "--mic --no-console"
+        $lnk.WorkingDirectory = $workDir
+        $lnk.Description = "KV-Dive Voice & Desktop Agent"
+        $lnk.Save()
+        Write-Host "[OK] Shortcut ready: $lnkPath" -ForegroundColor Green
+      }
+    }
+  } catch {
+    Write-Warning "Shortcut creation skipped: $_"
+  }
 }
 
 # 6. Run live self-check if binary is available

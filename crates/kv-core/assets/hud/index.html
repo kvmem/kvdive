@@ -770,6 +770,100 @@
     flex-wrap: wrap;
     gap: 5px;
   }
+  .pill-btn.active {
+    background: var(--apple-blue);
+    border-color: var(--apple-blue);
+    color: #ffffff;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+  }
+  .panel-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--text-tertiary);
+  }
+  .routine-card, .undo-card {
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 11px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .rc-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .rc-info { flex: 1 1 auto; min-width: 0; }
+  .rc-title-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .rc-name { font-size: 12.6px; font-weight: 600; color: var(--text-strong); }
+  .rc-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5.5px;
+    border-radius: 999px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+  .rc-tag.user {
+    background: rgba(10, 132, 255, 0.14);
+    border-color: rgba(10, 132, 255, 0.34);
+    color: var(--apple-blue);
+  }
+  .rc-desc {
+    margin-top: 2px;
+    font-size: 11.4px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+  .rc-actions { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+  .rc-params {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .undo-banner {
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-size: 11.6px;
+    line-height: 1.45;
+    border: 1px solid var(--border-subtle);
+  }
+  .undo-banner.ok {
+    background: rgba(48, 209, 88, 0.12);
+    border-color: rgba(48, 209, 88, 0.38);
+    color: var(--apple-green);
+  }
+  .undo-banner.err {
+    background: rgba(255, 69, 58, 0.12);
+    border-color: rgba(255, 69, 58, 0.38);
+    color: var(--apple-red);
+  }
+  .panel-empty {
+    background: var(--surface-card);
+    border: 1px dashed var(--border-subtle);
+    border-radius: 11px;
+    padding: 14px 12px;
+    text-align: center;
+    font-size: 11.8px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
 
   /* Live single-line calm status card */
   .live-now {
@@ -1382,6 +1476,7 @@
     steps: [], artifacts: [], history: [], worker: null, confirm: null,
     drawer_open: false, spotlight_open: false, spotlight_shortcut: "Alt+Space", sound_enabled: true,
     hud_paused: false, voice_test: null,
+    routines: [], undo_snapshots: [], undo_feedback: null,
     settings: {
       kvmem_url: "http://127.0.0.1:18200", api_mode: "openai_compatible", model: "qwen4-35b-a3b", has_api_key: false,
       endpoint_ok: false, endpoint_detail: "检测中…",
@@ -1405,6 +1500,10 @@
   let stepsExpanded = false;
   let workerStepsExpanded = false;
   let settingsOpen = false;
+  let drawerTab = "feed"; // "feed" | "routines" | "undo"
+  let expandedRoutineId = null;
+  let routineParamDrafts = {};
+  let pendingUndoConfirmId = null;
   let endpointOpen = false;
   let asrOpen = false;
   const PROVIDER_PRESETS = {
@@ -1448,8 +1547,9 @@
   function syncHudInteractiveState() {
     const spotlightOpen = !!(snap.spotlight_open && !snap.confirm);
     const settingsActive = !!(settingsOpen && snap.drawer_open && !snap.confirm && !snap.spotlight_open);
+    const routineFormActive = !!(drawerTab === "routines" && expandedRoutineId && snap.drawer_open && !settingsOpen && !snap.confirm && !snap.spotlight_open);
     const composerActive = !!((composerFocused || quickMicFocused) && snap.drawer_open && !settingsOpen && !snap.confirm && !snap.spotlight_open);
-    const interactive = settingsActive || spotlightOpen || composerActive;
+    const interactive = settingsActive || spotlightOpen || composerActive || routineFormActive;
     if (interactive === hudInteractive) return;
     hudInteractive = interactive;
     postHost({ type: "set_focusable", value: interactive });
@@ -2501,7 +2601,133 @@
         '</div>'
       ) : '';
 
+      function fmtBytes(n) {
+        if (!n || n < 1024) return (n || 0) + " B";
+        if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+        return (n / 1048576).toFixed(1) + " MB";
+      }
+
+      function renderRoutinesPanelHtml() {
+        const list = Array.isArray(snap.routines) ? snap.routines : [];
+        let body =
+          '<div class="panel-head">' +
+            '<div><div class="panel-title">⚡ 快捷工作流（' + list.length + '）</div><div class="panel-sub">一键执行高频办公/科研套路，支持自定义 JSON</div></div>' +
+            '<div style="display:inline-flex;gap:5px;">' +
+              '<button type="button" class="pill-btn" data-act="refresh-panels">' + ICONS.refresh + '刷新</button>' +
+              '<button type="button" class="pill-btn" data-act="tab-feed">返回</button>' +
+            '</div>' +
+          '</div>';
+        if (!list.length) {
+          return body + '<div class="panel-empty">暂未发现工作流，可点「刷新」或运行 <code>kv-dive routine list</code> 查看。</div>';
+        }
+        body += list.map((r) => {
+          const params = Array.isArray(r.params) ? r.params : [];
+          const hasReq = params.some((p) => p.required && !(p.default_value && p.default_value.trim()));
+          const isOpen = expandedRoutineId === r.id;
+          const draft = routineParamDrafts[r.id] || {};
+          const paramForm = isOpen ? (
+            '<form class="rc-params" data-routine-form="' + escHtml(r.id) + '">' +
+              params.map((p) => {
+                const curV = (draft[p.name] !== undefined) ? draft[p.name] : (p.default_value || "");
+                return (
+                  '<div>' +
+                    '<div class="set-field-lbl">' + escHtml(p.name) + (p.required ? ' *' : '') + (p.description ? (' · ' + escHtml(p.description)) : '') + '</div>' +
+                    '<input class="mac-input" type="text" autocomplete="off" data-rparam-rid="' + escHtml(r.id) + '" data-rparam-name="' + escHtml(p.name) + '" placeholder="' + escHtml(p.default_value || p.name) + '" value="' + escHtml(curV) + '"' + (p.required ? ' required' : '') + ' />' +
+                  '</div>'
+                );
+              }).join("") +
+              '<div class="set-form-actions">' +
+                '<button type="button" class="pill-btn" data-expand-routine="">收起</button>' +
+                '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.6px;">▶ 运行工作流</button>' +
+              '</div>' +
+            '</form>'
+          ) : '';
+          return (
+            '<div class="routine-card">' +
+              '<div class="rc-top">' +
+                '<div class="rc-info">' +
+                  '<div class="rc-title-row">' +
+                    '<span class="rc-name">' + escHtml(r.name) + '</span>' +
+                    '<span class="rc-tag' + (r.source === 'user' ? ' user' : '') + '">' + (r.source === 'user' ? '自定义' : '内置') + '</span>' +
+                    '<span class="rc-tag">' + (r.step_count || 0) + ' 步</span>' +
+                  '</div>' +
+                  '<div class="rc-desc">' + escHtml(r.description || "") + '</div>' +
+                '</div>' +
+                '<div class="rc-actions">' +
+                  (params.length ? '<button type="button" class="pill-btn" data-expand-routine="' + escHtml(isOpen ? '' : r.id) + '">' + (isOpen ? '收起' : '参数') + '</button>' : '') +
+                  (!isOpen ? (
+                    hasReq
+                      ? '<button type="button" class="pill-btn" data-expand-routine="' + escHtml(r.id) + '">填写运行</button>'
+                      : '<button type="button" class="pill-btn success" data-run-routine-quick="' + escHtml(r.id) + '">▶ 运行</button>'
+                  ) : '') +
+                '</div>' +
+              '</div>' +
+              paramForm +
+            '</div>'
+          );
+        }).join("");
+        return body;
+      }
+
+      function renderUndoPanelHtml() {
+        const snaps = Array.isArray(snap.undo_snapshots) ? snap.undo_snapshots : [];
+        const fb = snap.undo_feedback;
+        let body =
+          '<div class="panel-head">' +
+            '<div><div class="panel-title">↩ 文件修改快照回滚（' + snaps.length + '）</div><div class="panel-sub">改错文件时可一键恢复修改前版本（SHA-256 校验）</div></div>' +
+            '<div style="display:inline-flex;gap:5px;">' +
+              '<button type="button" class="pill-btn" data-act="refresh-panels">' + ICONS.refresh + '刷新</button>' +
+              '<button type="button" class="pill-btn" data-act="tab-feed">返回</button>' +
+            '</div>' +
+          '</div>';
+        if (fb && fb.message) {
+          body += '<div class="undo-banner ' + (fb.ok ? 'ok' : 'err') + '">' + escHtml(fb.message) + '</div>';
+        }
+        if (!snaps.length) {
+          return body + '<div class="panel-empty">暂无可回滚的文件快照。<br>执行带快照保护的工作流或文件修改前会自动生成备份，出错时可在此一键还原。</div>';
+        }
+        body += snaps.map((s) => {
+          const armed = pendingUndoConfirmId === s.id;
+          const files = Array.isArray(s.files) ? s.files : [];
+          return (
+            '<div class="undo-card">' +
+              '<div class="rc-top">' +
+                '<div class="rc-info">' +
+                  '<div class="rc-title-row">' +
+                    '<span class="rc-name">' + escHtml(s.reason || s.id) + '</span>' +
+                    '<span class="rc-tag">' + (s.file_count || 0) + ' 个文件 · ' + fmtBytes(s.total_bytes) + '</span>' +
+                  '</div>' +
+                  '<div class="vt-meta" style="margin-top:2px;">' + escHtml(s.created_utc || "") + ' · ' + escHtml(s.id) + '</div>' +
+                  (files.length ? '<div class="vt-hints">' + files.map(f => '<span class="vt-chip">' + escHtml(f) + '</span>').join("") + '</div>' : '') +
+                '</div>' +
+                '<div class="rc-actions">' +
+                  (armed
+                    ? ('<button type="button" class="pill-btn danger" data-confirm-undo="' + escHtml(s.id) + '">确认恢复</button>' +
+                       '<button type="button" class="pill-btn" data-arm-undo="">取消</button>')
+                    : '<button type="button" class="pill-btn" data-arm-undo="' + escHtml(s.id) + '">↩ 恢复</button>') +
+                '</div>' +
+              '</div>' +
+            '</div>'
+          );
+        }).join("");
+        return body;
+      }
+
       const orderedMain = view.isLiveActive ? (stepsBlock + replyBlock) : (replyBlock + stepsBlock);
+      const undoCount = Array.isArray(snap.undo_snapshots) ? snap.undo_snapshots.length : 0;
+      const drawerBodyContent = drawerTab === "routines"
+        ? renderRoutinesPanelHtml()
+        : (drawerTab === "undo"
+            ? renderUndoPanelHtml()
+            : (epWarnBanner +
+                (view.prompt
+                  ? ('<div class="prompt-row">' +
+                      '<div class="prompt-caption">“' + escHtml(view.prompt) + '”</div>' +
+                      '<button type="button" class="prompt-edit-btn" data-edit-prompt="' + encodeURIComponent(view.prompt) + '" title="修改这条指令并重新发送">' + ICONS.edit + '改字</button>' +
+                     '</div>')
+                  : '') +
+                orderedMain +
+                guideBlock));
 
       html =
         '<div class="header" data-drag="1">' +
@@ -2525,7 +2751,9 @@
             (snap.hud_paused && snap.settings && snap.settings.voice_available
               ? '<span class="hud-paused-badge">HUD 操作中 · 监听已暂停</span>'
               : '') +
-            (copyText || copyFlashed
+            '<button class="pill-btn' + (drawerTab === 'routines' ? ' active' : '') + '" data-act="tab-routines" title="快捷工作流模板">⚡ 工作流</button>' +
+            '<button class="pill-btn' + (drawerTab === 'undo' ? ' active' : '') + '" data-act="tab-undo" title="文件修改回滚快照">↩ 撤销' + (undoCount > 0 ? (' (' + undoCount + ')') : '') + '</button>' +
+            (drawerTab === "feed" && (copyText || copyFlashed)
               ? '<button class="pill-btn' + (copyFlashed ? ' success' : '') + '" data-act="copy">' + (copyFlashed ? ICONS.check + '已复制' : ICONS.copy + '复制') + '</button>'
               : '') +
             '<button class="icon-btn" data-act="workspace" title="打开成果目录">' + ICONS.folder + '</button>' +
@@ -2533,15 +2761,7 @@
         '</div>' +
         quickMicBar +
         '<div class="body">' +
-          epWarnBanner +
-          (view.prompt
-            ? ('<div class="prompt-row">' +
-                '<div class="prompt-caption">“' + escHtml(view.prompt) + '”</div>' +
-                '<button type="button" class="prompt-edit-btn" data-edit-prompt="' + encodeURIComponent(view.prompt) + '" title="修改这条指令并重新发送">' + ICONS.edit + '改字</button>' +
-               '</div>')
-            : '') +
-          orderedMain +
-          guideBlock +
+          drawerBodyContent +
         '</div>' +
         renderWorkerDock() +
         '<form class="composer" id="composer-form">' +
@@ -2786,6 +3006,33 @@
           }
         });
       }
+      shellEl.querySelectorAll("[data-rparam-rid]").forEach((pInp) => {
+        pInp.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+        pInp.addEventListener("input", () => {
+          const rid = pInp.dataset.rparamRid;
+          const pname = pInp.dataset.rparamName;
+          if (!routineParamDrafts[rid]) routineParamDrafts[rid] = {};
+          routineParamDrafts[rid][pname] = pInp.value;
+        });
+      });
+      shellEl.querySelectorAll("[data-routine-form]").forEach((rForm) => {
+        rForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const rid = rForm.dataset.routineForm;
+          const params = {};
+          rForm.querySelectorAll("[data-rparam-name]").forEach((el) => {
+            const k = el.dataset.rparamName;
+            const v = (el.value || "").trim();
+            if (k && v) params[k] = v;
+          });
+          expandedRoutineId = null;
+          drawerTab = "feed";
+          syncHudInteractiveState();
+          sendAction({ type: "run_routine", id: rid, params });
+          render();
+        });
+      });
+
       const asrForm = document.getElementById("asr-form");
       if (asrForm) {
         const bEl = document.getElementById("set-asr-backend");
@@ -3081,6 +3328,50 @@
       render();
       return;
     }
+    const expandRoutineBtn = e.target.closest("[data-expand-routine]");
+    if (expandRoutineBtn) {
+      const rid = expandRoutineBtn.dataset.expandRoutine || "";
+      expandedRoutineId = rid || null;
+      syncHudInteractiveState();
+      render();
+      if (expandedRoutineId) {
+        requestAnimationFrame(() => {
+          const firstInp = shellEl.querySelector('[data-rparam-rid="' + expandedRoutineId + '"]');
+          if (firstInp) {
+            ensureHostFocusableForControl();
+            firstInp.focus();
+          }
+        });
+      }
+      return;
+    }
+    const quickRunBtn = e.target.closest("[data-run-routine-quick]");
+    if (quickRunBtn) {
+      const rid = quickRunBtn.dataset.runRoutineQuick;
+      if (rid) {
+        expandedRoutineId = null;
+        drawerTab = "feed";
+        syncHudInteractiveState();
+        sendAction({ type: "run_routine", id: rid, params: {} });
+        render();
+      }
+      return;
+    }
+    const armUndoBtn = e.target.closest("[data-arm-undo]");
+    if (armUndoBtn) {
+      const sid = armUndoBtn.dataset.armUndo || "";
+      pendingUndoConfirmId = sid || null;
+      render();
+      return;
+    }
+    const confirmUndoBtn = e.target.closest("[data-confirm-undo]");
+    if (confirmUndoBtn) {
+      const sid = confirmUndoBtn.dataset.confirmUndo || "";
+      pendingUndoConfirmId = null;
+      sendAction({ type: "undo_snapshot", id: sid || null });
+      render();
+      return;
+    }
     const editPromptBtn = e.target.closest("[data-edit-prompt]");
     if (editPromptBtn) {
       const txt = decodeURIComponent(editPromptBtn.dataset.editPrompt || "").trim();
@@ -3172,6 +3463,9 @@
       }
       snap.drawer_open = false;
       settingsOpen = false;
+      drawerTab = "feed";
+      expandedRoutineId = null;
+      pendingUndoConfirmId = null;
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
       thinkingBudgetDraft = null;
@@ -3182,6 +3476,28 @@
       syncHudInteractiveState();
       sendAction({ type: "drawer_changed", open: false });
       render();
+    } else if (act === "tab-routines") {
+      drawerTab = drawerTab === "routines" ? "feed" : "routines";
+      expandedRoutineId = null;
+      pendingUndoConfirmId = null;
+      if (drawerTab === "routines") sendAction({ type: "refresh_panels" });
+      syncHudInteractiveState();
+      render();
+    } else if (act === "tab-undo") {
+      drawerTab = drawerTab === "undo" ? "feed" : "undo";
+      expandedRoutineId = null;
+      pendingUndoConfirmId = null;
+      if (drawerTab === "undo") sendAction({ type: "refresh_panels" });
+      syncHudInteractiveState();
+      render();
+    } else if (act === "tab-feed") {
+      drawerTab = "feed";
+      expandedRoutineId = null;
+      pendingUndoConfirmId = null;
+      syncHudInteractiveState();
+      render();
+    } else if (act === "refresh-panels") {
+      sendAction({ type: "refresh_panels" });
     } else if (act === "open-settings") {
       settingsOpen = true;
       endpointDraft.dirty = false;
@@ -3332,9 +3648,9 @@
           selectedHistIdx = null;
           stepsExpanded = false;
         }
-        // Freeze full DOM rebuilds while Settings or quick mic dropdown is open so
+        // Freeze full DOM rebuilds while Settings, quick mic dropdown, or a routine parameter form is open so
         // background SSE ticks never destroy open native <select> popups or active inputs.
-        if (quickMicFocused && snap.drawer_open && !settingsOpen && !snap.confirm && !snap.spotlight_open) {
+        if ((quickMicFocused || (drawerTab === "routines" && expandedRoutineId)) && snap.drawer_open && !settingsOpen && !snap.confirm && !snap.spotlight_open) {
           updateMicMeters();
           updateLiveElapsedBadges();
           return;

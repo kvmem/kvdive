@@ -78,11 +78,13 @@ try {
     }
     Copy-Item -Path $src -Destination (Join-Path $stageDir $item) -Force
   }
-  $setupSrc = Join-Path $repo "scripts\setup-win.ps1"
-  if (Test-Path $setupSrc) {
-    $scriptsOut = Join-Path $stageDir "scripts"
-    New-Item -ItemType Directory -Path $scriptsOut -Force | Out-Null
-    Copy-Item -Path $setupSrc -Destination (Join-Path $scriptsOut "setup-win.ps1") -Force
+  $scriptsOut = Join-Path $stageDir "scripts"
+  New-Item -ItemType Directory -Path $scriptsOut -Force | Out-Null
+  foreach ($sName in @("setup-win.ps1", "install-win.ps1")) {
+    $sSrc = Join-Path $repo ("scripts\" + $sName)
+    if (Test-Path $sSrc) {
+      Copy-Item -Path $sSrc -Destination (Join-Path $scriptsOut $sName) -Force
+    }
   }
 
   if (Test-Path $archivePath) { Remove-Item $archivePath -Force }

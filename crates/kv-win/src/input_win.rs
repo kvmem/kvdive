@@ -427,6 +427,32 @@ pub fn click_window_relative_button_sync(
     click_point_raw_button_detailed(x, y, button)
 }
 
+/// Compute an adaptive drag step count based on pixel distance so both short slider drags
+/// and wide cross-column drags move smoothly without overshooting or skipping drop-zone events.
+pub(crate) fn compute_drag_steps(sx: i32, sy: i32, ex: i32, ey: i32) -> i32 {
+    let dx = (ex - sx) as f64;
+    let dy = (ey - sy) as f64;
+    let dist_px = (dx * dx + dy * dy).sqrt();
+    ((dist_px / 14.0).ceil() as i32).clamp(16, 48)
+}
+
+/// Split a large wheel scroll request into smooth multi-notch impulses (`<= 4` lines each)
+/// so virtualized long tables, web feeds, and native desktop views scroll predictably.
+pub(crate) fn split_scroll_chunks(delta_lines: i32) -> Vec<i32> {
+    if delta_lines == 0 {
+        return Vec::new();
+    }
+    let sign = delta_lines.signum();
+    let mut rem = delta_lines.abs();
+    let mut chunks = Vec::new();
+    while rem > 0 {
+        let step = rem.min(4);
+        chunks.push(sign * step);
+        rem -= step;
+    }
+    chunks
+}
+
 pub fn drag_window_relative_sync(
     target: &WindowInfo,
     from_x_thou: i32,
@@ -451,8 +477,27 @@ pub fn drag_window_relative_sync(
         return Err("interrupted by user takeover/stop before drag".into());
     }
     let mut lmb = press_left_button_guard(sx, sy)?;
-    std::thread::sleep(Duration::from_millis(40));
-    let steps = 16i32;
+    std::thread::sleep(Duration::from_millis(45));
+
+    // Initial >= 6 px drag-threshold nudge so HTML5 DnD, canvas sliders, and WinUI drag
+    // controllers consistently enter drag-active state before sweeping across the target.
+    let dx_total = (ex - sx) as f64;
+    let dy_total = (ey - sy) as f64;
+    let dist_px = (dx_total * dx_total + dy_total * dy_total).sqrt();
+    if dist_px >= 10.0 {
+        let scale = (7.0 / dist_px).min(0.25);
+        let nx = sx + (dx_total * scale).round() as i32;
+        let ny = sy + (dy_total * scale).round() as i32;
+        if nx != sx || ny != sy {
+            lmb.update_pos(nx, ny);
+            if !send_mouse_abs_input(nx, ny, MOUSEEVENTF_MOVE) {
+                return Err(SENDINPUT_BLOCKED_ERR.into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let steps = compute_drag_steps(sx, sy, ex, ey);
     for i in 1..=steps {
         if cancel_snap.is_interrupted() {
             return Err("interrupted by user takeover/stop during drag".into());
@@ -463,9 +508,9 @@ pub fn drag_window_relative_sync(
         if !send_mouse_abs_input(ix, iy, MOUSEEVENTF_MOVE) {
             return Err(SENDINPUT_BLOCKED_ERR.into());
         }
-        std::thread::sleep(Duration::from_millis(14));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(40));
+    std::thread::sleep(Duration::from_millis(45));
     lmb.release(ex, ey)
 }
 
@@ -638,11 +683,22 @@ pub fn scroll_window_sync(
     let cx = rect[0] + (rect[2] - rect[0]) / 2;
     let cy = rect[1] + (rect[3] - rect[1]) / 2;
     let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(cx, cy);
-    let mv = build_mouse_abs_input(cx, cy, MOUSEEVENTF_MOVE);
-    let wheel = build_mouse_wheel_input(delta_lines);
-    let sent = unsafe { SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) };
-    if sent != 2 {
+    // Move cursor onto target window first and let Windows update pointer hit-testing before
+    // emitting WM_MOUSEWHEEL so Chromium/Electron/WinUI views never drop the first scroll tick.
+    if !send_mouse_abs_input(cx, cy, MOUSEEVENTF_MOVE) {
         return Err(SENDINPUT_BLOCKED_ERR.into());
+    }
+    std::thread::sleep(Duration::from_millis(18));
+    let chunks = split_scroll_chunks(delta_lines);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let wheel = build_mouse_wheel_input(*chunk);
+        let sent = unsafe { SendInput(&[wheel], std::mem::size_of::<INPUT>() as i32) };
+        if sent != 1 {
+            return Err(SENDINPUT_BLOCKED_ERR.into());
+        }
+        if idx + 1 < chunks.len() {
+            std::thread::sleep(Duration::from_millis(14));
+        }
     }
     Ok(())
 }
@@ -1227,5 +1283,17 @@ mod tests {
         assert!(prot_err.contains("protected HUD/overlay area"), "err={prot_err}");
         assert!(prot_err.contains("[850, 35]"), "err={prot_err}");
         assert!(prot_err.contains("1600, 40"), "err={prot_err}");
+    }
+
+    #[test]
+    fn adaptive_drag_steps_and_scroll_chunks_scale_cleanly() {
+        assert_eq!(compute_drag_steps(100, 100, 140, 100), 16);
+        assert!(compute_drag_steps(100, 100, 700, 100) >= 40);
+        assert_eq!(compute_drag_steps(0, 0, 2000, 0), 48);
+
+        assert!(split_scroll_chunks(0).is_empty());
+        assert_eq!(split_scroll_chunks(-3), vec![-3]);
+        assert_eq!(split_scroll_chunks(-10), vec![-4, -4, -2]);
+        assert_eq!(split_scroll_chunks(9), vec![4, 4, 1]);
     }
 }
