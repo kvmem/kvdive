@@ -153,6 +153,7 @@ pub(super) fn has_substantive_controls_in_snap(snap: &UiaTreeSnapshot) -> bool {
                     "Button"
                         | "Hyperlink"
                         | "Edit"
+                        | "ComboBox"
                         | "Slider"
                         | "TabItem"
                         | "MenuItem"
@@ -235,6 +236,7 @@ pub(crate) fn project_control_rows(snap: &UiaTreeSnapshot) -> Vec<(String, Strin
                     "Button"
                         | "Hyperlink"
                         | "Edit"
+                        | "ComboBox"
                         | "Slider"
                         | "TabItem"
                         | "MenuItem"
@@ -753,6 +755,9 @@ pub(crate) async fn attach_ui_diff_with_options(
                 obj.insert("modal_focus_hint".into(), json!(hint));
             }
             obj.insert("dialog_controls".into(), json!(dialog_ctrls));
+        } else if session_window_switched && !dialog_ctrls.is_empty() {
+            let preview: Vec<String> = dialog_ctrls.into_iter().take(24).collect();
+            obj.insert("window_controls".into(), json!(preview));
         }
         if !live_tabs.is_empty() && surface_new_window_controls {
             let dup_tabs = detect_duplicate_tab_titles(&live_tabs);
@@ -1051,5 +1056,41 @@ mod tests {
         };
         assert!(has_substantive_controls_in_snap(&named_snap));
         assert_eq!(project_control_rows(&named_snap).len(), 1);
+    }
+
+    #[test]
+    fn combobox_controls_project_without_value_writable_or_invoke_pattern() {
+        let search_combo = crate::types::UiaElement {
+            key: "cb_search".into(),
+            kind: "ComboBox".into(),
+            name: "Search the web".into(),
+            enabled: true,
+            inside_doc: true,
+            bounds: Some([300, 260, 900, 310]),
+            ..Default::default()
+        };
+        let submit_btn = crate::types::UiaElement {
+            key: "btn_go".into(),
+            kind: "Button".into(),
+            name: "Search".into(),
+            enabled: true,
+            inside_doc: true,
+            bounds: Some([910, 260, 960, 310]),
+            ..Default::default()
+        };
+        let snap = UiaTreeSnapshot {
+            window_id: "10".into(),
+            title: "Search".into(),
+            bounds: "0,0,1200,800".into(),
+            elements: vec![search_combo, submit_btn],
+            truncated: false,
+        };
+        assert!(has_substantive_controls_in_snap(&snap));
+        let rows = project_control_rows(&snap);
+        assert!(
+            rows.iter().any(|(k, r)| k == "cb_search" && r.contains("ComboBox") && r.contains("@(500,356)")),
+            "expected ComboBox with normalized coords in projected rows, got: {:?}",
+            rows
+        );
     }
 }

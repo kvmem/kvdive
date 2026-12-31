@@ -3696,11 +3696,14 @@ impl AgentSession {
                         && matches!(tc.name.as_str(), "click_point" | "drag_point" | "scroll")
                         && !out_text.contains("\"active_window_changed\":true"))
                         || is_pure_visual_send_keys;
+                    let launch_focused = tc.name == "launch_app"
+                        && out_text.contains("\"focused_after\":true");
                     let should_run_ui_diff = !is_err
                         && is_last_in_batch
                         && !skip_ui_diff
                         && !pure_visual_action_same_win
                         && (drag_switched_win
+                            || launch_focused
                             || matches!(
                                 tc.name.as_str(),
                                 "act_control"

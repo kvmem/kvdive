@@ -1599,6 +1599,22 @@ pub(super) async fn execute_agent_tool(
                         .unwrap_or(false);
                     let snap = match backend.read_uia(&w, 900, 46, false).await {
                         Ok(s) => s,
+                        Err(e) if e.to_string().contains("UIA worker busy") => {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            match backend.read_uia(&w, 900, 46, false).await {
+                                Ok(s) => s,
+                                Err(e2) => {
+                                    return (
+                                        format!(
+                                            "error: failed to verify target control '{}' before filling in window '{}': {}",
+                                            key, before_win.title, e2
+                                        ),
+                                        None,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
                         Err(e) => {
                             return (
                                 format!(

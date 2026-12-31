@@ -876,12 +876,49 @@ fn send_unicode_scalar(ch: char) -> bool {
     }
 }
 
-/// BMP text (including Chinese, ASCII, and BMP symbols like `✅`) bypasses Windows Chinese IME
-/// cleanly via direct `KEYEVENTF_UNICODE` without touching the clipboard. Only astral emoji
-/// (`U+10000+`, which WinUI 3 RichEdit drops over `WM_CHAR`) or long non-ASCII paragraphs (`>=48`
-/// chars) route through clipboard-preserving `Ctrl+V` paste.
+/// Short single-line BMP strings (`< 20` chars, such as `"Done"`, `"=SUM(A1:A5)"`, `"C2"`, or
+/// `"明天三点开会 ✅"`) bypass Windows Chinese IME directly via `KEYEVENTF_UNICODE` without touching
+/// the clipboard. Astral emoji (`U+10000+`), multi-line prose (internal `\n`), or longer strings
+/// / URLs (`>= 20` chars) paste atomically via clipboard-preserving `Ctrl+V` so Win11 WinUI 3
+/// `TextInputHost` never drops or duplicates `VK_PACKET` characters on long inputs.
 fn should_use_clipboard_paste_for_literal(lit: &str) -> bool {
-    lit.chars().any(|c| (c as u32) > 0xFFFF) || (!lit.is_ascii() && lit.chars().count() >= 48)
+    let trimmed_end = lit.trim_end_matches(['\r', '\n']);
+    lit.chars().any(|c| (c as u32) > 0xFFFF)
+        || trimmed_end.chars().count() >= 20
+        || trimmed_end.contains('\n')
+        || trimmed_end.contains('\r')
+}
+
+/// Split an optional single trailing newline (`\n` / `\r\n`) from a literal text payload so
+/// pasting a long URL or sentence ending in `\n` still dispatches a real `VK_RETURN` submit key.
+fn split_trailing_enter(lit: &str) -> (&str, bool) {
+    if let Some(body) = lit.strip_suffix("\r\n") {
+        (body, true)
+    } else if let Some(body) = lit.strip_suffix('\n') {
+        (body, true)
+    } else if let Some(body) = lit.strip_suffix('\r') {
+        (body, true)
+    } else {
+        (lit, false)
+    }
+}
+
+/// Normalize bare `\n` line endings to `\r\n` for Windows clipboard text so both classic Win32
+/// multiline Edit controls and WinUI 3 editors preserve line breaks cleanly.
+fn normalize_windows_newlines(text: &str) -> String {
+    if !text.contains('\n') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
 }
 
 enum ClipboardSnapshot {
@@ -964,7 +1001,8 @@ fn try_paste_preserving_clipboard(target: &WindowInfo, text: &str) -> bool {
     if matches!(snap, ClipboardSnapshot::NonText) {
         return false;
     }
-    if set_clipboard_unicode(text).is_err() {
+    let normalized = normalize_windows_newlines(text);
+    if set_clipboard_unicode(&normalized).is_err() {
         return false;
     }
     std::thread::sleep(Duration::from_millis(24));
@@ -980,9 +1018,10 @@ fn try_paste_preserving_clipboard(target: &WindowInfo, text: &str) -> bool {
     pasted
 }
 
-/// Normalize chord syntax so both `("s", ["ctrl"])` and `("ctrl+s", [])` work cleanly.
+/// Normalize chord syntax so `("s", ["ctrl"])`, `("ctrl+s", [])`, and redundant inline forms
+/// like `("ctrl+g", ["ctrl"])` all map cleanly to a single key and deduplicated modifiers.
 fn parse_chord<'a>(key: &'a str, mods: &'a [String]) -> (String, Vec<String>) {
-    if !mods.is_empty() || !key.contains('+') || key.trim() == "+" {
+    if !key.contains('+') || key.trim() == "+" {
         return (key.to_string(), mods.to_vec());
     }
     let parts: Vec<&str> = key
@@ -998,10 +1037,13 @@ fn parse_chord<'a>(key: &'a str, mods: &'a [String]) -> (String, Vec<String>) {
             )
         })
     {
-        let parsed_mods = parts[..parts.len() - 1]
-            .iter()
-            .map(|s| s.to_lowercase())
-            .collect();
+        let mut parsed_mods: Vec<String> = mods.iter().map(|s| s.to_lowercase()).collect();
+        for m in &parts[..parts.len() - 1] {
+            let low = m.to_lowercase();
+            if !parsed_mods.iter().any(|existing| existing == &low) {
+                parsed_mods.push(low);
+            }
+        }
         return (parts[parts.len() - 1].to_string(), parsed_mods);
     }
     (key.to_string(), mods.to_vec())
@@ -1034,9 +1076,20 @@ pub fn send_keys_sync(
         // Explicit IME-bypassing literal text sequence from agent `send_keys(text=...)`
         if raw_mods.is_empty() {
             if let Some(lit) = raw_key.strip_prefix("\0lit:") {
-                if should_use_clipboard_paste_for_literal(lit)
-                    && try_paste_preserving_clipboard(target, lit)
+                let (paste_body, trailing_enter) = split_trailing_enter(lit);
+                if !paste_body.is_empty()
+                    && should_use_clipboard_paste_for_literal(paste_body)
+                    && try_paste_preserving_clipboard(target, paste_body)
                 {
+                    if trailing_enter {
+                        if !send_vk_event(VK_RETURN, false) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
+                        std::thread::sleep(Duration::from_millis(16));
+                        if !send_vk_event(VK_RETURN, true) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
+                    }
                     continue;
                 }
                 for ch in lit.chars() {
@@ -1059,9 +1112,9 @@ pub fn send_keys_sync(
                     } else if !send_unicode_scalar(ch) {
                         return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
-                    // 10ms (>= 1 Windows 15.6ms timer frame) prevents Win11 WinUI 3 TextInputHost
-                    // from overwriting pending VK_PACKET slots while avoiding 2-tick (31ms) stalls.
-                    std::thread::sleep(Duration::from_millis(10));
+                    // 16ms (>= 1 full Windows 15.6ms timer tick) prevents Win11 WinUI 3
+                    // TextInputHost from overwriting pending VK_PACKET slots on short fallbacks.
+                    std::thread::sleep(Duration::from_millis(16));
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -1085,9 +1138,20 @@ pub fn send_keys_sync(
         }
         let Some(main_vk) = map_vk(&key) else {
             if mod_vks.is_empty() {
-                if should_use_clipboard_paste_for_literal(&key)
-                    && try_paste_preserving_clipboard(target, &key)
+                let (paste_body, trailing_enter) = split_trailing_enter(&key);
+                if !paste_body.is_empty()
+                    && should_use_clipboard_paste_for_literal(paste_body)
+                    && try_paste_preserving_clipboard(target, paste_body)
                 {
+                    if trailing_enter {
+                        if !send_vk_event(VK_RETURN, false) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
+                        std::thread::sleep(Duration::from_millis(16));
+                        if !send_vk_event(VK_RETURN, true) {
+                            return Err(SENDINPUT_BLOCKED_ERR.into());
+                        }
+                    }
                     continue;
                 }
                 for ch in key.chars() {
@@ -1102,9 +1166,7 @@ pub fn send_keys_sync(
                     } else if !send_unicode_scalar(ch) {
                         return Err(SENDINPUT_BLOCKED_ERR.into());
                     }
-                    // 10ms (>= 1 Windows 15.6ms timer frame) prevents Win11 WinUI 3 TextInputHost
-                    // from overwriting pending VK_PACKET slots while avoiding 2-tick (31ms) stalls.
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(16));
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -1201,13 +1263,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn literal_paste_routing_keeps_bmp_direct_and_pastes_astral_or_long_cjk() {
+    fn literal_paste_routing_keeps_short_bmp_direct_and_pastes_long_multiline_or_astral() {
         assert!(!should_use_clipboard_paste_for_literal("Done"));
         assert!(!should_use_clipboard_paste_for_literal("=SUM(A1:A5)"));
+        assert!(!should_use_clipboard_paste_for_literal("B6\n"));
         assert!(!should_use_clipboard_paste_for_literal("明天三点开会 ✅"));
         assert!(should_use_clipboard_paste_for_literal("进度同步 🚀"));
+        assert!(should_use_clipboard_paste_for_literal("Line 1\nLine 2"));
+        assert!(should_use_clipboard_paste_for_literal(
+            "https://example.com/search?q=systems"
+        ));
         let long_cjk = "明天下午三点在会议室同步本周的实验结果与下一阶段的产品迭代计划，请大家提前把核心数据和截图整理好并放到共享目录里。";
         assert!(should_use_clipboard_paste_for_literal(long_cjk));
+
+        assert_eq!(split_trailing_enter("B6\n"), ("B6", true));
+        assert_eq!(split_trailing_enter("Line 1\nLine 2\r\n"), ("Line 1\nLine 2", true));
+        assert_eq!(split_trailing_enter("plain"), ("plain", false));
+        assert_eq!(normalize_windows_newlines("a\nb\r\nc"), "a\r\nb\r\nc");
+
+        let (k, m) = parse_chord("ctrl+g", &["ctrl".into()]);
+        assert_eq!(k, "g");
+        assert_eq!(m, vec!["ctrl".to_string()]);
     }
 
     #[test]

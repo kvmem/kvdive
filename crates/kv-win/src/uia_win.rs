@@ -141,10 +141,16 @@ impl UiaWorker {
                     let _busy_guard = BusyGuard::acquire(&busy_bg);
                     match cmd {
                         UiaCmd::FocusedControl { reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = focused_control_sync(auto);
                             let _ = reply.send(res);
                         }
                         UiaCmd::ElementAtPoint { x, y, reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = element_at_point_sync(auto, x, y);
                             let _ = reply.send(res);
                         }
@@ -155,6 +161,10 @@ impl UiaWorker {
                             include_text,
                             reply,
                         } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let canceled = || reply.is_closed();
                             let res = read_tree_sync(
                                 auto,
                                 HWND(hwnd as *mut core::ffi::c_void),
@@ -163,6 +173,7 @@ impl UiaWorker {
                                 include_text,
                                 &mut cache_hwnd,
                                 &mut cache,
+                                &canceled,
                             );
                             let _ = reply.send(res);
                         }
@@ -172,6 +183,9 @@ impl UiaWorker {
                             select_only,
                             reply,
                         } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = invoke_sync(
                                 auto,
                                 HWND(hwnd as *mut core::ffi::c_void),
@@ -188,6 +202,9 @@ impl UiaWorker {
                             text,
                             reply,
                         } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = set_value_sync(
                                 auto,
                                 HWND(hwnd as *mut core::ffi::c_void),
@@ -199,6 +216,9 @@ impl UiaWorker {
                             let _ = reply.send(res);
                         }
                         UiaCmd::Click { hwnd, key, reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
                             let res = click_sync(
                                 auto,
                                 HWND(hwnd as *mut core::ffi::c_void),
@@ -270,7 +290,8 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
-        if !self.wait_until_not_busy(450).await {
+        let wait_ms = if max_elements <= 360 { 250 } else { 1100 };
+        if !self.wait_until_not_busy(wait_ms).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
@@ -300,7 +321,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(450).await {
+        if !self.wait_until_not_busy(1100).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -327,7 +348,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(450).await {
+        if !self.wait_until_not_busy(1100).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -353,7 +374,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(450).await {
+        if !self.wait_until_not_busy(1100).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -572,6 +593,7 @@ struct UiaComTreeSource<'a> {
     walker: &'a IUIAutomationTreeWalker,
     cache: &'a mut HashMap<String, IUIAutomationElement>,
     deadline: Instant,
+    canceled: &'a dyn Fn() -> bool,
 }
 
 impl UiaTreeSource for UiaComTreeSource<'_> {
@@ -635,10 +657,11 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
     }
 
     fn is_expired(&mut self) -> bool {
-        Instant::now() >= self.deadline
+        Instant::now() >= self.deadline || (self.canceled)()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_tree_sync(
     auto: &IUIAutomation,
     hwnd: HWND,
@@ -647,6 +670,7 @@ fn read_tree_sync(
     include_text: bool,
     cache_hwnd: &mut isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
+    canceled: &dyn Fn() -> bool,
 ) -> Result<UiaTreeSnapshot> {
     // Keep the COM walk budget well below the async timeout so large real webpages always
     // return a usable partial snapshot instead of hanging the worker thread.
@@ -665,6 +689,7 @@ fn read_tree_sync(
         walker: &walker,
         cache,
         deadline,
+        canceled,
     };
     let out = walk_uia_tree(&mut source, root, max_elements, max_depth, include_text);
 
