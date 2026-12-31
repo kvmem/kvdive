@@ -205,6 +205,7 @@ pub enum CliCommand {
 /// - `Some(true)`: force-hide console (`--no-console` or `DIVE_NO_CONSOLE=1`)
 /// - `Some(false)`: auto-hide only if standalone double-click console (`GetConsoleProcessList == 1`)
 /// - `None`: never hide console (CLI subcommands, `--mcp`, `--chat`, `--run`, diagnostics, etc.)
+#[cfg(any(windows, test))]
 pub fn should_hide_windows_console_with_env(args: &CliArgs, env_no_console: bool) -> Option<bool> {
     if args.command.is_some()
         || args.chat
