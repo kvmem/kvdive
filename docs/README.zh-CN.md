@@ -12,6 +12,7 @@ KV-Dive 是面向 Windows 与 Linux X11 的原生 Rust 桌面智能体。本目�
 | 配置模型、语音、安全与追踪 | [Configuration](en/configuration.md) | [配置参考](zh-CN/configuration.md) |
 | 了解 crate 边界与执行流水线 | [Architecture](architecture.md) | [架构说明](architecture.zh-CN.md) |
 | 在全新 Windows 或 Linux 机器上部署 | [Deployment guide](deployment.md) | [部署手册](deployment.zh-CN.md) |
+| 按硬件档位调优、分层路由与 KVMem 协同参数 | [Performance tuning](performance-tuning.md) | [性能调优矩阵（EN）](performance-tuning.md) |
 | 接入 KVMem 全双工协同 | [Protocol specification](protocol/kvmem-duplex.md) | [协议中文摘要](protocol/kvmem-duplex.zh-CN.md) |
 
 ## 参考资料

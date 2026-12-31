@@ -12,6 +12,7 @@ KV-Dive is a native Rust desktop agent for Windows and Linux X11. This documenta
 | Configure model, voice, safety, and tracing | [Configuration](en/configuration.md) | [配置参考](zh-CN/configuration.md) |
 | Understand crate boundaries and the execution pipeline | [Architecture](architecture.md) | [架构说明](architecture.zh-CN.md) |
 | Deploy on a fresh Windows or Linux machine | [Deployment guide](deployment.md) | [部署手册](deployment.zh-CN.md) |
+| Tune hardware tiers, tiered routing & KVMem flags | [Performance tuning](performance-tuning.md) | [Performance tuning (EN)](performance-tuning.md) |
 | Integrate with KVMem full-duplex co-design | [Protocol specification](protocol/kvmem-duplex.md) | [协议中文摘要](protocol/kvmem-duplex.zh-CN.md) |
 
 ## Reference

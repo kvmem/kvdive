@@ -8,14 +8,15 @@
 [![Release](https://img.shields.io/github/v/release/kvmem/kvdive?color=10b981)](https://github.com/kvmem/kvdive/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11-6366f1)](#30-秒快速上手)
-[![MCP](https://img.shields.io/badge/MCP-16%20个桌面工具-a855f7)](#1-三行配置给-claude-code--codex-装上桌面手脚mcp)
+[![MCP](https://img.shields.io/badge/MCP-16%20个桌面工具-a855f7)](#1-三行安装给-claude-code--codex-装上桌面手脚mcp)
 
-<h3>用语音、文字或 MCP 操控你的 Windows / Linux 电脑——<br/>响应接近实时、执行中随时 0 ms 改口打断、支持单卡本地运行。</h3>
+<h3>用语音、文字、工作流或 MCP 操控你的 Windows / Linux 电脑——<br/>配合 KVMem 快 3.88×、执行中随时 0 ms 改口打断、本地与零 GPU 云端皆可即用。</h3>
 
 <p>
   <a href="README.md">English</a> &nbsp;·&nbsp;
   <strong>简体中文</strong> &nbsp;·&nbsp;
   <a href="https://kvmem.github.io/kvdive/">交互式展示页</a> &nbsp;·&nbsp;
+  <a href="docs/performance-tuning.md">硬件性能调优矩阵</a> &nbsp;·&nbsp;
   <a href="docs/deployment.zh-CN.md">部署手册</a> &nbsp;·&nbsp;
   <a href="docs/architecture.zh-CN.md">架构设计</a>
 </p>
@@ -26,41 +27,59 @@
 
 ## 79 秒一镜到底实录（1× 原速，无剪辑）
 
-下面是一段在单张本地 RTX 4090（`Qwen4-35B-A3B`）上录制的完整日常工作流：**同一桌面连续操作 4 个真实软件、全程 1.0× 无加速、零假网页**，可见 48 px 实体鼠标与右上角毛玻璃 HUD：
+单张本地 RTX 4090（`Qwen4-35B-A3B`）连续操作 **4 个真实软件**，全程 **1.0× 原速、零假网页**，可见 48 px 实体鼠标与右上角毛玻璃 HUD：
 
 <p align="center">
   <img src="docs/assets/demos/00_full_day_workflow_1x.gif" alt="79 秒一镜到底 1x 原速实录：Chrome 看发版、Impress 0ms 改口、单卡并行写 SVG 报告与改财务表、Excalidraw 高危拦截" width="100%" />
 </p>
 
-**79 秒里连续做了什么：**
-
 1. **`00:00` 浏览真实网页（Chrome）** — 打开 `github.com/kvmem/kvdive/releases` 并滚动查看发版说明（`3.1 s`）。
-2. **`00:04` 改 PPT + 执行中 `0 ms` 中途改口（LibreOffice Impress）** — 刚把 `3. Pending` 改成 `3. Shipped`，半路插话改需求；系统 **`0 ms`** 转向，保住 `3. Shipped` 且不碰卡片 1/2，把副标题改为 `Status: Ready for v0.2.1` 并保存（`10.6 s`）。
-3. **`00:16` 派发后台分析报告** — 把工作区 3 份 CSV 与会议纪要交给后台慢脑，离线生成带 SVG 柱状图的暗色晨会报告（`1.3 s` 派发）。
-4. **`00:19` 单卡真并行改财务表（LibreOffice Calc）** — 不等后台完，直接切到 8 部门财务表改 `C2`/`C5`、写 `=SUM` 与环比增长公式（`15,900`、`18,150`、`+14.2%`）并保存（`16.7 s`、`kv=96%`，右上角 HUD 实时显示橙色「正在避让前台操作」）。
-5. **`00:52` 打开后台成品报告（Chrome）** — 自动切回 Chrome 新开标签，打开刚生成的 `Morning_Briefing.html`，展示 KPI 卡片、3 个红色超支警报和 8 部门 SVG 柱状图（`8.8 s`）。
-6. **`01:05` 高危操作视觉拦截（Excalidraw）** — 切回白板标签尝试点「重置画布」，点击前当场冻结，按钮亮起橙红风险框并弹出毛玻璃确认卡片，鼠标移去点「取消」零丢失（`10.9 s`）。
+2. **`00:04` 改 PPT + `0 ms` 中途改口（LibreOffice Impress）** — 改完 `3. Shipped` 后半路插话，系统 `0 ms` 转向保住已完成修改、不碰卡片 1/2，更新 `Status: Ready for v0.2.1` 并保存（`10.6 s`）。
+3. **`00:16` 派发后台分析报告** — 将 3 份 CSV 与纪要交给后台慢脑生成暗色 SVG 晨会报告（`1.3 s` 派发）。
+4. **`00:19` 单卡并行改财务表（LibreOffice Calc）** — 不等后台完，直接写 8 部门 `=SUM` 与环比公式（`15,900`、`18,150`、`+14.2%`）并保存（`16.7 s`、`kv=96%`，HUD 显示后台自动让路）。
+5. **`00:52` 打开成品报告（Chrome）** — 新开标签加载 `Morning_Briefing.html`，呈现 KPI 卡片、超支告警和 SVG 柱状图（`8.8 s`）。
+6. **`01:05` 高危点击视觉拦截（Excalidraw）** — 点击「重置画布」前当场冻结，高亮橙红风险框并弹出确认卡，鼠标点「取消」零丢失（`10.9 s`）。
 
 ---
 
-## 为什么做 KV-Dive？
+## 复杂桌面操控 + HUD 2.0 实录（20.1 秒，1× 原速）
 
-大多数桌面智能体用起来总卡在四件事上：每截一次图卡几秒、跑长任务时电脑锁死、做错了拦不住、误点高危按钮容易出事。KV-Dive 用一个原生 Rust 单文件把这四件事一起解了：
+**20.1 秒原速一镜连贯完成 3 个高难度场景**——无 DOM 提示纯画布连线、看板右键菜单，以及支持鼠标穿透的全新 HUD 2.0：
 
-- **快到适合日用**：Windows 用原生 `DXGI`、Linux 用 `XDamage + MIT-SHM` 取代盲等截屏，再配合 [KVMem](https://github.com/kvmem/kvmem) 复用 KV Cache，多步操作实测快 **3.88×**；同时也开箱即用 OpenAI、Claude、DeepSeek、百炼、Ollama、vLLM 和 `llama-server`。
-- **随时 `0 ms` 急停或改口**：干到一半喊「停」或直接提新要求，立刻保住已完成进度原地转向；手一动鼠标马上把控制权还给你。
-- **单卡双脑真并行**：多文件分析、画图报告、写脚本交给后台慢脑，前台鼠标通过内置让路代理照样流畅干活。
-- **默认自带硬安全边界**：删档、清空、外发前弹出橙红高亮框和确认卡，程序自身的模拟点击无法自批准；Linux 端即使拖拽中途被 `SIGKILL` 强杀，也能在 `4.2 ms` 内释放卡死按键。
+<p align="center">
+  <img src="docs/assets/demos/06_phase3_complex_hud2_1x.gif" alt="20.1 秒 1x 原速实录：HUD 2.0 鼠标穿透 S05、纯画布节点连线 V05、看板拖拽与右键菜单 V06" width="100%" />
+</p>
+
+- **右上角 HUD 2.0 鼠标穿透（`S05`）** — 悬浮窗实时显示麦克风电平条与 KV 复用率徽章，同时点击可直接穿透操作下方控件、不抢焦点。
+- **纯画布节点连线（`V05`）** — 在无控件树的纯像素画布上精准落点、拖拽节点并连线。
+- **看板拖拽与右键菜单（`V06`）** — 跨列拖拽卡片并连续操作原生右键上下文菜单。
+
+---
+
+## 为什么选择 KV-Dive？
+
+- **快到适合日用**：原生抓屏（Windows `DXGI` / Linux `XDamage + MIT-SHM`）配合 [KVMem](https://github.com/kvmem/kvmem) 前缀复用实测提速 **3.88×**（KV 命中 `96–99%`）；同时零显卡直连 Claude（自动挂 `<=3` 个 Prompt Cache 断点）、OpenAI、百炼、DeepSeek、OpenRouter、Ollama、vLLM 与 `llama-server`。
+- **随时 `0 ms` 急停或改口**：干到一半随时喊停或改要求，保住已完成进度原地转向；手碰鼠标即刻接管，Linux 端即使拖拽中被 `SIGKILL` 强杀也能 `4.2 ms` 释放按键。
+- **HUD 2.0 与鲁棒语音链路**：鼠标穿透悬浮窗（带实时音量条与 KV 徽章）、自适应停顿 VAD、基于屏幕上下文的 ASR 纠错、闲聊过滤，支持可插拔 ASR 后端（本地 `sensevoice` / `openai-audio` / `omni-chat`）。
+- **声明式工作流、文件回滚与审计**：`kv-dive routine` 一键复跑参数化日常流程，`kv-dive undo` 回滚编辑前工作区快照，`kv-dive audit` 查看脱敏 JSONL 审计日志。
+- **单卡双脑并行 + 硬安全门禁**：可插拔后台慢脑（Claude Code / Codex / OpenCode / 通用 CLI）通过让路代理与前台共享单卡；高危操作弹出不可自批准的物理确认卡（`DIVE_CONFIRM_GATE=1`）。
 
 ---
 
 ## 30 秒快速上手
 
-**直接接云端 API 就能跑起来**（本地大显卡和本地语音包都是可选项），按习惯任选一种：
+**无需本地大显卡或语音包**，直接接云端 API 或本地服务即可在 **Windows 10/11 (x64)** 与 **Linux X11 (x64)** 上跑起来。
 
-### 1. 三行配置给 Claude Code / Codex 装上桌面手脚（MCP）
+### 1. 三行安装：给 Claude Code / Codex 装上桌面手脚（MCP）
 
-去 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 下载单二进制（或 `cargo build --release`），可直接运行 `kv-dive mcp-config --client claude-code` 生成命令，或写入 MCP 配置：
+```bash
+kv-dive init --preset dashscope --yes                  # 8 种预设：anthropic / openai / dashscope / deepseek / openrouter / ollama / llama-server / kvmem
+kv-dive mcp-config --client claude-code --install      # 也支持 codex / cursor / windsurf（自动留 .bak 备份，可先加 --dry-run 预览）
+kv-dive doctor
+```
+
+<details>
+<summary>查看手动 MCP JSON 配置、全部 16 个桌面工具与支持的模型协议</summary>
 
 ```json
 {
@@ -79,66 +98,68 @@
 }
 ```
 
-<details>
-<summary>查看全部 16 个 MCP 工具与支持的模型协议</summary>
-
-- **高层任务**：`desktop_do`
-- **窗口与感知**：`list_windows`、`inspect_window`、`act_control`、`screenshot`、`overlay_annotate`
+- **高层任务**：`desktop_do` · **窗口与感知**：`list_windows`、`inspect_window`、`act_control`、`screenshot`、`overlay_annotate`
 - **键鼠与窗口**：`click_point`、`drag_point`、`send_keys`、`paste_text`、`scroll`、`window_action`、`launch_app`
 - **安全与会话**：`session_status`、`session_stop`、`session_resume`
-
-用 `DIVE_API_MODE` 切换协议：`openai_compatible`（默认：KVMem / `llama-server` / vLLM / 百炼 / DeepSeek / OpenRouter）、`openai_responses`（OpenAI 官方）、`anthropic_messages`（Claude 官方）。
+- **协议（`DIVE_API_MODE`）**：`openai_compatible`（KVMem / `llama-server` / vLLM / 百炼 / DeepSeek / OpenRouter）、`openai_responses`（OpenAI）、`anthropic_messages`（Claude，自动 `<=3` 缓存断点）。
 
 </details>
 
-### 2. 作为日常桌面助手运行（Windows & Linux）
+### 2. Windows / Linux 一行安装与启动
 
-**Windows 10 / 11 (x64)** — 解压发布包，在 PowerShell 运行：
+**Windows 10 / 11 (x64)** — 支持 WinGet、Scoop 或 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 便携包：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Preset dashscope -UseMirror   # 或加 -SkipVoice 跳过语音包
-.\KV-Dive.cmd doctor
-.\KV-Dive.cmd --mic     # 启动毛玻璃悬浮窗与 Alt+Space 快捷栏（无语音包自动退化为文字模式）
+winget install --id KVMem.KVDive -e                                                             # 或: scoop install https://raw.githubusercontent.com/kvmem/kvdive/main/packaging/scoop/kv-dive.json
+# 或解压发布包运行：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Preset dashscope -UseMirror
+kv-dive init --preset dashscope --yes && kv-dive doctor && kv-dive --mic
 ```
 
-**Linux (X11 x64)** — 解压发布包或 `cargo build --release`（无需任何 C `-dev` 头文件）：
+**Linux (X11 x64)** — 支持 `.deb`、便携 `AppImage`、压缩包或 `cargo build --release`（无需任何 C `-dev` 头文件）：
 
 ```bash
-./kv-dive init --preset dashscope --yes               # 直接跑 `./kv-dive init` 可交互选择 8 种云端/本地预设
-./kv-dive doctor
-./kv-dive --mic                                       # 终端交互对话可用 ./kv-dive --chat
+sudo apt install ./kv-dive_<ver>_amd64.deb              # 或: chmod +x KV-Dive-<ver>-x86_64.AppImage
+kv-dive init --preset dashscope --yes && kv-dive doctor
+kv-dive --mic                                           # 终端对话模式：kv-dive --chat
 ```
 
-### 日常 4 个快捷键
+### 3. 声明式工作流、文件撤销与审计
+
+```bash
+kv-dive routine list && kv-dive routine run morning-briefing   # 列出并运行内置/自定义参数化桌面流程
+kv-dive undo --list && kv-dive undo --dry-run                  # 安全预览并恢复编辑前工作区快照
+kv-dive audit --tail 20                                        # 查看最近 20 条脱敏操作审计记录
+```
 
 | 快捷键 | 作用 |
 |---|---|
 | `Alt+Space` | 呼出或收起 Spotlight 快捷指令栏 |
-| 按住 `右 Ctrl` | 全局按住说话（待命态也随时可用） |
-| 轻按 `Alt+V` | 开启/退出免按键连续语音会话（内置扬声器回声消除 AEC） |
-| `Alt+Shift+S` | 紧急停止（`< 1 ms` 刹停）——执行中直接动鼠标或滚轮也能立刻接管 |
+| 按住 `右 Ctrl` / 轻按 `Alt+V` | 全局按住说话 / 开关免按键连续语音会话（内置回声消除 AEC） |
+| `Alt+Shift+S` | 紧急停止（`< 1 ms` 刹停）——执行中直接动鼠标或滚轮即可立刻接管 |
 
 ---
 
-## 为什么这么快：同机同模型 `3.88×` 分屏实测（1× 原速）
+## 为什么这么快：`3.88×` 分屏实测与跨平台评测快照
 
-同一张 RTX 4090、同一个 `Qwen4-35B-A3B` 模型、同一份 8 部门财务表任务。右侧开启 KVMem 协同（`97%` KV 命中）**`14.5 s`** 精确完工，左侧无缓存冷重算（`0%` 命中）跑了 **`56.1 s`**：
+同一张 RTX 4090、同一个 `Qwen4-35B-A3B`、同一份 8 部门财务表：右侧开启 KVMem（`97%` KV 命中）**`14.5 s`** 完工，左侧无缓存冷算（`0%` 命中）需 **`56.1 s`**：
 
 <p align="center">
   <img src="docs/assets/demos/04_split_kvmem_speedup_1x.gif" alt="1x 原速左右分屏：无 KV 复用 56.1s vs KV-Dive + KVMem 14.5s（快 3.88 倍）" width="100%" />
 </p>
 
-### 关键实测数字
+### 跨平台实测快照（`kverr=0`，`orphans=0`）
 
-| 实测项 | 基线 | KV-Dive |
-|---|---:|---:|
-| **8 部门财务表（RTX 4090，1× 分屏）** | 56.1 s（`0%` 命中） | **14.5 s**（`97%` 命中，**快 3.88×**） |
-| **Windows 11 3.2K 抓屏（`DXGI` vs `GDI`）** | 84.1 ms | **33.0 ms**（独显 `0 MiB` 增量） |
-| **说话期间网页投机预填** | 1,333 ms 冷算 | **153 ms**（首动 **快 8.72×**） |
-| **Linux 6 套件 51 题真机评测（含 9 题未见措辞）** | 46/51（`v0.1.0`） | **48/51（94.1%）** · 未见措辞 **9/9（100%）** |
-| **执行中急停 & `SIGKILL` 强杀释键** | 需干等 / 卡键 | **`< 1 ms` 急停** · **`4.2 ms` 释键** |
+| 平台与显卡档位 | 模型与配置 | 实测结果 |
+|---|---|---|
+| **Linux · RTX 4070 Ti SUPER 16 GB** | `Qwen4-35B-A3B` · KVMem | 标准题 **`28/28`（`100%`）** · 口语脏输入 **`38/39`（`97.4%`）** |
+| **Linux · RTX 4090 24 GB（Phase 3 复杂题）** | `Qwen4-35B-A3B` · KVMem | **`15/18`**（`web 4/4` 耗时 `50.4 s` / `1.05 s/步`，`complex 5/6`，`visual 3/4`，`safety 3/4`） |
+| **Windows 11 · RTX 5060 8 GB** | `Qwen4-35B-A3B` · `--concurrency 1` | **`25/29`（`86.2%`）**（`safety+windows 8/8`，`research 9/9`，KV 复用 `94–96%`） |
+| **1× 分屏财务表（RTX 4090）** | KVMem 协同 vs 无状态冷重算 | **`14.5 s`**（`97%` 命中）vs `56.1 s`（`0%` 命中）—— **快 `3.88×`** |
+| **原生抓屏与故障保护** | Win11 3.2K `DXGI` · Linux `SIGKILL` | **`33.0 ms`** 抓屏（独显 `0 MiB` 增量，对比 GDI `84.1 ms`）· **`< 1 ms`** 急停 · **`4.2 ms`** 释键 |
 
-**坦诚说明当前边界**：原生 **macOS** 后端正在 [Issue #41](https://github.com/kvmem/kvdive/issues/41) 推进；Linux 目前仅支持 **X11**（Wayland 待适配）；80 步以上纯像素游戏仍受模型空间记忆限制（`2/5`）。完整 14 套评测脚本见 [benchmarks/README.md](benchmarks/README.md)。
+完整 0 GB 云端 / 8 GB / 16 GB / 24 GB 调优参数、Issue #17 分层路由实测 A/B（`LOW=0/HIGH=384` 快 `-14.7%`）及上游 `kvmem/kvmem` 协同开关（`#595`–`#601`）详见 **[docs/performance-tuning.md](docs/performance-tuning.md)**。
+
+**坦诚说明当前边界**：原生 **macOS** 支持已明确延后，进度跟踪见 [Issue #41](https://github.com/kvmem/kvdive/issues/41)；Linux 当前仅支持 **X11**（Wayland 待适配）；80 步以上纯像素游戏仍受模型空间记忆限制（`2/5`）。可复现评测脚本见 [benchmarks/README.md](benchmarks/README.md)。
 
 <details>
 <summary><strong>展开查看另外 4 条单场景 1× 实录（单卡双脑、4 节点架构图、0ms 改口、高危拦截）</strong></summary>
@@ -180,25 +201,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Prese
 
 ```mermaid
 flowchart LR
-  User["语音 / Spotlight / 终端 / MCP"] --> Core["kv-core (Rust)<br/>规划器 · 安全确认门 · 慢脑让路代理 · 16 个 MCP 工具"]
+  User["语音 / Spotlight / Routines / MCP"] --> Core["kv-core (Rust)<br/>规划器 · 分层路由 · 安全门禁 · 快照回滚审计 · 16 个 MCP 工具"]
   Core --> OS["原生系统后端<br/>Win11 (DXGI · UIA · WebView2) · Linux (XDamage · AT-SPI2 · WebKit2)"]
   Core --> LLM["任意多模态模型<br/>本地 KVMem (全双工协同) · llama-server · vLLM · 云端 API"]
 ```
 
 <details>
-<summary><strong>常用环境变量速查与 Qwen-Omni 语音直连说明</strong></summary>
+<summary><strong>常用环境变量速查（含分层路由与语音管线参数）</strong></summary>
 
-完整配置见 [docs/zh-CN/configuration.md](docs/zh-CN/configuration.md) 与 [KV-Dive.settings.example.json](KV-Dive.settings.example.json)。
+完整配置见 [docs/zh-CN/configuration.md](docs/zh-CN/configuration.md)、[docs/performance-tuning.md](docs/performance-tuning.md) 与 [KV-Dive.settings.example.json](KV-Dive.settings.example.json)。
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `KVMEM_URL` / `KVMEM_MODEL` | `http://127.0.0.1:18200` / `qwen4-35b-a3b` | 模型地址与模型 ID |
 | `DIVE_API_MODE` / `KVMEM_API_KEY` | `openai_compatible` / _(空)_ | 接口协议与密钥 |
 | `DIVE_CONFIRM_GATE` | `0` | 设为 `1` 开启高危点击物理确认弹窗 |
-| `DIVE_VOICE_MODE` / `DIVE_ECHO_SUPPRESS` | `session` / `aec` | 语音触发方式与外放回声消除 |
-| `DIVE_THINK_MODE` / `DIVE_THINK_BUDGET` | `adaptive` / `256` | 实时思考模式（支持悬浮窗 `⚙` 热切换） |
+| `DIVE_TIERED_THINKING` / `DIVE_FAST_MODEL` | `0` / _(空)_ | 可选自适应思考预算（`LOW`/`HIGH`）或双端点快慢路由（#17） |
+| `DIVE_VAD_SILENCE_MS` / `DIVE_ASR_REPAIR` | `750` / `1` | 自适应停顿 VAD 阈值与上下文 ASR 纠错 |
+| `DIVE_ASR_BACKEND` | `sensevoice` | 可插拔 ASR（本地 `sensevoice`、`openai-audio` Whisper/Groq、`omni-chat`） |
 | `KVDIVE_WORKER_CMD` / `DIVE_ASYNC_WORKER` | _(空)_ / `1` | 外部后台慢脑 CLI 及单卡让路并行 |
-| `DIVE_OMNI` / `DIVE_OMNI_OUTPUT` | auto / `text` | 可选 Qwen-Omni 音频直连（`text+audio` 流式播报） |
 
 </details>
 
@@ -206,6 +227,6 @@ flowchart LR
 
 ## 文档、路线图与协议
 
-- **文档**：[交互式展示页](https://kvmem.github.io/kvdive/) · [端到端部署手册](docs/deployment.zh-CN.md) · [配置参考](docs/zh-CN/configuration.md) · [架构设计](docs/architecture.zh-CN.md) · [KVMem 全双工协议](docs/protocol/kvmem-duplex.zh-CN.md) · [评测基准](benchmarks/README.md) · [安全说明](SECURITY.md)
-- **社区与路线图**：[GitHub Discussions](https://github.com/kvmem/kvdive/discussions) · [v0.3.0 公开路线图 (Issue #42)](https://github.com/kvmem/kvdive/issues/42)（零 GPU 向导、可插拔慢脑、macOS MVP） · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
+- **文档**：[交互式展示页](https://kvmem.github.io/kvdive/) · [硬件性能调优矩阵](docs/performance-tuning.md) · [端到端部署手册](docs/deployment.zh-CN.md) · [配置参考](docs/zh-CN/configuration.md) · [架构设计](docs/architecture.zh-CN.md) · [KVMem 全双工协议](docs/protocol/kvmem-duplex.zh-CN.md) · [评测基准](benchmarks/README.md) · [安全说明](SECURITY.md)
+- **社区与路线图**：[GitHub Discussions](https://github.com/kvmem/kvdive/discussions) · [v0.3.0 公开路线图 (Issue #42)](https://github.com/kvmem/kvdive/issues/42) · [macOS 延后跟踪 (Issue #41)](https://github.com/kvmem/kvdive/issues/41) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
 - **开源协议**：[MIT](LICENSE)（第三方组件与可选本地语音模型许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
