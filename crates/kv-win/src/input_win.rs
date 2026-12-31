@@ -876,15 +876,20 @@ fn send_unicode_scalar(ch: char) -> bool {
     }
 }
 
-/// Short single-line BMP strings (`< 20` chars, such as `"Done"`, `"=SUM(A1:A5)"`, `"C2"`, or
-/// `"明天三点开会 ✅"`) bypass Windows Chinese IME directly via `KEYEVENTF_UNICODE` without touching
-/// the clipboard. Astral emoji (`U+10000+`), multi-line prose (internal `\n`), or longer strings
-/// / URLs (`>= 20` chars) paste atomically via clipboard-preserving `Ctrl+V` so Win11 WinUI 3
-/// `TextInputHost` never drops or duplicates `VK_PACKET` characters on long inputs.
+/// Short single-line ASCII strings (`< 20` chars, such as `"Done"`, `"=SUM(A1:A5)"`, `"C2"`,
+/// or `"237*27="`) type via `KEYEVENTF_UNICODE` without touching the clipboard (so apps like
+/// Calculator work cleanly). Multi-character CJK/IME strings (`>= 2` chars containing any
+/// CJK/fullwidth scalar `>= U+2E80`), astral emoji (`U+10000+`), multi-line prose (internal
+/// `\n`), or longer strings/URLs (`>= 20` chars) paste atomically via clipboard-preserving
+/// `Ctrl+V` so active Windows Chinese IMEs (Microsoft Pinyin, Sogou, Rime) and Win11 WinUI 3
+/// `TextInputHost` never mangle punctuation, trigger pinyin candidates, or drop characters.
 fn should_use_clipboard_paste_for_literal(lit: &str) -> bool {
     let trimmed_end = lit.trim_end_matches(['\r', '\n']);
+    let char_count = trimmed_end.chars().count();
+    let has_cjk_or_fullwidth = trimmed_end.chars().any(|c| (c as u32) >= 0x2E80);
     lit.chars().any(|c| (c as u32) > 0xFFFF)
-        || trimmed_end.chars().count() >= 20
+        || (has_cjk_or_fullwidth && char_count >= 2)
+        || char_count >= 20
         || trimmed_end.contains('\n')
         || trimmed_end.contains('\r')
 }
@@ -1266,8 +1271,10 @@ mod tests {
     fn literal_paste_routing_keeps_short_bmp_direct_and_pastes_long_multiline_or_astral() {
         assert!(!should_use_clipboard_paste_for_literal("Done"));
         assert!(!should_use_clipboard_paste_for_literal("=SUM(A1:A5)"));
+        assert!(!should_use_clipboard_paste_for_literal("237*27="));
         assert!(!should_use_clipboard_paste_for_literal("B6\n"));
-        assert!(!should_use_clipboard_paste_for_literal("明天三点开会 ✅"));
+        assert!(should_use_clipboard_paste_for_literal("正式版"));
+        assert!(should_use_clipboard_paste_for_literal("明天三点开会 ✅"));
         assert!(should_use_clipboard_paste_for_literal("进度同步 🚀"));
         assert!(should_use_clipboard_paste_for_literal("Line 1\nLine 2"));
         assert!(should_use_clipboard_paste_for_literal(

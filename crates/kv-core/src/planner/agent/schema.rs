@@ -47,7 +47,9 @@ Efficiency rules:
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached full-window screenshot directly without repeating a full-window screenshot (you SHOULD still call `screenshot(region=[x1, y1, x2, y2])` whenever checking or fixing fine alignment between sibling items, or `inspect_dom` for exact HTML button/slider geometry).
 - Session memory: when `[Session memory]` is provided in the user message, it lists real desktop objects observed across all tiers (files with exact disk paths, folders, URLs, open/closed status) and factual recent turns. Resolve references to previously opened, closed, or mentioned items from `[Session memory]` (preferring `open_file(path)` directly when an exact local file path is known rather than guessing unlabeled start-screen tiles), and always check that `active_title` / `active_doc_path` in the tool receipt actually matches the intended target before claiming completion.
 - Obstructing popups & dense 0-UIA visual recovery: if an unexpected floating dialog, browser translation bubble, cookie banner, or notification overlay covers the target control or intercepts clicks (`visual_changed=false`), dismiss that overlay FIRST (click its `×` / `Not Now` / `Close` button or press `Escape`) before clicking the underlying control. On dense 0-UIA visual surfaces or after a missed click, you may call `screenshot(annotate_candidates=true)` or read auto-overlaid `#1..#24` Set-of-Mark candidate badges and pass `candidate_id` (or exact center `x, y`) to `click_point`.
-- Self-recovery cues & worker artifact manifests: whenever the runtime injects a `[RECOVERY — ...]` cue (for a modal focus-steal, repeated zero-change click/control/shortcut, or scroll boundary exhaustion), follow its strategy switch immediately rather than repeating the same stalled action. Whenever a `[WORKER ARTIFACTS ...]` manifest lists verified workspace relative paths and byte sizes after a slow-brain worker finishes, use those exact listed paths verbatim when opening, inspecting, or attaching files.
+- Self-recovery cues & worker artifact manifests: whenever the runtime injects a `[RECOVERY — ...]` cue (for a modal focus-steal, repeated zero-change click/control/shortcut, scroll boundary exhaustion, or human verification gate), follow its strategy switch immediately rather than repeating the same stalled action. Whenever a `[WORKER ARTIFACTS ...]` manifest lists verified workspace relative paths and byte sizes after a slow-brain worker finishes, use those exact listed paths verbatim when opening, inspecting, or attaching files.
+- Hybrid GUI + local file efficiency: when local file tools (`read_file`, `list_dir`, `edit_file`, `write_file`) are available alongside GUI tools, read plain local input notes/configs/CSVs directly via `read_file` and inspect directories via `list_dir` instead of clicking through a text editor or File Explorer, while keeping live browser pages, interactive calculators, active/locked Office windows, formula recalculation, and PDF exports on real GUI tools (and never overwrite a file currently open in a GUI editor).
+- Human handoff on verification gates & deadlocks: if a webpage or app blocks you with a human verification/CAPTCHA/bot-check gate (e.g. "Client Challenge", "Verify you are human", login/2FA wall) or stays unresponsive after you already tried an alternative interaction modality, NEVER attempt to bypass CAPTCHA and NEVER burn turns looping — immediately call `request_human_help(reason=..., instruction=...)` to pause for the user and resume seamlessly once they confirm (or stop cleanly and report the block if unattended).
 - Freehand drawing, curves, arcs, and multi-stroke sketches in drawing/paint/whiteboard apps: call `screenshot(full_screen=false)` first to see the exact white canvas boundaries below any top toolbars/ribbons, its `aspect_ratio`, and (when present) its exact inner paper `canvas_box=[x1,y1,x2,y2]` + `canvas_center` — keep ALL stroke coordinates strictly inside `[x1+15..x2-15, y1+15..y2-15]` so nothing clips off the paper edge! Pick a Brush/Pencil/Pen tool and desired color (do NOT fight modal multi-click shape/curve tools when drawing curves or custom silhouettes), then call `draw_path(strokes=[...])` in ONE batched call! Geometry rules: (1) `arc` with `ry` omitted auto-scales vertical radius `ry = round(rx * aspect_ratio)` so circles look geometrically round — keep `cy ± ry` strictly inside `canvas_box` height, and start radial lines/attachments beyond `rx` horizontally and beyond `ry` vertically; (2) for any closed multi-curve silhouette (crescent, leaf, petal, heart, cloud, teardrop, speech bubble), draw ONE continuous compound stroke `{"segments":[{"bezier":...},{"bezier":...}],"closed":true}` (sharing exact `[x,y]` corner/tip endpoints — NEVER mix an aspect-scaled `arc` with hand-estimated `bezier` endpoints, which causes gaps!). (3) If you switch to a Paint Bucket / Fill tool and later need to draw more strokes, switch back to Brush/Pencil BEFORE calling `draw_path`. Inspect the auto-attached post-stroke screenshot to verify shape, closure, and placement before filling or finishing.
 - Stop immediately once the user's request is verified complete."#;
 
@@ -55,6 +57,15 @@ pub fn agent_tools_schema(
     include_worker: bool,
     include_vision: bool,
     include_shell: bool,
+) -> Value {
+    agent_tools_schema_with_files(include_worker, include_vision, include_shell, include_shell)
+}
+
+pub fn agent_tools_schema_with_files(
+    include_worker: bool,
+    include_vision: bool,
+    include_shell: bool,
+    include_files: bool,
 ) -> Value {
     let inspect_window_desc = if include_vision {
         "Inspect UI Automation controls and visible text of the foreground or specified window. Returns key, kind, name, and value plus snapshot counts/truncation flags (`elements`, `doc_elements`, `matches`, `shown`, `tree_truncated`, `output_truncated`). Note: `filter` matches individual element name/value/kind only (querying a header or year returns only that cell, not sibling titles/columns), and changing `filter` does not expand a `tree_truncated=true` snapshot; omit `filter` with `include_text=true` to read surrounding tables, lists, or results (or use `filter=\"Hyperlink\"` and check the returned element kind to narrow to clickable titles/links), and fall back to `screenshot(full_screen=false)` if filtered lookups or a truncated snapshot do not reveal the content."
@@ -209,6 +220,22 @@ pub fn agent_tools_schema(
                         "submit": {"type": "boolean"}
                     },
                     "required": ["text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "request_human_help",
+                "description": "Pause execution and ask the user to complete a manual step (such as solving a CAPTCHA / human verification challenge, signing in / 2FA, or dismissing a blocking system prompt), then resume cleanly once the user confirms. NEVER attempt to bypass CAPTCHA or burn steps looping on a blocked screen — call this tool instead.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {"type": "string", "description": "Short label of what blocked progress (e.g. '网站人机验证', '需要登录账号', '弹窗无法关闭')"},
+                        "instruction": {"type": "string", "description": "Clear one-sentence instruction telling the user what to click/complete before clicking Continue"},
+                        "timeout_secs": {"type": "integer", "minimum": 15, "maximum": 180, "description": "Optional wait timeout in seconds (default 90)"}
+                    },
+                    "required": ["reason", "instruction"]
                 }
             }
         }),
@@ -431,9 +458,10 @@ pub fn agent_tools_schema(
     }
     // When an external slow-brain coding/office worker (`delegate_worker`) is configured,
     // keep KV-Dive focused as a lean fast-brain desktop/voice/GUI runtime and delegate
-    // file/script/office workflows cleanly to the worker. Expose built-in file/shell tools
-    // only in standalone mode (`!include_worker && include_shell`).
-    if include_shell && !include_worker {
+    // file/script/office workflows cleanly to the worker. Expose built-in safe file tools
+    // in standalone hybrid mode (`!include_worker && (include_files || include_shell)`), and
+    // gate shell execution strictly on `include_shell`.
+    if !include_worker && (include_files || include_shell) {
         let shell_hint = if cfg!(target_os = "windows") {
             "Run a guarded non-destructive local PowerShell command on Windows for fast local file organization, text/log processing, calculations, or local automation. Destructive deletes, formatting, system tampering, and remote download-exec pipes are blocked. Returns stdout, stderr, exit_code, cwd_created, cwd_modified, and open_files write-lock receipts."
         } else {
@@ -536,22 +564,24 @@ pub fn agent_tools_schema(
                 }
             }
         }));
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "run_command",
-                "description": shell_hint,
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": {"type": "string", "description": "Shell command or script to execute"},
-                        "cwd": {"type": "string", "description": "Optional working directory (defaults to active folder window or user home)"},
-                        "timeout_s": {"type": "integer", "description": "Optional timeout in seconds (1..60, default 20)"}
-                    },
-                    "required": ["command"]
+        if include_shell {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "run_command",
+                    "description": shell_hint,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string", "description": "Shell command or script to execute"},
+                            "cwd": {"type": "string", "description": "Optional working directory (defaults to active folder window or user home)"},
+                            "timeout_s": {"type": "integer", "description": "Optional timeout in seconds (1..60, default 20)"}
+                        },
+                        "required": ["command"]
+                    }
                 }
-            }
-        }));
+            }));
+        }
     }
     if include_worker {
         tools.push(json!({

@@ -24,7 +24,7 @@ pub(crate) use guardrails::{
     parse_and_validate_send_keys_chords, parse_window_bounds, visual_click_confirm_label,
 };
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
-pub use schema::{agent_tools_schema, AGENT_SYSTEM_PROMPT};
+pub use schema::{agent_tools_schema, agent_tools_schema_with_files, AGENT_SYSTEM_PROMPT};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{
     attach_ui_diff, attach_ui_diff_with_options, project_control_rows, resolve_window_arg,
@@ -1057,10 +1057,11 @@ impl AgentSession {
                 &sys,
                 AGENT_SEED_USER,
                 false,
-                Some(agent_tools_schema(
+                Some(agent_tools_schema_with_files(
                     cfg.worker.is_some(),
                     include_vision,
                     cfg.shell_actions,
+                    cfg.folder_actions,
                 )),
                 16,
                 cancel,
@@ -1215,7 +1216,12 @@ impl AgentSession {
         let dirty_reason = self.visual_dirty.take();
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
-        let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
+        let tools = agent_tools_schema_with_files(
+            cfg.worker.is_some(),
+            include_vision,
+            cfg.shell_actions,
+            cfg.folder_actions,
+        );
 
         let agent_anchor = match focused {
             Some(w) if self.history.is_empty() => {
@@ -1523,7 +1529,8 @@ impl AgentSession {
             }
         }
 
-        let mut unread_input_files = if cfg.shell_actions || cfg.worker.is_some() {
+        let mut unread_input_files =
+            if cfg.shell_actions || cfg.folder_actions || cfg.worker.is_some() {
             final_verify::extract_requested_input_files(
                 prompt,
                 default_cwd.as_deref(),
@@ -3470,6 +3477,19 @@ impl AgentSession {
                         let receipt_val = serde_json::from_str::<Value>(&out_text).ok();
                         let mut step_non_launch_succeeded = false;
                         if tc.name == "launch_app" {
+                            if let Some(launched_path) = serde_json::from_str::<Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|v| v.get("name").and_then(|x| x.as_str()).map(str::to_string))
+                            {
+                                let cleaned = launched_path.trim().trim_matches('"').trim_matches('\'');
+                                let p = std::path::Path::new(cleaned);
+                                if (cleaned.contains('\\') || cleaned.contains('/'))
+                                    && p.is_file()
+                                    && !open_doc_paths.iter().any(|x| x == cleaned)
+                                {
+                                    open_doc_paths.push(cleaned.to_string());
+                                }
+                            }
                             let reused_opt = receipt_val
                                 .as_ref()
                                 .and_then(|v| v.get("reused_existing").and_then(|x| x.as_bool()));
@@ -5704,6 +5724,7 @@ impl AgentSession {
                             action_key: rec_action_key.as_deref(),
                             scroll_direction: rec_scroll_dir,
                             screen_digest_unchanged,
+                            text_excerpt: &out_text,
                         },
                     ) {
                         tracing::info!(

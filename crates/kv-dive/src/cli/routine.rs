@@ -4,9 +4,10 @@ use anyhow::{bail, Result};
 use clap::Subcommand;
 use kv_core::audit::{AuditActionKind, AuditLogger, AuditOutcome, SnapshotStore};
 use kv_core::routine::{
-    default_routines_dir, expand_user_path, find_builtin_routine, list_all_routines,
-    load_routine_file, parse_param_assignments, resolve_routine, resolve_routine_by_id_or_path,
-    scaffold_routine, validate_routine, ResolvedStep, Routine,
+    default_routines_dir, distill_routine_from_run, expand_user_path, find_builtin_routine,
+    list_all_routines, load_last_run, load_routine_file, parse_param_assignments, resolve_routine,
+    resolve_routine_by_id_or_path, scaffold_routine, validate_routine, LastRunRecord, ResolvedStep,
+    Routine,
 };
 use kv_core::runtime::engine::DesktopEngine;
 use kv_core::types::EngineConfig;
@@ -55,6 +56,29 @@ pub enum RoutineCommand {
         /// Path to the routine JSON file to validate
         path: PathBuf,
         /// Output machine-readable JSON validation result
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save the most recently completed desktop run as a reusable parameterized routine
+    SaveLast {
+        /// New kebab-case routine ID (e.g. "weekly-budget-sync")
+        id: String,
+        /// Optional human-readable display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional voice/text trigger phrase (e.g. "同步本周预算")
+        #[arg(long)]
+        trigger: Option<String>,
+        /// Distill directly from an explicit prompt string instead of reading last_run.json
+        #[arg(long)]
+        from_prompt: Option<String>,
+        /// Output file path (defaults to user routines dir/<id>.json)
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
+        /// Overwrite output file if it already exists
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -323,6 +347,73 @@ pub async fn run_routine_command(cmd: RoutineCommand, cfg: &EngineConfig) -> Res
                 "  2. Dry-run : kv-dive routine run \"{}\" --dry-run",
                 dest.display()
             );
+            Ok(())
+        }
+        RoutineCommand::SaveLast {
+            id,
+            name,
+            trigger,
+            from_prompt,
+            output,
+            force,
+            json,
+        } => {
+            let record = match from_prompt {
+                Some(p) => LastRunRecord {
+                    spoken: p,
+                    ok: true,
+                    ..Default::default()
+                },
+                None => load_last_run()?,
+            };
+            let routine = distill_routine_from_run(
+                &id,
+                name.as_deref(),
+                trigger.as_deref(),
+                &record,
+            )?;
+            let dest = output
+                .unwrap_or_else(|| default_routines_dir().join(format!("{}.json", routine.id)));
+            if dest.exists() && !force {
+                bail!(
+                    "Output file '{}' already exists (pass --force to overwrite)",
+                    dest.display()
+                );
+            }
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let pretty = serde_json::to_string_pretty(&routine)?;
+            fs::write(&dest, format!("{}\n", pretty))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "id": routine.id,
+                        "name": routine.name,
+                        "path": dest.display().to_string(),
+                        "params": routine.params.len(),
+                        "steps": routine.steps.len(),
+                        "triggers": routine.triggers,
+                    }))?
+                );
+            } else {
+                println!(
+                    "[OK] Saved reusable routine '{}' ({} params, {} steps) -> {}",
+                    routine.id,
+                    routine.params.len(),
+                    routine.steps.len(),
+                    dest.display()
+                );
+                println!(
+                    "  Dry-run: kv-dive routine run \"{}\" --dry-run",
+                    routine.id
+                );
+                println!("  Run    : kv-dive routine run \"{}\"", routine.id);
+            }
             Ok(())
         }
         RoutineCommand::Validate { path, json } => {

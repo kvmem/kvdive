@@ -1,7 +1,8 @@
 use crate::grounding::resolve::resolve_target_window;
 pub use crate::planner::agent::VisualDirtyReason;
 use crate::planner::agent::{
-    agent_tools_schema, compaction_has_meaningful_reduction, sanitize_history_vec, AgentSession,
+    agent_tools_schema_with_files, compaction_has_meaningful_reduction, sanitize_history_vec,
+    AgentSession,
     AgentSlot, CompactionEnvOverrides, HistoryStats,
 };
 use crate::planner::fast::{route_fast_with_rows, warm_fast, FastOutcome};
@@ -1007,8 +1008,12 @@ impl DesktopEngine {
         let epoch_before = dirty_epoch.load(Ordering::Acquire);
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let agent_sys = AgentSession::system_prompt(&cfg, include_vision);
-        let agent_tools =
-            agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
+        let agent_tools = agent_tools_schema_with_files(
+            cfg.worker.is_some(),
+            include_vision,
+            cfg.shell_actions,
+            cfg.folder_actions,
+        );
         if let Some(old) = self.prewarm_handle.lock().await.take() {
             old.abort();
         }
@@ -1114,7 +1119,12 @@ impl DesktopEngine {
         let after_stats = HistoryStats::measure(&draft_history);
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = AgentSession::system_prompt(cfg, include_vision);
-        let tools = agent_tools_schema(cfg.worker.is_some(), include_vision, cfg.shell_actions);
+        let tools = agent_tools_schema_with_files(
+            cfg.worker.is_some(),
+            include_vision,
+            cfg.shell_actions,
+            cfg.folder_actions,
+        );
         let model = cfg.model.clone();
         let settle_ms = self.bg_compact_settle_ms.load(Ordering::Acquire);
         let bg_cancel = self.kv.begin_bg_compact().await;

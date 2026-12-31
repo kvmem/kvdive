@@ -395,6 +395,38 @@ pub enum RecoveryKind {
     ModalFocusSteal,
     ZeroChangeStrategySwitch,
     ScrollBoundaryExhaustion,
+    HumanHandoffNeeded,
+}
+
+/// Detect common anti-bot / CAPTCHA / human-verification interstitials in a window title or
+/// accessibility text snapshot (general patterns, zero site-name hardcoding).
+pub fn detect_human_verification_gate(title: &str, text_excerpt: &str) -> Option<&'static str> {
+    let combined = format!(
+        "{}\n{}",
+        title.to_ascii_lowercase(),
+        text_excerpt
+            .chars()
+            .take(2000)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    );
+    const PATTERNS: &[(&str, &str)] = &[
+        ("client challenge", "anti-bot client challenge"),
+        ("verify you are human", "human verification challenge"),
+        ("are you a robot", "CAPTCHA verification"),
+        ("captcha", "CAPTCHA verification"),
+        ("just a moment...", "browser verification gate"),
+        ("checking your browser", "browser verification gate"),
+        ("人机验证", "人机验证页面"),
+        ("安全验证", "安全验证页面"),
+        ("滑块验证", "滑块验证页面"),
+    ];
+    for &(needle, label) in PATTERNS {
+        if combined.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
 }
 
 /// Actionable recovery cue injected into the planner conversation on detected deadlock/stagnation.
@@ -435,6 +467,8 @@ pub struct RecoveryStepObservation<'a> {
     pub scroll_direction: Option<&'a str>,
     /// Whether the latest screen digest was unchanged compared to the previous capture.
     pub screen_digest_unchanged: bool,
+    /// Optional tool output or accessibility text excerpt for detecting human verification gates.
+    pub text_excerpt: &'a str,
 }
 
 /// General-purpose, zero-hardcoding runtime self-recovery detector.
@@ -445,12 +479,14 @@ pub struct RecoveryAdvisor {
     pending_modal_id: String,
     focus_fail_streak: usize,
     last_modal_notified_id: String,
+    last_gate_notified_key: String,
 
     last_zero_tool: String,
     last_zero_click: Option<(i32, i32)>,
     last_zero_key: String,
     zero_change_streak: usize,
     zero_change_notified: bool,
+    handoff_escalated: bool,
 
     last_scroll_dir: String,
     scroll_stagnant_streak: usize,
@@ -485,6 +521,26 @@ impl RecoveryAdvisor {
         obs: &RecoveryStepObservation<'_>,
     ) -> Option<RecoveryIntervention> {
         let mut intervention: Option<RecoveryIntervention> = None;
+
+        // --- 0. Human Verification / CAPTCHA Gate Detection ---
+        if obs.tool_name != "request_human_help" {
+            if let Some(gate_label) =
+                detect_human_verification_gate(obs.active_window_title, obs.text_excerpt)
+            {
+                let gate_key = format!("{}|{}", obs.active_window_id, gate_label);
+                if gate_key != self.last_gate_notified_key {
+                    self.last_gate_notified_key = gate_key;
+                    intervention = Some(RecoveryIntervention {
+                        kind: RecoveryKind::HumanHandoffNeeded,
+                        cue: format!(
+                            "[RECOVERY — HUMAN HANDOFF]: Detected {} on the current screen. NEVER attempt to bypass CAPTCHA or repeat clicks on this gate — immediately call `request_human_help(reason=\"{}\", instruction=\"...\")` to pause for the user (or stop and report clearly if handoff is unavailable).",
+                            gate_label, gate_label
+                        ),
+                        escalate_tier: true,
+                    });
+                }
+            }
+        }
 
         // --- 1. Modal / Focus-Steal Deadlock Detection ---
         if obs.focus_failed {
@@ -674,6 +730,17 @@ impl RecoveryAdvisor {
                         ),
                         escalate_tier: true,
                     });
+                } else if self.zero_change_streak >= 3
+                    && self.zero_change_notified
+                    && !self.handoff_escalated
+                    && intervention.is_none()
+                {
+                    self.handoff_escalated = true;
+                    intervention = Some(RecoveryIntervention {
+                        kind: RecoveryKind::HumanHandoffNeeded,
+                        cue: "[RECOVERY — HUMAN HANDOFF]: Repeated interaction attempts still produced zero change after switching strategy. Instead of burning remaining steps, call `request_human_help` to let the user unblock this control/dialog and then resume.".to_string(),
+                        escalate_tier: true,
+                    });
                 }
             } else {
                 self.reset_zero_change_state();
@@ -700,6 +767,7 @@ impl RecoveryAdvisor {
         self.last_zero_key.clear();
         self.zero_change_streak = 0;
         self.zero_change_notified = false;
+        self.handoff_escalated = false;
     }
 }
 
@@ -1343,6 +1411,32 @@ mod tests {
             .expect("repeated zero-change shortcut must trigger strategy switch");
         assert_eq!(hit.kind, RecoveryKind::ZeroChangeStrategySwitch);
         assert!(hit.cue.contains("ctrl+s"));
+
+        // A 3rd consecutive zero-change escalates to HumanHandoffNeeded once.
+        let handoff = adv
+            .observe_step(&RecoveryStepObservation {
+                tool_name: "send_keys",
+                action_key: Some("ctrl+s"),
+                active_window_id: "w1",
+                ..Default::default()
+            })
+            .expect("3rd zero-change must escalate to human handoff");
+        assert_eq!(handoff.kind, RecoveryKind::HumanHandoffNeeded);
+        assert!(handoff.cue.contains("request_human_help"));
+
+        // Bot-check / CAPTCHA interstitial immediately triggers HumanHandoffNeeded.
+        let mut adv2 = RecoveryAdvisor::new(Some("w2"), Some((1280, 800)));
+        let gate_hit = adv2
+            .observe_step(&RecoveryStepObservation {
+                tool_name: "inspect_window",
+                active_window_id: "w2",
+                active_window_title: "Client Challenge - Google Chrome",
+                text_excerpt: "Please verify you are human to continue",
+                ..Default::default()
+            })
+            .expect("anti-bot interstitial must trigger immediate human handoff");
+        assert_eq!(gate_hit.kind, RecoveryKind::HumanHandoffNeeded);
+        assert!(gate_hit.cue.contains("request_human_help"));
     }
 
     #[test]

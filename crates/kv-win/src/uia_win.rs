@@ -1238,6 +1238,14 @@ pub(crate) fn requires_real_input_for_set_value(window_class: &str) -> bool {
     c == "#32770" || c.to_ascii_lowercase().starts_with("bosa_sdm")
 }
 
+/// Editable `ComboBox` controls across Win32, Office ribbon/Name Box (`NetUIHWND`), and
+/// Chromium frequently accept `ValuePattern::SetValue` on the outer wrapper without firing
+/// their internal edit/navigation handlers (`CBN_EDITCHANGE` / Enter jump). Route non-empty
+/// fills through real focus + `Ctrl+A` + paste + Enter instead.
+pub(crate) fn control_type_requires_real_input(control_type_id: i32) -> bool {
+    control_type_id == UIA_ComboBoxControlTypeId.0
+}
+
 fn set_value_sync(
     auto: &IUIAutomation,
     rid_cache_req: Option<&IUIAutomationCacheRequest>,
@@ -1255,6 +1263,13 @@ fn set_value_sync(
     let Some(el) = find_cached_or_walk(auto, rid_cache_req, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
     };
+    if !text.is_empty() {
+        if let Ok(ct) = unsafe { el.CurrentControlType() } {
+            if control_type_requires_real_input(ct.0) {
+                return Ok((false, None));
+            }
+        }
+    }
     let halo = element_halo(&el, "输入");
     unsafe {
         let _ = el.SetFocus();
@@ -2073,5 +2088,11 @@ mod tests {
             "ApplicationFrameWindow"
         ));
         assert!(!super::requires_real_input_for_set_value(""));
+        assert!(super::control_type_requires_real_input(
+            super::UIA_ComboBoxControlTypeId.0
+        ));
+        assert!(!super::control_type_requires_real_input(
+            super::UIA_EditControlTypeId.0
+        ));
     }
 }

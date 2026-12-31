@@ -11,8 +11,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
-    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    BHID_EnumItems, FindExecutableW, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
+    ShellExecuteW, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -199,13 +199,65 @@ fn normalize_win_path_key(raw: &str) -> String {
 
 fn is_transient_splash_title(title: &str) -> bool {
     let t = title.trim().to_ascii_lowercase();
+    let base = t.split(" - ").next().unwrap_or(&t).trim();
     t.is_empty()
+        || matches!(
+            base,
+            "" | "untitled" | "about:blank" | "new tab" | "新标签页"
+        )
         || t.starts_with("opening")
         || t.starts_with("starting")
         || t.starts_with("loading")
         || t.contains("正在打开")
         || t.contains("正在启动")
         || t.contains("正在加载")
+}
+
+/// Ask Windows for the default executable registered to open `local_path` and return its
+/// lowercase file stem (e.g. `"soffice"`, `"notepad"`), with zero hardcoded app names.
+fn resolve_associated_exe_stem(local_path: &Path) -> Option<String> {
+    if local_path.is_dir() {
+        return Some("explorer".to_string());
+    }
+    let path_w = HSTRING::from(local_path.to_string_lossy().as_ref());
+    let mut out_buf = [0u16; 260];
+    let res = unsafe { FindExecutableW(PCWSTR(path_w.as_ptr()), PCWSTR::null(), &mut out_buf) };
+    if (res.0 as isize) <= 32 {
+        return None;
+    }
+    let nul = out_buf.iter().position(|&c| c == 0).unwrap_or(out_buf.len());
+    let exe_str = String::from_utf16_lossy(&out_buf[..nul]);
+    let stem = Path::new(exe_str.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .trim()
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+fn window_matches_expected_exe(w: &WindowInfo, expected_stem: &str) -> bool {
+    let want = expected_stem.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return true;
+    }
+    let name_stem = Path::new(w.name.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(w.name.trim())
+        .to_ascii_lowercase();
+    if name_stem == want {
+        return true;
+    }
+    let exe_stem = Path::new(w.exe.trim())
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !exe_stem.is_empty() && exe_stem == want
 }
 
 fn window_matches_local_path(w: &WindowInfo, target_path: &Path, label: Option<&str>) -> bool {
@@ -258,6 +310,7 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
             return Ok(Some(existing.clone()));
         }
         let before_ids: HashSet<String> = before.iter().map(|w| w.id.clone()).collect();
+        let expected_exe_stem = resolve_associated_exe_stem(&local_path);
         let target_w = HSTRING::from(local_path.to_string_lossy().as_ref());
         let res = unsafe {
             ShellExecuteW(
@@ -302,11 +355,15 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
                             && !w.min
                             && !before_ids.contains(&w.id)
                             && !is_transient_splash_title(&w.title)
+                            && expected_exe_stem
+                                .as_deref()
+                                .map(|stem| window_matches_expected_exe(w, stem))
+                                .unwrap_or(true)
                     })
                     .cloned();
             }
-            // If we have a non-splash new window and no label to match (or after 6s grace),
-            // return it cleanly without waiting the full 18s.
+            // If we have a non-splash new window from the associated executable and no label
+            // to match (or after 6s grace), return it cleanly without waiting the full 18s.
             if let Some(ref fb) = fallback_new {
                 if label.is_none()
                     || deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(12)
@@ -523,7 +580,26 @@ mod tests {
         assert!(is_transient_splash_title(""));
         assert!(is_transient_splash_title("正在打开 - Document"));
         assert!(is_transient_splash_title("Opening - App"));
+        assert!(is_transient_splash_title("Untitled - Google Chrome"));
+        assert!(is_transient_splash_title("about:blank - Google Chrome"));
         assert!(!is_transient_splash_title("plan_v1 - Document"));
+
+        let w_excel = WindowInfo {
+            id: "6".into(),
+            name: "EXCEL".into(),
+            exe: r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE".into(),
+            title: "paper_tracker - Excel".into(),
+            ..Default::default()
+        };
+        let w_chrome = WindowInfo {
+            id: "7".into(),
+            name: "chrome".into(),
+            exe: r"C:\Program Files\Google\Chrome\Application\chrome.exe".into(),
+            title: "arXiv - Google Chrome".into(),
+            ..Default::default()
+        };
+        assert!(window_matches_expected_exe(&w_excel, "excel"));
+        assert!(!window_matches_expected_exe(&w_chrome, "excel"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

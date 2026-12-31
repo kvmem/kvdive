@@ -557,7 +557,358 @@ pub fn builtin_routines() -> Vec<Routine> {
                 },
             ],
         },
+        Routine {
+            id: "cross-app-brief-sync".into(),
+            name: "Cross-App Brief & Spreadsheet Sync".into(),
+            description: "Read updates from a local note, reconcile numbers in a spreadsheet, update a Word brief, and export a PDF with pre-edit snapshots.".into(),
+            version: "1.0.0".into(),
+            triggers: vec![
+                "cross app brief sync".into(),
+                "跨软件简报同步".into(),
+                "同步表格和文档简报".into(),
+            ],
+            params: vec![
+                RoutineParam {
+                    name: "source_note".into(),
+                    param_type: ParamType::Path,
+                    description: "Plain-text or Markdown note containing updated numbers and codes.".into(),
+                    default: Some("~/KV-Dive-Workspace/ops_update.txt".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "workbook_path".into(),
+                    param_type: ParamType::Path,
+                    description: "Spreadsheet workbook (.xlsx) to update and recalculate.".into(),
+                    default: Some("~/KV-Dive-Workspace/budget.xlsx".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "brief_docx".into(),
+                    param_type: ParamType::Path,
+                    description: "Word brief (.docx) to update with the reconciled totals.".into(),
+                    default: Some("~/KV-Dive-Workspace/summary.docx".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "output_pdf".into(),
+                    param_type: ParamType::Path,
+                    description: "Destination PDF export path.".into(),
+                    default: Some("~/KV-Dive-Workspace/summary.pdf".into()),
+                    required: false,
+                },
+            ],
+            confirm_before_run: true,
+            steps: vec![
+                RoutineStep::Snapshot {
+                    paths: vec!["{{workbook_path}}".into(), "{{brief_docx}}".into()],
+                },
+                RoutineStep::AgentStep {
+                    prompt: "Read {{source_note}} to get the latest figure and reference code, then open {{workbook_path}} in the spreadsheet editor, apply the update, ensure the total SUM formula is recalculated, and save the workbook.".into(),
+                    timeout_sec: 180,
+                },
+                RoutineStep::AgentStep {
+                    prompt: "Open {{brief_docx}} in Word, fill in the reconciled total from {{workbook_path}} and the reference code from {{source_note}}, save {{brief_docx}}, and export it as PDF to {{output_pdf}}.".into(),
+                    timeout_sec: 180,
+                },
+                RoutineStep::CheckFile {
+                    path: "{{output_pdf}}".into(),
+                    must_exist: true,
+                    non_empty: true,
+                },
+            ],
+        },
     ]
+}
+
+/// Persisted metadata for the most recent completed desktop turn, used by
+/// `kv-dive routine save-last` to distill a reusable parameterized workflow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastRunRecord {
+    pub spoken: String,
+    #[serde(default)]
+    pub reply: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub ok: bool,
+}
+
+/// Default on-disk path for persisting the latest completed turn (`last_run.json`).
+pub fn default_last_run_path() -> PathBuf {
+    default_routines_dir()
+        .parent()
+        .map(|p| p.join("last_run.json"))
+        .unwrap_or_else(|| PathBuf::from("last_run.json"))
+}
+
+pub fn save_last_run(record: &LastRunRecord) -> Result<PathBuf> {
+    save_last_run_to(&default_last_run_path(), record)
+}
+
+pub fn save_last_run_to(path: &Path, record: &LastRunRecord) -> Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let body = serde_json::to_string_pretty(record)?;
+    fs::write(path, format!("{}\n", body))?;
+    Ok(path.to_path_buf())
+}
+
+pub fn load_last_run() -> Result<LastRunRecord> {
+    load_last_run_from(&default_last_run_path())
+}
+
+pub fn load_last_run_from(path: &Path) -> Result<LastRunRecord> {
+    let raw = fs::read_to_string(path).with_context(|| {
+        format!(
+            "No recent run recorded at '{}' (run a task first or pass --from-prompt)",
+            path.display()
+        )
+    })?;
+    serde_json::from_str(&raw).with_context(|| format!("Invalid last_run JSON at '{}'", path.display()))
+}
+
+fn extract_unique_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in text.split_whitespace() {
+        let cleaned = tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '。' | '，' | '、' | '`'
+            )
+        });
+        if (cleaned.starts_with("https://") || cleaned.starts_with("http://"))
+            && cleaned.len() > 10
+            && !out.iter().any(|u| u == cleaned)
+        {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+fn extract_unique_local_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // Split on whitespace and CJK/ASCII delimiters while preserving Windows drive colons and backslashes.
+    for tok in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '，' | '。' | '、' | '；' | '（' | '）' | '“' | '”'
+            )
+    }) {
+        let t = tok.trim();
+        if t.len() < 4 || t.contains("://") {
+            continue;
+        }
+        let is_win_abs = t.len() >= 4
+            && t.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes()[1] == b':'
+            && matches!(t.as_bytes()[2], b'\\' | b'/');
+        let is_unix_abs = (t.starts_with('/') || t.starts_with("~/")) && t.contains('.');
+        if (is_win_abs || is_unix_abs) && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+fn split_prompt_stages(prompt: &str) -> Vec<String> {
+    let mut stages: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in prompt.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let starts_numbered = t.len() >= 3
+            && t.as_bytes()[0].is_ascii_digit()
+            && matches!(t.as_bytes()[1], b'.' | b')')
+            && (t.as_bytes()[2] == b' ' || !t.as_bytes()[2].is_ascii_digit());
+        if starts_numbered {
+            if !cur.is_empty() {
+                stages.push(cur.trim().to_string());
+                cur.clear();
+            }
+            cur.push_str(t);
+        } else {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(t);
+        }
+    }
+    if !cur.is_empty() {
+        stages.push(cur.trim().to_string());
+    }
+    // Keep numbered stages only when there are 2..=5 distinct steps; otherwise keep one cohesive step.
+    if (2..=5).contains(&stages.len()) && stages.iter().all(|s| s.chars().count() >= 10) {
+        // Merge a short preamble line (e.g. "请完成以下任务：") into the first numbered step.
+        if !stages[0].as_bytes().first().is_some_and(u8::is_ascii_digit) && stages.len() >= 3 {
+            let head = stages.remove(0);
+            stages[0] = format!("{} {}", head, stages[0]);
+        }
+        stages
+    } else {
+        vec![prompt.trim().to_string()]
+    }
+}
+
+/// Distill a completed desktop run (`LastRunRecord`) into a schema-valid, parameterized,
+/// reusable [`Routine`] with typed path/URL parameters, pre-edit file snapshots, semantic
+/// stage prompts (zero brittle pixel macros), and post-run deliverable `CheckFile` assertions.
+pub fn distill_routine_from_run(
+    id: &str,
+    name: Option<&str>,
+    trigger: Option<&str>,
+    record: &LastRunRecord,
+) -> Result<Routine> {
+    validate_identifier(id, "routine id")?;
+    let spoken = record.spoken.trim();
+    if spoken.is_empty() {
+        bail!("Cannot distill a routine from an empty prompt");
+    }
+
+    let mut all_urls = extract_unique_urls(spoken);
+    for u in &record.urls {
+        let u = u.trim();
+        if (u.starts_with("https://") || u.starts_with("http://"))
+            && !all_urls.iter().any(|x| x == u)
+        {
+            all_urls.push(u.to_string());
+        }
+    }
+
+    let mut all_paths = extract_unique_local_paths(spoken);
+    for p in &record.touched_files {
+        let p = p.trim();
+        if !p.is_empty() && !all_paths.iter().any(|x| x == p) {
+            all_paths.push(p.to_string());
+        }
+    }
+
+    let mut params: Vec<RoutineParam> = Vec::new();
+    let mut parameterized_prompt = spoken.to_string();
+    let mut snapshot_placeholders: Vec<String> = Vec::new();
+    let mut output_check_placeholders: Vec<String> = Vec::new();
+
+    for (idx, url) in all_urls.iter().take(4).enumerate() {
+        let pname = if idx == 0 {
+            "target_url".to_string()
+        } else {
+            format!("target_url_{}", idx + 1)
+        };
+        if parameterized_prompt.contains(url) {
+            parameterized_prompt =
+                parameterized_prompt.replace(url, &format!("{{{{{}}}}}", pname));
+            params.push(RoutineParam {
+                name: pname,
+                param_type: ParamType::String,
+                description: format!("Target web URL #{} captured from run.", idx + 1),
+                default: Some(url.clone()),
+                required: false,
+            });
+        }
+    }
+
+    for (idx, path_str) in all_paths.iter().take(6).enumerate() {
+        if !parameterized_prompt.contains(path_str) {
+            continue;
+        }
+        let p = Path::new(path_str);
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_output_like = matches!(ext.as_str(), "pdf" | "html" | "md")
+            || path_str.to_ascii_lowercase().contains("out")
+            || path_str.to_ascii_lowercase().contains("summary")
+            || path_str.to_ascii_lowercase().contains("brief");
+        let pname = format!("file_{}", idx + 1);
+        let placeholder = format!("{{{{{}}}}}", pname);
+        parameterized_prompt = parameterized_prompt.replace(path_str, &placeholder);
+        params.push(RoutineParam {
+            name: pname,
+            param_type: ParamType::Path,
+            description: format!(
+                "Local path captured from run ({}).",
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path_str)
+            ),
+            default: Some(path_str.clone()),
+            required: false,
+        });
+        if matches!(ext.as_str(), "xlsx" | "docx" | "pptx" | "csv" | "txt" | "md" | "json")
+            && snapshot_placeholders.len() < 4
+        {
+            snapshot_placeholders.push(placeholder.clone());
+        }
+        if is_output_like && output_check_placeholders.len() < 2 {
+            output_check_placeholders.push(placeholder);
+        }
+    }
+
+    let mut steps: Vec<RoutineStep> = Vec::new();
+    if !snapshot_placeholders.is_empty() {
+        steps.push(RoutineStep::Snapshot {
+            paths: snapshot_placeholders,
+        });
+    }
+
+    let stages = split_prompt_stages(&parameterized_prompt);
+    let per_stage_timeout = if stages.len() >= 2 { 180 } else { 240 };
+    for stage in stages {
+        steps.push(RoutineStep::AgentStep {
+            prompt: stage,
+            timeout_sec: per_stage_timeout,
+        });
+    }
+
+    for out_ph in output_check_placeholders {
+        steps.push(RoutineStep::CheckFile {
+            path: out_ph,
+            must_exist: true,
+            non_empty: true,
+        });
+    }
+
+    let display_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Saved Routine ({})", id));
+    let mut triggers = vec![id.replace('-', " ")];
+    if let Some(t) = trigger.map(str::trim).filter(|s| !s.is_empty()) {
+        if !triggers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            triggers.insert(0, t.to_string());
+        }
+    }
+
+    let routine = Routine {
+        id: id.to_string(),
+        name: display_name,
+        description: format!(
+            "Distilled reusable workflow from completed desktop run ({} observed actions).",
+            record.steps.len()
+        ),
+        version: "1.0.0".into(),
+        triggers,
+        params,
+        confirm_before_run: true,
+        steps,
+    };
+    if let Err(errs) = validate_routine(&routine) {
+        bail!("Distilled routine failed validation: {}", errs.join("; "));
+    }
+    Ok(routine)
 }
 
 /// Find a built-in routine template by its exact ID (case-insensitive).
@@ -1100,7 +1451,7 @@ mod tests {
     #[test]
     fn all_six_builtin_routines_pass_schema_validation() {
         let builtins = builtin_routines();
-        assert_eq!(builtins.len(), 6);
+        assert_eq!(builtins.len(), 7);
         let ids: Vec<&str> = builtins.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1111,6 +1462,7 @@ mod tests {
                 "doc-batch-polish",
                 "ui-smoke-verify",
                 "workspace-triage",
+                "cross-app-brief-sync",
             ]
         );
         for r in &builtins {
@@ -1253,7 +1605,7 @@ mod tests {
         .unwrap();
 
         let all = list_all_routines(Some(&dir));
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), builtin_routines().len() + 1);
         let mb = all
             .iter()
             .find(|(r, _, _)| r.id == "morning-briefing")
@@ -1287,5 +1639,52 @@ mod tests {
         let plan = resolve_routine(&routine, &params).expect("resolve sample routine.json");
         assert_eq!(plan.id, "weekly-status-brief");
         assert_eq!(plan.steps.len(), 4);
+    }
+
+    #[test]
+    fn distill_routine_from_run_extracts_paths_urls_snapshots_and_validates() {
+        let rec = LastRunRecord {
+            spoken: "请完成跨软件汇总：\n1. 从 https://arxiv.org/list/cs.AI/recent 读取最新论文编号和标题；\n2. 用 Excel 打开 C:\\work\\paper_tracker.xlsx 写入记录并保存；\n3. 用 Word 打开 C:\\work\\reading_brief.docx 更新后导出 C:\\work\\reading_brief.pdf。".into(),
+            reply: "已完成整理并导出 PDF。".into(),
+            steps: vec!["inspect_window".into(), "launch_app".into(), "send_keys".into()],
+            touched_files: vec![],
+            urls: vec![],
+            ok: true,
+        };
+        let routine = distill_routine_from_run(
+            "arxiv-weekly-sync",
+            Some("arXiv 周报联动"),
+            Some("同步本周论文简报"),
+            &rec,
+        )
+        .expect("distill must produce a schema-valid routine");
+        validate_routine(&routine).expect("distilled routine must validate cleanly");
+        assert_eq!(routine.id, "arxiv-weekly-sync");
+        assert!(routine
+            .params
+            .iter()
+            .any(|p| p.name == "target_url" && p.param_type == ParamType::String));
+        assert!(routine.params.iter().filter(|p| p.param_type == ParamType::Path).count() == 3);
+        assert!(matches!(routine.steps.first(), Some(RoutineStep::Snapshot { .. })));
+        assert!(matches!(routine.steps.last(), Some(RoutineStep::CheckFile { .. })));
+
+        // Re-running with overridden parameter resolves cleanly
+        let overrides = parse_param_assignments(&[
+            "file_3=C:\\work\\q1_brief.pdf".into(),
+        ])
+        .unwrap();
+        let resolved = resolve_routine(&routine, &overrides).expect("resolve with override");
+        let has_override_check = resolved.steps.iter().any(|s| match s {
+            ResolvedStep::CheckFile { path, .. } => path == "C:\\work\\q1_brief.pdf",
+            _ => false,
+        });
+        assert!(has_override_check);
+
+        // Save/load roundtrip of LastRunRecord
+        let tmp = std::env::temp_dir().join(format!("kv-lastrun-{}.json", uuid::Uuid::new_v4()));
+        save_last_run_to(&tmp, &rec).unwrap();
+        let loaded = load_last_run_from(&tmp).unwrap();
+        assert_eq!(loaded, rec);
+        let _ = fs::remove_file(&tmp);
     }
 }

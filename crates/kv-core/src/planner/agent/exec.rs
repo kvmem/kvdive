@@ -115,6 +115,59 @@ fn looks_like_nav_url(text: &str) -> bool {
     t.starts_with("http://") || t.starts_with("https://")
 }
 
+/// Detect a bare `about:blank` browser window where Chromium/Edge leaves keyboard focus on
+/// the empty document body rather than the address bar.
+pub(crate) fn is_about_blank_title(title: &str) -> bool {
+    let base = title
+        .split(" - ")
+        .next()
+        .unwrap_or(title)
+        .trim()
+        .to_ascii_lowercase();
+    base == "about:blank"
+}
+
+/// Resolve the local file path backing `w` for objective post-`Ctrl+S` save verification.
+/// Prefers `w.doc_path`; when absent (common on Windows Office windows), falls back to a
+/// unique existing path in `open_doc_paths` whose file stem appears in `w.title`.
+pub(crate) fn resolve_save_target_path(
+    w: &WindowInfo,
+    open_doc_paths: &[String],
+) -> Option<std::path::PathBuf> {
+    if let Some(dp) = w.doc_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(dp));
+    }
+    let title_low = w.title.trim().to_ascii_lowercase();
+    if title_low.is_empty() {
+        return None;
+    }
+    let mut matches: Vec<std::path::PathBuf> = Vec::new();
+    for raw in open_doc_paths {
+        let p = std::path::Path::new(raw.trim());
+        if !p.is_file() {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem_low = stem.trim().to_ascii_lowercase();
+        if stem_low.len() >= 2 && title_low.contains(&stem_low) && !matches.iter().any(|m| m == p) {
+            matches.push(p.to_path_buf());
+        }
+    }
+    if matches.len() == 1 {
+        matches.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn stat_file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    Some((mtime, meta.len()))
+}
+
 /// Detect a single text payload that packs two or more spreadsheet-style formulas (`=...`)
 /// separated by newlines (e.g. `"=SUM(B2:B4)\n=SUM(C2:C4)"`). Dispatching multi-line formulas
 /// in one keystroke/paste call commits into unintended adjacent rows in spreadsheet grids.
@@ -247,6 +300,16 @@ pub(crate) fn build_uncommitted_grid_input_hint(
         );
     }
     if looks_like_bare_cell_ref(raw) {
+        let focused_is_named_address_box = focused_control.is_some_and(|fc| {
+            let low = fc.to_ascii_lowercase();
+            low.contains("name box") || low.contains("名称框")
+        });
+        if focused_is_named_address_box {
+            return Some(format!(
+                "Typed cell address '{}' into the Name Box without Enter — press Enter FIRST to jump to cell {} before typing any cell value, or the next text will concatenate onto '{}' in the Name Box.",
+                raw, raw, raw
+            ));
+        }
         let focused_is_input = focused_control.is_some_and(|fc| {
             let low = fc.to_ascii_lowercase();
             low.contains(" edit ")
@@ -2365,6 +2428,14 @@ pub(super) async fn execute_agent_tool(
                     );
                 }
             }
+            let save_target_path = if is_save {
+                resolve_save_target_path(&w, open_doc_paths)
+            } else {
+                None
+            };
+            let save_stamp_before = save_target_path
+                .as_deref()
+                .and_then(stat_file_stamp);
             let is_clipboard_stage_only = !chords.is_empty()
                 && chords.iter().all(|(k, m)| {
                     is_ctrl_mod(m)
@@ -2382,6 +2453,8 @@ pub(super) async fn execute_agent_tool(
             let mut after_title = w.title.clone();
             let mut after_wid = w.id.clone();
             let mut after_win: Option<WindowInfo> = None;
+            let mut saved_file_verified = false;
+            let mut saved_file_bytes: Option<u64> = None;
             if ok {
                 if is_save {
                     for wait_ms in [150u64, 200, 250] {
@@ -2396,10 +2469,22 @@ pub(super) async fn execute_agent_tool(
                             after_wid = aw.id.clone();
                             after_win = Some(aw);
                         }
+                        if let Some(ref sp) = save_target_path {
+                            if let Some((after_m, after_len)) = stat_file_stamp(sp) {
+                                let advanced = match save_stamp_before {
+                                    Some((before_m, _)) => after_m > before_m,
+                                    None => true,
+                                };
+                                if advanced {
+                                    saved_file_verified = true;
+                                    saved_file_bytes = Some(after_len);
+                                }
+                            }
+                        }
                         let switched = after_win
                             .as_ref()
                             .is_some_and(|aw| !aw.same_identity(&w));
-                        if switched || after_title != w.title {
+                        if switched || after_title != w.title || saved_file_verified {
                             break;
                         }
                     }
@@ -2481,11 +2566,11 @@ pub(super) async fn execute_agent_tool(
                 }
             }
             set_trace_observed(&mut trace, after_win.as_ref());
-            let active_window_changed = after_win
+            let mut active_window_changed = after_win
                 .as_ref()
                 .map(|aw| !aw.same_identity(&w))
                 .unwrap_or(!after_wid.is_empty() && after_wid != w.id);
-            let title_changed = !active_window_changed && after_title != w.title;
+            let mut title_changed = !active_window_changed && after_title != w.title;
             let mut shortcut_visual_changed: Option<bool> = None;
             if ok && measure_mod_visual {
                 if title_changed || active_window_changed {
@@ -2502,6 +2587,52 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
+            // Some desktop suites (e.g. Office Find/Replace `Ctrl+H` SDM dialogs) take ~350-450ms
+            // to spawn and activate a separate child modal HWND owned by the same PID. On a
+            // zero-change modifier shortcut, run one extra all-windows check before declaring noop.
+            let mut modal_dialog_controls: Option<Vec<String>> = None;
+            if ok
+                && measure_mod_visual
+                && !title_changed
+                && !active_window_changed
+                && shortcut_visual_changed == Some(false)
+                && w.pid != 0
+            {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                if let Ok(all_wins) = backend.list_windows(false, false).await {
+                    let child_modal = all_wins
+                        .iter()
+                        .find(|cand| {
+                            !cand.min
+                                && !cand.is_self_window()
+                                && !cand.same_identity(&w)
+                                && (cand.active || cand.pid == w.pid)
+                        })
+                        .cloned();
+                    if let Some(mw) = child_modal {
+                        if mw.active || mw.pid == w.pid {
+                            after_title = mw.title.clone();
+                            after_wid = mw.id.clone();
+                            after_win = Some(mw.clone());
+                            set_trace_observed(&mut trace, after_win.as_ref());
+                            active_window_changed = true;
+                            title_changed = false;
+                            shortcut_visual_changed = Some(true);
+                            if let Ok(snap) = backend.read_uia(&mw, 120, 16, false).await {
+                                let ctrls: Vec<String> = snap
+                                    .elements
+                                    .iter()
+                                    .take(24)
+                                    .map(|e| format!("[{}] {} \"{}\"", e.key, e.kind, e.name))
+                                    .collect();
+                                if !ctrls.is_empty() {
+                                    modal_dialog_controls = Some(ctrls);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut receipt = json!({
                 "ok": ok,
                 "sent": if ok { chords.len() } else { 0 },
@@ -2513,11 +2644,49 @@ pub(super) async fn execute_agent_tool(
                 "active_window_id": after_wid,
                 "active_window_changed": active_window_changed,
             });
+            if saved_file_verified {
+                receipt["saved_file_verified"] = json!(true);
+                if let Some(ref sp) = save_target_path {
+                    receipt["saved_path"] = json!(sp.display().to_string());
+                }
+                if let Some(bytes) = saved_file_bytes {
+                    receipt["saved_bytes"] = json!(bytes);
+                }
+            }
+            if let Some(ctrls) = modal_dialog_controls {
+                receipt["dialog_controls"] = json!(ctrls);
+            }
             if let Some(vc) = shortcut_visual_changed {
                 receipt["visual_changed"] = json!(vc);
                 if !vc {
                     receipt["hint"] = json!(build_noop_shortcut_hint());
                 }
+            }
+            let bare_enter_only = !has_modifier
+                && chords.len() == 1
+                && matches!(
+                    chords[0].0.to_ascii_lowercase().as_str(),
+                    "enter" | "return"
+                );
+            if receipt.get("hint").is_none()
+                && ok
+                && bare_enter_only
+                && !title_changed
+                && !active_window_changed
+                && after_win
+                    .as_ref()
+                    .and_then(|aw| aw.control.as_deref())
+                    .or(w.control.as_deref())
+                    .is_some_and(|fc| {
+                        let low = fc.to_ascii_lowercase();
+                        low.contains("search")
+                            || low.contains("搜索")
+                            || low.contains("combobox")
+                    })
+            {
+                receipt["hint"] = json!(
+                    "Pressing Enter did not change the page/window title (an autocomplete dropdown may have absorbed Enter). Click the visible Search/Submit button directly via `act_control` or `click_point` instead of repeating Enter."
+                );
             }
             if receipt.get("hint").is_none() {
                 if let Some(dlg_hint) = build_file_dialog_path_error_hint(
@@ -2537,7 +2706,11 @@ pub(super) async fn execute_agent_tool(
                             "enter" | "return" | "tab" | "escape" | "esc"
                         )
                 });
-                let focused_hint = receipt.get("focused_control").and_then(|v| v.as_str());
+                let focused_hint = after_win
+                    .as_ref()
+                    .and_then(|aw| aw.control.as_deref())
+                    .or(w.control.as_deref())
+                    .or_else(|| receipt.get("focused_control").and_then(|v| v.as_str()));
                 if let Some(grid_hint) = build_uncommitted_grid_input_hint(
                     text_arg,
                     has_modifier,
@@ -2706,6 +2879,22 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             };
+            // When navigating from a bare `about:blank` browser window, Chromium leaves focus
+            // on the empty document body instead of the address bar. Auto-focus the address bar
+            // (`Ctrl+L`) right before pasting a URL so step-1 navigation lands cleanly.
+            let mut auto_focused_address_bar = false;
+            if submit
+                && is_about_blank_title(&baseline_title)
+                && looks_like_nav_url(text)
+                && !is_native_text_input_control(w.control.as_deref())
+                && backend
+                    .send_keys(&w, &[("l".into(), vec!["ctrl".into()])])
+                    .await
+                    .unwrap_or(false)
+            {
+                auto_focused_address_bar = true;
+                tokio::time::sleep(Duration::from_millis(65)).await;
+            }
             // Trust live keyboard focus inside the target window — never click arbitrary
             // UIA Document/Edit controls (which can steal focus from address bars or multi-field forms).
             // Pure visual/canvas windows route short single-line text via single-shot `\0lit:`;
@@ -2874,6 +3063,9 @@ pub(super) async fn execute_agent_tool(
             if cancelled_before_submit {
                 receipt["cancelled"] = json!(true);
             }
+            if auto_focused_address_bar {
+                receipt["auto_focused_address_bar"] = json!(true);
+            }
             if submit_dispatched && !title_changed && !active_window_changed {
                 let hint_msg = if looks_like_nav_url(text) {
                     "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Live webpages can take 1-2 seconds to load — inspect the window or take a screenshot before pressing Enter again or re-typing the URL."
@@ -2886,6 +3078,88 @@ pub(super) async fn execute_agent_tool(
                 receipt["error"] = json!(err);
             }
             (receipt.to_string(), None, !ok)
+        }
+        "request_human_help" => {
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("需要人工协助");
+            let instruction = args
+                .get("instruction")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("请完成当前界面所需的人工步骤后点击继续。");
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(90)
+                .clamp(15, 180);
+            if !cfg.confirm_destructive {
+                return (
+                    json!({
+                        "ok": false,
+                        "resumed": false,
+                        "handoff_unavailable": true,
+                        "reason": reason,
+                        "instruction": instruction,
+                        "hint": "Interactive human handoff is unavailable in unattended mode (DIVE_CONFIRM_GATE=0). Stop retrying the blocked page or action and clearly tell the user what manual step is needed."
+                    })
+                    .to_string(),
+                    None,
+                    false,
+                );
+            }
+            telemetry.observe(format!("等待人工协助 · {}", reason));
+            let dec = backend
+                .request_confirmation(&ConfirmRequest {
+                    action_label: format!("请协助处理：{}", reason),
+                    detail: instruction.to_string(),
+                    timeout_secs,
+                    target: None,
+                })
+                .await;
+            if dec == ConfirmDecision::Confirmed {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let active_after = query_active_window(backend).await;
+                set_trace_observed(&mut trace, active_after.as_ref());
+                return (
+                    json!({
+                        "ok": true,
+                        "resumed": true,
+                        "reason": reason,
+                        "active_window_id": active_after.as_ref().map(|w| w.id.clone()),
+                        "active_title": active_after.as_ref().map(|w| w.title.clone()),
+                        "hint": "User completed the manual step and resumed execution. Inspect the updated window (inspect_window or screenshot) and continue the remaining task."
+                    })
+                    .to_string(),
+                    None,
+                    false,
+                );
+            }
+            if dec == ConfirmDecision::Stopped {
+                cancel.cancel();
+            }
+            let dec_str = match dec {
+                ConfirmDecision::Cancelled => "cancelled",
+                ConfirmDecision::Stopped => "stopped",
+                ConfirmDecision::TimedOut => "timed_out",
+                ConfirmDecision::Confirmed => "confirmed",
+            };
+            (
+                json!({
+                    "ok": false,
+                    "resumed": false,
+                    "decision": dec_str,
+                    "reason": reason,
+                    "hint": "User declined or timed out on manual handoff. Stop retrying and report current verified progress clearly."
+                })
+                .to_string(),
+                None,
+                false,
+            )
         }
         "scroll" => {
             let wid = match parse_optional_window_id(args) {
@@ -4443,7 +4717,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
                     None,
@@ -4461,7 +4735,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
                     None,
@@ -4479,7 +4753,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
                     None,
@@ -4510,7 +4784,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
                     None,
@@ -4551,7 +4825,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
                     None,
@@ -4575,7 +4849,7 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "open_file" => {
-            if !cfg.shell_actions && cfg.worker.is_none() {
+            if !cfg.shell_actions && !cfg.folder_actions && cfg.worker.is_none() {
                 return (
                     "error: open_file is disabled by configuration".into(),
                     None,
@@ -4606,7 +4880,7 @@ pub(super) async fn execute_agent_tool(
                     true,
                 );
             }
-            if !cfg.shell_actions {
+            if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: URL fetch tool is disabled by configuration".into(),
                     None,
@@ -6008,5 +6282,40 @@ mod tests {
             "",
         )
         .is_none());
+
+        // When focus is explicitly on the Name Box, bare cell ref without Enter warns to press Enter first!
+        let nb_hint = build_uncommitted_grid_input_hint(
+            Some("B4"),
+            false,
+            false,
+            Some("/tmp/order_sheet.xlsx"),
+            Some("[42/1902342] Edit \"名称框\" value=\"B4\""),
+        )
+        .expect("Name Box cell ref without Enter should warn to press Enter first");
+        assert!(nb_hint.contains("Enter"));
+        assert!(nb_hint.contains("B4"));
+
+        // Blank-tab URL helper & post-Ctrl+S save path resolver
+        assert!(is_about_blank_title("about:blank - Google Chrome"));
+        assert!(is_about_blank_title("about:blank"));
+        assert!(!is_about_blank_title("New Tab - Google Chrome"));
+        assert!(!is_about_blank_title("GitHub - Google Chrome"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("kvdive_save_resolve_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let budget_path = tmp_dir.join("budget.xlsx");
+        let _ = std::fs::write(&budget_path, b"demo");
+        let excel_win = WindowInfo {
+            id: "100".into(),
+            title: "budget - Excel".into(),
+            doc_path: None,
+            ..Default::default()
+        };
+        let resolved = resolve_save_target_path(
+            &excel_win,
+            &[budget_path.display().to_string()],
+        );
+        assert_eq!(resolved.as_deref(), Some(budget_path.as_path()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
