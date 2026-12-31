@@ -22,4 +22,6 @@ pub use presets::{
     api_key_env_vars_for_endpoint, find_provider_preset, infer_provider_preset, ProviderPreset,
     PROVIDER_PRESETS,
 };
-pub use protocol::{is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode};
+pub use protocol::{
+    is_direct_local_or_private_url, is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode,
+};

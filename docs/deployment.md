@@ -122,7 +122,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
 
 > **Display server note**: Linux support targets X11 (Xorg / Xephyr). Verify `echo "$XDG_SESSION_TYPE"` prints `x11`.
 
-1. Unpack `kv-dive-v<VERSION>-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/kvmem/kvdive/releases) (or build from source with zero C `-dev` headers using `cargo build --release`).
+1. **One-line install or in-place upgrade** (downloads the latest Linux x64 release with SHA-256 verification, preserves `audio/` and `~/.config/kv-dive/settings.json`, creates `~/.local/bin/kv-dive` and a desktop entry):
+
+```bash
+# Latest GitHub Release (or pass --mirror / --preset openai / --skip-voice)
+bash scripts/install-linux.sh --mirror
+
+# Or upgrade in place from a local release build
+cargo build --release --locked --bin kv-dive
+bash scripts/install-linux.sh --local-binary target/release/kv-dive --skip-setup
+```
+
+   Or unpack `kv-dive-v<VERSION>-linux-x86_64.tar.gz` manually from [GitHub Releases](https://github.com/kvmem/kvdive/releases) (or build from source with zero C `-dev` headers using `cargo build --release`).
 2. Run `scripts/setup-linux.sh`:
 
 ```bash

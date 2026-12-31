@@ -119,13 +119,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 `
 
 > **显示服务器要求**：KV-Dive Linux 版基于 X11（Xorg / Xephyr）。请先确认 `echo "$XDG_SESSION_TYPE"` 为 `x11`（如果是 Ubuntu 默认 Wayland，请在登录界面右下角齿轮选择「Ubuntu on Xorg」）。
 
-1. **获取程序**（二选一）：
-   - **发布包（推荐）**：从 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 下载 `kv-dive-v<版本>-linux-x86_64.tar.gz` 并解压；
-   - **源码编译**（纯 Rust，无需任何 C `-dev` 头文件，仅需 Rust 1.85+）：
-     ```bash
-     cargo build --release
-     ```
-2. **运行一键安装脚本 `scripts/setup-linux.sh`**：
+1. **一键安装或原地无痛升级**（自动拉取最新 Linux x64 Release 并校验 SHA-256，保留已有 `audio/` 与 `~/.config/kv-dive/settings.json`，自动建立 `~/.local/bin/kv-dive` 软链与桌面快捷入口）：
+   ```bash
+   # 拉取最新 Release 安装/升级（可附加 --mirror / --preset openai / --skip-voice）
+   bash scripts/install-linux.sh --mirror
+
+   # 或从本地编译产物直接原地升级
+   cargo build --release --locked --bin kv-dive
+   bash scripts/install-linux.sh --local-binary target/release/kv-dive --skip-setup
+   ```
+   也可手动从 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 下载 `kv-dive-v<版本>-linux-x86_64.tar.gz` 并解压，或纯 Rust 源码编译（无需任何 C `-dev` 头文件，仅需 Rust 1.85+：`cargo build --release`）。
+2. **运行一键配置脚本 `scripts/setup-linux.sh`**：
 
 ```bash
 # 场景 1：本地模型 + 下载 0 显存本地语音包 + 安装桌面增强包（WebKit2 悬浮窗 / AT-SPI2 / PulseAudio）

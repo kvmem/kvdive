@@ -200,9 +200,17 @@ pub fn score_desktop_app(rec: &DesktopAppRecord, query: &str) -> i32 {
             best = best.max(id_score.min(100));
         }
     }
+    if rec.name.to_lowercase() == q {
+        best = best.max(115);
+    }
     for alias in &rec.aliases {
         let a = alias.to_lowercase();
         best = best.max(score_alias_match(&a, &q));
+    }
+    // Prefer real GUI desktop apps over `Terminal=true` CLI entries (e.g. `vim.desktop` with
+    // `GenericName=Text Editor`) when launching desktop applications without a terminal wrapper.
+    if rec.terminal && best > 0 {
+        best = (best - 30).max(1);
     }
     best
 }
@@ -212,11 +220,153 @@ pub fn desktop_app_dirs() -> Vec<PathBuf> {
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/usr/local/share/applications"),
         PathBuf::from("/var/lib/snapd/desktop/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
     ];
     if let Ok(home) = std::env::var("HOME") {
+        dirs.insert(
+            0,
+            PathBuf::from(&home).join(".local/share/flatpak/exports/share/applications"),
+        );
         dirs.insert(0, PathBuf::from(home).join(".local/share/applications"));
     }
     dirs
+}
+
+/// Normalize a POSIX file or directory path for exact equality matching across canonicalized and
+/// raw paths (strips quotes and trailing slashes, keeping `/` intact).
+pub fn normalize_posix_path_key(raw: &str) -> String {
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let resolved = Path::new(cleaned)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(cleaned));
+    let s = resolved.to_string_lossy();
+    if s == "/" {
+        "/".to_string()
+    } else {
+        s.trim_end_matches('/').to_string()
+    }
+}
+
+/// Resolve an existing local file or folder path from `launch_app` queries (`~/` expanded).
+/// Only accepts inputs that explicitly look like POSIX paths (`/`, `~/`, `./`, `../`, or contain
+/// `/`) so bare app names never accidentally match a same-named file in the working directory.
+pub fn resolve_existing_local_path(queries: &[&str]) -> Option<PathBuf> {
+    for raw in queries {
+        let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+        if cleaned.is_empty() || cleaned.contains("://") {
+            continue;
+        }
+        let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+            match std::env::var("HOME") {
+                Ok(home) if !home.is_empty() => PathBuf::from(home).join(rest),
+                _ => continue,
+            }
+        } else if cleaned == "~" {
+            match std::env::var("HOME") {
+                Ok(home) if !home.is_empty() => PathBuf::from(home),
+                _ => continue,
+            }
+        } else if cleaned.contains('/') {
+            PathBuf::from(cleaned)
+        } else {
+            continue;
+        };
+        if expanded.exists() {
+            return Some(expanded);
+        }
+    }
+    None
+}
+
+pub fn path_match_label(path: &Path) -> Option<String> {
+    let raw = if path.is_dir() {
+        path.file_name().and_then(|s| s.to_str())
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .or_else(|| path.file_name().and_then(|s| s.to_str()))
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn is_transient_splash_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    t.is_empty()
+        || t.starts_with("opening")
+        || t.starts_with("starting")
+        || t.starts_with("loading")
+        || t.contains("正在打开")
+        || t.contains("正在启动")
+        || t.contains("正在加载")
+}
+
+/// Check whether an open Linux desktop window already represents `target_path`.
+/// - For directories: requires an exact canonical `w.folder` match (NEVER bare basename fallback
+///   which would hijack a stale same-named folder window from another directory).
+/// - For files: prefers exact canonical `w.doc_path` equality; when `w.doc_path` is known and
+///   points elsewhere, returns `false`; otherwise matches filename/stem cleanly against `w.title`.
+pub fn window_matches_local_path(
+    w: &kv_core::types::WindowInfo,
+    target_path: &Path,
+    label: Option<&str>,
+) -> bool {
+    if w.is_self_window() || w.min {
+        return false;
+    }
+    let want = normalize_posix_path_key(&target_path.to_string_lossy());
+    if target_path.is_dir() {
+        if let Some(ref folder) = w.folder {
+            return normalize_posix_path_key(folder) == want;
+        }
+        return !want.is_empty() && w.title.contains(&want);
+    }
+    if let Some(ref dp) = w.doc_path {
+        return normalize_posix_path_key(dp) == want;
+    }
+    let title_low = w.title.to_lowercase();
+    if let Some(fname) = target_path.file_name().and_then(|s| s.to_str()) {
+        let fl = fname.trim().to_lowercase();
+        if fl.len() >= 2 && title_low.contains(&fl) {
+            return true;
+        }
+    }
+    if let Some(lbl) = label {
+        let ll = lbl.trim().to_lowercase();
+        if ll.len() >= 2 && score_alias_match(&title_low, &ll) >= 70 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn merged_xdg_data_dirs() -> String {
+    let base = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    let mut parts: Vec<String> = base
+        .split(':')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    for extra in [
+        "/var/lib/snapd/desktop",
+        "/var/lib/flatpak/exports/share",
+    ] {
+        if Path::new(extra).is_dir() && !parts.iter().any(|p| p == extra) {
+            parts.push(extra.to_string());
+        }
+    }
+    parts.join(":")
 }
 
 pub fn scan_desktop_records() -> Vec<DesktopAppRecord> {
@@ -342,8 +492,100 @@ pub fn launch_app_sync(
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    let queries: Vec<&str> = [Some(query), alt]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if queries.is_empty() {
+        return Ok(None);
+    }
+
     let before_wins = crate::windows_linux::list_windows_sync(false, false).unwrap_or_default();
     let before_ids: HashSet<String> = before_wins.iter().map(|w| w.id.clone()).collect();
+
+    // 0. Direct existing local file or folder path: reuse an exact matching open window or launch
+    //    via xdg-open with AT-SPI accessibility + Snap/Flatpak XDG_DATA_DIRS enabled.
+    if let Some(local_path) = resolve_existing_local_path(&queries) {
+        let label = path_match_label(&local_path);
+        if let Some(existing) = before_wins
+            .iter()
+            .find(|w| window_matches_local_path(w, &local_path, label.as_deref()))
+        {
+            let _ = crate::windows_linux::window_action_sync(
+                existing,
+                kv_core::types::WindowAction::Focus,
+            );
+            std::thread::sleep(Duration::from_millis(80));
+            return Ok(Some(existing.clone()));
+        }
+
+        let mut cmd = Command::new("xdg-open");
+        if let Ok(home) = std::env::var("HOME") {
+            if Path::new(&home).is_dir() {
+                cmd.current_dir(home);
+            }
+        }
+        cmd.arg(&local_path)
+            .env("GTK_MODULES", "gail:atk-bridge")
+            .env("ACCESSIBILITY_ENABLED", "1")
+            .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+            .env("XDG_DATA_DIRS", merged_xdg_data_dirs())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child = cmd.spawn()?;
+
+        // Heavy office apps cold-starting a document can take 8-14s before their document title
+        // replaces the startup splash; poll up to 16s while returning immediately (<200ms) once
+        // the real matching non-splash window appears.
+        let deadline = Instant::now() + Duration::from_secs(16);
+        let mut fallback_new: Option<kv_core::types::WindowInfo> = None;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(120));
+            let Ok(now) = crate::windows_linux::list_windows_sync(false, false) else {
+                continue;
+            };
+            if let Some(w) = now.iter().find(|w| {
+                !w.is_self_window()
+                    && !w.min
+                    && !is_transient_splash_title(&w.title)
+                    && window_matches_local_path(w, &local_path, label.as_deref())
+            }) {
+                let _ = crate::windows_linux::window_action_sync(
+                    w,
+                    kv_core::types::WindowAction::Focus,
+                );
+                return Ok(Some(w.clone()));
+            }
+            if fallback_new.is_none() {
+                fallback_new = now
+                    .iter()
+                    .find(|w| {
+                        !w.is_self_window()
+                            && !w.min
+                            && !before_ids.contains(&w.id)
+                            && !is_transient_splash_title(&w.title)
+                    })
+                    .cloned();
+            }
+            if let Some(ref fb) = fallback_new {
+                if label.is_none()
+                    || deadline.saturating_duration_since(Instant::now())
+                        <= Duration::from_secs(10)
+                {
+                    let _ = crate::windows_linux::window_action_sync(
+                        fb,
+                        kv_core::types::WindowAction::Focus,
+                    );
+                    return Ok(Some(fb.clone()));
+                }
+            }
+        }
+        return Ok(fallback_new);
+    }
+
     let before_titles: HashMap<String, String> = before_wins
         .into_iter()
         .map(|w| (w.id, w.title))
@@ -385,6 +627,7 @@ pub fn launch_app_sync(
         .env("GTK_MODULES", "gail:atk-bridge")
         .env("ACCESSIBILITY_ENABLED", "1")
         .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+        .env("XDG_DATA_DIRS", merged_xdg_data_dirs())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -415,7 +658,7 @@ pub fn launch_app_sync(
         }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(12);
     let reuse_after = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(60));
@@ -492,5 +735,95 @@ mod launch_match_tests {
         let hit = find_launched_window(&before_ids, &before_titles, &after, &tokens, true)
             .expect("must match existing window via .desktop GenericName alias");
         assert_eq!(hit.id, "60817412");
+    }
+
+    #[test]
+    fn resolve_existing_local_path_requires_path_syntax_and_existing_target() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kv_linux_path_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let file = tmp.join("budget.xlsx");
+        fs::write(&file, b"demo").unwrap();
+
+        let dir_s = tmp.to_string_lossy().into_owned();
+        let file_s = file.to_string_lossy().into_owned();
+        assert_eq!(resolve_existing_local_path(&[&dir_s]), Some(tmp.clone()));
+        assert_eq!(resolve_existing_local_path(&[&file_s]), Some(file.clone()));
+        assert_eq!(resolve_existing_local_path(&["budget.xlsx"]), None);
+        assert_eq!(resolve_existing_local_path(&["https://example.com/a"]), None);
+        assert_eq!(
+            resolve_existing_local_path(&["/definitely/missing/kv_dive_nope.odt"]),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn window_matches_local_path_guards_dir_basename_and_doc_path_collisions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kv_linux_match_test_{}",
+            std::process::id()
+        ));
+        let dir_a = tmp.join("a/inbox");
+        let dir_b = tmp.join("b/inbox");
+        let _ = fs::create_dir_all(&dir_a);
+        let _ = fs::create_dir_all(&dir_b);
+        let file_a = dir_a.join("report.odt");
+        let file_b = dir_b.join("report.odt");
+        fs::write(&file_a, b"a").unwrap();
+        fs::write(&file_b, b"b").unwrap();
+
+        let mut fm_a = win("1", "org.gnome.Nautilus", "inbox");
+        fm_a.folder = Some(dir_a.to_string_lossy().into_owned());
+        assert!(window_matches_local_path(&fm_a, &dir_a, Some("inbox")));
+        assert!(!window_matches_local_path(&fm_a, &dir_b, Some("inbox")));
+
+        // Bare basename title without w.folder must NOT hijack another same-named folder!
+        let fm_bare = win("2", "org.gnome.Nautilus", "inbox");
+        assert!(!window_matches_local_path(&fm_bare, &dir_a, Some("inbox")));
+
+        // Exact w.doc_path match beats same-filename collision in another directory.
+        let mut doc_a = win("3", "soffice.bin", "report.odt — LibreOffice Writer");
+        doc_a.doc_path = Some(file_a.to_string_lossy().into_owned());
+        assert!(window_matches_local_path(&doc_a, &file_a, Some("report")));
+        assert!(!window_matches_local_path(&doc_a, &file_b, Some("report")));
+
+        // When w.doc_path is unset, title match works cleanly unless minimized.
+        let doc_title_only = win("4", "soffice.bin", "report.odt — LibreOffice Writer");
+        assert!(window_matches_local_path(
+            &doc_title_only,
+            &file_a,
+            Some("report")
+        ));
+        let mut doc_min = doc_title_only.clone();
+        doc_min.min = true;
+        assert!(!window_matches_local_path(&doc_min, &file_a, Some("report")));
+
+        assert!(is_transient_splash_title(""));
+        assert!(is_transient_splash_title("Loading document..."));
+        assert!(!is_transient_splash_title("report.odt — LibreOffice Writer"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn score_desktop_app_prefers_gui_entry_over_terminal_cli_alias_collision() {
+        let gedit = parse_desktop_entry(
+            "org.gnome.gedit",
+            "[Desktop Entry]\nType=Application\nName=Text Editor\nExec=gedit %U\nTerminal=false\n",
+        )
+        .unwrap();
+        let vim = parse_desktop_entry(
+            "vim",
+            "[Desktop Entry]\nType=Application\nName=Vim\nGenericName=Text Editor\nExec=vim %F\nTerminal=true\n",
+        )
+        .unwrap();
+        assert!(
+            score_desktop_app(&gedit, "Text Editor") > score_desktop_app(&vim, "Text Editor"),
+            "GUI Text Editor must outrank Terminal=true vim.desktop"
+        );
     }
 }

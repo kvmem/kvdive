@@ -10,12 +10,66 @@ use anyhow::{anyhow, Result};
 use base64::Engine;
 use futures_util::future::join_all;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const DEFAULT_CDP_PORTS: &[u16] = &[9222, 9223, 9229];
 const MAX_WS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+/// Listening loopback TCP ports accept in <2 ms; keep connect timeout tight so closed
+/// ports never stall repeated DOM inspections (especially on Windows loopback SYN retries).
+const LOOPBACK_CONNECT_TIMEOUT_MS: u64 = 60;
+const OPEN_PORT_CACHE_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+struct CachedOpenPorts {
+    ports_key: Vec<u16>,
+    open_ports: Vec<u16>,
+    scanned_at: Instant,
+}
+
+static CDP_OPEN_PORT_CACHE: OnceLock<Mutex<Option<CachedOpenPorts>>> = OnceLock::new();
+
+fn cached_open_ports_for(ports: &[u16]) -> Option<Vec<u16>> {
+    if ports.len() <= 1 {
+        return None;
+    }
+    let guard = CDP_OPEN_PORT_CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    let entry = guard.as_ref()?;
+    if entry.ports_key == ports
+        && entry.scanned_at.elapsed() < OPEN_PORT_CACHE_TTL
+        && !entry.open_ports.is_empty()
+        && entry.open_ports.len() < ports.len()
+    {
+        Some(entry.open_ports.clone())
+    } else {
+        None
+    }
+}
+
+fn store_open_ports_cache(ports: &[u16], open_ports: Vec<u16>) {
+    if ports.len() <= 1 {
+        return;
+    }
+    if let Ok(mut guard) = CDP_OPEN_PORT_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if open_ports.is_empty() || open_ports.len() >= ports.len() {
+            *guard = None;
+        } else {
+            *guard = Some(CachedOpenPorts {
+                ports_key: ports.to_vec(),
+                open_ports,
+                scanned_at: Instant::now(),
+            });
+        }
+    }
+}
+
+fn clear_open_ports_cache() {
+    if let Ok(mut guard) = CDP_OPEN_PORT_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = None;
+    }
+}
 
 fn parse_cdp_ports() -> Vec<u16> {
     for key in ["DIVE_CDP_PORTS", "DIVE_CDP_PORT"] {
@@ -163,7 +217,7 @@ async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
     // Fast loopback connect timeout: listening localhost ports accept in <2 ms, while closed
     // ports on Windows otherwise stall SYN retries for ~2 s.
     let mut stream = match tokio::time::timeout(
-        Duration::from_millis(180),
+        Duration::from_millis(LOOPBACK_CONNECT_TIMEOUT_MS),
         TcpStream::connect(("127.0.0.1", port)),
     )
     .await
@@ -174,7 +228,11 @@ async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
             return None;
         }
         Err(_) => {
-            tracing::debug!("cdp port {} not listening (>180ms)", port);
+            tracing::debug!(
+                "cdp port {} not listening (>{}ms)",
+                port,
+                LOOPBACK_CONNECT_TIMEOUT_MS
+            );
             return None;
         }
     };
@@ -239,8 +297,34 @@ async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
 }
 
 async fn discover_cdp_target(target_title: &str, ports: &[u16]) -> Option<CdpTarget> {
-    let results = join_all(ports.iter().copied().map(fetch_cdp_pages_on_port)).await;
-    select_cdp_target(target_title, results.into_iter().flatten().collect())
+    // Fast path: when a prior full scan found a strict subset of open CDP ports (e.g. only 9222
+    // listening while 9223/9229 are closed), probe only the cached open port(s) first so repeated
+    // `inspect_dom` calls skip closed-port connect stalls completely. Fall back to a full scan if
+    // the cached port(s) stop responding or fail to yield a unique match.
+    if let Some(cached) = cached_open_ports_for(ports) {
+        let fast_results: Vec<(u16, Vec<Value>)> =
+            join_all(cached.iter().copied().map(fetch_cdp_pages_on_port))
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+        if fast_results.len() == cached.len() {
+            if let Some(hit) = select_cdp_target(target_title, fast_results) {
+                return Some(hit);
+            }
+        }
+        clear_open_ports_cache();
+    }
+
+    let results: Vec<(u16, Vec<Value>)> =
+        join_all(ports.iter().copied().map(fetch_cdp_pages_on_port))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+    let open_ports: Vec<u16> = results.iter().map(|(p, _)| *p).collect();
+    store_open_ports_cache(ports, open_ports);
+    select_cdp_target(target_title, results)
 }
 
 fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -803,5 +887,66 @@ mod tests {
             !js.contains("css_box"),
             "element output should expose only unified 0..1000 win_pt/win_box coordinates"
         );
+    }
+
+    #[tokio::test]
+    async fn discover_cdp_target_caches_open_port_and_recovers_on_port_change() {
+        let spawn_mock = |title: &'static str| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = json!([{
+                        "type": "page",
+                        "title": title,
+                        "url": "https://example.com/",
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/1", port)
+                    }])
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (port, handle)
+        };
+
+        let (p1, h1) = spawn_mock("Cached Tab").await;
+        let closed_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_l.local_addr().unwrap().port();
+        drop(closed_l);
+
+        let ports = [p1, closed_port];
+        let first = discover_cdp_target("Cached Tab", &ports)
+            .await
+            .expect("initial scan should find p1");
+        assert_eq!(first.port, p1);
+        assert_eq!(cached_open_ports_for(&ports), Some(vec![p1]));
+
+        // Second call hits cached open port p1 directly.
+        let second = discover_cdp_target("Cached Tab", &ports)
+            .await
+            .expect("cached scan should find p1");
+        assert_eq!(second.port, p1);
+
+        // If p1 shuts down and another port in the list starts serving the tab, cache recovers.
+        h1.abort();
+        let (p2, h2) = spawn_mock("Moved Tab").await;
+        let ports2 = [p1, p2];
+        store_open_ports_cache(&ports2, vec![p1]);
+        let recovered = discover_cdp_target("Moved Tab", &ports2)
+            .await
+            .expect("fallback full scan should discover newly open p2");
+        assert_eq!(recovered.port, p2);
+        assert_eq!(cached_open_ports_for(&ports2), Some(vec![p2]));
+        h2.abort();
     }
 }

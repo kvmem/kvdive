@@ -115,6 +115,222 @@ fn looks_like_nav_url(text: &str) -> bool {
     t.starts_with("http://") || t.starts_with("https://")
 }
 
+/// Detect a single text payload that packs two or more spreadsheet-style formulas (`=...`)
+/// separated by newlines (e.g. `"=SUM(B2:B4)\n=SUM(C2:C4)"`). Dispatching multi-line formulas
+/// in one keystroke/paste call commits into unintended adjacent rows in spreadsheet grids.
+pub(crate) fn contains_multiline_formulas(text: &str) -> bool {
+    let mut formula_lines = 0usize;
+    for line in text.split(['\n', '\r']) {
+        let trimmed = line.trim();
+        if trimmed.len() >= 2
+            && trimmed.starts_with('=')
+            && trimmed[1..].chars().next().is_some_and(|c| {
+                c.is_ascii_alphabetic() || matches!(c, '(' | '+' | '-' | '0'..='9' | '$')
+            })
+        {
+            formula_lines += 1;
+            if formula_lines >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Allow multi-line `=...` lines only when the active document is explicitly a plain-text,
+/// markdown, config, or source-code file (so writing formula documentation never false-positives).
+fn is_plain_text_doc_path(doc_path: Option<&str>) -> bool {
+    let Some(raw) = doc_path else {
+        return false;
+    };
+    let ext = std::path::Path::new(raw.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "rst"
+            | "log"
+            | "tex"
+            | "py"
+            | "rs"
+            | "js"
+            | "ts"
+            | "jsx"
+            | "tsx"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "java"
+            | "go"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ps1"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "sql"
+            | "html"
+            | "css"
+            | "xml"
+    )
+}
+
+/// Detect a single bare spreadsheet cell reference like `"C2"`, `"B5"`, or `"AA12"`.
+pub(crate) fn looks_like_bare_cell_ref(text: &str) -> bool {
+    if text.contains(['\n', '\r']) {
+        return false;
+    }
+    let t = text.trim();
+    if t.len() < 2 || t.len() > 8 || t.contains([' ', '\t']) {
+        return false;
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == 0 || i > 3 || i >= bytes.len() {
+        return false;
+    }
+    let digits = &bytes[i..];
+    digits.len() <= 5
+        && digits[0] != b'0'
+        && digits.iter().all(|b| b.is_ascii_digit())
+}
+
+/// Detect a single-line spreadsheet formula like `"=SUM(B2:B4)"` or `"=B2*C2"`.
+pub(crate) fn looks_like_single_formula(text: &str) -> bool {
+    if text.contains(['\n', '\r']) {
+        return false;
+    }
+    let t = text.trim();
+    t.len() >= 2
+        && t.starts_with('=')
+        && t[1..].chars().next().is_some_and(|c| {
+            c.is_ascii_alphabetic() || matches!(c, '(' | '+' | '-' | '0'..='9' | '$')
+        })
+}
+
+/// Build an actionable hint when `send_keys` types a bare cell reference or formula without
+/// committing (`Enter`/`Tab`) into a non-plain-text window (preventing silent cell clobbering
+/// across spreadsheet grids).
+pub(crate) fn build_uncommitted_grid_input_hint(
+    text_arg: Option<&str>,
+    has_modifier: bool,
+    has_commit_key: bool,
+    doc_path: Option<&str>,
+    focused_control: Option<&str>,
+) -> Option<String> {
+    if has_modifier || has_commit_key || is_plain_text_doc_path(doc_path) {
+        return None;
+    }
+    let raw = text_arg?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if looks_like_single_formula(raw) {
+        return Some(
+            "Typed formula without Enter/Tab — the cell is still in uncommitted edit mode, so subsequent text will append to this formula instead of moving cells. Commit with Enter (or Tab) before navigating to the next cell."
+                .into(),
+        );
+    }
+    if looks_like_bare_cell_ref(raw) {
+        let focused_is_input = focused_control.is_some_and(|fc| {
+            let low = fc.to_ascii_lowercase();
+            low.contains(" edit ")
+                || low.starts_with("edit ")
+                || low.contains("combobox")
+                || low.contains("name box")
+                || low.contains("名称框")
+        });
+        if !focused_is_input {
+            return Some(format!(
+                "Typed literal '{}' without Enter while focus was not in a Name Box / Go To input — in spreadsheet grids this overwrites the currently active cell instead of navigating to cell {}. Press Escape to cancel, focus the Name Box (Ctrl+Shift+T or click the cell-address input showing e.g. 'A1') or Go To (Ctrl+G / F5), type '{}\\n' WITH Enter to jump, then enter the new value WITH Enter.",
+                raw, raw, raw
+            ));
+        }
+    }
+    None
+}
+
+fn looks_like_local_file_path_text(text: &str) -> bool {
+    let t = text.trim().trim_matches('"').trim_matches('\'');
+    if t.is_empty() || t.contains("://") {
+        return false;
+    }
+    t.starts_with('/')
+        || t.starts_with("~/")
+        || (t.len() >= 3
+            && t.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes()[1] == b':'
+            && matches!(t.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn looks_like_file_dialog_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "open" | "save" | "save as" | "export" | "打开" | "保存" | "另存为" | "导出"
+    ) || low.starts_with("open ")
+        || low.starts_with("save ")
+        || low.starts_with("export ")
+        || low.contains("打开文件")
+        || low.contains("另存为")
+}
+
+/// Detect when typing a raw local file path directly into an OS Open/Save dialog immediately
+/// triggers a modal error popup (e.g. GTK3 Open dialog defaulted to Recent view without Ctrl+L).
+pub(crate) fn build_file_dialog_path_error_hint(
+    before_title: &str,
+    text_arg: Option<&str>,
+    active_window_changed: bool,
+    after_title: &str,
+) -> Option<String> {
+    if !active_window_changed || !looks_like_file_dialog_title(before_title) {
+        return None;
+    }
+    let raw = text_arg?.trim();
+    if !looks_like_local_file_path_text(raw) {
+        return None;
+    }
+    let after_low = after_title.trim().to_ascii_lowercase();
+    let looks_like_error_modal = after_low.is_empty()
+        || after_low.contains("error")
+        || after_low.contains("错误")
+        || after_low.contains("无法")
+        || after_low.contains("warning")
+        || after_low.contains("警告");
+    if !looks_like_error_modal {
+        return None;
+    }
+    Some(format!(
+        "The file dialog popped up an error after typing the raw path '{}' directly (for example, the Open dialog was on 'Recent' or the Location bar was not focused). Dismiss this popup first, then either press Ctrl+L inside the file dialog to focus the Location bar before entering the path + Enter, OR call launch_app(name=\"{}\") directly to open an existing local file without using File -> Open.",
+        raw, raw
+    ))
+}
+
+fn multiline_formula_rejection_receipt(window_id: &str) -> String {
+    json!({
+        "ok": false,
+        "window_id": window_id,
+        "error": "multi-line spreadsheet formulas cannot be dispatched in a single call",
+        "hint": "Enter ONE formula per cell: navigate to the exact cell (e.g. Name Box, Ctrl+G, or arrow/Tab keys), enter a single '=...' formula, commit with Enter, then move to the next cell."
+    })
+    .to_string()
+}
+
 fn is_native_text_input_control(focused_control: Option<&str>) -> bool {
     focused_control.is_some_and(|kind| {
         matches!(
@@ -1801,6 +2017,11 @@ pub(super) async fn execute_agent_tool(
                 return (err, None, true);
             }
             let mut text_arg = args.get("text").and_then(|v| v.as_str());
+            if text_arg.is_some_and(contains_multiline_formulas)
+                && !is_plain_text_doc_path(w.doc_path.as_deref())
+            {
+                return (multiline_formula_rejection_receipt(&w.id), None, true);
+            }
             let mut raw_chords: Vec<(String, Vec<String>)> = Vec::new();
             if let Some(text) = text_arg {
                 if let Some(special) = parse_braced_special_keys(text) {
@@ -2144,11 +2365,14 @@ pub(super) async fn execute_agent_tool(
                     );
                 }
             }
-            let is_copy_only = !chords.is_empty()
-                && chords
-                    .iter()
-                    .all(|(k, m)| k.eq_ignore_ascii_case("c") && is_ctrl_mod(m));
-            let measure_mod_visual = has_modifier && !is_save && !is_tab_close && !is_copy_only;
+            let is_clipboard_stage_only = !chords.is_empty()
+                && chords.iter().all(|(k, m)| {
+                    is_ctrl_mod(m)
+                        && (k.eq_ignore_ascii_case("c")
+                            || (!visual_only_window && k.eq_ignore_ascii_case("x")))
+                });
+            let measure_mod_visual =
+                has_modifier && !is_save && !is_tab_close && !is_clipboard_stage_only;
             let before_mod_gray = if measure_mod_visual {
                 capture_window_gray_fast(backend, &w, REANCHOR_WORK_WIDTH).await
             } else {
@@ -2295,6 +2519,35 @@ pub(super) async fn execute_agent_tool(
                     receipt["hint"] = json!(build_noop_shortcut_hint());
                 }
             }
+            if receipt.get("hint").is_none() {
+                if let Some(dlg_hint) = build_file_dialog_path_error_hint(
+                    &w.title,
+                    text_arg,
+                    active_window_changed,
+                    &after_title,
+                ) {
+                    receipt["hint"] = json!(dlg_hint);
+                }
+            }
+            if receipt.get("hint").is_none() {
+                let has_commit_key = chords.iter().any(|(k, m)| {
+                    m.is_empty()
+                        && matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "enter" | "return" | "tab" | "escape" | "esc"
+                        )
+                });
+                let focused_hint = receipt.get("focused_control").and_then(|v| v.as_str());
+                if let Some(grid_hint) = build_uncommitted_grid_input_hint(
+                    text_arg,
+                    has_modifier,
+                    has_commit_key,
+                    w.doc_path.as_deref(),
+                    focused_hint,
+                ) {
+                    receipt["hint"] = json!(grid_hint);
+                }
+            }
             if canvas_edit_shortcut {
                 receipt["canvas_edit_shortcut"] = json!(true);
             }
@@ -2334,6 +2587,9 @@ pub(super) async fn execute_agent_tool(
             }
             if let Some(err) = elevated_input_error(&w) {
                 return (err, None, true);
+            }
+            if contains_multiline_formulas(text) && !is_plain_text_doc_path(w.doc_path.as_deref()) {
+                return (multiline_formula_rejection_receipt(&w.id), None, true);
             }
             set_trace_target(&mut trace, &w);
             let use_literal_keys = should_route_paste_via_literal_keys(visual_only_window, text);
@@ -5649,5 +5905,108 @@ mod tests {
         assert!(with_ui.contains("[120,240,680,720]"));
         assert!(with_ui.contains("UI or title changed"));
         assert!(!with_ui.to_ascii_lowercase().contains("paint"));
+    }
+
+    #[test]
+    fn contains_multiline_formulas_blocks_batched_grid_formulas_without_false_positives() {
+        assert!(contains_multiline_formulas("=SUM(B2:B4)\n=SUM(C2:C4)"));
+        assert!(contains_multiline_formulas("=B2*C2\r\n=B3*C3"));
+        assert!(contains_multiline_formulas("  =A1+1\n  =(A2+A3)/2 "));
+        assert!(!contains_multiline_formulas("=SUM(B2:B4)"));
+        assert!(!contains_multiline_formulas("=SUM(B2:B4)\n"));
+        assert!(!contains_multiline_formulas("=== Heading 1 ===\n=== Heading 2 ==="));
+        assert!(!contains_multiline_formulas("x=1\ny=2\nz=3"));
+        assert!(is_plain_text_doc_path(Some("/tmp/notes.md")));
+        assert!(is_plain_text_doc_path(Some("C:\\work\\script.py")));
+        assert!(!is_plain_text_doc_path(Some("/tmp/budget.xlsx")));
+        assert!(!is_plain_text_doc_path(Some("/tmp/budget.ods")));
+        assert!(!is_plain_text_doc_path(None));
+
+        assert!(looks_like_bare_cell_ref("C2"));
+        assert!(looks_like_bare_cell_ref("B5"));
+        assert!(looks_like_bare_cell_ref("AA120"));
+        assert!(!looks_like_bare_cell_ref("A0"));
+        assert!(!looks_like_bare_cell_ref("C2\n"));
+        assert!(!looks_like_bare_cell_ref("Hello"));
+        assert!(!looks_like_bare_cell_ref("4495"));
+
+        assert!(looks_like_single_formula("=SUM(B2:B4)"));
+        assert!(!looks_like_single_formula("=SUM(B2:B4)\n"));
+        assert!(!looks_like_single_formula("=== Heading ==="));
+
+        let cell_hint = build_uncommitted_grid_input_hint(
+            Some("C2"),
+            false,
+            false,
+            Some("/tmp/q4_sales.xlsx"),
+            None,
+        )
+        .expect("bare cell ref without Name Box focus should emit navigation hint");
+        assert!(cell_hint.contains("Escape"));
+        assert!(cell_hint.contains("Name Box"));
+
+        // When focus is already in an Edit/Name Box control, do not warn on bare cell ref.
+        assert!(build_uncommitted_grid_input_hint(
+            Some("C2"),
+            false,
+            false,
+            Some("/tmp/q4_sales.xlsx"),
+            Some("[0/1/0/1/2/0] Edit \"\" value=\"A1\"")
+        )
+        .is_none());
+
+        // Formula without Enter emits commit hint; with Enter emits none.
+        let formula_hint = build_uncommitted_grid_input_hint(
+            Some("=SUM(B2:B4)"),
+            false,
+            false,
+            Some("/tmp/q4_sales.xlsx"),
+            None,
+        )
+        .expect("uncommitted formula should emit Enter commit hint");
+        assert!(formula_hint.contains("Enter"));
+        assert!(build_uncommitted_grid_input_hint(
+            Some("=SUM(B2:B4)"),
+            false,
+            true,
+            Some("/tmp/q4_sales.xlsx"),
+            None,
+        )
+        .is_none());
+
+        // Plain-text files never get spreadsheet hints.
+        assert!(build_uncommitted_grid_input_hint(
+            Some("=SUM(B2:B4)"),
+            false,
+            false,
+            Some("/tmp/notes.txt"),
+            None,
+        )
+        .is_none());
+
+        // File-dialog raw-path error popup emits Ctrl+L / launch_app recovery hint.
+        let dlg_hint = build_file_dialog_path_error_hint(
+            "打开",
+            Some("/tmp/work/plan_v1.docx"),
+            true,
+            "",
+        )
+        .expect("Open dialog jumping to empty error modal after path typing should emit hint");
+        assert!(dlg_hint.contains("Ctrl+L"));
+        assert!(dlg_hint.contains("launch_app"));
+        assert!(build_file_dialog_path_error_hint(
+            "打开",
+            Some("/tmp/work/plan_v1.docx"),
+            false,
+            "打开",
+        )
+        .is_none());
+        assert!(build_file_dialog_path_error_hint(
+            "Untitled - Editor",
+            Some("/tmp/work/plan_v1.docx"),
+            true,
+            "",
+        )
+        .is_none());
     }
 }

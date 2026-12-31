@@ -2,7 +2,8 @@ use crate::anthropic;
 use crate::omni::{self, AudioChunk};
 use crate::openai_responses;
 use crate::protocol::{
-    extract_error_message, is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode,
+    extract_error_message, is_direct_local_or_private_url, join_endpoint_url, truncate_utf8,
+    LlmApiMode,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -561,10 +562,16 @@ impl KvMemClient {
     ) -> Self {
         let http_direct = Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(120)))
             .connect_timeout(Duration::from_secs(5))
             .build()
             .expect("reqwest direct client");
         let http_proxied = Client::builder()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(120)))
             .connect_timeout(Duration::from_secs(15))
             .build()
             .expect("reqwest proxied client");
@@ -628,7 +635,7 @@ impl KvMemClient {
 
     fn http_client(&self) -> &Client {
         let base = self.base_url();
-        if is_loopback_url(&base) {
+        if is_direct_local_or_private_url(&base) {
             &self.http_direct
         } else {
             &self.http_proxied

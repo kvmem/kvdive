@@ -84,10 +84,7 @@ impl LlmApiMode {
     }
 }
 
-/// Returns true when `url` targets a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`).
-/// Loopback calls bypass system HTTP proxies so local KVMem/llama-server never gets
-/// hijacked by Clash/corporate proxies, while remote cloud APIs honor `HTTPS_PROXY`.
-pub fn is_loopback_url(url: &str) -> bool {
+fn extract_url_host(url: &str) -> &str {
     let trimmed = url.trim();
     let without_scheme = trimmed
         .strip_prefix("http://")
@@ -101,17 +98,59 @@ pub fn is_loopback_url(url: &str) -> bool {
         .unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     if host_port.is_empty() {
-        return false;
+        return "";
     }
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
+    if let Some(rest) = host_port.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
     } else {
         host_port.split(':').next().unwrap_or("")
-    };
+    }
+}
+
+/// Returns true when `url` targets a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`).
+/// Loopback calls bypass system HTTP proxies so local KVMem/llama-server never gets
+/// hijacked by Clash/corporate proxies, while remote cloud APIs honor `HTTPS_PROXY`.
+pub fn is_loopback_url(url: &str) -> bool {
+    let host = extract_url_host(url);
+    if host.is_empty() {
+        return false;
+    }
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     IpAddr::from_str(host).is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Returns true when `url` targets loopback, RFC 1918 LAN (`10/8`, `172.16/12`, `192.168/16`),
+/// RFC 6598 CGNAT/mesh VPN (`100.64/10`), link-local, IPv6 ULA (`fc00::/7`), or `.local`/`.lan`/`.internal`.
+/// Thin clients connecting to a LAN or campus GPU server bypass system HTTP proxies automatically
+/// while public cloud endpoints continue honoring `HTTPS_PROXY`.
+pub fn is_direct_local_or_private_url(url: &str) -> bool {
+    if is_loopback_url(url) {
+        return true;
+    }
+    let host = extract_url_host(url);
+    if host.is_empty() {
+        return false;
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower.ends_with(".local") || lower.ends_with(".lan") || lower.ends_with(".internal") {
+        return true;
+    }
+    match IpAddr::from_str(host) {
+        Ok(IpAddr::V4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        Ok(IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            // Unique local (fc00::/7) or link-local unicast (fe80::/10)
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
 }
 
 /// Returns true when `base` already ends with a versioned OpenAI-compatible API prefix
@@ -257,6 +296,17 @@ mod tests {
         assert!(!is_loopback_url("https://api.openai.com"));
         assert!(!is_loopback_url("https://api.anthropic.com/v1"));
         assert!(!is_loopback_url("https://localhost.example.com"));
+
+        assert!(is_direct_local_or_private_url("http://127.0.0.1:18200"));
+        assert!(is_direct_local_or_private_url("http://10.129.4.8:18200"));
+        assert!(is_direct_local_or_private_url("http://172.16.8.2:18200"));
+        assert!(is_direct_local_or_private_url("http://192.168.1.50:18200"));
+        assert!(is_direct_local_or_private_url("http://100.90.12.3:18200"));
+        assert!(is_direct_local_or_private_url("http://gpu-box.local:18200"));
+        assert!(is_direct_local_or_private_url("http://[fd00::1]:18200"));
+        assert!(!is_direct_local_or_private_url("https://api.openai.com"));
+        assert!(!is_direct_local_or_private_url("https://1.1.1.1/v1"));
+        assert!(!is_direct_local_or_private_url("http://100.128.0.1:18200"));
     }
 
     #[test]

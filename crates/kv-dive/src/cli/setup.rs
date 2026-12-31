@@ -1430,6 +1430,159 @@ fn extract_exe_from_shell_open_cmd(cmd: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+#[cfg(not(windows))]
+fn resolve_unix_executable(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(trimmed);
+    if direct.is_absolute() {
+        return direct.is_file().then_some(direct);
+    }
+    let out = std::process::Command::new("which")
+        .arg(trimmed)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let p = PathBuf::from(resolved);
+    p.is_file().then_some(p)
+}
+
+fn is_non_cdp_browser_stem(stem: &str) -> bool {
+    let s = stem.trim().to_ascii_lowercase();
+    s.is_empty()
+        || s.contains("firefox")
+        || s.contains("librewolf")
+        || s.contains("waterfox")
+        || s.contains("iexplore")
+        || s.contains("epiphany")
+        || s.contains("falkon")
+        || s.contains("konqueror")
+        || s.contains("midori")
+        || s.contains("zen-browser")
+        || s == "lynx"
+        || s == "w3m"
+        || s == "links"
+        || s == "flatpak"
+        || s == "xdg-open"
+}
+
+/// Extract the browser executable token from a freedesktop `.desktop` file when it declares an
+/// active `[Desktop Entry]` `Application` (optionally requiring `WebBrowser` in `Categories=`).
+fn parse_desktop_browser_exec(content: &str, require_web_browser_category: bool) -> Option<String> {
+    let mut in_entry = false;
+    let mut is_app = false;
+    let mut hidden = false;
+    let mut has_web_browser = false;
+    let mut exec_val: Option<String> = None;
+
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "Type" => is_app = val == "Application",
+            "NoDisplay" | "Hidden" => {
+                if val.eq_ignore_ascii_case("true") {
+                    hidden = true;
+                }
+            }
+            "Categories" => {
+                if val
+                    .split(';')
+                    .any(|c| c.trim().eq_ignore_ascii_case("WebBrowser"))
+                {
+                    has_web_browser = true;
+                }
+            }
+            "Exec" => exec_val = Some(val.to_string()),
+            _ => {}
+        }
+    }
+
+    if !is_app || hidden || (require_web_browser_category && !has_web_browser) {
+        return None;
+    }
+    let exec = exec_val?;
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in exec.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    // Skip leading `env KEY=VAL ...` wrapper prefixes if present.
+    let mut idx = 0usize;
+    if tokens.first().is_some_and(|t| {
+        Path::new(t)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "env")
+    }) {
+        idx = 1;
+        while idx < tokens.len()
+            && (tokens[idx].starts_with('-') || tokens[idx].contains('='))
+        {
+            idx += 1;
+        }
+    }
+    let bin = tokens.get(idx)?.trim();
+    if bin.is_empty() {
+        return None;
+    }
+    let stem = Path::new(bin)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin);
+    if is_non_cdp_browser_stem(stem) {
+        return None;
+    }
+    Some(bin.to_string())
+}
+
+#[cfg(not(windows))]
+fn linux_desktop_application_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".local/share/applications"));
+        dirs.push(PathBuf::from(&home).join(".local/share/flatpak/exports/share/applications"));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/applications"));
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs.push(PathBuf::from("/var/lib/snapd/desktop/applications"));
+    dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs
+}
+
 fn detect_chromium_compatible_browser() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -1499,6 +1652,77 @@ fn detect_chromium_compatible_browser() -> Option<PathBuf> {
 
     #[cfg(not(windows))]
     {
+        let app_dirs = linux_desktop_application_dirs();
+
+        // 1. Respect the user's configured default desktop browser via freedesktop xdg-settings.
+        if let Ok(out) = std::process::Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+        {
+            if out.status.success() {
+                let desktop_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if desktop_id.ends_with(".desktop") {
+                    for dir in &app_dirs {
+                        let candidate = dir.join(&desktop_id);
+                        if let Ok(raw) = std::fs::read_to_string(&candidate) {
+                            if let Some(bin) = parse_desktop_browser_exec(&raw, false) {
+                                if let Some(path) = resolve_unix_executable(&bin) {
+                                    return Some(path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Scan installed freedesktop `WebBrowser` `.desktop` entries for any Chromium-family
+        //    browser (covers system-installed browsers regardless of vendor package name).
+        let mut desktop_candidates: Vec<PathBuf> = Vec::new();
+        for dir in &app_dirs {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("desktop"))
+                .collect();
+            entries.sort();
+            for p in entries {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Some(bin) = parse_desktop_browser_exec(&raw, true) {
+                        if let Some(exe) = resolve_unix_executable(&bin) {
+                            desktop_candidates.push(exe);
+                        }
+                    }
+                }
+            }
+        }
+        // Prefer direct system binaries (e.g. /usr/bin/*) over sandboxed wrappers when both exist.
+        if let Some(direct) = desktop_candidates
+            .iter()
+            .find(|p| !p.to_string_lossy().starts_with("/snap/"))
+        {
+            return Some(direct.clone());
+        }
+        if let Some(first) = desktop_candidates.into_iter().next() {
+            return Some(first);
+        }
+
+        // 3. Check Debian/Ubuntu `x-www-browser` system alternative when it points to a CDP browser.
+        if let Some(alt_path) = resolve_unix_executable("x-www-browser") {
+            let resolved = std::fs::canonicalize(&alt_path).unwrap_or(alt_path);
+            let stem = resolved
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if !is_non_cdp_browser_stem(stem) {
+                return Some(resolved);
+            }
+        }
+
+        // 4. Direct PATH fallback for common open-source / Chromium-derived binaries.
         for bin in [
             "chromium",
             "chromium-browser",
@@ -1506,13 +1730,8 @@ fn detect_chromium_compatible_browser() -> Option<PathBuf> {
             "microsoft-edge",
             "vivaldi",
         ] {
-            if let Ok(out) = std::process::Command::new("which").arg(bin).output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !s.is_empty() {
-                        return Some(PathBuf::from(s));
-                    }
-                }
+            if let Some(exe) = resolve_unix_executable(bin) {
+                return Some(exe);
             }
         }
     }
@@ -2262,5 +2481,44 @@ command = "docs-mcp"
         assert!(idem2.backup_path.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_desktop_browser_exec_accepts_cdp_web_browsers_and_skips_gecko_or_hidden() {
+        let cdp_desktop = r#"[Desktop Entry]
+Type=Application
+Name=My Chromium Browser
+Categories=Network;WebBrowser;
+Exec=env MOZ_FOO=1 /usr/bin/my-chromium-stable %U
+"#;
+        assert_eq!(
+            parse_desktop_browser_exec(cdp_desktop, true).as_deref(),
+            Some("/usr/bin/my-chromium-stable")
+        );
+
+        let gecko_desktop = r#"[Desktop Entry]
+Type=Application
+Name=Firefox Web Browser
+Categories=Network;WebBrowser;
+Exec=/usr/bin/firefox %u
+"#;
+        assert_eq!(parse_desktop_browser_exec(gecko_desktop, true), None);
+        assert_eq!(parse_desktop_browser_exec(gecko_desktop, false), None);
+
+        let hidden_desktop = r#"[Desktop Entry]
+Type=Application
+NoDisplay=true
+Categories=Network;WebBrowser;
+Exec=/usr/bin/chromium %U
+"#;
+        assert_eq!(parse_desktop_browser_exec(hidden_desktop, true), None);
+
+        let non_browser_desktop = r#"[Desktop Entry]
+Type=Application
+Name=Editor
+Categories=Utility;TextEditor;
+Exec=/usr/bin/gedit %U
+"#;
+        assert_eq!(parse_desktop_browser_exec(non_browser_desktop, true), None);
     }
 }
