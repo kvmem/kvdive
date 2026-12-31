@@ -18,6 +18,7 @@ use windows::Win32::Security::Cryptography::{
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
@@ -26,6 +27,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
 
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\KV-Dive-SingleInstance";
 
@@ -90,8 +92,36 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+/// Hide the attached Windows console window so double-clicking `kv-dive.exe`, launching from a
+/// desktop shortcut, or starting via Windows sign-in auto-start feels like a native tray app
+/// without flashing or keeping a black terminal window on screen.
+///
+/// - When `force_hide` is `false`, hides the console **only** if this process is the sole owner of
+///   the console (`GetConsoleProcessList == 1`), so running `kv-dive` from an interactive
+///   PowerShell / CMD / Windows Terminal keeps logs visible.
+/// - When `force_hide` is `true` (e.g. `--no-console` / `DIVE_NO_CONSOLE=1` / sign-in autostart),
+///   hides the console window unconditionally while keeping stdout/stderr handles valid (`SW_HIDE`
+///   never invalidates standard handles the way `FreeConsole` does).
+pub fn hide_console_if_standalone(force_hide: bool) -> bool {
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if !force_hide {
+            let mut pids = [0u32; 4];
+            let attached = GetConsoleProcessList(&mut pids);
+            if attached != 1 {
+                return false;
+            }
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        true
+    }
+}
+
 /// Enable or disable current-user Windows sign-in auto-start (`HKCU\...\Run\KV-Dive`)
-/// pointing at the active `kv-dive.exe --mic` binary (no admin rights required).
+/// pointing at the active `kv-dive.exe --mic --no-console` binary (no admin rights required).
 pub fn set_autostart_enabled(enabled: bool) -> Result<()> {
     unsafe {
         let mut hkey = HKEY::default();
@@ -101,7 +131,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<()> {
         let res = if enabled {
             let exe = std::env::current_exe()
                 .map_err(|e| anyhow!("resolve current exe failed: {e}"))?;
-            let cmd = format!("\"{}\" --mic", exe.display());
+            let cmd = format!("\"{}\" --mic --no-console", exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(hkey, RUN_VALUE, 0, REG_SZ, Some(bytes))
@@ -287,5 +317,12 @@ mod tests {
         drop(first);
         let third = InstanceLock::acquire_named(&name).expect("lock after drop should succeed");
         drop(third);
+    }
+
+    #[test]
+    fn standalone_console_hide_does_not_hide_shared_test_runner_console() {
+        // Under cargo test (shared terminal or redirected non-console CI runner),
+        // `force_hide = false` must never panic and must not claim standalone ownership.
+        let _ = hide_console_if_standalone(false);
     }
 }

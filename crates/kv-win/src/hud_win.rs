@@ -4944,6 +4944,13 @@ impl HudHandle {
         }
     }
 
+    /// Push live in-Settings voice calibration / ASR self-test state to the HUD.
+    pub fn set_voice_test(&self, state: Option<kv_core::hud_hub::HudVoiceTestState>) {
+        if let Some(ref hub) = self.hub {
+            hub.set_voice_test(state);
+        }
+    }
+
     /// Configure global voice hotkeys in the Windows keyboard hook:
     /// `"off"` (disabled), `"session"` / `"continuous"` (`Alt+V` tap toggle + `DIVE_PTT_KEY` hold-to-talk),
     /// or `"ptt"` (both `DIVE_PTT_KEY` and `Alt+V` hold-to-talk).

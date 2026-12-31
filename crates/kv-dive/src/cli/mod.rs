@@ -68,6 +68,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub headless: bool,
 
+    /// Hide the Windows console window for tray/desktop usage (auto-enabled on double-click)
+    #[arg(long)]
+    pub no_console: bool,
+
     /// Explicitly enable HUD overlay during `--eval-server`
     #[arg(long)]
     pub hud: bool,
@@ -193,6 +197,45 @@ pub enum CliCommand {
         #[arg(long, value_name = "OUT_PATH")]
         export_fixture: Option<PathBuf>,
     },
+}
+
+/// Decide whether to hide the Windows console window for this invocation.
+///
+/// Returns:
+/// - `Some(true)`: force-hide console (`--no-console` or `DIVE_NO_CONSOLE=1`)
+/// - `Some(false)`: auto-hide only if standalone double-click console (`GetConsoleProcessList == 1`)
+/// - `None`: never hide console (CLI subcommands, `--mcp`, `--chat`, `--run`, diagnostics, etc.)
+#[cfg(any(windows, test))]
+pub fn should_hide_windows_console_with_env(args: &CliArgs, env_no_console: bool) -> Option<bool> {
+    if args.command.is_some()
+        || args.chat
+        || args.mcp
+        || args.eval_server
+        || args.check
+        || args.list_inputs
+        || args.dump_config
+        || args.input_reaper
+        || args.run.is_some()
+        || args.test_audio.is_some()
+        || args.replay_wav.is_some()
+    {
+        return None;
+    }
+    if args.no_console || env_no_console {
+        return Some(true);
+    }
+    if !args.headless {
+        return Some(false);
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn should_hide_windows_console(args: &CliArgs) -> Option<bool> {
+    let env_no_console = std::env::var("DIVE_NO_CONSOLE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    should_hide_windows_console_with_env(args, env_no_console)
 }
 
 #[cfg(test)]
@@ -329,5 +372,29 @@ mod tests {
                 ..
             })
         ));
+
+        let desktop_default = CliArgs::try_parse_from(["kv-dive"]).unwrap();
+        assert_eq!(
+            should_hide_windows_console_with_env(&desktop_default, false),
+            Some(false)
+        );
+        assert_eq!(
+            should_hide_windows_console_with_env(&desktop_default, true),
+            Some(true)
+        );
+        let mic_no_console = CliArgs::try_parse_from(["kv-dive", "--mic", "--no-console"]).unwrap();
+        assert_eq!(
+            should_hide_windows_console_with_env(&mic_no_console, false),
+            Some(true)
+        );
+        let mic_headless = CliArgs::try_parse_from(["kv-dive", "--mic", "--headless"]).unwrap();
+        assert_eq!(
+            should_hide_windows_console_with_env(&mic_headless, false),
+            None
+        );
+        assert_eq!(should_hide_windows_console_with_env(&a, false), None);
+        assert_eq!(should_hide_windows_console_with_env(&b, false), None);
+        assert_eq!(should_hide_windows_console_with_env(&d, false), None);
+        assert_eq!(should_hide_windows_console_with_env(&e, false), None);
     }
 }

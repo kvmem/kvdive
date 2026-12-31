@@ -11,7 +11,7 @@ pub use aec::{
     resolve_audio_guard_policy, AudioGuardInput, AudioGuardMode, EchoSuppressMode,
     ResolvedAudioGuard,
 };
-pub use asr_http::{decode_wav_to_pcm16_16k, AsrBackendKind, DecodedWav};
+pub use asr_http::{decode_wav_to_pcm16_16k, AsrBackendKind, AsrRuntimeConfig, DecodedWav};
 pub use chime::{
     init_sound_from_env, is_chime_echo_guard_active, is_sound_enabled, mark_chime_echo_guard,
     play_chime_async, set_sound_enabled, ChimeKind,
@@ -271,6 +271,8 @@ pub enum VoiceEvent {
 }
 
 pub struct VoicePipeline {
+    audio_dir: PathBuf,
+    shared_lib: Arc<SherpaLib>,
     muted: Arc<AtomicBool>,
     voice_mode: Arc<AtomicU8>,
     session_active: Arc<AtomicBool>,
@@ -280,8 +282,10 @@ pub struct VoicePipeline {
     aec_bypassed: Arc<AtomicBool>,
     media_paused: Arc<AtomicBool>,
     hud_paused: Arc<AtomicBool>,
+    voice_test_mode: Arc<AtomicBool>,
     chatter_guard_enabled: Arc<AtomicBool>,
     mic_level_rms: Arc<AtomicU32>,
+    prompt_bias: Arc<std::sync::RwLock<Option<String>>>,
     loopback_ref: LoopbackReference,
     cancel: CancellationToken,
     mic_cancel: std::sync::Mutex<CancellationToken>,
@@ -289,7 +293,8 @@ pub struct VoicePipeline {
     device_key: std::sync::Mutex<Option<String>>,
     pcm_tx: mpsc::Sender<Vec<u8>>,
     ev_tx: mpsc::UnboundedSender<VoiceEvent>,
-    asr: Option<Arc<AsrServer>>,
+    asr: Arc<tokio::sync::RwLock<Option<Arc<AsrServer>>>>,
+    asr_backend_name: Arc<std::sync::Mutex<&'static str>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -420,6 +425,29 @@ impl VoicePipeline {
         ev_tx: mpsc::UnboundedSender<VoiceEvent>,
         direct_audio: bool,
     ) -> Result<Self> {
+        Self::start_with_asr_config(
+            audio_dir,
+            device_key,
+            init_echo,
+            init_aec_bypass,
+            ev_tx,
+            direct_audio,
+            AsrRuntimeConfig::default(),
+        )
+        .await
+    }
+
+    /// Full startup entry combining initial echo/AEC policy, optional Omni direct audio,
+    /// and persisted runtime ASR backend/language/hotwords configuration.
+    pub async fn start_with_asr_config(
+        audio_dir: PathBuf,
+        device_key: Option<String>,
+        init_echo: EchoSuppressMode,
+        init_aec_bypass: bool,
+        ev_tx: mpsc::UnboundedSender<VoiceEvent>,
+        direct_audio: bool,
+        asr_cfg: AsrRuntimeConfig,
+    ) -> Result<Self> {
         let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
             anyhow!(
                 "sherpa-onnx C-API shared library not found under {}",
@@ -428,8 +456,13 @@ impl VoicePipeline {
         })?;
         let sherpa_lib = SherpaLib::load(&lib_path)?;
         let mut detector = UtteranceDetector::from_sherpa_lib(sherpa_lib.clone(), &audio_dir)?;
-        let asr_candidate = Arc::new(AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib)));
-        let asr = match asr_candidate.ensure_started(false).await {
+        let asr_candidate = Arc::new(AsrServer::from_audio_dir_with_config(
+            audio_dir.clone(),
+            Some(sherpa_lib.clone()),
+            &asr_cfg,
+            true,
+        ));
+        let asr_init = match asr_candidate.ensure_started(false).await {
             Ok(_) => Some(asr_candidate),
             Err(e) if direct_audio => {
                 tracing::info!("direct Omni audio enabled without local ASR: {}", e);
@@ -437,6 +470,18 @@ impl VoicePipeline {
             }
             Err(e) => return Err(e),
         };
+        let initial_backend_name = asr_init
+            .as_ref()
+            .map(|a| a.backend_name())
+            .unwrap_or("Qwen-Omni direct audio");
+        let asr = Arc::new(tokio::sync::RwLock::new(asr_init));
+        let asr_backend_name = Arc::new(std::sync::Mutex::new(initial_backend_name));
+        let initial_prompt_bias = asr_cfg
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let muted = Arc::new(AtomicBool::new(false));
         let voice_mode = Arc::new(AtomicU8::new(VoiceMode::Session.to_u8()));
@@ -447,8 +492,10 @@ impl VoicePipeline {
         let aec_bypassed = Arc::new(AtomicBool::new(init_aec_bypass));
         let media_paused = Arc::new(AtomicBool::new(false));
         let hud_paused = Arc::new(AtomicBool::new(false));
+        let voice_test_mode = Arc::new(AtomicBool::new(false));
         let chatter_guard_enabled = Arc::new(AtomicBool::new(chatter_guard_enabled_from_env()));
         let mic_level_rms = Arc::new(AtomicU32::new(0));
+        let prompt_bias = Arc::new(std::sync::RwLock::new(initial_prompt_bias));
         let loopback_ref = LoopbackReference::new();
         let cancel = CancellationToken::new();
 
@@ -474,6 +521,7 @@ impl VoicePipeline {
         };
 
         let asr_bg = asr.clone();
+        let prompt_bias_bg = prompt_bias.clone();
         let cancel_bg = cancel.clone();
         let ev_tx_bg = ev_tx.clone();
         let muted_bg = muted.clone();
@@ -485,6 +533,7 @@ impl VoicePipeline {
         let aec_bypassed_bg = aec_bypassed.clone();
         let media_paused_bg = media_paused.clone();
         let hud_paused_bg = hud_paused.clone();
+        let voice_test_bg = voice_test_mode.clone();
         let chatter_guard_bg = chatter_guard_enabled.clone();
         let mic_level_rms_bg = mic_level_rms.clone();
         let loopback_ref_bg = loopback_ref.clone();
@@ -530,6 +579,7 @@ impl VoicePipeline {
                     is_in_ptt_release_tail(now_ms, ptt_release_bg.load(Ordering::Relaxed));
                 let is_media_paused = media_paused_bg.load(Ordering::Relaxed);
                 let is_hud_paused = hud_paused_bg.load(Ordering::Relaxed);
+                let is_voice_test = voice_test_bg.load(Ordering::Relaxed);
 
                 // Forward latest streaming preview transcript into UtteranceDetector so adaptive
                 // pause extension can detect clause continuations and urgent stop keywords.
@@ -539,7 +589,7 @@ impl VoicePipeline {
                     }
                 }
 
-                if is_hud_paused {
+                if is_hud_paused && !is_voice_test {
                     mic_level_rms_bg.store(0, Ordering::Relaxed);
                     let entered_hud_pause = !was_hud_paused;
                     was_hud_paused = true;
@@ -586,15 +636,17 @@ impl VoicePipeline {
                 }
                 was_hud_paused = false;
 
-                if should_use_direct_ptt_capture(
-                    mode,
-                    sess_on,
-                    is_media_paused,
-                    in_speech,
-                    ptt_capture.is_recording(),
-                    ptt_on,
-                    in_ptt_tail,
-                ) {
+                if !is_voice_test
+                    && should_use_direct_ptt_capture(
+                        mode,
+                        sess_on,
+                        is_media_paused,
+                        in_speech,
+                        ptt_capture.is_recording(),
+                        ptt_on,
+                        in_ptt_tail,
+                    )
+                {
                     if is_muted || (!ptt_on && !in_ptt_tail && !ptt_capture.is_recording()) {
                         mic_level_rms_bg.store(0, Ordering::Relaxed);
                     } else {
@@ -619,8 +671,17 @@ impl VoicePipeline {
                             mic_level_rms_bg.store(0, Ordering::Relaxed);
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
-                            let res = if let Some(asr_c) = asr_bg.clone() {
-                                asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
+                            let cur_asr = asr_bg.read().await.clone();
+                            let cur_bias = prompt_bias_bg.read().ok().and_then(|g| g.clone());
+                            let res = if let Some(asr_c) = cur_asr {
+                                asr_c
+                                    .transcribe_with_prompt(
+                                        &pcm,
+                                        false,
+                                        cur_bias.as_deref(),
+                                        cancel_bg.clone(),
+                                    )
+                                    .await
                             } else {
                                 Err(anyhow!("local ASR unavailable"))
                             };
@@ -666,16 +727,20 @@ impl VoicePipeline {
                     utterance_used_ptt = true;
                 }
 
-                let gate_silence = should_gate_vad_to_silence(
-                    in_speech,
-                    chime::is_chime_echo_guard_active(),
-                    is_media_paused,
-                    is_hud_paused,
-                    mode,
-                    sess_on,
-                    ptt_on,
-                    in_ptt_tail,
-                );
+                let gate_silence = if is_voice_test {
+                    is_muted
+                } else {
+                    should_gate_vad_to_silence(
+                        in_speech,
+                        chime::is_chime_echo_guard_active(),
+                        is_media_paused,
+                        is_hud_paused,
+                        mode,
+                        sess_on,
+                        ptt_on,
+                        in_ptt_tail,
+                    )
+                };
 
                 let processed_buf: Vec<u8>;
                 let vad_slice: &[u8] = if gate_silence {
@@ -721,10 +786,13 @@ impl VoicePipeline {
 
                 for out in detector.feed(vad_slice) {
                     let cur_media_paused = media_paused_bg.load(Ordering::Relaxed);
+                    let cur_voice_test = voice_test_bg.load(Ordering::Relaxed);
                     match out {
                         VadOutput::SpeechStart => {
                             let ptt_here = ptt_on || in_ptt_tail;
-                            if should_drop_media_gated_segment(cur_media_paused, mode, ptt_here) {
+                            if !cur_voice_test
+                                && should_drop_media_gated_segment(cur_media_paused, mode, ptt_here)
+                            {
                                 in_speech = false;
                                 utterance_used_ptt = false;
                                 continue;
@@ -741,21 +809,33 @@ impl VoicePipeline {
                             let _ = ev_tx.send(VoiceEvent::SpeechStart);
                         }
                         VadOutput::Rolling(pcm) => {
-                            if should_drop_media_gated_segment(
-                                cur_media_paused,
-                                mode,
-                                utterance_used_ptt || ptt_on || in_ptt_tail,
-                            ) {
+                            if !cur_voice_test
+                                && should_drop_media_gated_segment(
+                                    cur_media_paused,
+                                    mode,
+                                    utterance_used_ptt || ptt_on || in_ptt_tail,
+                                )
+                            {
                                 continue;
                             }
                             if cached_preview.is_none() && active_preview_cancel.is_none() {
                                 let tok = CancellationToken::new();
                                 active_preview_cancel = Some(tok.clone());
-                                if let Some(asr_c) = asr_bg.clone() {
+                                let cur_asr = asr_bg.read().await.clone();
+                                let cur_bias = prompt_bias_bg.read().ok().and_then(|g| g.clone());
+                                if let Some(asr_c) = cur_asr {
                                     let tx_c = ev_tx.clone();
                                     let prev_slot = shared_preview_text.clone();
                                     tokio::spawn(async move {
-                                        if let Ok(r) = asr_c.transcribe(&pcm, true, tok).await {
+                                        if let Ok(r) = asr_c
+                                            .transcribe_with_prompt(
+                                                &pcm,
+                                                true,
+                                                cur_bias.as_deref(),
+                                                tok,
+                                            )
+                                            .await
+                                        {
                                             if !r.text.is_empty() {
                                                 if let Ok(mut g) = prev_slot.lock() {
                                                     *g = Some(r.text.clone());
@@ -768,24 +848,35 @@ impl VoicePipeline {
                             }
                         }
                         VadOutput::Candidate(pcm) => {
-                            if should_drop_media_gated_segment(
-                                cur_media_paused,
-                                mode,
-                                utterance_used_ptt || ptt_on || in_ptt_tail,
-                            ) {
+                            if !cur_voice_test
+                                && should_drop_media_gated_segment(
+                                    cur_media_paused,
+                                    mode,
+                                    utterance_used_ptt || ptt_on || in_ptt_tail,
+                                )
+                            {
                                 continue;
                             }
                             if let Some(tok) = active_preview_cancel.take() {
                                 tok.cancel();
                             }
-                            if let Some(asr_c) = asr_bg.clone() {
+                            let cur_asr = asr_bg.read().await.clone();
+                            let cur_bias = prompt_bias_bg.read().ok().and_then(|g| g.clone());
+                            if let Some(asr_c) = cur_asr {
                                 let tok = CancellationToken::new();
                                 active_preview_cancel = Some(tok.clone());
                                 let pcm_clone = pcm.clone();
                                 let tx_c = ev_tx.clone();
                                 let prev_slot = shared_preview_text.clone();
                                 let handle = tokio::spawn(async move {
-                                    let r = asr_c.transcribe(&pcm_clone, true, tok).await;
+                                    let r = asr_c
+                                        .transcribe_with_prompt(
+                                            &pcm_clone,
+                                            true,
+                                            cur_bias.as_deref(),
+                                            tok,
+                                        )
+                                        .await;
                                     if let Ok(ref ok) = r {
                                         if !ok.text.is_empty() {
                                             if let Ok(mut g) = prev_slot.lock() {
@@ -807,7 +898,9 @@ impl VoicePipeline {
                                 *g = None;
                             }
                             let _ = ev_tx.send(VoiceEvent::AudioLevel(0.0));
-                            if should_drop_media_gated_segment(cur_media_paused, mode, used_ptt) {
+                            if !cur_voice_test
+                                && should_drop_media_gated_segment(cur_media_paused, mode, used_ptt)
+                            {
                                 if let Some(tok) = active_preview_cancel.take() {
                                     tok.cancel();
                                 }
@@ -817,28 +910,66 @@ impl VoicePipeline {
                             }
                             let _ = ev_tx.send(VoiceEvent::Transcribing);
                             let mut reused = false;
-                            let res = if let Some(asr_c) = asr_bg.clone() {
-                                if let Some((cand_pcm, handle)) = cached_preview.take() {
-                                    if is_silent_tail_extension(&cand_pcm, &pcm) {
-                                        reused = true;
-                                        match handle.await {
-                                            Ok(Ok(r)) => Ok(r),
-                                            _ => {
-                                                reused = false;
-                                                asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
+                            let cur_asr = asr_bg.read().await.clone();
+                            let cur_bias = prompt_bias_bg.read().ok().and_then(|g| g.clone());
+                            let res = if let Some(asr_c) = cur_asr {
+                                if !cur_voice_test {
+                                    if let Some((cand_pcm, handle)) = cached_preview.take() {
+                                        if is_silent_tail_extension(&cand_pcm, &pcm) {
+                                            reused = true;
+                                            match handle.await {
+                                                Ok(Ok(r)) => Ok(r),
+                                                _ => {
+                                                    reused = false;
+                                                    asr_c
+                                                        .transcribe_with_prompt(
+                                                            &pcm,
+                                                            false,
+                                                            cur_bias.as_deref(),
+                                                            cancel_bg.clone(),
+                                                        )
+                                                        .await
+                                                }
                                             }
+                                        } else {
+                                            if let Some(tok) = active_preview_cancel.take() {
+                                                tok.cancel();
+                                            }
+                                            asr_c
+                                                .transcribe_with_prompt(
+                                                    &pcm,
+                                                    false,
+                                                    cur_bias.as_deref(),
+                                                    cancel_bg.clone(),
+                                                )
+                                                .await
                                         }
                                     } else {
                                         if let Some(tok) = active_preview_cancel.take() {
                                             tok.cancel();
                                         }
-                                        asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
+                                        asr_c
+                                            .transcribe_with_prompt(
+                                                &pcm,
+                                                false,
+                                                cur_bias.as_deref(),
+                                                cancel_bg.clone(),
+                                            )
+                                            .await
                                     }
                                 } else {
+                                    cached_preview = None;
                                     if let Some(tok) = active_preview_cancel.take() {
                                         tok.cancel();
                                     }
-                                    asr_c.transcribe(&pcm, false, cancel_bg.clone()).await
+                                    asr_c
+                                        .transcribe_with_prompt(
+                                            &pcm,
+                                            false,
+                                            cur_bias.as_deref(),
+                                            cancel_bg.clone(),
+                                        )
+                                        .await
                                 }
                             } else {
                                 Err(anyhow!("local ASR unavailable"))
@@ -846,8 +977,10 @@ impl VoicePipeline {
                             active_preview_cancel = None;
 
                             // Hands-free non-command / filler / ambient chatter guard
-                            // (never suppresses deliberate PTT recordings or protected short control words).
-                            let guard_handsfree = chatter_guard_bg.load(Ordering::Relaxed)
+                            // (never suppresses deliberate PTT recordings, voice-test utterances,
+                            // or protected short control words).
+                            let guard_handsfree = !cur_voice_test
+                                && chatter_guard_bg.load(Ordering::Relaxed)
                                 && mode != VoiceMode::Ptt
                                 && !used_ptt;
                             if guard_handsfree {
@@ -910,6 +1043,8 @@ impl VoicePipeline {
         });
 
         Ok(Self {
+            audio_dir,
+            shared_lib: sherpa_lib,
             muted,
             voice_mode,
             session_active,
@@ -919,8 +1054,10 @@ impl VoicePipeline {
             aec_bypassed,
             media_paused,
             hud_paused,
+            voice_test_mode,
             chatter_guard_enabled,
             mic_level_rms,
+            prompt_bias,
             loopback_ref,
             cancel,
             mic_cancel: std::sync::Mutex::new(mic_cancel_tok),
@@ -929,6 +1066,7 @@ impl VoicePipeline {
             pcm_tx,
             ev_tx,
             asr,
+            asr_backend_name,
         })
     }
 
@@ -1134,11 +1272,59 @@ impl VoicePipeline {
         Arc::clone(&self.mic_level_rms)
     }
 
+    /// Enable or disable HUD in-Settings single-utterance voice calibration mode.
+    /// While active, VAD captures one utterance even though `hud_paused` is true and standby
+    /// gating / chatter guard are bypassed so the user can test mic + ASR safely in 3 seconds.
+    pub fn set_voice_test_mode(&self, active: bool) {
+        self.voice_test_mode.store(active, Ordering::SeqCst);
+    }
+
+    pub fn is_voice_test_mode(&self) -> bool {
+        self.voice_test_mode.load(Ordering::Relaxed)
+    }
+
+    /// Update the live prompt/hotwords vocabulary bias forwarded to HTTP/Omni ASR engines.
+    pub fn set_prompt_bias(&self, bias: Option<String>) {
+        let cleaned = bias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Ok(mut g) = self.prompt_bias.write() {
+            *g = cleaned;
+        }
+    }
+
+    /// Hot-swap the active ASR backend (e.g. SenseVoice language change, Qwen3-ASR, or
+    /// Whisper-compatible HTTP API) without restarting `kv-dive` or dropping the mic stream.
+    pub async fn reconfigure_asr(&self, cfg: AsrRuntimeConfig) -> Result<&'static str> {
+        self.set_prompt_bias(cfg.prompt.clone());
+        let next = Arc::new(AsrServer::from_audio_dir_with_config(
+            self.audio_dir.clone(),
+            Some(self.shared_lib.clone()),
+            &cfg,
+            false,
+        ));
+        next.ensure_started(false).await?;
+        let label = next.backend_name();
+        let prev = {
+            let mut guard = self.asr.write().await;
+            guard.replace(next)
+        };
+        if let Ok(mut g) = self.asr_backend_name.lock() {
+            *g = label;
+        }
+        if let Some(old) = prev {
+            old.shutdown().await;
+        }
+        Ok(label)
+    }
+
     pub fn backend_name(&self) -> &'static str {
-        self.asr
-            .as_ref()
-            .map(|asr| asr.backend_name())
-            .unwrap_or("Qwen-Omni direct audio")
+        self.asr_backend_name
+            .lock()
+            .map(|g| *g)
+            .unwrap_or("SenseVoice-Small (CPU ONNX)")
     }
 
     pub async fn close(&self) {
@@ -1151,7 +1337,8 @@ impl VoicePipeline {
             }
         }
         self.cancel.cancel();
-        if let Some(asr) = &self.asr {
+        let prev = { self.asr.write().await.take() };
+        if let Some(asr) = prev {
             asr.shutdown().await;
         }
     }

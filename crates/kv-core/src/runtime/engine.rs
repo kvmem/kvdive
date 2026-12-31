@@ -388,6 +388,7 @@ pub struct DesktopEngine {
     cfg: EngineConfig,
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
+    asr_hotwords: std::sync::RwLock<Vec<String>>,
     fast_route_mode: AtomicU8,
     tracker: Mutex<TurnTracker>,
     memory: Arc<Mutex<SessionMemory>>,
@@ -455,6 +456,7 @@ impl DesktopEngine {
             cfg,
             live_cfg,
             live_thinking,
+            asr_hotwords: std::sync::RwLock::new(Vec::new()),
             fast_route_mode,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
@@ -1336,7 +1338,7 @@ impl DesktopEngine {
             (None, None) => None,
         };
 
-        let mem_terms: Vec<String> = {
+        let mut mem_terms: Vec<String> = {
             let mem = self.memory.lock().await;
             mem.entities()
                 .iter()
@@ -1344,6 +1346,9 @@ impl DesktopEngine {
                 .map(|e| e.label.clone())
                 .collect()
         };
+        if let Ok(hw) = self.asr_hotwords.read() {
+            mem_terms.extend(hw.iter().cloned());
+        }
 
         let ws_dir = crate::planner::worker::default_workspace_dir(self.cfg.worker.as_ref());
         let ws_opt = ws_dir.is_dir().then_some(ws_dir);
@@ -1354,6 +1359,20 @@ impl DesktopEngine {
             ws_opt.as_deref(),
             &mem_terms,
         )
+    }
+
+    /// Update custom domain/user ASR hotwords merged into live screen-context repair (`ScreenVocab.extra_terms`).
+    pub fn set_asr_hotwords(&self, terms: Vec<String>) {
+        if let Ok(mut g) = self.asr_hotwords.write() {
+            *g = terms;
+        }
+    }
+
+    pub fn asr_hotwords(&self) -> Vec<String> {
+        self.asr_hotwords
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Repair a raw voice ASR transcript against live desktop & workspace context with zero

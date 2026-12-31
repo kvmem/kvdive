@@ -39,6 +39,14 @@ fn default_dock_corner() -> String {
     "top-right".into()
 }
 
+fn default_asr_backend() -> String {
+    "auto".into()
+}
+
+fn default_asr_lang() -> String {
+    "auto".into()
+}
+
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSettingsState {
@@ -70,6 +78,22 @@ pub struct HudSettingsState {
     pub input_device: String,
     pub active_mic_name: String,
     pub available_mics: Vec<String>,
+    #[serde(default = "default_asr_backend")]
+    pub asr_backend: String,
+    #[serde(default)]
+    pub asr_url: String,
+    #[serde(default)]
+    pub asr_model: String,
+    #[serde(default)]
+    pub has_asr_api_key: bool,
+    #[serde(default = "default_asr_lang")]
+    pub asr_lang: String,
+    #[serde(default)]
+    pub asr_hotwords: String,
+    #[serde(default)]
+    pub asr_sensevoice_available: bool,
+    #[serde(default)]
+    pub asr_qwen3_available: bool,
     pub confirm_destructive: bool,
     #[serde(default = "default_fast_route_mode")]
     pub fast_route_mode: String,
@@ -105,6 +129,14 @@ impl Default for HudSettingsState {
             input_device: String::new(),
             active_mic_name: String::new(),
             available_mics: Vec::new(),
+            asr_backend: default_asr_backend(),
+            asr_url: String::new(),
+            asr_model: String::new(),
+            has_asr_api_key: false,
+            asr_lang: default_asr_lang(),
+            asr_hotwords: String::new(),
+            asr_sensevoice_available: false,
+            asr_qwen3_available: false,
             confirm_destructive: true,
             fast_route_mode: default_fast_route_mode(),
             sound_enabled: true,
@@ -126,6 +158,18 @@ pub struct HudSettingsPatch {
     pub voice_idle_sec: Option<u64>,
     #[serde(default)]
     pub input_device: Option<String>,
+    #[serde(default)]
+    pub asr_backend: Option<String>,
+    #[serde(default)]
+    pub asr_url: Option<String>,
+    #[serde(default)]
+    pub asr_model: Option<String>,
+    #[serde(default)]
+    pub asr_api_key: Option<String>,
+    #[serde(default)]
+    pub asr_lang: Option<String>,
+    #[serde(default)]
+    pub asr_hotwords: Option<String>,
     #[serde(default)]
     pub confirm_destructive: Option<bool>,
     #[serde(default)]
@@ -168,6 +212,8 @@ pub enum HudSignal {
     HudInteracting(bool),
     ToggleAutostart,
     UpdateSettings(Box<HudSettingsPatch>),
+    StartVoiceTest,
+    CancelVoiceTest,
     ProbeHealth,
     PowerResume,
     Quit,
@@ -203,6 +249,26 @@ pub struct HudConfirmView {
     pub remaining_secs: u64,
 }
 
+/// Live result / state of the in-Settings 3-second voice & ASR self-test.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudVoiceTestState {
+    pub active: bool,
+    /// `"listening" | "transcribing" | "done" | "empty" | "error"`
+    pub status: String,
+    #[serde(default)]
+    pub raw_text: String,
+    #[serde(default)]
+    pub repaired_text: String,
+    #[serde(default)]
+    pub asr_ms: u64,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub hints: Vec<String>,
+    #[serde(default)]
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HudSnapshot {
     pub seq: u64,
@@ -236,6 +302,8 @@ pub struct HudSnapshot {
     pub sound_enabled: bool,
     #[serde(default)]
     pub hud_paused: bool,
+    #[serde(default)]
+    pub voice_test: Option<HudVoiceTestState>,
     pub settings: HudSettingsState,
 }
 
@@ -254,6 +322,8 @@ pub enum HudUiAction {
     SpotlightChanged { open: bool },
     HudInteracting { active: bool },
     UpdateSettings(Box<HudSettingsPatch>),
+    StartVoiceTest,
+    CancelVoiceTest,
     ProbeHealth,
     Quit,
 }
@@ -289,6 +359,7 @@ struct HudHubInner {
     sound_enabled: bool,
     hud_paused: bool,
     hud_interacting_requested: bool,
+    voice_test: Option<HudVoiceTestState>,
     settings: HudSettingsState,
 }
 
@@ -319,6 +390,7 @@ impl Default for HudHubInner {
             sound_enabled: true,
             hud_paused: false,
             hud_interacting_requested: false,
+            voice_test: None,
             settings: HudSettingsState::default(),
         }
     }
@@ -810,6 +882,14 @@ impl HudHub {
         }
     }
 
+    pub fn set_voice_test(&self, state: Option<HudVoiceTestState>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.voice_test != state {
+            g.voice_test = state;
+            self.bump(&mut g);
+        }
+    }
+
     pub fn is_drawer_open(&self) -> bool {
         self.inner
             .lock()
@@ -885,6 +965,7 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         spotlight_shortcut: g.spotlight_shortcut.clone(),
         sound_enabled: g.sound_enabled,
         hud_paused: g.hud_paused,
+        voice_test: g.voice_test.clone(),
         settings: g.settings.clone(),
     }
 }
@@ -1072,6 +1153,12 @@ async fn handle_http_conn(
                     }
                     HudUiAction::UpdateSettings(patch) => {
                         let _ = signal_tx.send(HudSignal::UpdateSettings(patch));
+                    }
+                    HudUiAction::StartVoiceTest => {
+                        let _ = signal_tx.send(HudSignal::StartVoiceTest);
+                    }
+                    HudUiAction::CancelVoiceTest => {
+                        let _ = signal_tx.send(HudSignal::CancelVoiceTest);
                     }
                     HudUiAction::ProbeHealth => {
                         let _ = signal_tx.send(HudSignal::ProbeHealth);
@@ -1425,6 +1512,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sig_off, HudSignal::HudInteracting(false));
+
+        // Voice self-test actions & state snapshot roundtrip
+        let r_vt = client
+            .post(&action_url)
+            .json(&serde_json::json!({ "type": "start_voice_test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_vt.status(), 200);
+        let sig_vt = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig_vt, HudSignal::StartVoiceTest);
+
+        hub.set_voice_test(Some(HudVoiceTestState {
+            active: false,
+            status: "done".into(),
+            raw_text: "打开 k v dive".into(),
+            repaired_text: "打开 KV-Dive".into(),
+            asr_ms: 142,
+            backend: "SenseVoice-Small (CPU ONNX)".into(),
+            hints: vec!["k v dive → KV-Dive".into()],
+            error: String::new(),
+        }));
+        let snap_vt: HudSnapshot = client
+            .get(&state_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let vt = snap_vt.voice_test.expect("voice_test state");
+        assert_eq!(vt.repaired_text, "打开 KV-Dive");
+        assert_eq!(vt.asr_ms, 142);
+
+        let r_vtc = client
+            .post(&action_url)
+            .json(&serde_json::json!({ "type": "cancel_voice_test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_vtc.status(), 200);
+        let sig_vtc = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sig_vtc, HudSignal::CancelVoiceTest);
 
         hub.shutdown();
     }

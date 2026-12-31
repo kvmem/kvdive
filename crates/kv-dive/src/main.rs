@@ -46,6 +46,11 @@ fn main() -> Result<()> {
 
     let args = CliArgs::parse();
 
+    #[cfg(windows)]
+    if let Some(force_hide) = cli::should_hide_windows_console(&args) {
+        let _ = kv_win::hide_console_if_standalone(force_hide);
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
