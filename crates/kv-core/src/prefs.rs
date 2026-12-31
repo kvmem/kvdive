@@ -6,6 +6,106 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// User-defined named model endpoint profile persisted locally in `settings.json`.
+/// Strictly user-configured — never ships hardcoded personal hosts or machine settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedEndpointProfile {
+    pub name: String,
+    pub url: String,
+    #[serde(
+        default = "default_saved_api_mode",
+        rename = "apiMode",
+        alias = "api_mode"
+    )]
+    pub api_mode: String,
+    pub model: String,
+    #[serde(
+        default,
+        rename = "apiKey",
+        alias = "api_key",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key: Option<String>,
+}
+
+fn default_saved_api_mode() -> String {
+    "openai_compatible".into()
+}
+
+/// Normalize, validate, deduplicate, and bound saved endpoint profiles (max 12).
+pub fn normalize_saved_endpoints(raw: Vec<SavedEndpointProfile>) -> Vec<SavedEndpointProfile> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let name: String = item.name.trim().chars().take(40).collect();
+        let url: String = item
+            .url
+            .trim()
+            .trim_end_matches('/')
+            .chars()
+            .take(256)
+            .collect();
+        let model: String = item.model.trim().chars().take(128).collect();
+        if name.is_empty() || url.is_empty() || model.is_empty() {
+            continue;
+        }
+        let low_url = url.to_ascii_lowercase();
+        if !low_url.starts_with("http://") && !low_url.starts_with("https://") {
+            continue;
+        }
+        let api_mode = kv_client::LlmApiMode::parse_strict(&item.api_mode)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_else(default_saved_api_mode);
+        let api_key = item
+            .api_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        if seen.insert(name.to_ascii_lowercase()) {
+            out.push(SavedEndpointProfile {
+                name,
+                url,
+                api_mode,
+                model,
+                api_key,
+            });
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Normalize user-authored local habits/preferences (max 10 concise lines, ≤120 chars each,
+/// ≤800 chars total) injected into the agent prompt only when non-empty.
+pub fn parse_user_habits_str(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut total_chars = 0usize;
+    for line in raw.lines() {
+        let trimmed = line
+            .trim()
+            .trim_start_matches(['-', '*', '•', '·'])
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clean: String = trimmed.chars().take(120).collect();
+        let char_len = clean.chars().count();
+        if total_chars + char_len > 800 {
+            break;
+        }
+        if seen.insert(clean.to_ascii_lowercase()) {
+            total_chars += char_len;
+            out.push(clean);
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Normalize a comma/semicolon/newline-separated hotword list into clean, unique terms.
 pub fn parse_hotwords_str(raw: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -97,6 +197,9 @@ pub struct Preferences {
     pub fast_api_key: Option<String>,
     pub fast_api_mode: Option<String>,
     pub tiered_thinking: Option<bool>,
+    pub saved_endpoints: Vec<SavedEndpointProfile>,
+    pub user_habits: Vec<String>,
+    pub onboarding_done: Option<bool>,
     pub prompt_hint: String,
     pub source_path: Option<PathBuf>,
     /// Populated when a settings file exists on disk but failed JSON deserialization.
@@ -133,6 +236,9 @@ pub struct PreferencesPatch {
     pub fast_api_key: Option<Option<String>>,
     pub fast_api_mode: Option<Option<String>>,
     pub tiered_thinking: Option<bool>,
+    pub saved_endpoints: Option<Vec<SavedEndpointProfile>>,
+    pub user_habits: Option<Vec<String>>,
+    pub onboarding_done: Option<bool>,
     pub worker: Option<WorkerConfig>,
 }
 
@@ -198,6 +304,12 @@ struct RawSettings {
     fast_api_mode: Option<String>,
     #[serde(default, rename = "tieredThinking", alias = "tiered_thinking")]
     tiered_thinking: Option<bool>,
+    #[serde(default, rename = "savedEndpoints", alias = "saved_endpoints")]
+    saved_endpoints: Vec<SavedEndpointProfile>,
+    #[serde(default, rename = "userHabits", alias = "user_habits")]
+    user_habits: Option<serde_json::Value>,
+    #[serde(default, rename = "onboardingDone", alias = "onboarding_done")]
+    onboarding_done: Option<bool>,
 }
 
 fn default_settings_dirs() -> Vec<PathBuf> {
@@ -554,6 +666,33 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
         obj.remove("tiered_thinking");
         obj.insert("tieredThinking".into(), serde_json::Value::Bool(tt));
     }
+    if let Some(ref profiles) = patch.saved_endpoints {
+        obj.remove("saved_endpoints");
+        let clean = normalize_saved_endpoints(profiles.clone());
+        if clean.is_empty() {
+            obj.remove("savedEndpoints");
+        } else if let Ok(val) = serde_json::to_value(clean) {
+            obj.insert("savedEndpoints".into(), val);
+        }
+    }
+    if let Some(ref habits) = patch.user_habits {
+        obj.remove("user_habits");
+        let clean = parse_user_habits_str(&habits.join("\n"));
+        if clean.is_empty() {
+            obj.remove("userHabits");
+        } else {
+            obj.insert(
+                "userHabits".into(),
+                serde_json::Value::Array(
+                    clean.into_iter().map(serde_json::Value::String).collect(),
+                ),
+            );
+        }
+    }
+    if let Some(done) = patch.onboarding_done {
+        obj.remove("onboarding_done");
+        obj.insert("onboardingDone".into(), serde_json::Value::Bool(done));
+    }
     if let Some(ref worker) = patch.worker {
         if let Ok(val) = serde_json::to_value(worker) {
             obj.insert("worker".into(), val);
@@ -578,7 +717,18 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
         || obj
             .get("asrApiKey")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
+            .is_some_and(|s| !s.trim().is_empty())
+        || obj
+            .get("savedEndpoints")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|entry| {
+                    entry
+                        .get("apiKey")
+                        .and_then(|k| k.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+            });
     let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
     let tmp_path = target_path.with_extension("json.tmp");
     std::fs::write(&tmp_path, pretty.as_bytes())
@@ -723,6 +873,19 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         .as_deref()
                         .and_then(kv_client::LlmApiMode::parse_strict)
                         .map(|m| m.as_str().to_string());
+                    let saved_endpoints = normalize_saved_endpoints(parsed.saved_endpoints);
+                    let user_habits = match parsed.user_habits {
+                        Some(serde_json::Value::Array(arr)) => {
+                            let joined = arr
+                                .into_iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            parse_user_habits_str(&joined)
+                        }
+                        Some(serde_json::Value::String(s)) => parse_user_habits_str(&s),
+                        _ => Vec::new(),
+                    };
                     let mut hints = Vec::new();
                     for (role, app) in &parsed.default_apps {
                         hints.push(format!(
@@ -762,6 +925,9 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         fast_api_key,
                         fast_api_mode,
                         tiered_thinking: parsed.tiered_thinking,
+                        saved_endpoints,
+                        user_habits,
+                        onboarding_done: parsed.onboarding_done,
                         prompt_hint: hints.join(" "),
                         source_path: Some(path),
                         parse_error: None,
@@ -1077,6 +1243,108 @@ mod tests {
         let after = load_preferences(Some(&dir));
         assert!(after.allow_apps, "existing keys must survive BOM patch");
         assert_eq!(after.asr_hotwords, vec!["KV-Dive"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_and_reloads_generic_endpoint_profiles_habits_and_onboarding() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-profiles-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("KV-Dive.settings.json");
+
+        let profiles = vec![
+            SavedEndpointProfile {
+                name: "Local GPU".into(),
+                url: "http://127.0.0.1:18200/".into(),
+                api_mode: "openai_compatible".into(),
+                model: "qwen4-35b-a3b".into(),
+                api_key: None,
+            },
+            SavedEndpointProfile {
+                name: "Cloud Backup".into(),
+                url: "https://api.example.com/v1/".into(),
+                api_mode: "openai_responses".into(),
+                model: "demo-vlm".into(),
+                api_key: Some("profile-secret-key".into()),
+            },
+            // Invalid scheme and duplicate name should be filtered out cleanly
+            SavedEndpointProfile {
+                name: "local gpu".into(),
+                url: "http://127.0.0.1:9999".into(),
+                api_mode: "openai_compatible".into(),
+                model: "dup".into(),
+                api_key: None,
+            },
+            SavedEndpointProfile {
+                name: "Invalid".into(),
+                url: "ftp://example.com".into(),
+                api_mode: "openai_compatible".into(),
+                model: "bad".into(),
+                api_key: None,
+            },
+        ];
+
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                saved_endpoints: Some(profiles),
+                user_habits: Some(vec![
+                    "- Prefer concise Chinese replies".into(),
+                    "• Save generated reports to ~/Documents".into(),
+                    "prefer concise chinese replies".into(),
+                ]),
+                onboarding_done: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("save profiles & habits");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "settings with a saved endpoint apiKey must be chmod 0600 on Unix"
+            );
+        }
+
+        let loaded = load_preferences(Some(&dir));
+        assert_eq!(loaded.saved_endpoints.len(), 2);
+        assert_eq!(loaded.saved_endpoints[0].name, "Local GPU");
+        assert_eq!(loaded.saved_endpoints[0].url, "http://127.0.0.1:18200");
+        assert!(loaded.saved_endpoints[0].api_key.is_none());
+        assert_eq!(loaded.saved_endpoints[1].name, "Cloud Backup");
+        assert_eq!(loaded.saved_endpoints[1].url, "https://api.example.com/v1");
+        assert_eq!(loaded.saved_endpoints[1].api_mode, "openai_responses");
+        assert_eq!(
+            loaded.saved_endpoints[1].api_key.as_deref(),
+            Some("profile-secret-key")
+        );
+        assert_eq!(
+            loaded.user_habits,
+            vec![
+                "Prefer concise Chinese replies",
+                "Save generated reports to ~/Documents"
+            ]
+        );
+        assert_eq!(loaded.onboarding_done, Some(true));
+
+        // Clearing profiles and habits removes keys cleanly
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                saved_endpoints: Some(Vec::new()),
+                user_habits: Some(Vec::new()),
+                onboarding_done: Some(false),
+                ..Default::default()
+            },
+        )
+        .expect("clear profiles & habits");
+        let cleared = load_preferences(Some(&dir));
+        assert!(cleared.saved_endpoints.is_empty());
+        assert!(cleared.user_habits.is_empty());
+        assert_eq!(cleared.onboarding_done, Some(false));
         let _ = fs::remove_dir_all(&dir);
     }
 }

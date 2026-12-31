@@ -390,6 +390,7 @@ pub struct DesktopEngine {
     live_cfg: std::sync::RwLock<LiveConfigOverrides>,
     live_thinking: Arc<std::sync::RwLock<ThinkingSettings>>,
     asr_hotwords: std::sync::RwLock<Vec<String>>,
+    user_habits: std::sync::RwLock<Vec<String>>,
     fast_route_mode: AtomicU8,
     tracker: Mutex<TurnTracker>,
     memory: Arc<Mutex<SessionMemory>>,
@@ -446,6 +447,7 @@ impl DesktopEngine {
             confirm_destructive: cfg.confirm_destructive,
         });
         let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
+        let user_habits = std::sync::RwLock::new(cfg.user_habits.clone());
         let fast_route_mode = AtomicU8::new(cfg.effective_fast_route_mode().as_u8());
         let foreground_gate = Arc::new(ForegroundGate::new());
         let workers = Arc::new(BackgroundWorkerManager::new());
@@ -458,6 +460,7 @@ impl DesktopEngine {
             live_cfg,
             live_thinking,
             asr_hotwords: std::sync::RwLock::new(Vec::new()),
+            user_habits,
             fast_route_mode,
             tracker: Mutex::new(TurnTracker::new(30_000)),
             memory: Arc::new(Mutex::new(SessionMemory::new())),
@@ -503,6 +506,7 @@ impl DesktopEngine {
         c.thinking_mode = th.mode;
         c.thinking_effort = th.effort;
         c.thinking_budget = th.budget;
+        c.user_habits = self.user_habits();
         c
     }
 
@@ -1380,6 +1384,20 @@ impl DesktopEngine {
 
     pub fn asr_hotwords(&self) -> Vec<String> {
         self.asr_hotwords
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Update local user preferences/habits injected into the agent system prompt when non-empty.
+    pub fn set_user_habits(&self, habits: Vec<String>) {
+        if let Ok(mut g) = self.user_habits.write() {
+            *g = habits;
+        }
+    }
+
+    pub fn user_habits(&self) -> Vec<String> {
+        self.user_habits
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()

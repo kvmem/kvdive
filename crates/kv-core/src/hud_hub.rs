@@ -47,6 +47,21 @@ fn default_asr_lang() -> String {
     "auto".into()
 }
 
+/// Redacted summary of one user-saved endpoint profile surfaced to the HUD Settings drawer.
+/// Raw API keys are NEVER sent over localhost HTTP/SSE.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudEndpointProfileView {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_api_mode")]
+    pub api_mode: String,
+    pub model: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HudSettingsState {
@@ -102,6 +117,12 @@ pub struct HudSettingsState {
     pub dock_corner: String,
     pub autostart_supported: bool,
     pub autostart_enabled: bool,
+    #[serde(default)]
+    pub saved_endpoints: Vec<HudEndpointProfileView>,
+    #[serde(default)]
+    pub user_habits: String,
+    #[serde(default)]
+    pub onboarding_done: bool,
 }
 
 impl Default for HudSettingsState {
@@ -143,6 +164,9 @@ impl Default for HudSettingsState {
             dock_corner: default_dock_corner(),
             autostart_supported: cfg!(windows),
             autostart_enabled: false,
+            saved_endpoints: Vec::new(),
+            user_habits: String::new(),
+            onboarding_done: false,
         }
     }
 }
@@ -194,6 +218,10 @@ pub struct HudSettingsPatch {
     pub thinking_effort: Option<String>,
     #[serde(default)]
     pub thinking_budget: Option<u32>,
+    #[serde(default)]
+    pub user_habits: Option<String>,
+    #[serde(default)]
+    pub onboarding_done: Option<bool>,
 }
 
 /// Unified user/system HUD signal shared across Windows and Linux runtimes.
@@ -212,6 +240,19 @@ pub enum HudSignal {
     HudInteracting(bool),
     ToggleAutostart,
     UpdateSettings(Box<HudSettingsPatch>),
+    SaveEndpointProfile {
+        name: String,
+        url: String,
+        api_mode: String,
+        model: String,
+        api_key: Option<String>,
+    },
+    SwitchEndpointProfile {
+        name: String,
+    },
+    DeleteEndpointProfile {
+        name: String,
+    },
     StartVoiceTest,
     CancelVoiceTest,
     RunRoutine {
@@ -389,6 +430,21 @@ pub enum HudUiAction {
     SpotlightChanged { open: bool },
     HudInteracting { active: bool },
     UpdateSettings(Box<HudSettingsPatch>),
+    SaveEndpointProfile {
+        name: String,
+        url: String,
+        #[serde(default = "default_api_mode")]
+        api_mode: String,
+        model: String,
+        #[serde(default)]
+        api_key: Option<String>,
+    },
+    SwitchEndpointProfile {
+        name: String,
+    },
+    DeleteEndpointProfile {
+        name: String,
+    },
     StartVoiceTest,
     CancelVoiceTest,
     RunRoutine {
@@ -1264,6 +1320,45 @@ async fn handle_http_conn(
                     HudUiAction::UpdateSettings(patch) => {
                         let _ = signal_tx.send(HudSignal::UpdateSettings(patch));
                     }
+                    HudUiAction::SaveEndpointProfile {
+                        name,
+                        url,
+                        api_mode,
+                        model,
+                        api_key,
+                    } => {
+                        let name = name.trim().to_string();
+                        let url = url.trim().trim_end_matches('/').to_string();
+                        let model = model.trim().to_string();
+                        if !name.is_empty() && !url.is_empty() && !model.is_empty() {
+                            let api_key = api_key
+                                .map(|k| k.trim().to_string())
+                                .filter(|k| !k.is_empty());
+                            let _ = signal_tx.send(HudSignal::SaveEndpointProfile {
+                                name,
+                                url,
+                                api_mode: api_mode.trim().to_string(),
+                                model,
+                                api_key,
+                            });
+                        }
+                    }
+                    HudUiAction::SwitchEndpointProfile { name } => {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            let _ = signal_tx.send(HudSignal::SwitchEndpointProfile {
+                                name: trimmed.to_string(),
+                            });
+                        }
+                    }
+                    HudUiAction::DeleteEndpointProfile { name } => {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            let _ = signal_tx.send(HudSignal::DeleteEndpointProfile {
+                                name: trimmed.to_string(),
+                            });
+                        }
+                    }
                     HudUiAction::StartVoiceTest => {
                         let _ = signal_tx.send(HudSignal::StartVoiceTest);
                     }
@@ -1543,6 +1638,82 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sig3, HudSignal::ProbeHealth);
+
+        // Endpoint profile save / switch / delete actions (strictly generic URLs)
+        let action_ep = format!(
+            "http://127.0.0.1:{}/api/action?token={}",
+            hub.port(),
+            hub.token()
+        );
+        let r_save_ep = client
+            .post(&action_ep)
+            .json(&serde_json::json!({
+                "type": "save_endpoint_profile",
+                "name": "Local GPU",
+                "url": "http://127.0.0.1:18200/",
+                "api_mode": "openai_compatible",
+                "model": "qwen4-35b-a3b"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_save_ep.status(), 200);
+        let sig_save = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig_save,
+            HudSignal::SaveEndpointProfile {
+                name: "Local GPU".into(),
+                url: "http://127.0.0.1:18200".into(),
+                api_mode: "openai_compatible".into(),
+                model: "qwen4-35b-a3b".into(),
+                api_key: None,
+            }
+        );
+
+        let r_sw_ep = client
+            .post(&action_ep)
+            .json(&serde_json::json!({
+                "type": "switch_endpoint_profile",
+                "name": "Local GPU"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sw_ep.status(), 200);
+        let sig_sw = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig_sw,
+            HudSignal::SwitchEndpointProfile {
+                name: "Local GPU".into()
+            }
+        );
+
+        let r_del_ep = client
+            .post(&action_ep)
+            .json(&serde_json::json!({
+                "type": "delete_endpoint_profile",
+                "name": "Local GPU"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_del_ep.status(), 200);
+        let sig_del = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig_del,
+            HudSignal::DeleteEndpointProfile {
+                name: "Local GPU".into()
+            }
+        );
 
         hub.shutdown();
     }

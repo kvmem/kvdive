@@ -11,14 +11,14 @@ use kv_audio::{
 use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::audit::{AuditActionKind, AuditLogger, AuditOutcome, SnapshotStore};
 use kv_core::hud_hub::{
-    HudRoutineParamView, HudRoutineView, HudSettingsPatch, HudSettingsState, HudUndoFeedback,
-    HudUndoSnapshotView, HudVoiceTestState,
+    HudEndpointProfileView, HudRoutineParamView, HudRoutineView, HudSettingsPatch,
+    HudSettingsState, HudUndoFeedback, HudUndoSnapshotView, HudVoiceTestState,
 };
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
     default_settings_write_path, load_preferences, normalize_asr_backend, normalize_asr_lang,
-    normalize_dock_corner, parse_hotwords_str, save_preferences_patch, Preferences,
-    PreferencesPatch,
+    normalize_dock_corner, normalize_saved_endpoints, parse_hotwords_str, parse_user_habits_str,
+    save_preferences_patch, Preferences, PreferencesPatch, SavedEndpointProfile,
 };
 use kv_core::routine::{
     expand_user_path, list_all_routines, resolve_routine, resolve_routine_by_id_or_path,
@@ -875,6 +875,9 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             cfg.tiered.tiered_thinking = tt;
         }
     }
+    if !prefs.user_habits.is_empty() {
+        cfg.user_habits = prefs.user_habits.clone();
+    }
     cfg
 }
 
@@ -902,6 +905,9 @@ struct RuntimeSettingsCtx {
     dock_corner: String,
     endpoint_ok: bool,
     endpoint_detail: String,
+    saved_endpoints: Vec<SavedEndpointProfile>,
+    user_habits: Vec<String>,
+    onboarding_done: bool,
 }
 
 fn should_ptt_drive_listening_hud(
@@ -1022,6 +1028,9 @@ impl RuntimeSettingsCtx {
             dock_corner,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
+            saved_endpoints: prefs.saved_endpoints.clone(),
+            user_habits: prefs.user_habits.clone(),
+            onboarding_done: prefs.onboarding_done.unwrap_or(false),
         }
     }
 
@@ -1113,10 +1122,30 @@ impl RuntimeSettingsCtx {
 
     fn to_hud_state(&self, engine: &DesktopEngine, voice: Option<&VoicePipeline>) -> HudSettingsState {
         let thinking = engine.thinking_settings();
+        let active_url = engine.current_kvmem_url();
+        let active_mode = engine.current_api_mode().as_str().to_string();
+        let active_model = engine.current_model();
+        let saved_endpoints = self
+            .saved_endpoints
+            .iter()
+            .map(|p| HudEndpointProfileView {
+                name: p.name.clone(),
+                url: p.url.clone(),
+                api_mode: p.api_mode.clone(),
+                model: p.model.clone(),
+                has_api_key: p
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty()),
+                active: p.url.eq_ignore_ascii_case(&active_url)
+                    && p.api_mode == active_mode
+                    && p.model == active_model,
+            })
+            .collect();
         HudSettingsState {
-            kvmem_url: engine.current_kvmem_url(),
-            api_mode: engine.current_api_mode().as_str().into(),
-            model: engine.current_model(),
+            kvmem_url: active_url,
+            api_mode: active_mode,
+            model: active_model,
             has_api_key: engine.has_api_key(),
             endpoint_ok: self.endpoint_ok,
             endpoint_detail: self.endpoint_detail.clone(),
@@ -1153,6 +1182,9 @@ impl RuntimeSettingsCtx {
             dock_corner: self.dock_corner.clone(),
             autostart_supported: platform_autostart_supported(),
             autostart_enabled: platform_is_autostart_enabled(),
+            saved_endpoints,
+            user_habits: self.user_habits.join("\n"),
+            onboarding_done: self.onboarding_done,
         }
     }
 
@@ -1367,6 +1399,18 @@ impl RuntimeSettingsCtx {
             }
         }
 
+        if let Some(ref raw_habits) = patch.user_habits {
+            let habits = parse_user_habits_str(raw_habits);
+            self.user_habits = habits.clone();
+            engine.set_user_habits(habits.clone());
+            pref_patch.user_habits = Some(habits);
+        }
+
+        if let Some(done) = patch.onboarding_done {
+            self.onboarding_done = done;
+            pref_patch.onboarding_done = Some(done);
+        }
+
         let mut endpoint_changed = false;
         let next_url = patch
             .kvmem_url
@@ -1485,6 +1529,140 @@ impl RuntimeSettingsCtx {
             });
         }
         self.sync_to_hud(engine, hud, voice);
+    }
+
+    fn save_endpoint_profile(
+        &mut self,
+        profile: SavedEndpointProfile,
+        engine: &DesktopEngine,
+        hud: &HudHandle,
+        voice: Option<&VoicePipeline>,
+    ) {
+        let norm_url = profile.url.trim().trim_end_matches('/').to_string();
+        let norm_mode = LlmApiMode::parse_strict(&profile.api_mode)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_else(|| "openai_compatible".into());
+        let existing_key = self
+            .saved_endpoints
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(profile.name.trim()))
+            .and_then(|p| p.api_key.clone());
+        let protected_key = match profile
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(plain) => match platform_protect_secret(plain) {
+                Ok(enc) => Some(enc),
+                Err(e) => {
+                    eprintln!("[设置] 保护端点配置 API Key 失败：{}", e);
+                    existing_key
+                }
+            },
+            None => existing_key,
+        };
+        let next_profile = SavedEndpointProfile {
+            name: profile.name.trim().to_string(),
+            url: norm_url,
+            api_mode: norm_mode,
+            model: profile.model.trim().to_string(),
+            api_key: protected_key,
+        };
+        self.saved_endpoints
+            .retain(|p| !p.name.eq_ignore_ascii_case(&next_profile.name));
+        self.saved_endpoints.push(next_profile);
+        self.saved_endpoints = normalize_saved_endpoints(std::mem::take(&mut self.saved_endpoints));
+        if let Err(e) = save_preferences_patch(
+            &self.settings_path,
+            &PreferencesPatch {
+                saved_endpoints: Some(self.saved_endpoints.clone()),
+                ..Default::default()
+            },
+        ) {
+            eprintln!("[设置] 保存常用端点失败：{}", e);
+        }
+        self.sync_to_hud(engine, hud, voice);
+    }
+
+    async fn switch_endpoint_profile(
+        &mut self,
+        name: &str,
+        engine: &Arc<DesktopEngine>,
+        hud: &HudHandle,
+        voice: Option<&VoicePipeline>,
+    ) {
+        let Some(profile) = self
+            .saved_endpoints
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+            .cloned()
+        else {
+            return;
+        };
+        let parsed_mode = LlmApiMode::parse_strict(&profile.api_mode).unwrap_or_default();
+        let plain_key = profile
+            .api_key
+            .as_deref()
+            .and_then(platform_unprotect_secret);
+        let pref_key = profile.api_key.clone();
+        engine
+            .reconfigure_endpoint_with_mode(
+                Some(profile.url.clone()),
+                Some(profile.model.clone()),
+                Some(plain_key),
+                Some(parsed_mode),
+            )
+            .await;
+        if let Err(e) = save_preferences_patch(
+            &self.settings_path,
+            &PreferencesPatch {
+                kvmem_url: Some(profile.url.clone()),
+                api_mode: Some(parsed_mode.as_str().into()),
+                model: Some(profile.model.clone()),
+                api_key: Some(pref_key),
+                ..Default::default()
+            },
+        ) {
+            eprintln!("[设置] 切换端点写回配置失败：{}", e);
+        }
+        self.endpoint_detail = format!("正在切换至 {}…", profile.name);
+        self.sync_to_hud(engine, hud, voice);
+        let ok = self.probe_endpoint(engine).await;
+        if ok {
+            let eng_bg = engine.clone();
+            tokio::spawn(async move {
+                let _ = eng_bg.warm().await;
+            });
+            self.sync_idle_hud(hud, voice);
+        } else {
+            hud_state(hud, "error", "模型端点未连接", &self.endpoint_detail);
+        }
+        self.sync_to_hud(engine, hud, voice);
+    }
+
+    fn delete_endpoint_profile(
+        &mut self,
+        name: &str,
+        engine: &DesktopEngine,
+        hud: &HudHandle,
+        voice: Option<&VoicePipeline>,
+    ) {
+        let before = self.saved_endpoints.len();
+        self.saved_endpoints
+            .retain(|p| !p.name.eq_ignore_ascii_case(name.trim()));
+        if self.saved_endpoints.len() != before {
+            if let Err(e) = save_preferences_patch(
+                &self.settings_path,
+                &PreferencesPatch {
+                    saved_endpoints: Some(self.saved_endpoints.clone()),
+                    ..Default::default()
+                },
+            ) {
+                eprintln!("[设置] 删除常用端点失败：{}", e);
+            }
+            self.sync_to_hud(engine, hud, voice);
+        }
     }
 }
 
@@ -2111,6 +2289,34 @@ pub async fn run_chat_mode(
                     }
                     HudSignal::UpdateSettings(patch) => {
                         settings_ctx.apply_patch(*patch, &engine, &hud, None).await;
+                    }
+                    HudSignal::SaveEndpointProfile {
+                        name,
+                        url,
+                        api_mode,
+                        model,
+                        api_key,
+                    } => {
+                        settings_ctx.save_endpoint_profile(
+                            SavedEndpointProfile {
+                                name,
+                                url,
+                                api_mode,
+                                model,
+                                api_key,
+                            },
+                            &engine,
+                            &hud,
+                            None,
+                        );
+                    }
+                    HudSignal::SwitchEndpointProfile { name } => {
+                        settings_ctx
+                            .switch_endpoint_profile(&name, &engine, &hud, None)
+                            .await;
+                    }
+                    HudSignal::DeleteEndpointProfile { name } => {
+                        settings_ctx.delete_endpoint_profile(&name, &engine, &hud, None);
                     }
                     HudSignal::ProbeHealth => {
                         engine.kv().reset_capabilities().await;
@@ -2842,6 +3048,39 @@ pub async fn run_mic_mode(
                             settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                         }
                     }
+                    HudSignal::SaveEndpointProfile {
+                        name,
+                        url,
+                        api_mode,
+                        model,
+                        api_key,
+                    } => {
+                        settings_ctx.save_endpoint_profile(
+                            SavedEndpointProfile {
+                                name,
+                                url,
+                                api_mode,
+                                model,
+                                api_key,
+                            },
+                            &engine,
+                            &hud,
+                            voice.as_ref(),
+                        );
+                    }
+                    HudSignal::SwitchEndpointProfile { name } => {
+                        settings_ctx
+                            .switch_endpoint_profile(&name, &engine, &hud, voice.as_ref())
+                            .await;
+                    }
+                    HudSignal::DeleteEndpointProfile { name } => {
+                        settings_ctx.delete_endpoint_profile(
+                            &name,
+                            &engine,
+                            &hud,
+                            voice.as_ref(),
+                        );
+                    }
                     HudSignal::ProbeHealth => {
                         settings_ctx.refresh_mics();
                         engine.kv().reset_capabilities().await;
@@ -3447,6 +3686,9 @@ pub async fn run_mcp_mode(
                 | HudSignal::PttState(_)
                 | HudSignal::ToggleAutostart
                 | HudSignal::UpdateSettings(_)
+                | HudSignal::SaveEndpointProfile { .. }
+                | HudSignal::SwitchEndpointProfile { .. }
+                | HudSignal::DeleteEndpointProfile { .. }
                 | HudSignal::StartVoiceTest
                 | HudSignal::CancelVoiceTest
                 | HudSignal::RunRoutine { .. }

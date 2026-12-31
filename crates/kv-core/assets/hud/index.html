@@ -371,6 +371,90 @@
     white-space: nowrap;
     color: var(--text-primary);
   }
+  .qs-step-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.4px;
+    color: var(--text-secondary);
+  }
+  .qs-step-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .qs-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .ep-profile-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 2px;
+  }
+  .ep-profile-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 6px 0 8px;
+    border-radius: 999px;
+    font-size: 11.2px;
+    font-weight: 550;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+  .ep-profile-chip.active {
+    border-color: var(--apple-blue);
+    background: rgba(10, 132, 255, 0.14);
+    color: var(--text-strong);
+  }
+  .ep-profile-chip button {
+    background: transparent;
+    border: none;
+    color: inherit;
+    font-size: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+  .ep-profile-del {
+    margin-left: 2px;
+    opacity: 0.65;
+    font-size: 12px !important;
+    line-height: 1;
+  }
+  .ep-profile-del:hover { opacity: 1; color: var(--apple-red); }
+  .ep-save-profile-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .mac-textarea {
+    width: 100%;
+    min-height: 66px;
+    resize: vertical;
+    padding: 7px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-elevated);
+    color: var(--text-strong);
+    font: inherit;
+    font-size: 11.8px;
+    line-height: 1.45;
+  }
+  .mac-textarea:focus {
+    outline: none;
+    border-color: var(--apple-blue);
+  }
 
   .shell {
     position: relative;
@@ -1489,6 +1573,7 @@
       asr_hotwords: "", asr_sensevoice_available: false, asr_qwen3_available: false,
       confirm_destructive: true, fast_route_mode: "slim", sound_enabled: true, dock_corner: "top-right",
       autostart_supported: false, autostart_enabled: false,
+      saved_endpoints: [], user_habits: "", onboarding_done: false,
     },
   };
   const DOCK_CORNERS = ["top-right", "top-left", "bottom-left", "bottom-right"];
@@ -1506,6 +1591,7 @@
   let pendingUndoConfirmId = null;
   let endpointOpen = false;
   let asrOpen = false;
+  let habitsOpen = false;
   const PROVIDER_PRESETS = {
     kvmem: { url: "http://127.0.0.1:18200", apiMode: "openai_compatible", model: "qwen4-35b-a3b" },
     deepseek: { url: "https://api.deepseek.com", apiMode: "openai_compatible", model: "deepseek-chat" },
@@ -1525,8 +1611,11 @@
     "openai-whisper": { backend: "openai-audio", url: "https://api.openai.com", model: "whisper-1" },
     "local-whisper": { backend: "openai-audio", url: "http://127.0.0.1:8000", model: "Systran/faster-whisper-large-v3" }
   };
-  let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", dirty: false };
+  let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", profileName: "", dirty: false };
   let asrDraft = { backend: "auto", lang: "auto", url: "", model: "", apiKey: "", hotwords: "", dirty: false };
+  let habitsDraft = { text: "", dirty: false };
+  let habitsSavedMsg = "";
+  let habitsSavedTimer = null;
   let thinkingBudgetDraft = null;
   let settingsSavedMsg = "";
   let settingsSavedTimer = null;
@@ -1597,10 +1686,11 @@
   }
 
   function renderQuickSetupCardHtml(st, isMuted) {
+    const epOk = !!st.endpoint_ok;
     const voiceOk = !!st.voice_available;
     const micLabel = voiceOk
       ? (st.active_mic_name || st.input_device || "系统默认麦克风")
-      : "未检测到麦克风（文字模式可用）";
+      : "未检测到麦克风（文字模式立即可用）";
     const quickProviders = [
       { id: "kvmem", label: "KVMem 本地旗舰" },
       { id: "deepseek", label: "DeepSeek" },
@@ -1614,20 +1704,32 @@
       '<div class="quick-setup-card">' +
         '<div class="qs-head">' +
           '<div>' +
-            '<div class="qs-title">60 秒快速配置 · 零命令行接入</div>' +
-            '<div class="qs-sub">点击模型服务商预设即可自动填充端点并连接</div>' +
+            '<div class="qs-title">60 秒上手引导 · 零命令行接入</div>' +
+            '<div class="qs-sub">' + (epOk ? '模型端点已就绪，测一下收音或直接体验一条安全示范指令' : '① 选一个模型预设或本地端点，② 测麦/跳过，③ 一键试跑') + '</div>' +
           '</div>' +
           '<button type="button" class="pill-btn" data-act="open-settings">全部设置</button>' +
         '</div>' +
-        '<div class="qs-presets">' +
-          quickProviders.map(p =>
-            '<button type="button" class="qs-chip" data-quick-preset="' + p.id + '">' + p.label + '</button>'
-          ).join("") +
+        '<div class="qs-step-row">' +
+          '<span class="qs-step-badge">' + (epOk ? '✓' : '①') + ' 模型端点</span>' +
+          '<span>' + escHtml(epOk ? (st.model || '已连接') : (st.endpoint_detail || '未连接')) + '</span>' +
         '</div>' +
+        (!epOk ? (
+          '<div class="qs-presets">' +
+            quickProviders.map(p =>
+              '<button type="button" class="qs-chip" data-quick-preset="' + p.id + '">' + p.label + '</button>'
+            ).join("") +
+          '</div>'
+        ) : '') +
         '<div class="qs-mic-row">' +
           renderMicMeterHtml(!voiceOk || isMuted, false) +
-          '<span class="qs-mic-name" title="' + escHtml(micLabel) + '">' + escHtml(micLabel) + '</span>' +
-          '<span data-mic-test-hint="1">' + (voiceOk ? '说话测试收音' : '文字模式') + '</span>' +
+          '<span class="qs-mic-name" title="' + escHtml(micLabel) + '">② ' + escHtml(micLabel) + '</span>' +
+          (voiceOk
+            ? '<button type="button" class="pill-btn" data-act="start-voice-test">3秒测麦</button>'
+            : '<span>文字模式</span>') +
+        '</div>' +
+        '<div class="qs-actions">' +
+          '<button type="button" class="qs-chip" style="flex:1;" data-quick-demo="列出我当前打开的桌面窗口"' + (epOk ? '' : ' disabled') + '>③ 试一试：列出当前窗口</button>' +
+          '<button type="button" class="pill-btn" data-act="finish-onboarding">完成引导</button>' +
         '</div>' +
       '</div>'
     );
@@ -2159,6 +2261,9 @@
       const apiModeVal = endpointDraft.dirty ? endpointDraft.apiMode : (st.api_mode || "openai_compatible");
       const modelVal = endpointDraft.dirty ? endpointDraft.model : (st.model || "");
       const keyVal = endpointDraft.dirty ? endpointDraft.apiKey : "";
+      const profileNameVal = endpointDraft.profileName || "";
+      const savedProfiles = Array.isArray(st.saved_endpoints) ? st.saved_endpoints : [];
+      const habitsVal = habitsDraft.dirty ? habitsDraft.text : (st.user_habits || "");
       const keyPlaceholder = st.has_api_key ? "已加密保存（留空保持不变）" : "可选（本地 KVMem 无需填写）";
 
       const asrBackendVal = asrDraft.dirty ? asrDraft.backend : (st.asr_backend || "auto");
@@ -2233,6 +2338,19 @@
                 '</div>' +
                 '<button class="pill-btn" data-act="probe-health">' + ICONS.refresh + '重连</button>' +
               '</div>' +
+              (savedProfiles.length ? (
+                '<div class="set-row-col">' +
+                  '<div class="set-field-lbl">已保存的常用端点（一键热切）</div>' +
+                  '<div class="ep-profile-list">' +
+                    savedProfiles.map(p =>
+                      '<span class="ep-profile-chip' + (p.active ? ' active' : '') + '" title="' + escHtml(p.url + ' · ' + p.model) + '">' +
+                        '<button type="button" data-switch-ep="' + encodeURIComponent(p.name) + '">' + (p.active ? '● ' : '') + escHtml(p.name) + '</button>' +
+                        '<button type="button" class="ep-profile-del" data-del-ep="' + encodeURIComponent(p.name) + '" title="删除该常用端点">×</button>' +
+                      '</span>'
+                    ).join("") +
+                  '</div>' +
+                '</div>'
+              ) : '') +
               '<div class="set-row">' +
                 '<div class="status-lead">' +
                   '<span id="set-voice-dot" class="status-dot' + (voiceOk ? '' : ' warn') + '"></span>' +
@@ -2475,6 +2593,25 @@
           '</div>' +
 
           '<div>' +
+            '<button type="button" class="disclosure-btn' + (habitsOpen ? ' open' : '') + '" data-act="toggle-habits-panel">' +
+              '<span class="disclosure-left">' + ICONS.chevRight + '<span>个人习惯与偏好（仅保存在本机）</span></span>' +
+              '<span>' + (habitsOpen ? '收起' : '配置') + '</span>' +
+            '</button>' +
+            (habitsOpen ? (
+              '<form id="habits-form" class="set-group" style="margin-top:6px;">' +
+                '<div class="set-row-col">' +
+                  '<div class="set-field-lbl">每行一条简短偏好（最多 10 条，仅本地生效、不上传云端）</div>' +
+                  '<textarea id="set-user-habits" class="mac-textarea" rows="3" placeholder="例如：&#10;优先用简洁中文回复&#10;生成的文档默认保存到文档目录">' + escHtml(habitsVal) + '</textarea>' +
+                  '<div class="set-form-actions">' +
+                    '<span id="set-habits-saved-msg" class="set-saved-msg">' + escHtml(habitsSavedMsg) + '</span>' +
+                    '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.8px;">保存偏好</button>' +
+                  '</div>' +
+                '</div>' +
+              '</form>'
+            ) : '') +
+          '</div>' +
+
+          '<div>' +
             '<button class="disclosure-btn' + (endpointOpen ? ' open' : '') + '" data-act="toggle-endpoint">' +
               '<span class="disclosure-left">' + ICONS.chevRight + '<span>模型端点与 API Key（本地 / 远端）</span></span>' +
               '<span>' + (endpointOpen ? '收起' : '配置') + '</span>' +
@@ -2523,6 +2660,13 @@
                     '<span id="set-saved-msg" class="set-saved-msg">' + escHtml(settingsSavedMsg) + '</span>' +
                     (st.has_api_key ? '<button type="button" class="pill-btn danger" data-act="clear-api-key">清除密钥</button>' : '') +
                     '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.8px;">保存并重连</button>' +
+                  '</div>' +
+                  '<div style="padding-top:6px;border-top:1px solid var(--border-subtle);">' +
+                    '<div class="set-field-lbl">将上方配置存为常用端点（仅存本机 settings.json）</div>' +
+                    '<div class="ep-save-profile-row">' +
+                      '<input id="set-ep-profile-name" class="mac-input" type="text" autocomplete="off" placeholder="如：本机 GPU / 局域网服务端 / 云端备用" value="' + escHtml(profileNameVal) + '" />' +
+                      '<button type="button" class="pill-btn" data-act="save-ep-profile" style="flex:0 0 auto;">存为常用</button>' +
+                    '</div>' +
                   '</div>' +
                 '</div>' +
               '</form>'
@@ -2589,7 +2733,11 @@
 
       const isEmpty = !view.prompt && !replyBlock && !stepsBlock && !snap.worker;
       const scParts = (snap.spotlight_shortcut || "Alt+Space").split("+").map(k => "<kbd>" + escHtml(k) + "</kbd>").join(" ");
-      const epWarnBanner = (snap.settings && snap.settings.endpoint_ok === false && snap.settings.endpoint_detail && snap.settings.endpoint_detail !== "检测中…")
+      const showOnboardingBanner = snap.settings && (
+        (snap.settings.endpoint_ok === false && snap.settings.endpoint_detail && snap.settings.endpoint_detail !== "检测中…")
+        || (!snap.settings.onboarding_done && isEmpty)
+      );
+      const epWarnBanner = showOnboardingBanner
         ? renderQuickSetupCardHtml(snap.settings, snap.state === "muted")
         : '';
       const guideBlock = isEmpty ? (
@@ -3104,6 +3252,32 @@
         });
       }
 
+      const habitsForm = document.getElementById("habits-form");
+      if (habitsForm) {
+        const hEl = document.getElementById("set-user-habits");
+        if (hEl) {
+          hEl.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+          hEl.addEventListener("input", () => {
+            habitsDraft = { text: hEl.value, dirty: true };
+          });
+        }
+        habitsForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const val = (hEl ? hEl.value : habitsDraft.text || "").trim();
+          habitsDraft = { text: val, dirty: false };
+          if (snap.settings) snap.settings.user_habits = val;
+          sendAction({ type: "update_settings", user_habits: val });
+          habitsSavedMsg = "已保存并实时生效";
+          clearTimeout(habitsSavedTimer);
+          render();
+          habitsSavedTimer = setTimeout(() => {
+            habitsSavedMsg = "";
+            const msgEl = document.getElementById("set-habits-saved-msg");
+            if (msgEl) msgEl.textContent = "";
+          }, 2200);
+        });
+      }
+
       const epForm = document.getElementById("endpoint-form");
       if (epForm) {
         const presetEl = document.getElementById("set-ep-preset");
@@ -3111,15 +3285,23 @@
         const uEl = document.getElementById("set-ep-url");
         const mEl = document.getElementById("set-ep-model");
         const kEl = document.getElementById("set-ep-key");
+        const pNameEl = document.getElementById("set-ep-profile-name");
         const syncDraft = () => {
           endpointDraft = {
             url: uEl ? uEl.value : "",
             apiMode: modeEl ? modeEl.value : "openai_compatible",
             model: mEl ? mEl.value : "",
             apiKey: kEl ? kEl.value : "",
+            profileName: pNameEl ? pNameEl.value : (endpointDraft.profileName || ""),
             dirty: true,
           };
         };
+        if (pNameEl) {
+          pNameEl.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+          pNameEl.addEventListener("input", () => {
+            endpointDraft.profileName = pNameEl.value;
+          });
+        }
         if (presetEl) {
           presetEl.addEventListener("pointerdown", () => {
             ensureHostFocusableForControl();
@@ -3213,7 +3395,7 @@
   let dragState = null;
   document.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
-    if (e.target.closest("button, input, select, a, .reply-card, .prompt-caption, .step-detail")) return;
+    if (e.target.closest("button, input, select, textarea, a, .reply-card, .prompt-caption, .step-detail")) return;
     const handle = e.target.closest("[data-drag]");
     if (!handle) return;
     dragState = { x: e.screenX, y: e.screenY, moved: false };
@@ -3258,7 +3440,7 @@
   });
 
   document.addEventListener("contextmenu", (e) => {
-    if (e.target.closest("input")) return;
+    if (e.target.closest("input, textarea")) return;
     e.preventDefault();
     postHost({ type: "context_menu" });
   });
@@ -3419,6 +3601,37 @@
       }
       return;
     }
+    const switchEpBtn = e.target.closest("[data-switch-ep]");
+    if (switchEpBtn) {
+      const name = decodeURIComponent(switchEpBtn.dataset.switchEp || "").trim();
+      if (name) {
+        endpointDraft.dirty = false;
+        if (snap.settings) snap.settings.endpoint_detail = "正在切换至 " + name + "…";
+        sendAction({ type: "switch_endpoint_profile", name });
+        render();
+      }
+      return;
+    }
+    const delEpBtn = e.target.closest("[data-del-ep]");
+    if (delEpBtn) {
+      const name = decodeURIComponent(delEpBtn.dataset.delEp || "").trim();
+      if (name) {
+        sendAction({ type: "delete_endpoint_profile", name });
+      }
+      return;
+    }
+    const quickDemoBtn = e.target.closest("[data-quick-demo]");
+    if (quickDemoBtn && !quickDemoBtn.disabled) {
+      const demoPrompt = (quickDemoBtn.dataset.quickDemo || "").trim();
+      if (demoPrompt) {
+        if (snap.settings) snap.settings.onboarding_done = true;
+        settingsOpen = false;
+        sendAction({ type: "update_settings", onboarding_done: true });
+        sendAction({ type: "submit_prompt", text: demoPrompt });
+        render();
+      }
+      return;
+    }
     const quickPresetBtn = e.target.closest("[data-quick-preset]");
     if (quickPresetBtn) {
       const pid = quickPresetBtn.dataset.quickPreset;
@@ -3468,6 +3681,7 @@
       pendingUndoConfirmId = null;
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
+      habitsDraft.dirty = false;
       thinkingBudgetDraft = null;
       selectedHistIdx = null;
       stepsExpanded = false;
@@ -3502,6 +3716,7 @@
       settingsOpen = true;
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
+      habitsDraft.dirty = false;
       thinkingBudgetDraft = null;
       composerFocused = false;
       if (snap.settings && snap.settings.endpoint_ok === false) endpointOpen = true;
@@ -3514,6 +3729,7 @@
       settingsOpen = false;
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
+      habitsDraft.dirty = false;
       thinkingBudgetDraft = null;
       composerFocused = false;
       syncHudInteractiveState();
@@ -3522,6 +3738,46 @@
     } else if (act === "toggle-asr-panel") {
       asrOpen = !asrOpen;
       render();
+    } else if (act === "toggle-habits-panel") {
+      habitsOpen = !habitsOpen;
+      render();
+    } else if (act === "finish-onboarding") {
+      if (snap.settings) snap.settings.onboarding_done = true;
+      sendAction({ type: "update_settings", onboarding_done: true });
+      render();
+    } else if (act === "save-ep-profile") {
+      const pNameEl = document.getElementById("set-ep-profile-name");
+      const modeEl = document.getElementById("set-ep-mode");
+      const uEl = document.getElementById("set-ep-url");
+      const mEl = document.getElementById("set-ep-model");
+      const kEl = document.getElementById("set-ep-key");
+      const name = (pNameEl ? pNameEl.value : endpointDraft.profileName || "").trim();
+      const url = (uEl ? uEl.value : ((snap.settings && snap.settings.kvmem_url) || "")).trim();
+      const apiMode = (modeEl ? modeEl.value : ((snap.settings && snap.settings.api_mode) || "openai_compatible")).trim();
+      const model = (mEl ? mEl.value : ((snap.settings && snap.settings.model) || "")).trim();
+      const apiKey = (kEl ? kEl.value : "").trim();
+      if (!name) {
+        settingsSavedMsg = "请先填写常用端点名称";
+        render();
+        return;
+      }
+      if (!url || !model) {
+        settingsSavedMsg = "请先填写端点地址与模型名称";
+        render();
+        return;
+      }
+      endpointDraft.profileName = "";
+      const actPayload = { type: "save_endpoint_profile", name, url, api_mode: apiMode, model };
+      if (apiKey) actPayload.api_key = apiKey;
+      sendAction(actPayload);
+      settingsSavedMsg = "已保存常用端点「" + name + "」";
+      clearTimeout(settingsSavedTimer);
+      render();
+      settingsSavedTimer = setTimeout(() => {
+        settingsSavedMsg = "";
+        const msgEl = document.getElementById("set-saved-msg");
+        if (msgEl) msgEl.textContent = "";
+      }, 2200);
     } else if (act === "start-voice-test") {
       sendAction({ type: "start_voice_test" });
     } else if (act === "cancel-voice-test") {

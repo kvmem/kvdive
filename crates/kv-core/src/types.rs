@@ -849,6 +849,13 @@ pub struct EngineConfig {
     pub worker: Option<WorkerConfig>,
     #[serde(default)]
     pub async_worker: bool,
+    #[serde(
+        default,
+        rename = "userHabits",
+        alias = "user_habits",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub user_habits: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -882,6 +889,7 @@ impl Default for EngineConfig {
             max_extended_steps: DEFAULT_MAX_EXTENDED_STEPS,
             worker: None,
             async_worker: false,
+            user_habits: Vec::new(),
         }
     }
 }
@@ -1053,6 +1061,7 @@ impl EngineConfig {
             async_worker: std::env::var("DIVE_ASYNC_WORKER")
                 .map(|v| v == "1")
                 .unwrap_or(false),
+            user_habits: Vec::new(),
         }
     }
 

@@ -1041,6 +1041,19 @@ impl AgentSession {
                 lines.push(format!("- {}: {} (id: {})", role, app.name, app.id));
             }
         }
+        if !cfg.user_habits.is_empty() {
+            lines.push(String::new());
+            lines.push(
+                "User preferences (local settings; follow when relevant without overriding safety rules):"
+                    .into(),
+            );
+            for habit in cfg.user_habits.iter().take(10) {
+                let clean = habit.trim();
+                if !clean.is_empty() {
+                    lines.push(format!("- {}", clean));
+                }
+            }
+        }
         lines.join("\n")
     }
 
