@@ -1452,6 +1452,7 @@ fn resolve_unix_executable(cmd: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn is_non_cdp_browser_stem(stem: &str) -> bool {
     let s = stem.trim().to_ascii_lowercase();
     s.is_empty()
@@ -1473,6 +1474,7 @@ fn is_non_cdp_browser_stem(stem: &str) -> bool {
 
 /// Extract the browser executable token from a freedesktop `.desktop` file when it declares an
 /// active `[Desktop Entry]` `Application` (optionally requiring `WebBrowser` in `Categories=`).
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_desktop_browser_exec(content: &str, require_web_browser_category: bool) -> Option<String> {
     let mut in_entry = false;
     let mut is_app = false;
