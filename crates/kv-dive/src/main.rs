@@ -2,6 +2,8 @@
 //! Linux single-instance guard, and mode orchestration.
 
 mod cli;
+#[cfg(target_os = "macos")]
+mod mac;
 
 use anyhow::Result;
 use clap::Parser;
@@ -23,8 +25,10 @@ use kv_core::runtime::engine::DesktopEngine;
 use kv_core::types::{DesktopBackend, EngineConfig};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal, LinuxDesktopBackend as PlatformBackend};
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 use kv_win::{HudHandle, HudSignal, WinDesktopBackend as PlatformBackend};
+#[cfg(target_os = "macos")]
+use mac::{HudHandle, HudSignal, MacDesktopBackend as PlatformBackend};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -274,7 +278,11 @@ async fn async_main(args: CliArgs) -> Result<()> {
         {
             Some(kv_linux::InstanceLock::acquire_default()?)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            Some(mac::InstanceLock::acquire_default()?)
+        }
+        #[cfg(target_os = "windows")]
         {
             Some(kv_win::InstanceLock::acquire_default()?)
         }

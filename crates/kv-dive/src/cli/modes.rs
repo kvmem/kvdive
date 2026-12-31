@@ -21,9 +21,11 @@ use kv_core::types::{
     clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, FastRouteMode,
     HudEvent, HudKvMetrics, ThinkingMode, WorkerHudStatus,
 };
+#[cfg(target_os = "macos")]
+use crate::mac::{HudHandle, HudSignal};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal};
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 use kv_win::{HudHandle, HudSignal};
 
 #[cfg(target_os = "windows")]
@@ -74,7 +76,12 @@ pub fn emergency_release_os_inputs() {
     let _ = kv_linux::cancel_and_release_inputs_now();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn emergency_release_os_inputs() {
+    crate::mac::cancel_and_release_inputs_now();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn emergency_release_os_inputs() {}
 
 #[cfg(target_os = "linux")]
@@ -82,7 +89,12 @@ pub fn clear_os_input_cancel() {
     kv_linux::clear_input_cancel();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn clear_os_input_cancel() {
+    crate::mac::clear_input_cancel();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn clear_os_input_cancel() {}
 
 pub fn hud_state(hud: &HudHandle, state: &str, label: &str, detail: &str) {
@@ -524,6 +536,25 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
     );
     #[cfg(windows)]
     println!("  Platform: Windows (Win32/COM/UIA)");
+    #[cfg(target_os = "macos")]
+    {
+        let (_, _, dw, dh) = crate::mac::main_display_bounds();
+        println!(
+            "  Platform: macOS (CoreGraphics {}x{} pt · ScreenRecording: {} · Accessibility: {})",
+            dw,
+            dh,
+            if crate::mac::screen_recording_granted() {
+                "OK"
+            } else {
+                "MISSING"
+            },
+            if crate::mac::accessibility_trusted() {
+                "OK"
+            } else {
+                "MISSING"
+            }
+        );
+    }
     println!(
         "  LLM Endpoint ({} · {}): {}",
         cfg.kvmem_url,

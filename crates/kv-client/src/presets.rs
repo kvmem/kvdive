@@ -64,6 +64,28 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         notes: "Single key for OpenAI, Claude, Qwen, and Gemini vision models.",
     },
     ProviderPreset {
+        id: "gemini",
+        display_name: "Google Gemini (OpenAI-Compat · Free Tier)",
+        api_mode: LlmApiMode::OpenAiCompatible,
+        default_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+        api_key_env: Some("GEMINI_API_KEY"),
+        requires_api_key: true,
+        is_local: false,
+        notes: "Free-tier multimodal vision + tool calling via Google AI Studio OpenAI-compatible API.",
+    },
+    ProviderPreset {
+        id: "zhipu",
+        display_name: "Zhipu BigModel (GLM-4V-Flash · Free Tier)",
+        api_mode: LlmApiMode::OpenAiCompatible,
+        default_url: "https://open.bigmodel.cn/api/paas/v4",
+        default_model: "glm-4v-flash",
+        api_key_env: Some("ZHIPU_API_KEY"),
+        requires_api_key: true,
+        is_local: false,
+        notes: "China-friendly free-tier multimodal vision API (GLM-4V-Flash).",
+    },
+    ProviderPreset {
         id: "deepseek",
         display_name: "DeepSeek API",
         api_mode: LlmApiMode::OpenAiCompatible,
@@ -72,7 +94,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         api_key_env: Some("DEEPSEEK_API_KEY"),
         requires_api_key: true,
         is_local: false,
-        notes: "Fast OpenAI-compatible endpoint (best paired with UIA/AT-SPI or MCP; pure-canvas vision requires a multimodal model).",
+        notes: "Low-cost multimodal + tool-calling API with automatic prefix caching (supports deepseek-chat / deepseek-flash).",
     },
     ProviderPreset {
         id: "ollama",
@@ -120,6 +142,8 @@ pub fn find_provider_preset(query: &str) -> Option<&'static ProviderPreset> {
         "anthropic" | "claude" => "anthropic",
         "dashscope" | "bailian" | "aliyun" | "qwen" | "qwen-vl" => "dashscope",
         "openrouter" | "or" => "openrouter",
+        "gemini" | "google" | "google-ai" | "aistudio" => "gemini",
+        "zhipu" | "glm" | "bigmodel" | "chatglm" => "zhipu",
         "deepseek" | "ds" => "deepseek",
         "ollama" => "ollama",
         "llama-server" | "llama_server" | "llama" | "llama.cpp" | "llamacpp" | "vllm" => {
@@ -145,6 +169,12 @@ pub fn infer_provider_preset(url: &str, api_mode: LlmApiMode) -> Option<&'static
     }
     if lower.contains("openrouter.ai") {
         return find_provider_preset("openrouter");
+    }
+    if lower.contains("generativelanguage.googleapis.com") {
+        return find_provider_preset("gemini");
+    }
+    if lower.contains("open.bigmodel.cn") {
+        return find_provider_preset("zhipu");
     }
     if lower.contains("api.deepseek.com") {
         return find_provider_preset("deepseek");
@@ -192,9 +222,12 @@ mod tests {
 
     #[test]
     fn resolves_all_presets_and_aliases() {
-        assert_eq!(PROVIDER_PRESETS.len(), 8);
+        assert_eq!(PROVIDER_PRESETS.len(), 10);
         assert_eq!(find_provider_preset("claude").unwrap().id, "anthropic");
         assert_eq!(find_provider_preset("bailian").unwrap().id, "dashscope");
+        assert_eq!(find_provider_preset("google").unwrap().id, "gemini");
+        assert_eq!(find_provider_preset("glm").unwrap().id, "zhipu");
+        assert_eq!(find_provider_preset("ds").unwrap().id, "deepseek");
         assert_eq!(find_provider_preset("llama.cpp").unwrap().id, "llama-server");
         assert_eq!(find_provider_preset("vllm").unwrap().id, "llama-server");
         assert_eq!(find_provider_preset("local").unwrap().id, "kvmem");
@@ -226,6 +259,24 @@ mod tests {
             "dashscope"
         );
         assert_eq!(
+            infer_provider_preset(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                LlmApiMode::OpenAiCompatible
+            )
+            .unwrap()
+            .id,
+            "gemini"
+        );
+        assert_eq!(
+            infer_provider_preset(
+                "https://open.bigmodel.cn/api/paas/v4",
+                LlmApiMode::OpenAiCompatible
+            )
+            .unwrap()
+            .id,
+            "zhipu"
+        );
+        assert_eq!(
             infer_provider_preset("http://127.0.0.1:11434/v1", LlmApiMode::OpenAiCompatible)
                 .unwrap()
                 .id,
@@ -239,6 +290,20 @@ mod tests {
         assert_eq!(ds_vars[0], "KVMEM_API_KEY");
         assert_eq!(ds_vars[1], "DASHSCOPE_API_KEY");
         assert!(!ds_vars.contains(&"ANTHROPIC_API_KEY"));
+
+        let gem_vars = api_key_env_vars_for_endpoint(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            LlmApiMode::OpenAiCompatible,
+        );
+        assert_eq!(gem_vars[0], "KVMEM_API_KEY");
+        assert_eq!(gem_vars[1], "GEMINI_API_KEY");
+
+        let zp_vars = api_key_env_vars_for_endpoint(
+            "https://open.bigmodel.cn/api/paas/v4",
+            LlmApiMode::OpenAiCompatible,
+        );
+        assert_eq!(zp_vars[0], "KVMEM_API_KEY");
+        assert_eq!(zp_vars[1], "ZHIPU_API_KEY");
 
         let claude_vars = api_key_env_vars_for_endpoint(
             "https://api.anthropic.com",
