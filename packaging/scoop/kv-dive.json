@@ -1,0 +1,36 @@
+{
+  "version": "0.2.1",
+  "description": "Native Rust local voice and MCP desktop agent for Windows and Linux",
+  "homepage": "https://github.com/kvmem/kvdive",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/kvmem/kvdive/releases/download/v0.2.1/kv-dive-v0.2.1-windows-x86_64.zip",
+      "hash": "f162e9f8dd0f4a262a000c78ed7617a05af38c51cf44b96ec432f54564e94c47",
+      "extract_dir": "kv-dive-v0.2.1-windows-x86_64"
+    }
+  },
+  "bin": [
+    "kv-dive.exe"
+  ],
+  "notes": [
+    "Run 'kv-dive init' to select a cloud or local LLM provider.",
+    "Run 'kv-dive mcp-config --client claude-code --install' (or codex/cursor/windsurf) to register MCP tools.",
+    "Run 'kv-dive doctor' to verify permissions and endpoint health."
+  ],
+  "checkver": {
+    "github": "https://github.com/kvmem/kvdive"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/kvmem/kvdive/releases/download/v$version/kv-dive-v$version-windows-x86_64.zip",
+        "extract_dir": "kv-dive-v$version-windows-x86_64"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/SHA256SUMS.txt",
+      "regex": "$sha256\\s+$basename"
+    }
+  }
+}

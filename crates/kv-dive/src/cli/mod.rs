@@ -1,11 +1,14 @@
 //! Structured CLI argument definition (`clap`) and setup/diagnostics subcommands.
 
+pub mod audit;
 pub mod eval;
 pub mod modes;
 pub mod replay;
+pub mod routine;
 pub mod setup;
 
 use clap::{Parser, Subcommand};
+use routine::RoutineCommand;
 use std::path::PathBuf;
 
 /// Native Rust local voice & MCP desktop agent powered by KVMem.
@@ -105,11 +108,55 @@ pub enum CliCommand {
         #[arg(long)]
         worker: Option<String>,
     },
-    /// Print ready-to-paste MCP client configuration for Claude Code, Codex CLI, Cursor, or generic stdio MCP
+    /// Print or safely auto-install MCP client configuration for Claude Code, Codex CLI, Cursor, Windsurf, or generic stdio MCP
     McpConfig {
-        /// Target MCP client format: generic (default), claude-code, codex, cursor
+        /// Target MCP client format: generic (default), claude-code, codex, cursor, windsurf
         #[arg(long, default_value = "generic")]
         client: String,
+        /// Safely merge KV-Dive into the target client config (creates a timestamped .bak backup when updating)
+        #[arg(long)]
+        install: bool,
+        /// Preview the target path and merged configuration without writing any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Optional explicit target config file path (overrides default client config path)
+        #[arg(long)]
+        config_path: Option<PathBuf>,
+    },
+    /// Manage and run declarative parameterized desktop routines (list, show, init, validate, run)
+    Routine {
+        #[command(subcommand)]
+        action: RoutineCommand,
+    },
+    /// List or restore pre-edit workspace file rollback snapshots safely
+    Undo {
+        /// List available rollback snapshots (newest first)
+        #[arg(long)]
+        list: bool,
+        /// Specific snapshot ID to restore (defaults to the most recent snapshot)
+        #[arg(long)]
+        id: Option<String>,
+        /// Validate snapshot integrity and preview files to restore without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override snapshot storage directory
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
+    },
+    /// Inspect recent sanitized JSONL audit trail entries
+    Audit {
+        /// Number of most recent audit entries to display (default: 20)
+        #[arg(long, default_value_t = 20)]
+        tail: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Override audit JSONL file path
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Run comprehensive environment, permissions, LLM, audio, and safety diagnostics
     Doctor {
@@ -167,10 +214,64 @@ mod tests {
             }) if p == "openai" && w == "claude-code"
         ));
 
-        let m = CliArgs::try_parse_from(["kv-dive", "mcp-config", "--client", "claude-code"]).unwrap();
+        let m = CliArgs::try_parse_from([
+            "kv-dive",
+            "mcp-config",
+            "--client",
+            "windsurf",
+            "--install",
+            "--dry-run",
+        ])
+        .unwrap();
         assert!(matches!(
             m.command,
-            Some(CliCommand::McpConfig { ref client }) if client == "claude-code"
+            Some(CliCommand::McpConfig {
+                ref client,
+                install: true,
+                dry_run: true,
+                ..
+            }) if client == "windsurf"
+        ));
+
+        let r = CliArgs::try_parse_from([
+            "kv-dive",
+            "routine",
+            "run",
+            "morning-briefing",
+            "--param",
+            "focus_topic=Q4",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            r.command,
+            Some(CliCommand::Routine {
+                action: RoutineCommand::Run {
+                    ref target,
+                    dry_run: true,
+                    ..
+                }
+            }) if target == "morning-briefing"
+        ));
+
+        let u = CliArgs::try_parse_from(["kv-dive", "undo", "--list", "--json"]).unwrap();
+        assert!(matches!(
+            u.command,
+            Some(CliCommand::Undo {
+                list: true,
+                json: true,
+                ..
+            })
+        ));
+
+        let au = CliArgs::try_parse_from(["kv-dive", "audit", "--tail", "50", "--json"]).unwrap();
+        assert!(matches!(
+            au.command,
+            Some(CliCommand::Audit {
+                tail: 50,
+                json: true,
+                ..
+            })
         ));
 
         let d = CliArgs::try_parse_from(["kv-dive", "doctor", "--json"]).unwrap();
