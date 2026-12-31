@@ -572,6 +572,16 @@ impl VoicePipeline {
                     }
                     let silence = vec![0u8; chunk.len()];
                     let _ = detector.feed(&silence);
+                    // Keep lightweight throttled mic-level metering live while Settings / HUD
+                    // is open (when unmuted) so users can test their microphone immediately.
+                    if !is_muted
+                        && last_level_emit.elapsed() >= std::time::Duration::from_millis(100)
+                    {
+                        let rms = aec::pcm_i16_rms(&chunk);
+                        let level = ((rms * 6.5).sqrt()).clamp(0.0, 1.0);
+                        let _ = ev_tx.send(VoiceEvent::AudioLevel(level));
+                        last_level_emit = std::time::Instant::now();
+                    }
                     continue;
                 }
                 was_hud_paused = false;
@@ -697,6 +707,14 @@ impl VoicePipeline {
                 if in_speech && last_level_emit.elapsed() >= std::time::Duration::from_millis(60) {
                     // Map speech RMS (~0.005..0.18) smoothly onto 0.0..1.0
                     let level = ((frame_rms * 6.5).sqrt()).clamp(0.0, 1.0);
+                    let _ = ev_tx.send(VoiceEvent::AudioLevel(level));
+                    last_level_emit = std::time::Instant::now();
+                } else if !in_speech
+                    && !is_muted
+                    && last_level_emit.elapsed() >= std::time::Duration::from_millis(100)
+                {
+                    let rms = aec::pcm_i16_rms(&chunk);
+                    let level = ((rms * 6.5).sqrt()).clamp(0.0, 1.0);
                     let _ = ev_tx.send(VoiceEvent::AudioLevel(level));
                     last_level_emit = std::time::Instant::now();
                 }

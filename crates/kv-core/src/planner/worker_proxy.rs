@@ -26,8 +26,22 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FG_YIELD_WAIT: Duration = Duration::from_secs(20);
+const DEFAULT_FG_YIELD_WAIT_SECS: u64 = 300;
 const MAX_BUSY_RETRIES: usize = 3;
+
+/// Maximum time the worker priority proxy holds an external slow-brain request while
+/// foreground fast-brain activity is running. Defaults to 300s (overridable via
+/// `DIVE_PROXY_FG_YIELD_SEC`, clamped `5..=600`) so multi-step foreground GUI turns on
+/// single-GPU (`--concurrency 1`) hosts are not interrupted mid-turn; `ForegroundGate`
+/// wakes waiting workers within `< 1 ms` via `Notify` as soon as the foreground turn finishes.
+pub(crate) fn max_fg_yield_wait() -> Duration {
+    let secs = std::env::var("DIVE_PROXY_FG_YIELD_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_FG_YIELD_WAIT_SECS)
+        .clamp(5, 600);
+    Duration::from_secs(secs)
+}
 
 /// Reference-counted foreground activity gate shared between `DesktopEngine`, `VoicePipeline`,
 /// and `WorkerPriorityProxy`.
@@ -709,7 +723,7 @@ async fn handle_connection(
         if is_chat && gate.is_active() {
             metrics.currently_yielding.fetch_add(1, Ordering::AcqRel);
             let _yg = YieldGuard(Arc::clone(metrics));
-            let yielded_ms = gate.wait_until_idle(MAX_FG_YIELD_WAIT).await;
+            let yielded_ms = gate.wait_until_idle(max_fg_yield_wait()).await;
             if yielded_ms > 0 {
                 metrics.yielded_requests.fetch_add(1, Ordering::Relaxed);
                 metrics
@@ -758,7 +772,7 @@ async fn handle_connection(
                     if gate.is_active() {
                         metrics.currently_yielding.fetch_add(1, Ordering::AcqRel);
                         let _yg = YieldGuard(Arc::clone(metrics));
-                        let yielded_ms = gate.wait_until_idle(MAX_FG_YIELD_WAIT).await;
+                        let yielded_ms = gate.wait_until_idle(max_fg_yield_wait()).await;
                         if yielded_ms > 0 {
                             metrics.yielded_requests.fetch_add(1, Ordering::Relaxed);
                             metrics
@@ -1280,5 +1294,17 @@ mod tests {
         assert!(gate.is_active());
         drop(turn2);
         assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn max_fg_yield_wait_defaults_above_single_turn_horizon() {
+        // Without an explicit env override, the yield budget must comfortably cover
+        // multi-step foreground desktop turns (300s default) so single-GPU workers do not
+        // break through mid-turn, while Notify still wakes workers immediately on drop.
+        let wait = max_fg_yield_wait();
+        assert!(wait >= Duration::from_secs(5) && wait <= Duration::from_secs(600));
+        if std::env::var("DIVE_PROXY_FG_YIELD_SEC").is_err() {
+            assert_eq!(wait, Duration::from_secs(DEFAULT_FG_YIELD_WAIT_SECS));
+        }
     }
 }

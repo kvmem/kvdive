@@ -5,14 +5,16 @@ mod cli;
 
 use anyhow::Result;
 use clap::Parser;
+use cli::audit::{run_audit, run_undo, AuditViewOptions, UndoOptions};
 use cli::eval::{run_eval_server, EvalBackendWrapper, EvalConfirmState};
 use cli::modes::{
-    apply_prefs_to_config, env_is_set, find_audio_dir, make_activity_sink, run_chat_mode,
-    run_check, run_mcp_mode, run_mic_mode, run_replay_wav, run_test_audio,
+    apply_prefs_to_config, env_is_set, find_audio_dir, make_activity_sink, make_kv_metrics_sink,
+    run_chat_mode, run_check, run_mcp_mode, run_mic_mode, run_replay_wav, run_test_audio,
     wire_worker_completion_sink, worker_terminal_env_override,
 };
 use cli::replay::{run_replay, ReplayOptions};
-use cli::setup::{run_doctor, run_init, run_mcp_config, InitOptions};
+use cli::routine::run_routine_command;
+use cli::setup::{run_doctor, run_init, run_mcp_config, InitOptions, McpConfigOptions};
 use cli::{CliArgs, CliCommand};
 use kv_audio::capture::list_inputs;
 use kv_core::config::RuntimeConfigSnapshot;
@@ -116,7 +118,37 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 )
                 .await
             }
-            CliCommand::McpConfig { client } => run_mcp_config(&client, &cfg),
+            CliCommand::McpConfig {
+                client,
+                install,
+                dry_run,
+                config_path,
+            } => run_mcp_config(
+                McpConfigOptions {
+                    client,
+                    install,
+                    dry_run,
+                    config_path,
+                },
+                &cfg,
+            ),
+            CliCommand::Routine { action } => run_routine_command(action, &cfg).await,
+            CliCommand::Undo {
+                list,
+                id,
+                dry_run,
+                json,
+                snapshot_dir,
+            } => run_undo(UndoOptions {
+                list,
+                id,
+                dry_run,
+                json,
+                snapshot_dir,
+            }),
+            CliCommand::Audit { tail, json, file } => {
+                run_audit(AuditViewOptions { tail, json, file })
+            }
             CliCommand::Doctor { json } => run_doctor(&cfg, &audio_dir, json).await,
             CliCommand::Replay {
                 last,
@@ -225,7 +257,12 @@ async fn async_main(args: CliArgs) -> Result<()> {
         hud.set_sound_enabled(kv_audio::is_sound_enabled());
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
         let sink = make_activity_sink(hud.clone());
-        let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
+        let kv_sink = make_kv_metrics_sink(hud.clone());
+        let engine = Arc::new(
+            DesktopEngine::new(backend, cfg)
+                .with_activity_sink(sink)
+                .with_kv_metrics_sink(kv_sink),
+        );
         wire_worker_completion_sink(&engine, hud.clone()).await;
         return run_chat_mode(engine, hud, sig_rx, prefs).await;
     }
@@ -254,7 +291,12 @@ async fn async_main(args: CliArgs) -> Result<()> {
     hud.set_sound_enabled(kv_audio::is_sound_enabled());
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
     let sink = make_activity_sink(hud.clone());
-    let engine = Arc::new(DesktopEngine::new(backend, cfg).with_activity_sink(sink));
+    let kv_sink = make_kv_metrics_sink(hud.clone());
+    let engine = Arc::new(
+        DesktopEngine::new(backend, cfg)
+            .with_activity_sink(sink)
+            .with_kv_metrics_sink(kv_sink),
+    );
     wire_worker_completion_sink(&engine, hud.clone()).await;
 
     run_mic_mode(engine, hud, sig_rx, prefs).await

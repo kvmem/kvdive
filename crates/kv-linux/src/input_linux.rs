@@ -642,6 +642,7 @@ pub fn click_abs_x11_button(
         let _ = release_all_inputs_on_conn(conn, root, Instant::now());
         return Err(anyhow!("input cancelled"));
     }
+    let _hud_guard = crate::hud_linux::with_hud_click_passthrough_for_point_on_conn(conn, x, y);
     record_synthetic_pointer(x, y, 450);
     crate::hud_linux::suppress_takeover_for(450);
     // Clear any stale held Button1 state so X11 does not swallow the new ButtonPress
@@ -748,6 +749,8 @@ pub fn scroll_window_sync(target: &WindowInfo, delta_lines: i32) -> bool {
         };
         let cx = r.left + r.width() / 2;
         let cy = r.top + r.height() / 2;
+        let _hud_guard =
+            crate::hud_linux::with_hud_click_passthrough_for_point_on_conn(conn, cx, cy);
         let _ = conn.xtest_fake_input(
             MOTION_NOTIFY_EVENT,
             0,
@@ -864,6 +867,8 @@ pub fn drag_window_relative_sync(
             let _ = release_all_inputs_on_conn(conn, root, Instant::now());
             return Ok(false);
         }
+        let _hud_guard =
+            crate::hud_linux::with_hud_click_passthrough_for_rect_on_conn(conn, sx, sy, ex, ey);
         record_synthetic_pointer(sx, sy, 950);
         crate::hud_linux::suppress_takeover_for(950);
         if let Ok(c) = conn.query_pointer(root) {
@@ -974,6 +979,7 @@ pub fn stroke_paths_window_relative_sync(
         };
 
         let mut pixel_strokes: Vec<Vec<(i32, i32)>> = Vec::with_capacity(strokes.len());
+        let mut all_points: Vec<(i32, i32)> = Vec::new();
         for stroke in strokes {
             if stroke.len() < 2 {
                 continue;
@@ -987,11 +993,18 @@ pub fn stroke_paths_window_relative_sync(
                     )
                 })
                 .collect();
+            all_points.extend_from_slice(&pts);
             pixel_strokes.push(pts);
         }
         if pixel_strokes.is_empty() {
             return Ok(false);
         }
+        let _hud_guard =
+            kv_core::types::points_bounding_box(&all_points).map(|[x1, y1, x2, y2]| {
+                crate::hud_linux::with_hud_click_passthrough_for_rect_on_conn(
+                    conn, x1, y1, x2, y2,
+                )
+            });
 
         if let Ok(c) = conn.query_pointer(root) {
             if let Ok(rep) = c.reply() {

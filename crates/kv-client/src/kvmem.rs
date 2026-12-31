@@ -856,18 +856,30 @@ impl KvMemClient {
         }
         let mut caps = ServerCapabilities::default();
         let http = self.http_client();
-        if let Ok(resp) = http
-            .get(self.endpoint_url("/v1/kv/capabilities"))
-            .header("authorization", self.auth_header())
-            .timeout(Duration::from_millis(2500))
-            .send()
-            .await
-        {
-            caps.probed = true;
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    apply_capabilities_json(&v, &mut caps);
+        let mut caps_answered = false;
+        for (attempt, timeout_ms) in [(0usize, 2500u64), (1usize, 4000u64)] {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if let Ok(resp) = http
+                .get(self.endpoint_url("/v1/kv/capabilities"))
+                .header("authorization", self.auth_header())
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+            {
+                let status = resp.status();
+                if status.is_server_error() {
+                    continue;
                 }
+                caps_answered = true;
+                caps.probed = true;
+                if status.is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        apply_capabilities_json(&v, &mut caps);
+                    }
+                }
+                break;
             }
         }
         // Probe `/metrics` for KVMem deployments that expose engine telemetry
@@ -892,6 +904,9 @@ impl KvMemClient {
             }
         }
         // Probe `/health` to discover whether the multimodal vision encoder is loaded.
+        // Only mark `probed = true` if `/v1/kv/capabilities` actually answered; otherwise a
+        // transient cold-start timeout on `/v1/kv/capabilities` followed by `/health` 200
+        // would permanently poison the session cache into `KVMem 协同=STOCK`.
         if let Ok(resp) = http
             .get(self.endpoint_url("/health"))
             .header("authorization", self.auth_header())
@@ -903,12 +918,11 @@ impl KvMemClient {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(img) = v.get("images").and_then(|x| x.as_bool()) {
                         caps.vision_available = Some(img);
-                        caps.probed = true;
                     }
                 }
             }
         }
-        if caps.probed {
+        if caps_answered || caps.vision_available.is_some() {
             let mut st = self.state.lock().await;
             st.caps = caps.clone();
         }
@@ -5846,6 +5860,40 @@ mod tests {
         assert_eq!(res.usage.cached_tokens, 760);
         assert!(client.reasoning_budget_unsupported().await);
         assert_eq!(calls.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_capabilities_retries_transient_5xx_and_avoids_health_poisoning() {
+        let cap_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cap_attempts_c = Arc::clone(&cap_attempts);
+        let (url, _calls, server) = spawn_mock_kv_router(move |path, _body, _idx| match path {
+            "/v1/kv/capabilities" => {
+                let n = cap_attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n == 0 {
+                    (503, json!({"error": "warming"}))
+                } else {
+                    (
+                        200,
+                        json!({
+                            "codesign_version": 2,
+                            "features": ["prefill_only", "server_interrupt", "vision_preencode"]
+                        }),
+                    )
+                }
+            }
+            "/health" => (200, json!({"status": "ok", "images": true})),
+            _ => (404, json!({})),
+        })
+        .await;
+
+        let client = KvMemClient::new(url, true, false);
+        let caps = client.probe_capabilities().await;
+        assert!(caps.probed);
+        assert!(caps.has_codesign());
+        assert!(caps.vision_preencode);
+        assert_eq!(caps.vision_available, Some(true));
+        assert_eq!(cap_attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
     }
 }

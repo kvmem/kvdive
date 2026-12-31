@@ -12,14 +12,14 @@ use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
-    default_settings_write_path, load_preferences, save_preferences_patch, Preferences,
-    PreferencesPatch,
+    default_settings_write_path, load_preferences, normalize_dock_corner, save_preferences_patch,
+    Preferences, PreferencesPatch,
 };
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction, VisualDirtyReason};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
 use kv_core::types::{
     clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, FastRouteMode,
-    HudEvent, ThinkingMode, WorkerHudStatus,
+    HudEvent, HudKvMetrics, ThinkingMode, WorkerHudStatus,
 };
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal};
@@ -805,6 +805,35 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
             }
         }
     }
+    if !env_is_set(&["DIVE_FAST_MODEL"]) {
+        if let Some(ref fm) = prefs.fast_model {
+            cfg.tiered.fast_model = Some(fm.clone());
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_URL"]) {
+        if let Some(ref fu) = prefs.fast_url {
+            cfg.tiered.fast_url = Some(fu.clone());
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_API_MODE"]) {
+        if let Some(ref mode_str) = prefs.fast_api_mode {
+            if let Some(parsed) = LlmApiMode::parse_strict(mode_str) {
+                cfg.tiered.fast_api_mode = Some(parsed);
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_FAST_API_KEY"]) {
+        if let Some(ref raw_key) = prefs.fast_api_key {
+            if let Some(plain) = platform_unprotect_secret(raw_key) {
+                cfg.tiered.fast_api_key = Some(plain);
+            }
+        }
+    }
+    if !env_is_set(&["DIVE_TIERED_THINKING"]) {
+        if let Some(tt) = prefs.tiered_thinking {
+            cfg.tiered.tiered_thinking = tt;
+        }
+    }
     cfg
 }
 
@@ -821,6 +850,7 @@ struct RuntimeSettingsCtx {
     input_device: Option<String>,
     active_mic_name: String,
     available_mics: Vec<String>,
+    dock_corner: String,
     endpoint_ok: bool,
     endpoint_detail: String,
 }
@@ -869,6 +899,12 @@ impl RuntimeSettingsCtx {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .or(prefs.voice_idle_sec)
             .unwrap_or(180);
+        let dock_corner = prefs
+            .dock_corner
+            .as_deref()
+            .and_then(normalize_dock_corner)
+            .unwrap_or("top-right")
+            .to_string();
         Self {
             settings_path: default_settings_write_path(prefs.source_path.as_deref()),
             voice_available: false,
@@ -882,6 +918,7 @@ impl RuntimeSettingsCtx {
             input_device: prefs.input_device.clone(),
             active_mic_name: String::new(),
             available_mics: mics,
+            dock_corner,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
         }
@@ -985,6 +1022,7 @@ impl RuntimeSettingsCtx {
             confirm_destructive: engine.confirm_destructive(),
             fast_route_mode: engine.fast_route_mode().as_str().into(),
             sound_enabled: kv_audio::is_sound_enabled(),
+            dock_corner: self.dock_corner.clone(),
             autostart_supported: platform_autostart_supported(),
             autostart_enabled: platform_is_autostart_enabled(),
         }
@@ -1125,6 +1163,13 @@ impl RuntimeSettingsCtx {
             kv_audio::set_sound_enabled(sound);
             hud.set_sound_enabled(sound);
             pref_patch.sound_enabled = Some(sound);
+        }
+
+        if let Some(ref corner) = patch.dock_corner {
+            if let Some(norm) = normalize_dock_corner(corner) {
+                self.dock_corner = norm.to_string();
+                pref_patch.dock_corner = Some(norm.to_string());
+            }
         }
 
         if let Some(auto_en) = patch.autostart_enabled {
@@ -1313,6 +1358,7 @@ pub async fn run_chat_mode(
         tokio::spawn(async move {
             hud_c.begin_turn(&line);
             let res = eng.run(&line).await;
+            sync_outcome_kv_metrics(&hud_c, &res);
             println!("{}", format_turn_banner(&res));
             if res.cancelled {
                 hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
@@ -1976,6 +2022,7 @@ pub async fn run_mic_mode(
                         println!("[指令] {}", line);
                         hud_c.begin_turn(&line);
                         let res = eng.run(&line).await;
+                        sync_outcome_kv_metrics(&hud_c, &res);
                         println!("{}", format_turn_banner(&res));
                         if res.cancelled {
                             hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
@@ -2212,6 +2259,7 @@ pub async fn run_mic_mode(
                                     println!("[HUD指令] {}", trimmed);
                                     hud_c.begin_turn(&trimmed);
                                     let res = eng.run(&trimmed).await;
+                                    sync_outcome_kv_metrics(&hud_c, &res);
                                     println!("{}", format_turn_banner(&res));
                                     if res.cancelled {
                                         hud_c.finish_turn("ready", "已停止", "", res.elapsed_ms);
@@ -2465,6 +2513,7 @@ pub async fn run_mic_mode(
                         active_task = Some(tokio::spawn(async move {
                             hud_c.begin_turn(&display);
                             let res = eng.run_with_audio(&planner_text, &audio_wav).await;
+                            sync_outcome_kv_metrics(&hud_c, &res);
                             if !res.reply.is_empty() {
                                 println!("{}", format_turn_banner(&res));
                                 if res.cancelled {
@@ -2564,6 +2613,7 @@ pub async fn run_mic_mode(
                         active_task = Some(tokio::spawn(async move {
                             hud_c.begin_turn(&display_text);
                             let res = eng.run(&planner_text).await;
+                            sync_outcome_kv_metrics(&hud_c, &res);
                             if !res.reply.is_empty() {
                                 println!("{}", format_turn_banner(&res));
                                 if res.cancelled {
@@ -2815,6 +2865,32 @@ pub fn make_activity_sink(hud: HudHandle) -> kv_core::types::ActivitySink {
         }
         hud.push_activity(&ev);
     })
+}
+
+pub fn make_kv_metrics_sink(hud: HudHandle) -> kv_core::types::KvMetricsSink {
+    Arc::new(move |metrics: HudKvMetrics| {
+        hud.set_kv_metrics(metrics);
+    })
+}
+
+fn sync_outcome_kv_metrics(hud: &HudHandle, res: &kv_core::runtime::engine::TurnOutcome) {
+    if let Some(pct) = res
+        .cached_tokens
+        .saturating_mul(100)
+        .checked_div(res.prompt_tokens)
+    {
+        let llm_steps = res
+            .profile
+            .llm_calls
+            .len()
+            .max(res.agent_calls.saturating_add(res.compact_calls));
+        hud.set_kv_metrics(HudKvMetrics {
+            kv_hit_pct: Some(pct.min(100) as u8),
+            prompt_tokens: res.prompt_tokens,
+            cached_tokens: res.cached_tokens,
+            llm_steps,
+        });
+    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,10 @@
 //! so CLI subcommands (`--dump-config`, `doctor`, `init`) and runtime modules share a single
 //! source of truth instead of scattered ad-hoc `std::env::var` lookups.
 
-use crate::types::{EngineConfig, FastRouteMode, ThinkingMode, MAX_THINKING_BUDGET};
+use crate::types::{
+    clamp_max_extended_steps, EngineConfig, FastRouteMode, ThinkingMode, DEFAULT_AGENT_BASE_STEPS,
+    MAX_ALLOWED_EXTENDED_STEPS, MAX_THINKING_BUDGET,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -13,6 +16,12 @@ pub struct RuntimeConfigSnapshot {
     pub kvmem_url: String,
     pub model: String,
     pub api_mode: String,
+    pub dual_model_tiering: bool,
+    pub fast_model: Option<String>,
+    pub fast_url: Option<String>,
+    pub fast_api_mode: Option<String>,
+    pub tiered_thinking: bool,
+    pub max_extended_steps: usize,
     pub allow_desktop_apps: bool,
     pub allow_system_input: bool,
     pub confirm_destructive: bool,
@@ -145,6 +154,24 @@ impl RuntimeConfigSnapshot {
             MAX_THINKING_BUDGET,
             &mut warnings,
         );
+        let _ = env_u32_clamped(
+            "DIVE_MAX_EXTENDED_STEPS",
+            cfg.max_extended_steps as u32,
+            DEFAULT_AGENT_BASE_STEPS as u32,
+            MAX_ALLOWED_EXTENDED_STEPS as u32,
+            &mut warnings,
+        );
+        let _ = env_u32_clamped("DIVE_TIERED_THINK_LOW", 0, 0, 64, &mut warnings);
+        let _ = env_u32_clamped("DIVE_TIERED_THINK_HIGH", 384, 128, 4096, &mut warnings);
+        if let Ok(raw) = std::env::var("DIVE_FAST_API_MODE") {
+            if !raw.trim().is_empty() && kv_client::LlmApiMode::parse_strict(&raw).is_none() {
+                warnings.push(format!(
+                    "DIVE_FAST_API_MODE={:?} invalid; falling back to primary api_mode {}",
+                    raw,
+                    cfg.api_mode.as_str()
+                ));
+            }
+        }
 
         if let Ok(raw) = std::env::var("DIVE_FAST_MODE") {
             if !raw.trim().is_empty() && FastRouteMode::parse_env_value(&raw).is_none() {
@@ -167,11 +194,25 @@ impl RuntimeConfigSnapshot {
 
         let thinking = cfg.thinking_settings();
         let trace_path = crate::runtime::trace::resolve_trace_path();
+        let dual_model_tiering = cfg.tiered.is_dual_model_enabled();
+        let fast_model = dual_model_tiering
+            .then(|| cfg.tiered.effective_fast_model(&cfg.model).to_string());
+        let fast_url = dual_model_tiering
+            .then(|| cfg.tiered.effective_fast_url(&cfg.kvmem_url).to_string());
+        let fast_api_mode = dual_model_tiering
+            .then(|| cfg.tiered.effective_fast_api_mode(cfg.api_mode).as_str().to_string());
+        let max_extended_steps = clamp_max_extended_steps(cfg.max_extended_steps);
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             kvmem_url: cfg.kvmem_url.clone(),
             model: cfg.model.clone(),
             api_mode: cfg.api_mode.as_str().to_string(),
+            dual_model_tiering,
+            fast_model,
+            fast_url,
+            fast_api_mode,
+            tiered_thinking: cfg.tiered.tiered_thinking,
+            max_extended_steps,
             allow_desktop_apps: cfg.allow_apps,
             allow_system_input: cfg.allow_system_input,
             confirm_destructive: cfg.confirm_destructive,
@@ -254,5 +295,22 @@ mod tests {
         assert_eq!(json["compact_enabled"], false);
         assert!(json["hud_enabled"].is_boolean());
         assert!(json["vad_silence_ms"].as_u64().unwrap() >= 250);
+        assert_eq!(json["dual_model_tiering"], false);
+        assert_eq!(json["tiered_thinking"], false);
+        assert_eq!(json["max_extended_steps"], 48);
+
+        let mut tiered_cfg = cfg;
+        tiered_cfg.model = "strong-35b".into();
+        tiered_cfg.tiered.fast_model = Some("compact-7b".into());
+        tiered_cfg.tiered.fast_url = Some("http://127.0.0.1:18210".into());
+        tiered_cfg.tiered.tiered_thinking = true;
+        tiered_cfg.max_extended_steps = 56;
+        let tsnap = RuntimeConfigSnapshot::from_engine_config(&tiered_cfg);
+        let tjson = serde_json::to_value(&tsnap).expect("serialize tiered");
+        assert_eq!(tjson["dual_model_tiering"], true);
+        assert_eq!(tjson["fast_model"], "compact-7b");
+        assert_eq!(tjson["fast_url"], "http://127.0.0.1:18210");
+        assert_eq!(tjson["tiered_thinking"], true);
+        assert_eq!(tjson["max_extended_steps"], 56);
     }
 }

@@ -230,6 +230,17 @@ pub struct ActivityEvent {
 
 pub type ActivitySink = std::sync::Arc<dyn Fn(ActivityEvent) + Send + Sync>;
 
+/// Live per-turn KV-cache efficiency & step progress pushed to the floating HUD.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudKvMetrics {
+    pub kv_hit_pct: Option<u8>,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub llm_steps: usize,
+}
+
+pub type KvMetricsSink = std::sync::Arc<dyn Fn(HudKvMetrics) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HudEvent {
     pub state: String,
@@ -662,6 +673,141 @@ impl FastRouteMode {
     }
 }
 
+/// Default base agent step budget before progress-aware extensions.
+pub const DEFAULT_AGENT_BASE_STEPS: usize = 28;
+/// Default ceiling for dynamically extended agent turns (`DIVE_MAX_EXTENDED_STEPS`).
+pub const DEFAULT_MAX_EXTENDED_STEPS: usize = 48;
+/// Hard upper bound for `DIVE_MAX_EXTENDED_STEPS`.
+pub const MAX_ALLOWED_EXTENDED_STEPS: usize = 96;
+
+fn default_max_extended_steps() -> usize {
+    DEFAULT_MAX_EXTENDED_STEPS
+}
+
+/// Clamp `max_extended_steps` into `[DEFAULT_AGENT_BASE_STEPS..=MAX_ALLOWED_EXTENDED_STEPS]`.
+pub fn clamp_max_extended_steps(steps: usize) -> usize {
+    steps.clamp(DEFAULT_AGENT_BASE_STEPS, MAX_ALLOWED_EXTENDED_STEPS)
+}
+
+/// Optional dual-tier routing configuration (Issue #17):
+/// 1. Dual-endpoint / dual-model routing (`fastModel`, `fastUrl`, `fastApiKey`, `fastApiMode`)
+///    routes routine low-ambiguity UI steps to a lightweight model while escalating planning,
+///    errors, visual ambiguity, recovery, `final_verify` retries, and high-risk steps to the
+///    primary strong model.
+/// 2. Single-server adaptive thinking-budget tiering (`tieredThinking` / `DIVE_TIERED_THINKING=1`)
+///    drops thinking budget on routine consecutive UI steps and raises it on complex/recovery steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieredRoutingConfig {
+    #[serde(
+        default,
+        rename = "fastModel",
+        alias = "fast_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_model: Option<String>,
+    #[serde(
+        default,
+        rename = "fastUrl",
+        alias = "fast_url",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_url: Option<String>,
+    #[serde(
+        default,
+        rename = "fastApiKey",
+        alias = "fast_api_key",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_api_key: Option<String>,
+    #[serde(
+        default,
+        rename = "fastApiMode",
+        alias = "fast_api_mode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fast_api_mode: Option<LlmApiMode>,
+    #[serde(default, rename = "tieredThinking", alias = "tiered_thinking")]
+    pub tiered_thinking: bool,
+    #[serde(
+        default,
+        rename = "tieredThinkLow",
+        alias = "tiered_think_low",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tiered_think_low: Option<u32>,
+    #[serde(
+        default,
+        rename = "tieredThinkHigh",
+        alias = "tiered_think_high",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tiered_think_high: Option<u32>,
+}
+
+impl TieredRoutingConfig {
+    /// Returns `true` when dual-model / dual-endpoint routing is configured.
+    pub fn is_dual_model_enabled(&self) -> bool {
+        self.fast_model
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .fast_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Resolve effective fast endpoint URL, inheriting `primary_url` when only `fast_model` is set.
+    pub fn effective_fast_url<'a>(&'a self, primary_url: &'a str) -> &'a str {
+        self.fast_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(primary_url)
+    }
+
+    /// Resolve effective fast model name, inheriting `primary_model` when only `fast_url` is set.
+    pub fn effective_fast_model<'a>(&'a self, primary_model: &'a str) -> &'a str {
+        self.fast_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(primary_model)
+    }
+
+    /// Resolve effective fast wire protocol, inheriting `primary_mode` when unset.
+    pub fn effective_fast_api_mode(&self, primary_mode: LlmApiMode) -> LlmApiMode {
+        self.fast_api_mode.unwrap_or(primary_mode)
+    }
+
+    /// Resolve effective fast API key (explicit `fast_api_key`, or `primary_key` only when
+    /// sharing the exact same endpoint URL).
+    pub fn effective_fast_api_key(
+        &self,
+        primary_url: &str,
+        primary_key: Option<&str>,
+    ) -> Option<String> {
+        if let Some(k) = self
+            .fast_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(k.to_string());
+        }
+        let eff_url = self.effective_fast_url(primary_url);
+        if eff_url == primary_url {
+            primary_key.map(|s| s.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when either dual-model routing or single-server tiered thinking is active.
+    pub fn is_active(&self) -> bool {
+        self.is_dual_model_enabled() || self.tiered_thinking
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub model: String,
@@ -696,6 +842,10 @@ pub struct EngineConfig {
     #[serde(default = "default_thinking_budget", alias = "adaptive_think_budget")]
     pub thinking_budget: u32,
     #[serde(default)]
+    pub tiered: TieredRoutingConfig,
+    #[serde(default = "default_max_extended_steps")]
+    pub max_extended_steps: usize,
+    #[serde(default)]
     pub worker: Option<WorkerConfig>,
     #[serde(default)]
     pub async_worker: bool,
@@ -728,6 +878,8 @@ impl Default for EngineConfig {
             thinking_mode: ThinkingMode::default(),
             thinking_effort: None,
             thinking_budget: DEFAULT_THINKING_BUDGET,
+            tiered: TieredRoutingConfig::default(),
+            max_extended_steps: DEFAULT_MAX_EXTENDED_STEPS,
             worker: None,
             async_worker: false,
         }
@@ -832,6 +984,43 @@ impl EngineConfig {
             });
         let fast_route_mode = FastRouteMode::from_env();
         let fast_enabled = fast_route_mode.uses_fast_router();
+        let env_opt = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let fast_model = env_opt("DIVE_FAST_MODEL");
+        let fast_url = env_opt("DIVE_FAST_URL").map(|s| s.trim_end_matches('/').to_string());
+        let fast_api_key = env_opt("DIVE_FAST_API_KEY");
+        let fast_api_mode =
+            env_opt("DIVE_FAST_API_MODE").and_then(|s| LlmApiMode::parse_strict(&s));
+        let tiered_thinking = std::env::var("DIVE_TIERED_THINKING")
+            .ok()
+            .map(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+            })
+            .unwrap_or(false);
+        let tiered_think_low = env_opt("DIVE_TIERED_THINK_LOW")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.min(64));
+        let tiered_think_high = env_opt("DIVE_TIERED_THINK_HIGH")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(128, 4096));
+        let tiered = TieredRoutingConfig {
+            fast_model,
+            fast_url,
+            fast_api_key,
+            fast_api_mode,
+            tiered_thinking,
+            tiered_think_low,
+            tiered_think_high,
+        };
+        let max_extended_steps = env_opt("DIVE_MAX_EXTENDED_STEPS")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(clamp_max_extended_steps)
+            .unwrap_or(DEFAULT_MAX_EXTENDED_STEPS);
         Self {
             model,
             kvmem_url,
@@ -858,6 +1047,8 @@ impl EngineConfig {
             thinking_mode,
             thinking_effort,
             thinking_budget,
+            tiered,
+            max_extended_steps,
             worker: env_worker,
             async_worker: std::env::var("DIVE_ASYNC_WORKER")
                 .map(|v| v == "1")
@@ -975,6 +1166,15 @@ impl VisualSettleOutcome {
     }
 }
 
+/// Safety margin (in physical screen pixels) expanded around the active HUD rectangle
+/// when deciding whether an automated pointer click or drag overlaps the HUD.
+pub const HUD_CLICK_PASSTHROUGH_MARGIN_PX: i32 = 12;
+
+/// Return `true` when `[left, top, right, bottom]` has positive width and height.
+pub fn rect_is_non_empty(r: [i32; 4]) -> bool {
+    r[2] > r[0] && r[3] > r[1]
+}
+
 /// Return `true` when two `[left, top, right, bottom]` screen rectangles overlap
 /// with positive area.
 pub fn rect_intersects(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -983,6 +1183,67 @@ pub fn rect_intersects(a: [i32; 4], b: [i32; 4]) -> bool {
     let r = a[2].min(b[2]);
     let bot = a[3].min(b[3]);
     r > l && bot > t
+}
+
+/// Expand a screen rectangle outward by `margin_px` using saturating integer arithmetic.
+pub fn expand_rect(rect: [i32; 4], margin_px: i32) -> [i32; 4] {
+    let m = margin_px.max(0);
+    [
+        rect[0].saturating_sub(m),
+        rect[1].saturating_sub(m),
+        rect[2].saturating_add(m),
+        rect[3].saturating_add(m),
+    ]
+}
+
+/// Return `true` when screen coordinate `(x, y)` falls inside `hud_rect` expanded by `margin_px`.
+/// Works identically across negative-origin multi-monitor layouts and high-DPI physical coordinates.
+pub fn point_overlaps_hud_rect(x: i32, y: i32, hud_rect: [i32; 4], margin_px: i32) -> bool {
+    if !rect_is_non_empty(hud_rect) {
+        return false;
+    }
+    let padded = expand_rect(hud_rect, margin_px);
+    x >= padded[0] && x < padded[2] && y >= padded[1] && y < padded[3]
+}
+
+/// Return `true` when the inclusive bounding box spanning `(x1, y1)` to `(x2, y2)` (in either
+/// order, including zero-height horizontal drags or zero-width vertical drags) overlaps
+/// `hud_rect` expanded by `margin_px`.
+pub fn rect_overlaps_hud_rect(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    hud_rect: [i32; 4],
+    margin_px: i32,
+) -> bool {
+    if !rect_is_non_empty(hud_rect) {
+        return false;
+    }
+    let padded = expand_rect(hud_rect, margin_px);
+    let span = [
+        x1.min(x2),
+        y1.min(y2),
+        x1.max(x2).saturating_add(1),
+        y1.max(y2).saturating_add(1),
+    ];
+    rect_intersects(span, padded)
+}
+
+/// Compute the inclusive `[min_x, min_y, max_x, max_y]` bounding box of a list of screen points.
+pub fn points_bounding_box(points: &[(i32, i32)]) -> Option<[i32; 4]> {
+    let &(first_x, first_y) = points.first()?;
+    let mut min_x = first_x;
+    let mut min_y = first_y;
+    let mut max_x = first_x;
+    let mut max_y = first_y;
+    for &(x, y) in &points[1..] {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    Some([min_x, min_y, max_x, max_y])
 }
 
 /// Clip each dirty rectangle to `clip`, discard any rectangle fully contained in
@@ -1685,5 +1946,71 @@ mod visual_settle_tests {
     fn rect_intersects_handles_touching_and_overlapping_edges() {
         assert!(!rect_intersects([0, 0, 100, 100], [100, 0, 200, 100]));
         assert!(rect_intersects([0, 0, 100, 100], [99, 50, 200, 150]));
+    }
+
+    #[test]
+    fn hud_click_passthrough_geometry_handles_margin_dpi_multimonitor_and_drags() {
+        let hud = [1500, 20, 1900, 240];
+        let m = HUD_CLICK_PASSTHROUGH_MARGIN_PX;
+
+        // Interior and exact edges
+        assert!(point_overlaps_hud_rect(1700, 130, hud, m));
+        assert!(point_overlaps_hud_rect(1500, 20, hud, m));
+        // Within 12px margin outside HUD
+        assert!(point_overlaps_hud_rect(1488, 130, hud, m));
+        assert!(point_overlaps_hud_rect(1911, 251, hud, m));
+        // Just outside 12px margin -> zero overhead
+        assert!(!point_overlaps_hud_rect(1487, 130, hud, m));
+        assert!(!point_overlaps_hud_rect(1912, 130, hud, m));
+        assert!(!point_overlaps_hud_rect(1700, 252, hud, m));
+        assert!(!point_overlaps_hud_rect(500, 500, hud, m));
+
+        // Empty/hidden HUD rect never overlaps
+        assert!(!point_overlaps_hud_rect(0, 0, [0, 0, 0, 0], m));
+        assert!(!rect_overlaps_hud_rect(0, 0, 100, 100, [0, 0, 0, 0], m));
+        assert!(!point_overlaps_hud_rect(100, 100, [200, 200, 100, 100], m));
+
+        // Negative-origin multi-monitor physical coordinates (left external display)
+        let left_mon_hud = [-420, -1060, -20, -820];
+        assert!(point_overlaps_hud_rect(-432, -900, left_mon_hud, m));
+        assert!(!point_overlaps_hud_rect(-433, -900, left_mon_hud, m));
+        assert!(rect_overlaps_hud_rect(-600, -900, -10, -900, left_mon_hud, m));
+
+        // High-DPI 4K / 200% coordinates (e.g. 3840x2160)
+        let hidpi_hud = [3020, 36, 3804, 620];
+        assert!(point_overlaps_hud_rect(3008, 400, hidpi_hud, m));
+        assert!(!point_overlaps_hud_rect(3007, 400, hidpi_hud, m));
+
+        // Zero-height horizontal drag & reversed vertical drag crossing HUD
+        assert!(rect_overlaps_hud_rect(1200, 130, 1800, 130, hud, m));
+        assert!(rect_overlaps_hud_rect(1800, 130, 1200, 130, hud, m));
+        assert!(rect_overlaps_hud_rect(1600, 400, 1600, 100, hud, m));
+        assert!(!rect_overlaps_hud_rect(100, 130, 1400, 130, hud, m));
+
+        // Diagonal drag whose bounding box clips HUD corner
+        assert!(rect_overlaps_hud_rect(1400, 300, 1550, 200, hud, m));
+
+        // Extreme coordinate overflow safety
+        assert!(!point_overlaps_hud_rect(
+            i32::MIN,
+            i32::MIN,
+            [i32::MAX - 100, i32::MAX - 100, i32::MAX, i32::MAX],
+            m
+        ));
+        assert!(rect_overlaps_hud_rect(
+            i32::MAX - 5,
+            i32::MAX - 5,
+            i32::MAX,
+            i32::MAX,
+            [i32::MAX - 100, i32::MAX - 100, i32::MAX, i32::MAX],
+            m
+        ));
+
+        // Stroke path bounding box
+        assert_eq!(points_bounding_box(&[]), None);
+        assert_eq!(
+            points_bounding_box(&[(300, 400), (-50, 900), (1520, 120)]),
+            Some([-50, 120, 1520, 900])
+        );
     }
 }

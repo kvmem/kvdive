@@ -148,7 +148,7 @@ pub fn walk_uia_tree<S: UiaTreeSource>(
         visited += 1;
         #[allow(clippy::manual_is_multiple_of)]
         if visited > PASS1_MAX_VISITED
-            || ((visited == 1 || visited % 8 == 0) && source.is_expired())
+            || ((visited == 1 || visited % 4 == 0) && source.is_expired())
         {
             truncated = true;
             break;
@@ -221,7 +221,7 @@ pub fn walk_uia_tree<S: UiaTreeSource>(
         doc_visited += 1;
         #[allow(clippy::manual_is_multiple_of)]
         if doc_visited > PASS2_MAX_VISITED
-            || ((doc_visited == 1 || doc_visited % 8 == 0) && source.is_expired())
+            || ((doc_visited == 1 || doc_visited % 4 == 0) && source.is_expired())
         {
             truncated = true;
             break;

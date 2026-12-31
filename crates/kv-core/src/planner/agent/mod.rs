@@ -4,6 +4,8 @@ mod final_verify;
 pub(crate) mod guardrails;
 mod reanchor;
 mod schema;
+pub mod subgoal;
+pub mod tiered;
 mod tools_io;
 mod ui;
 mod visual_annotate;
@@ -391,11 +393,51 @@ fn needs_grounding_tool_call(reply: &str, had_prior_tool_obs: bool) -> bool {
     !had_prior_tool_obs && BLIND_NOT_SEEN_RE.is_match(reply)
 }
 
+/// Structured per-turn telemetry from tiered execution, self-recovery, and dynamic step extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentComplexMetrics {
+    pub tier_fast_calls: usize,
+    pub tier_strong_calls: usize,
+    pub tier_escalations: usize,
+    pub recovery_interventions: usize,
+    pub extended_steps_used: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct AgentRunResult {
     pub reply: String,
     pub calls: usize,
     pub steps: Vec<String>,
+    pub metrics: AgentComplexMetrics,
+}
+
+fn snapshot_complex_metrics(
+    router: &tiered::TieredRouter,
+    advisor: &subgoal::RecoveryAdvisor,
+    tracker: &subgoal::SubgoalTracker,
+) -> AgentComplexMetrics {
+    let t = router.telemetry();
+    AgentComplexMetrics {
+        tier_fast_calls: t.tier_fast_calls,
+        tier_strong_calls: t.tier_strong_calls,
+        tier_escalations: t.tier_escalations,
+        recovery_interventions: advisor.interventions_count(),
+        extended_steps_used: tracker.extended_steps_used(),
+    }
+}
+
+fn append_or_push_user_note(history: &mut Vec<Value>, note: String, baseline_len: usize) {
+    if history.len() > baseline_len {
+        if let Some(last) = history.last_mut() {
+            if last["role"] == "user" {
+                if let Some(existing) = last["content"].as_str() {
+                    last["content"] = Value::String(format!("{}\n{}", existing, note));
+                    return;
+                }
+            }
+        }
+    }
+    history.push(json!({"role": "user", "content": note}));
 }
 
 /// Alternating interactive agent KV cache slots (`dive-agent-a` / `dive-agent-b`).
@@ -865,13 +907,19 @@ impl AgentSession {
         self.visual_dirty = None;
     }
 
-    fn abort_interrupted_turn(&mut self, calls: usize, steps: Vec<String>) -> AgentRunResult {
+    fn abort_interrupted_turn(
+        &mut self,
+        calls: usize,
+        steps: Vec<String>,
+        metrics: AgentComplexMetrics,
+    ) -> AgentRunResult {
         self.repair_interrupted_history();
         self.mark_visual_dirty(VisualDirtyReason::InterruptedOrTakeover);
         AgentRunResult {
             reply: "已停止。".into(),
             calls,
             steps,
+            metrics,
         }
     }
     /// Repair conversation history after a mid-turn interrupt / steer so all completed
@@ -1074,6 +1122,51 @@ impl AgentSession {
         &mut self,
         backend: &dyn DesktopBackend,
         kv: &KvMemClient,
+        cfg: &EngineConfig,
+        prompt: &str,
+        audio_data_url: Option<&str>,
+        handoff: Option<&str>,
+        handoff_image: Option<PrewarmedVisual>,
+        focused: Option<&WindowInfo>,
+        others: &[WindowInfo],
+        prewarm: Option<PrewarmedScreen>,
+        recent_turns: Option<&str>,
+        is_steer: bool,
+        workers: &Arc<BackgroundWorkerManager>,
+        async_worker_enabled: bool,
+        live_thinking: Option<&Arc<std::sync::RwLock<ThinkingSettings>>>,
+        telemetry: &TurnTelemetry,
+        cancel: CancellationToken,
+    ) -> AgentRunResult {
+        self.run_turn_with_tiered(
+            backend,
+            kv,
+            None,
+            cfg,
+            prompt,
+            audio_data_url,
+            handoff,
+            handoff_image,
+            focused,
+            others,
+            prewarm,
+            recent_turns,
+            is_steer,
+            workers,
+            async_worker_enabled,
+            live_thinking,
+            telemetry,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_tiered(
+        &mut self,
+        backend: &dyn DesktopBackend,
+        kv: &KvMemClient,
+        fast_kv: Option<&KvMemClient>,
         cfg: &EngineConfig,
         prompt: &str,
         audio_data_url: Option<&str>,
@@ -1390,6 +1483,13 @@ impl AgentSession {
         if let Some(bg_line) = workers.context_summary().await {
             task_parts.push(bg_line);
         }
+        let bg_jobs = workers.list_jobs().await;
+        if let Some(async_manifest) = subgoal::build_async_worker_jobs_manifest(
+            &bg_jobs,
+            subgoal::DEFAULT_ARTIFACT_MANIFEST_LIMIT,
+        ) {
+            task_parts.push(async_manifest);
+        }
         if let Some(ledger) = recent_turns.filter(|s| !s.trim().is_empty()) {
             task_parts.push(ledger.to_string());
         }
@@ -1645,9 +1745,47 @@ impl AgentSession {
         let shrink_max_tok_chars: usize = compact_budget_chars.saturating_sub(8_000);
         let default_vision_window_max: usize = if max_ctx >= 60_000 { 56 } else { 28 };
 
-        'agent_loop: for _iter in 0..28 {
+        let mut subgoal_tracker = subgoal::SubgoalTracker::new(cfg.max_extended_steps);
+        let mut recovery_advisor = subgoal::RecoveryAdvisor::new(
+            focused.map(|w| w.id.as_str()),
+            focused.and_then(window_bounds_size),
+        );
+        let mut tiered_router = tiered::TieredRouter::from_config(&cfg.tiered);
+        let high_risk_turn = guardrails::spoken_requests_destructive_or_outbound(prompt);
+        let mut step_had_tool_error = false;
+        let mut step_zoom_or_precision = false;
+        let mut step_recovery_triggered = false;
+        let mut step_final_verify_failed = false;
+        let mut prev_state_digest_for_recovery: Option<CompactGrayGrid> =
+            latest_state_digest.clone();
+
+        let mut iter = 0usize;
+        'agent_loop: loop {
+            let (can_continue, newly_granted) = subgoal_tracker.can_continue_or_extend(iter);
+            if !can_continue {
+                break;
+            }
+            if newly_granted > 0 {
+                tracing::info!(
+                    "agent subgoal tracker extended step budget by +{} -> {} (milestones={}, iter={})",
+                    newly_granted,
+                    subgoal_tracker.current_budget(),
+                    subgoal_tracker.total_milestones(),
+                    iter
+                );
+                telemetry.info(format!(
+                    "检测到持续有效进展，步数预算扩展至 {} 步",
+                    subgoal_tracker.current_budget()
+                ));
+            }
+            let cur_iter = iter;
+            iter += 1;
             if cancel.is_cancelled() {
-                return self.abort_interrupted_turn(calls, steps);
+                return self.abort_interrupted_turn(
+                    calls,
+                    steps,
+                    snapshot_complex_metrics(&tiered_router, &recovery_advisor, &subgoal_tracker),
+                );
             }
             // Estimate budget using text size + fixed token-equivalent per 1024px image (~600
             // vision tokens = 1,800 chars) instead of raw base64 length, and scale compaction
@@ -1661,7 +1799,38 @@ impl AgentSession {
                 self.compacted_up_to = cutoff;
                 compacted_this_iter = true;
             }
-            let messages = kv
+            let tier_ctx = tiered::StepRoutingContext {
+                step_index: cur_iter,
+                prompt,
+                other_windows_count: others.len(),
+                visual_only_window,
+                had_tool_error: step_had_tool_error,
+                no_change_streak,
+                visual_noop_streak,
+                missing_crop_streak,
+                zoom_or_precision_step: step_zoom_or_precision,
+                recovery_triggered: step_recovery_triggered,
+                final_verify_failed: step_final_verify_failed,
+                high_risk_detected: high_risk_turn,
+            };
+            let tier_decision = tiered_router.decide_step(&tier_ctx);
+            step_had_tool_error = false;
+            step_zoom_or_precision = false;
+            step_recovery_triggered = false;
+            step_final_verify_failed = false;
+
+            let use_fast_tier = tier_decision.use_fast_endpoint;
+            let active_kv: &KvMemClient = if use_fast_tier {
+                fast_kv.unwrap_or(kv)
+            } else {
+                kv
+            };
+            let active_model: &str = if use_fast_tier {
+                cfg.tiered.effective_fast_model(&cfg.model)
+            } else {
+                cfg.model.as_str()
+            };
+            let messages = active_kv
                 .anchored_messages("agent", &sys, self.history.clone())
                 .await;
             let think_reason_now = adaptive_think_reason.take();
@@ -1676,7 +1845,7 @@ impl AgentSession {
             } else {
                 4096
             };
-            let flip_busts_prefix = kv.thinking_flip_busts_prefix().await;
+            let flip_busts_prefix = active_kv.thinking_flip_busts_prefix().await;
             let effective_think_reason = think_reason_now.filter(|reason| {
                 allow_mid_session_thinking_flip(
                     flip_busts_prefix,
@@ -1684,13 +1853,19 @@ impl AgentSession {
                     env_adaptive_think_allow_prefix_bust(),
                 )
             });
-            let think_plan = resolve_step_thinking(
+            let base_think_plan = resolve_step_thinking(
                 &thinking_now,
                 base_max_toks,
                 effective_think_reason,
                 think_steps_used,
                 calls,
                 last_think_call,
+            );
+            let think_plan = tiered::apply_tiered_thinking_override(
+                base_think_plan,
+                &thinking_now,
+                base_max_toks,
+                tier_decision.thinking_budget_override,
             );
             if think_plan.consumed_adaptive_slot {
                 think_steps_used += 1;
@@ -1716,25 +1891,42 @@ impl AgentSession {
                     think_plan.max_tokens
                 );
             }
+            if tiered_router.is_enabled() {
+                tracing::info!(
+                    "agent tiered step {} -> tier={} model={} escalated={} reason={:?} think_override={:?}",
+                    cur_iter + 1,
+                    tier_decision.tier.as_str(),
+                    active_model,
+                    tier_decision.escalated,
+                    tier_decision.reason.map(|r| r.as_str()),
+                    tier_decision.thinking_budget_override
+                );
+            }
             let temp_now = retry_temperature.take().unwrap_or(0.0);
             let mut payload = json!({
-                "model": cfg.model,
+                "model": active_model,
                 "temperature": temp_now,
                 "max_tokens": think_plan.max_tokens,
                 "tools": tools,
                 "messages": messages,
             });
             apply_step_thinking_to_payload(&mut payload, &think_plan);
-            let cache_lane = if use_live_agent_anchor && calls == 0 {
+            let cache_lane = if use_live_agent_anchor && calls == 0 && !use_fast_tier {
                 "agent-live"
             } else {
                 self.active_lane.lane_name()
             };
-            if let Some(k) = kv.lane_key(cache_lane).await {
+            if let Some(k) = active_kv.lane_key(cache_lane).await {
                 payload["prompt_cache_key"] = Value::String(k);
             }
 
-            if think_plan.consumed_adaptive_slot {
+            if tiered_router.is_enabled() {
+                let tier_tag = match tier_decision.tier {
+                    tiered::ExecutionTier::Fast => "快速层",
+                    tiered::ExecutionTier::Strong => "强力层",
+                };
+                telemetry.thinking(format!("[{}] 第 {} 步规划中…", tier_tag, calls + 1));
+            } else if think_plan.consumed_adaptive_slot {
                 telemetry.thinking(format!("第 {} 步短思考排障…", calls + 1));
             } else if think_plan.thinking_active {
                 telemetry.thinking(format!("第 {} 步深度思考中…", calls + 1));
@@ -1742,7 +1934,9 @@ impl AgentSession {
                 telemetry.thinking(format!("思考第 {} 步计划…", calls + 1));
             }
             let is_adaptive_short_step = think_plan.consumed_adaptive_slot;
-            let res = match kv
+            let mut used_kv: &KvMemClient = active_kv;
+            let mut executed_tier = tier_decision.tier;
+            let primary_res = active_kv
                 .complete_stream_with_progress(
                     &payload,
                     Duration::from_secs(60),
@@ -1767,12 +1961,55 @@ impl AgentSession {
                         }
                     },
                 )
-                .await
-            {
+                .await;
+            let res_final = match primary_res {
+                Ok(r) => Ok(r),
+                Err(e) if use_fast_tier && !cancel.is_cancelled() => {
+                    tracing::warn!(
+                        "agent fast-tier endpoint failed ({}); escalating step {} transparently to strong model '{}'",
+                        e,
+                        cur_iter + 1,
+                        cfg.model
+                    );
+                    tiered_router.record_fast_endpoint_fallback();
+                    used_kv = kv;
+                    executed_tier = tiered::ExecutionTier::Strong;
+                    let fb_msgs = kv.anchored_messages("agent", &sys, self.history.clone()).await;
+                    payload["model"] = json!(cfg.model);
+                    payload["messages"] = Value::Array(fb_msgs);
+                    if let Some(k) = kv.lane_key(self.active_lane.lane_name()).await {
+                        payload["prompt_cache_key"] = Value::String(k);
+                    } else if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("prompt_cache_key");
+                    }
+                    kv.complete_stream_with_progress(
+                        &payload,
+                        Duration::from_secs(60),
+                        cancel.clone(),
+                        |prog| {
+                            let secs = prog.elapsed_ms as f64 / 1000.0;
+                            if prog.content_bytes >= 60 {
+                                telemetry.thinking(format!("强力层接管中 ({:.1}s)…", secs));
+                            }
+                        },
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            let res = match res_final {
                 Ok(r) => r,
                 Err(e) => {
                     if cancel.is_cancelled() {
-                        return self.abort_interrupted_turn(calls, steps);
+                        return self.abort_interrupted_turn(
+                            calls,
+                            steps,
+                            snapshot_complex_metrics(
+                                &tiered_router,
+                                &recovery_advisor,
+                                &subgoal_tracker,
+                            ),
+                        );
                     }
                     // Graceful degradation on text-only servers without a vision encoder:
                     // strip attached image_url parts from history and guide the model to use inspect_window.
@@ -1829,25 +2066,32 @@ impl AgentSession {
                         reply: format!("本地模型调用中断：{}", e),
                         calls,
                         steps,
+                        metrics: snapshot_complex_metrics(
+                            &tiered_router,
+                            &recovery_advisor,
+                            &subgoal_tracker,
+                        ),
                     };
                 }
             };
-            if use_live_agent_anchor && calls == 0 {
+            tiered_router.record_llm_call(executed_tier);
+            if use_live_agent_anchor && calls == 0 && !use_fast_tier {
                 if res.usage.cached_tokens > 0 {
-                    kv.mark_speculative_hit().await;
+                    used_kv.mark_speculative_hit().await;
                 }
-                kv.clear_agent_anchor().await;
+                used_kv.clear_agent_anchor().await;
             }
-            let seed_lane = if use_live_agent_anchor && calls == 0 {
+            let seed_lane = if use_live_agent_anchor && calls == 0 && !use_fast_tier {
                 "agent-live"
             } else {
                 "agent"
             };
-            kv.touch_lane(seed_lane, res.usage.cached_tokens > 0).await;
-            if !(use_live_agent_anchor && calls == 0) {
-                kv.observe_usage("agent", &res.usage).await;
+            used_kv.touch_lane(seed_lane, res.usage.cached_tokens > 0).await;
+            if !(use_live_agent_anchor && calls == 0 && !use_fast_tier) {
+                used_kv.observe_usage("agent", &res.usage).await;
             }
             if cfg.kvcache_enabled
+                && !tiered_router.is_enabled()
                 && detect_thinking_flip_prefix_bust(
                     think_plan.consumed_adaptive_slot,
                     calls,
@@ -1862,7 +2106,7 @@ impl AgentSession {
                     res.usage.prompt_tokens,
                     res.usage.cached_tokens
                 );
-                kv.mark_thinking_flip_busts_prefix().await;
+                used_kv.mark_thinking_flip_busts_prefix().await;
             }
             if !think_plan.thinking_active {
                 prev_call_had_prefix_hit = res.usage.prompt_tokens >= 4_000
@@ -2022,6 +2266,7 @@ impl AgentSession {
                             nudge.chars().take(120).collect::<String>()
                         );
                         final_verify_nudged = true;
+                        step_final_verify_failed = true;
                         self.history
                             .push(json!({"role": "assistant", "content": candidate}));
                         self.history.push(json!({
@@ -2084,6 +2329,11 @@ impl AgentSession {
             let mut two_cycle_nudge_now: Option<(String, String)> = None;
             let mut failure_guard_nudge_now: Option<(String, String)> = None;
             let mut failure_guard_break_now: Option<(String, String)> = None;
+            let mut batch_any_err = false;
+            let mut batch_any_verified_progress = false;
+            let mut batch_milestones: Vec<subgoal::ProgressMilestone> = Vec::new();
+            let mut batch_recovery_cues: Vec<String> = Vec::new();
+            let mut batch_worker_manifests: Vec<String> = Vec::new();
             let batch_parallel = res.tool_calls.len() >= 2
                 && res
                     .tool_calls
@@ -2470,9 +2720,40 @@ impl AgentSession {
                         succeeded: !is_err,
                         state_digest: latest_state_digest.clone(),
                     });
+                    if is_err {
+                        batch_any_err = true;
+                        step_had_tool_error = true;
+                    }
+                    if tc.name == "zoom_region" {
+                        step_zoom_or_precision = true;
+                    }
+                    let par_digest_hash = latest_state_digest
+                        .as_ref()
+                        .map(|g| subgoal::digest_bytes_hash(&g.pixels));
+                    let (par_ms, par_prog) = subgoal::extract_step_milestones(
+                        &tc.name,
+                        parsed_args.as_ref(),
+                        parsed_receipt.as_ref(),
+                        is_err,
+                        false,
+                        &last_active_win_id,
+                        last_active_win.as_ref().map(|w| w.title.as_str()).unwrap_or(""),
+                        par_digest_hash,
+                        steps.len(),
+                    );
+                    batch_milestones.extend(par_ms);
+                    batch_any_verified_progress |= par_prog;
                 }
                 if cancel.is_cancelled() {
-                    return self.abort_interrupted_turn(calls, steps);
+                    return self.abort_interrupted_turn(
+                        calls,
+                        steps,
+                        snapshot_complex_metrics(
+                            &tiered_router,
+                            &recovery_advisor,
+                            &subgoal_tracker,
+                        ),
+                    );
                 }
                 if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
                     tracing::warn!(
@@ -2490,6 +2771,11 @@ impl AgentSession {
                         reply,
                         calls,
                         steps,
+                        metrics: snapshot_complex_metrics(
+                            &tiered_router,
+                            &recovery_advisor,
+                            &subgoal_tracker,
+                        ),
                     };
                 }
                 if consecutive_errors >= 5 {
@@ -2498,6 +2784,11 @@ impl AgentSession {
                         reply: "连续多次桌面工具执行失败，已停止本轮。".into(),
                         calls,
                         steps,
+                        metrics: snapshot_complex_metrics(
+                            &tiered_router,
+                            &recovery_advisor,
+                            &subgoal_tracker,
+                        ),
                     };
                 }
             } else {
@@ -2519,7 +2810,15 @@ impl AgentSession {
                                 }));
                             }
                         }
-                        return self.abort_interrupted_turn(calls, steps);
+                        return self.abort_interrupted_turn(
+                            calls,
+                            steps,
+                            snapshot_complex_metrics(
+                                &tiered_router,
+                                &recovery_advisor,
+                                &subgoal_tracker,
+                            ),
+                        );
                     }
                     let is_action_tool = matches!(
                         tc.name.as_str(),
@@ -2555,11 +2854,20 @@ impl AgentSession {
                                 }));
                             }
                         }
-                        return self.abort_interrupted_turn(calls, steps);
+                        return self.abort_interrupted_turn(
+                            calls,
+                            steps,
+                            snapshot_complex_metrics(
+                                &tiered_router,
+                                &recovery_advisor,
+                                &subgoal_tracker,
+                            ),
+                        );
                     }
                     let mut sig = tool_step_sig(&tc.name, &tc.arguments, &last_active_win_id);
                     steps.push(tc.name.clone());
                     let tool_t0 = Instant::now();
+                    let worker_call_started_sys = std::time::SystemTime::now();
                     let mut launched_window_info: Option<WindowInfo> = None;
                     let mut captured_window: Option<WindowInfo> = None;
                     let mut draw_used_saved_shot = false;
@@ -3052,6 +3360,29 @@ impl AgentSession {
                                         .unwrap_or(false)
                                     {
                                         worker_already_opened = true;
+                                    }
+                                    if let Some(wd) = v
+                                        .get("workdir")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        let created_list: Vec<String> = v
+                                            .get("created_files")
+                                            .and_then(|x| x.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|it| it.as_str().map(str::to_string))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        if let Some(manifest) = subgoal::build_worker_artifact_manifest(
+                                            std::path::Path::new(wd),
+                                            &created_list,
+                                            worker_call_started_sys,
+                                            subgoal::DEFAULT_ARTIFACT_MANIFEST_LIMIT,
+                                        ) {
+                                            batch_worker_manifests.push(manifest);
+                                        }
                                     }
                                 }
                             }
@@ -5178,6 +5509,186 @@ impl AgentSession {
                         succeeded: !is_err && !cancelled_gate,
                         state_digest: latest_state_digest.clone(),
                     });
+                    if is_err {
+                        batch_any_err = true;
+                        step_had_tool_error = true;
+                    }
+                    if tc.name == "zoom_region"
+                        || out_text.contains("\"target_missing_in_crop\":true")
+                    {
+                        step_zoom_or_precision = true;
+                    }
+                    let seq_digest_hash = latest_state_digest
+                        .as_ref()
+                        .map(|g| subgoal::digest_bytes_hash(&g.pixels));
+                    let screen_digest_unchanged =
+                        match (&prev_state_digest_for_recovery, &latest_state_digest) {
+                            (Some(prev), Some(curr)) => {
+                                prev.capture_id == curr.capture_id || prev.is_near_identical(curr)
+                            }
+                            _ => !had_change,
+                        };
+                    prev_state_digest_for_recovery = latest_state_digest.clone();
+                    let active_title_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("active_title")
+                                .or_else(|| v.get("title"))
+                                .and_then(|x| x.as_str())
+                        })
+                        .or_else(|| last_active_win.as_ref().map(|w| w.title.as_str()))
+                        .unwrap_or("");
+                    let active_wid_now = parsed_receipt
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("active_window_id")
+                                .or_else(|| v.get("window_id"))
+                                .and_then(|x| x.as_str())
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(last_active_win_id.as_str());
+                    let (seq_ms, seq_prog) = subgoal::extract_step_milestones(
+                        &tc.name,
+                        parsed_args.as_ref(),
+                        parsed_receipt.as_ref(),
+                        is_err,
+                        had_change || ui_or_title_changed,
+                        active_wid_now,
+                        active_title_now,
+                        seq_digest_hash,
+                        steps.len(),
+                    );
+                    batch_milestones.extend(seq_ms);
+                    batch_any_verified_progress |= seq_prog;
+
+                    let req_wid_opt = parsed_args
+                        .as_ref()
+                        .and_then(|a| a.get("window_id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let rec_click_pt = if matches!(tc.name.as_str(), "click_point" | "drag_point") {
+                        parsed_args.as_ref().and_then(|a| {
+                            if tc.name == "drag_point" {
+                                Some((
+                                    a.get("from_x")?.as_i64()? as i32,
+                                    a.get("from_y")?.as_i64()? as i32,
+                                ))
+                            } else {
+                                Some((
+                                    a.get("x")?.as_i64()? as i32,
+                                    a.get("y")?.as_i64()? as i32,
+                                ))
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let rec_action_key =
+                        subgoal::extract_action_key(&tc.name, parsed_args.as_ref());
+                    let rec_scroll_dir =
+                        subgoal::extract_scroll_direction(&tc.name, parsed_args.as_ref());
+                    let rec_unmeasured = draw_verify_uncertain
+                        || unmeasured_distinct_paste
+                        || unmeasured_intermediate_click
+                        || parsed_receipt.as_ref().is_some_and(|v| {
+                            v.get("visual_changed").is_some_and(Value::is_null)
+                                && v.get("screen_changed").and_then(|x| x.as_bool()) != Some(true)
+                                && matches!(
+                                    tc.name.as_str(),
+                                    "click_point" | "drag_point" | "draw_path" | "scroll"
+                                )
+                        });
+                    let rec_intentional_switch = tc.name == "launch_app"
+                        || (tc.name == "window_action"
+                            && parsed_args
+                                .as_ref()
+                                .and_then(|a| a.get("action"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|act| {
+                                    matches!(act, "focus" | "restore" | "maximize")
+                                }));
+                    let rec_dialog_controls = parsed_receipt.as_ref().is_some_and(|v| {
+                        v.get("dialog_controls")
+                            .and_then(|x| x.as_array())
+                            .is_some_and(|a| !a.is_empty())
+                    });
+                    let rec_focus_failed = (tc.name == "screenshot"
+                        && parsed_receipt
+                            .as_ref()
+                            .and_then(|v| v.get("focus_activated"))
+                            .and_then(|x| x.as_bool())
+                            == Some(false))
+                        || (tc.name == "launch_app"
+                            && parsed_receipt
+                                .as_ref()
+                                .and_then(|v| v.get("focused_after"))
+                                .and_then(|x| x.as_bool())
+                                == Some(false))
+                        || (tc.name == "window_action"
+                            && parsed_args
+                                .as_ref()
+                                .and_then(|a| a.get("action"))
+                                .and_then(|v| v.as_str())
+                                == Some("focus")
+                            && (is_err
+                                || parsed_receipt
+                                    .as_ref()
+                                    .and_then(|v| v.get("ok"))
+                                    .and_then(|x| x.as_bool())
+                                    == Some(false)));
+                    let rec_active_size = last_active_win
+                        .as_ref()
+                        .and_then(window_bounds_size)
+                        .or_else(|| {
+                            parsed_receipt
+                                .as_ref()
+                                .and_then(|v| {
+                                    v.get("active_bounds")
+                                        .or_else(|| v.get("bounds"))
+                                        .and_then(|x| x.as_str())
+                                })
+                                .and_then(|b| {
+                                    let tmp = WindowInfo {
+                                        bounds: Some(b.to_string()),
+                                        ..Default::default()
+                                    };
+                                    window_bounds_size(&tmp)
+                                })
+                        });
+                    if let Some(hit) = recovery_advisor.observe_step(
+                        &subgoal::RecoveryStepObservation {
+                            tool_name: &tc.name,
+                            is_err,
+                            unmeasured: rec_unmeasured,
+                            intentional_window_switch: rec_intentional_switch,
+                            dialog_controls_surfaced: rec_dialog_controls,
+                            had_visual_or_ui_change: had_change || ui_or_title_changed,
+                            active_window_changed: active_win_changed,
+                            title_changed,
+                            focused_changed,
+                            overlay_popup_detected: overlay_popup_now,
+                            focus_failed: rec_focus_failed,
+                            requested_window_id: req_wid_opt,
+                            active_window_id: active_wid_now,
+                            active_window_title: active_title_now,
+                            active_window_size: rec_active_size,
+                            click_point: rec_click_pt,
+                            action_key: rec_action_key.as_deref(),
+                            scroll_direction: rec_scroll_dir,
+                            screen_digest_unchanged,
+                        },
+                    ) {
+                        tracing::info!(
+                            "agent recovery advisor triggered {:?} (escalate={})",
+                            hit.kind,
+                            hit.escalate_tier
+                        );
+                        if hit.escalate_tier {
+                            step_recovery_triggered = true;
+                            adaptive_think_reason = Some("stuck_recovery");
+                        }
+                        batch_recovery_cues.push(hit.cue);
+                    }
                     if let Some(img) = img_opt {
                         if img_caption.starts_with("[LIVE ") {
                             shot_taken_after_last_action = true;
@@ -5228,6 +5739,11 @@ impl AgentSession {
                             reply,
                             calls,
                             steps,
+                            metrics: snapshot_complex_metrics(
+                                &tiered_router,
+                                &recovery_advisor,
+                                &subgoal_tracker,
+                            ),
                         };
                     }
                     if consecutive_errors >= 5 {
@@ -5236,6 +5752,11 @@ impl AgentSession {
                             reply: "连续多次桌面工具执行失败，已停止本轮。".into(),
                             calls,
                             steps,
+                            metrics: snapshot_complex_metrics(
+                                &tiered_router,
+                                &recovery_advisor,
+                                &subgoal_tracker,
+                            ),
                         };
                     }
                     // Abort remaining calls in a sequential batch after any tool error,
@@ -5432,6 +5953,16 @@ impl AgentSession {
                 }
             }
 
+            subgoal_tracker.record_step(&batch_milestones, batch_any_verified_progress);
+            tiered_router.record_step_outcome(!batch_any_err, batch_any_verified_progress);
+            for manifest in batch_worker_manifests.drain(..) {
+                self.history.push(json!({
+                    "role": "user",
+                    "content": manifest
+                }));
+            }
+            let nudge_baseline_len = self.history.len();
+
             if clear_ignored_streak >= 1 && !clear_ignored_nudged && !stopped_by_repeat {
                 clear_ignored_nudged = true;
                 self.history.push(json!({
@@ -5446,7 +5977,7 @@ impl AgentSession {
                 visual_noop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
-                    "content": "SYSTEM CHECK: Your last 2 identical visual actions (clicks/drags/draw_path) produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target (or whether the active drawing tool / editable canvas area needs to be selected) — close any blocking popup (`×` / `Not Now` / `Escape`) before retrying! Otherwise use the numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`) or re-read X/Y from the 4-edge rulers."
+                    "content": "SYSTEM CHECK: Your last 2 identical visual actions (clicks/drags/draw_path) produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target (or whether the active drawing tool / editable canvas area needs to be selected) — close any blocking popup (`×` / `Not Now` / `Escape`) before retrying! Otherwise inspect active controls (`inspect_window`), use numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`), or double-click directly on the editable canvas/text element instead of retrying the same toolbar spot."
                 }));
             } else if nearby_noop_streak == 2 && !nearby_noop_nudged && repeat_count == 0 {
                 nearby_noop_nudged = true;
@@ -5460,7 +5991,7 @@ impl AgentSession {
                     )
                 } else {
                     format!(
-                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or pick a distinct Set-of-Mark `#id` / different target cell instead of nudging nearby again.",
+                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or inspect active controls (`inspect_window`), pick a distinct Set-of-Mark `#id`, or double-click directly on the editable canvas/text element instead of nudging the same zero-change toolbar/ribbon spot again.",
                         nx, ny
                     )
                 };
@@ -5573,6 +6104,7 @@ impl AgentSession {
                         nudge.chars().take(120).collect::<String>()
                     );
                     final_verify_nudged = true;
+                    step_final_verify_failed = true;
                     stopped_by_repeat = false;
                     repeat_count = 0;
                     exact_sig_streak = 0;
@@ -5699,6 +6231,12 @@ impl AgentSession {
                         last_tool_name
                     )
                 }));
+            }
+
+            if !stopped_by_repeat {
+                for cue in batch_recovery_cues.drain(..) {
+                    append_or_push_user_note(&mut self.history, cue, nudge_baseline_len);
+                }
             }
 
             // Unified variable-length cycle guard (2-phase Nudge -> Stop with anti-sliding-window
@@ -5842,6 +6380,11 @@ impl AgentSession {
                 },
                 calls,
                 steps,
+                metrics: snapshot_complex_metrics(
+                    &tiered_router,
+                    &recovery_advisor,
+                    &subgoal_tracker,
+                ),
             };
         }
 
@@ -5868,6 +6411,7 @@ impl AgentSession {
             reply: final_reply,
             calls,
             steps,
+            metrics: snapshot_complex_metrics(&tiered_router, &recovery_advisor, &subgoal_tracker),
         }
     }
 }

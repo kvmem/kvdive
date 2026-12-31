@@ -1,14 +1,258 @@
 pub use kv_core::hud_hub::{HudHub, HudSignal};
 use kv_core::types::{
-    ActivityEvent, ConfirmDecision, ConfirmRequest, HaloTarget, HudEvent, WorkerHudStatus,
+    ActivityEvent, ConfirmDecision, ConfirmRequest, HaloTarget, HudEvent, HudKvMetrics,
+    WorkerHudStatus,
 };
 #[cfg(target_os = "linux")]
-use kv_core::types::{ActivityKind, HaloStyle};
-use std::sync::atomic::{AtomicU64, Ordering};
+use kv_core::types::{
+    ActivityKind, HaloStyle, HUD_CLICK_PASSTHROUGH_MARGIN_PX, point_overlaps_hud_rect,
+    rect_overlaps_hud_rect,
+};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 
 static SUPPRESS_TAKEOVER_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static HUD_SCREEN_RECT_ATOMIC: [AtomicI32; 4] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
+#[cfg(target_os = "linux")]
+static HUD_X11_WINDOW_ATOMIC: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "linux")]
+static HUD_CONFIRM_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static TEMP_CLICK_PASSTHROUGH_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn update_hud_screen_rect(rect: [i32; 4]) {
+    HUD_SCREEN_RECT_ATOMIC[0].store(rect[0], Ordering::Relaxed);
+    HUD_SCREEN_RECT_ATOMIC[1].store(rect[1], Ordering::Relaxed);
+    HUD_SCREEN_RECT_ATOMIC[2].store(rect[2], Ordering::Relaxed);
+    HUD_SCREEN_RECT_ATOMIC[3].store(rect[3], Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn current_hud_screen_rect() -> Option<[i32; 4]> {
+    let b = HUD_SCREEN_RECT_ATOMIC[3].load(Ordering::Acquire);
+    let l = HUD_SCREEN_RECT_ATOMIC[0].load(Ordering::Relaxed);
+    let t = HUD_SCREEN_RECT_ATOMIC[1].load(Ordering::Relaxed);
+    let r = HUD_SCREEN_RECT_ATOMIC[2].load(Ordering::Relaxed);
+    if r > l && b > t {
+        Some([l, t, r, b])
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_hud_x11_window(win: u32) {
+    HUD_X11_WINDOW_ATOMIC.store(win, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_hud_confirm_active(active: bool) {
+    HUD_CONFIRM_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// Pure ref-counted RAII click-passthrough state machine shared by X11 click/drag guards
+/// and unit tests. Enters once on `0 -> 1` and restores once on `1 -> 0` only when the
+/// pointer target overlaps the active HUD rectangle and no Confirm overlay is active.
+pub struct HudClickPassthroughGuard<F: FnOnce()> {
+    engaged: bool,
+    depth: &'static AtomicU32,
+    on_restore: Option<F>,
+}
+
+impl<F: FnOnce()> HudClickPassthroughGuard<F> {
+    pub fn is_engaged(&self) -> bool {
+        self.engaged
+    }
+}
+
+impl<F: FnOnce()> Drop for HudClickPassthroughGuard<F> {
+    fn drop(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if self.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Some(restore) = self.on_restore.take() {
+                restore();
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn begin_click_passthrough_with<E, R>(
+    overlaps_hud: bool,
+    has_hud_window: bool,
+    confirm_active: bool,
+    depth: &'static AtomicU32,
+    on_enter: E,
+    on_restore: R,
+) -> HudClickPassthroughGuard<R>
+where
+    E: FnOnce(),
+    R: FnOnce(),
+{
+    if !overlaps_hud || !has_hud_window || confirm_active {
+        return HudClickPassthroughGuard {
+            engaged: false,
+            depth,
+            on_restore: None,
+        };
+    }
+    if depth.fetch_add(1, Ordering::SeqCst) == 0 {
+        on_enter();
+    }
+    HudClickPassthroughGuard {
+        engaged: true,
+        depth,
+        on_restore: Some(on_restore),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_hud_click_passthrough_for_point_on_conn<'a>(
+    conn: &'a x11rb::rust_connection::RustConnection,
+    x: i32,
+    y: i32,
+) -> HudClickPassthroughGuard<Box<dyn FnOnce() + 'a>> {
+    let overlaps = current_hud_screen_rect()
+        .is_some_and(|hr| point_overlaps_hud_rect(x, y, hr, HUD_CLICK_PASSTHROUGH_MARGIN_PX));
+    engage_x11_click_passthrough_on_conn(conn, overlaps)
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_hud_click_passthrough_for_rect_on_conn<'a>(
+    conn: &'a x11rb::rust_connection::RustConnection,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> HudClickPassthroughGuard<Box<dyn FnOnce() + 'a>> {
+    let overlaps = current_hud_screen_rect().is_some_and(|hr| {
+        rect_overlaps_hud_rect(x1, y1, x2, y2, hr, HUD_CLICK_PASSTHROUGH_MARGIN_PX)
+    });
+    engage_x11_click_passthrough_on_conn(conn, overlaps)
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_hud_click_passthrough_for_point(
+    x: i32,
+    y: i32,
+) -> HudClickPassthroughGuard<Box<dyn FnOnce()>> {
+    let overlaps = current_hud_screen_rect()
+        .is_some_and(|hr| point_overlaps_hud_rect(x, y, hr, HUD_CLICK_PASSTHROUGH_MARGIN_PX));
+    engage_x11_click_passthrough_standalone(overlaps)
+}
+
+#[cfg(target_os = "linux")]
+pub fn with_hud_click_passthrough_for_rect(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> HudClickPassthroughGuard<Box<dyn FnOnce()>> {
+    let overlaps = current_hud_screen_rect().is_some_and(|hr| {
+        rect_overlaps_hud_rect(x1, y1, x2, y2, hr, HUD_CLICK_PASSTHROUGH_MARGIN_PX)
+    });
+    engage_x11_click_passthrough_standalone(overlaps)
+}
+
+#[cfg(target_os = "linux")]
+fn engage_x11_click_passthrough_on_conn<'a>(
+    conn: &'a x11rb::rust_connection::RustConnection,
+    overlaps: bool,
+) -> HudClickPassthroughGuard<Box<dyn FnOnce() + 'a>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
+    use x11rb::protocol::xproto::ClipOrdering;
+    use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    let win = HUD_X11_WINDOW_ATOMIC.load(Ordering::Acquire);
+    let confirm_active = HUD_CONFIRM_ACTIVE.load(Ordering::Acquire);
+    let restore: Box<dyn FnOnce() + 'a> = Box::new(move || {
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        if HUD_X11_WINDOW_ATOMIC.load(Ordering::Acquire) == win && win != 0 {
+            let _ = conn.shape_mask(shape::SO::SET, shape::SK::INPUT, win, 0, 0, x11rb::NONE);
+            let _ = conn.flush();
+        }
+    });
+    begin_click_passthrough_with(
+        overlaps,
+        win != 0,
+        confirm_active,
+        &TEMP_CLICK_PASSTHROUGH_DEPTH,
+        || {
+            let _ = conn.shape_rectangles(
+                shape::SO::SET,
+                shape::SK::INPUT,
+                ClipOrdering::UNSORTED,
+                win,
+                0,
+                0,
+                &[],
+            );
+            let _ = conn.sync();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        },
+        restore,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn engage_x11_click_passthrough_standalone(
+    overlaps: bool,
+) -> HudClickPassthroughGuard<Box<dyn FnOnce()>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
+    use x11rb::protocol::xproto::ClipOrdering;
+    use x11rb::wrapper::ConnectionExt as WrapperExt;
+
+    let win = HUD_X11_WINDOW_ATOMIC.load(Ordering::Acquire);
+    let confirm_active = HUD_CONFIRM_ACTIVE.load(Ordering::Acquire);
+    let restore: Box<dyn FnOnce()> = Box::new(move || {
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        if HUD_X11_WINDOW_ATOMIC.load(Ordering::Acquire) == win && win != 0 {
+            let _ = crate::windows_linux::with_x11(|conn, _, _, _, _, _| {
+                let _ =
+                    conn.shape_mask(shape::SO::SET, shape::SK::INPUT, win, 0, 0, x11rb::NONE);
+                let _ = conn.flush();
+                Ok(())
+            });
+        }
+    });
+    begin_click_passthrough_with(
+        overlaps,
+        win != 0,
+        confirm_active,
+        &TEMP_CLICK_PASSTHROUGH_DEPTH,
+        || {
+            let _ = crate::windows_linux::with_x11(|conn, _, _, _, _, _| {
+                let _ = conn.shape_rectangles(
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    ClipOrdering::UNSORTED,
+                    win,
+                    0,
+                    0,
+                    &[],
+                );
+                let _ = conn.sync();
+                Ok(())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        },
+        restore,
+    )
+}
 
 // X11 keysym constants for global single-key Push-to-Talk (`DIVE_PTT_KEY`).
 const XK_CONTROL_R: u32 = 0xffe4;
@@ -517,10 +761,26 @@ def get_workarea():
             return wa.x, wa.y, wa.width, wa.height
     return 0, 32, max(800, screen.get_width()), max(600, screen.get_height() - 32)
 
-state = {"x": 0, "y": 40, "w": 240, "h": 66, "dragged": False, "anchor_x": 0, "anchor_y": 40, "centered": False}
+state = {"x": 0, "y": 40, "w": 240, "h": 66, "dragged": False, "anchor_x": 0, "anchor_y": 40, "centered": False, "dock_corner": "top-right"}
 
 def emit_rect():
     print(f"HUD_RECT {state['x']} {state['y']} {state['x']+state['w']} {state['y']+state['h']}", flush=True)
+
+def emit_xid():
+    gdk_win = win.get_window()
+    if gdk_win is None:
+        return False
+    xid = None
+    try:
+        if hasattr(gdk_win, "get_xid"):
+            xid = int(gdk_win.get_xid())
+        elif GdkX11 is not None:
+            xid = int(GdkX11.X11Window.get_xid(gdk_win))
+    except Exception:
+        xid = None
+    if xid:
+        print(f"HUD_XID {xid}", flush=True)
+    return False
 
 def place_window(w, h, centered=False):
     wx, wy, ww, wh = get_workarea()
@@ -533,8 +793,19 @@ def place_window(w, h, centered=False):
     else:
         state["centered"] = False
         if not state["dragged"]:
-            x = wx + ww - w - 12
-            y = wy + 10
+            corner = state.get("dock_corner", "top-right")
+            if corner == "top-left":
+                x = wx + 12
+                y = wy + 10
+            elif corner == "bottom-right":
+                x = wx + ww - w - 12
+                y = wy + wh - h - 12
+            elif corner == "bottom-left":
+                x = wx + 12
+                y = wy + wh - h - 12
+            else:
+                x = wx + ww - w - 12
+                y = wy + 10
         else:
             x = state["anchor_x"]
             y = state["anchor_y"]
@@ -605,6 +876,14 @@ def on_host_msg(_ucm, js_res):
         state["anchor_x"], state["anchor_y"] = state["x"], state["y"]
         win.move(state["x"], state["y"])
         emit_rect()
+    elif t == "set_dock_corner":
+        c = str(msg.get("corner", "top-right")).strip().lower()
+        if c not in ("top-right", "top-left", "bottom-right", "bottom-left"):
+            c = "top-right"
+        state["dock_corner"] = c
+        state["dragged"] = False
+        if not state["centered"]:
+            place_window(state["w"], state["h"], False)
     elif t == "set_focusable":
         val = bool(msg.get("value", False))
         win.set_accept_focus(val)
@@ -637,8 +916,11 @@ settings.set_enable_write_console_messages_to_stdout(False)
 wv.connect("context-menu", lambda *_: True)
 wv.load_uri(url)
 win.add(wv)
+win.connect("map-event", lambda *_: emit_xid())
 place_window(200, 42)
 win.show_all()
+emit_xid()
+GLib.idle_add(emit_xid)
 print("WEBKIT_READY", flush=True)
 
 win.connect("destroy", Gtk.main_quit)
@@ -677,9 +959,15 @@ Gtk.main()
                                 .filter_map(|s| s.parse().ok())
                                 .collect();
                             if nums.len() == 4 {
+                                let rect = [nums[0], nums[1], nums[2], nums[3]];
+                                update_hud_screen_rect(rect);
                                 if let Ok(mut g) = hud_rect.lock() {
-                                    *g = [nums[0], nums[1], nums[2], nums[3]];
+                                    *g = rect;
                                 }
+                            }
+                        } else if let Some(rest) = line.strip_prefix("HUD_XID ") {
+                            if let Ok(xid) = rest.trim().parse::<u32>() {
+                                set_hud_x11_window(xid);
                             }
                         } else if let Some(rest) = line.strip_prefix("CONFIRM_RECTS ") {
                             let nums: Vec<i32> = rest
@@ -714,6 +1002,8 @@ Gtk.main()
 
     impl Drop for WebKitHudProcess {
         fn drop(&mut self) {
+            set_hud_x11_window(0);
+            update_hud_screen_rect([0, 0, 0, 0]);
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -1190,6 +1480,7 @@ Gtk.main()
                                         }
                                     }
                                     if let Some(mut ac) = active_confirm.take() {
+                                        set_hud_confirm_active(false);
                                         if let Ok(mut g) = confirm_rects_bg.lock() {
                                             *g = None;
                                         }
@@ -1321,6 +1612,7 @@ Gtk.main()
                                         last_rem_secs: secs,
                                         reply: Some(reply),
                                     });
+                                    set_hud_confirm_active(true);
                                 }
                                 HudCmd::Halo(h) => {
                                     if !headless {
@@ -1700,6 +1992,7 @@ Gtk.main()
 
                         if let Some(dec) = resolve_confirm_dec {
                             if let Some(mut ac) = active_confirm.take() {
+                                set_hud_confirm_active(false);
                                 if let Ok(mut g) = confirm_rects_bg.lock() {
                                     *g = None;
                                 }
@@ -1754,10 +2047,14 @@ Gtk.main()
                     }
 
                     if let Some(mut ac) = active_confirm.take() {
+                        set_hud_confirm_active(false);
                         if let Some(rtx) = ac.reply.take() {
                             let _ = rtx.send(ConfirmDecision::Cancelled);
                         }
                     }
+                    set_hud_confirm_active(false);
+                    set_hud_x11_window(0);
+                    update_hud_screen_rect([0, 0, 0, 0]);
                     if let Ok(mut g) = confirm_rects_bg.lock() {
                         *g = None;
                     }
@@ -1820,6 +2117,12 @@ Gtk.main()
         pub fn set_audio_level(&self, level: f32) {
             if let Some(ref hub) = self.hub {
                 hub.set_audio_level(level);
+            }
+        }
+
+        pub fn set_kv_metrics(&self, metrics: HudKvMetrics) {
+            if let Some(ref hub) = self.hub {
+                hub.set_kv_metrics(metrics);
             }
         }
 
@@ -2015,6 +2318,7 @@ mod stub_hud {
         }
         pub fn update(&self, _ev: &HudEvent) {}
         pub fn set_audio_level(&self, _level: f32) {}
+        pub fn set_kv_metrics(&self, _metrics: HudKvMetrics) {}
         pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn set_hud_paused(&self, _paused: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
@@ -2102,6 +2406,94 @@ mod ptt_tests {
         assert_eq!(tr.observe_single_key(1, true), Some(true));
         assert_eq!(tr.reconcile_mode(1), None);
         assert_eq!(tr.reconcile_mode(0), Some(false));
+    }
+
+    #[test]
+    fn linux_click_passthrough_guard_refcounts_and_skips_confirm_or_non_overlap() {
+        use std::sync::atomic::AtomicU32;
+        static TEST_DEPTH: AtomicU32 = AtomicU32::new(0);
+        static RESTORE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+        TEST_DEPTH.store(0, Ordering::SeqCst);
+        RESTORE_COUNT.store(0, Ordering::SeqCst);
+        let mut enter_count = 0u32;
+
+        // Non-overlapping, missing HUD window, or Confirm active -> zero-overhead no-op
+        {
+            let g1 = begin_click_passthrough_with(
+                false,
+                true,
+                false,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                || {
+                    RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            let g2 = begin_click_passthrough_with(
+                true,
+                false,
+                false,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                || {
+                    RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            let g3 = begin_click_passthrough_with(
+                true,
+                true,
+                true,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                || {
+                    RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            assert!(!g1.is_engaged());
+            assert!(!g2.is_engaged());
+            assert!(!g3.is_engaged());
+        }
+        assert_eq!(enter_count, 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+
+        // Nested overlapping guards enter once on 0->1 and restore once on 1->0
+        {
+            let outer = begin_click_passthrough_with(
+                true,
+                true,
+                false,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                || {
+                    RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            assert!(outer.is_engaged());
+            assert_eq!(enter_count, 1);
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            {
+                let inner = begin_click_passthrough_with(
+                    true,
+                    true,
+                    false,
+                    &TEST_DEPTH,
+                    || enter_count += 1,
+                    || {
+                        RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+                    },
+                );
+                assert!(inner.is_engaged());
+                assert_eq!(enter_count, 1);
+                assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 2);
+                drop(inner);
+            }
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+            drop(outer);
+        }
+        assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 1);
     }
 }
 
