@@ -5,7 +5,8 @@ use crate::hud_webview::{self, WebViewHudHost};
 pub use kv_core::hud_hub::{HudHub, HudSignal};
 use kv_core::types::{
     ActivityEvent, ActivityKind, ConfirmDecision, ConfirmRequest, HaloStyle, HaloTarget, HudEvent,
-    WorkerHudStatus,
+    HudKvMetrics, WorkerHudStatus, HUD_CLICK_PASSTHROUGH_MARGIN_PX, point_overlaps_hud_rect,
+    rect_overlaps_hud_rect,
 };
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -78,6 +79,7 @@ pub(crate) const WM_HUD_SHOW_MENU: u32 = WM_APP + 11;
 const WM_HUD_PTT: u32 = WM_APP + 12;
 const WM_HUD_VOICE_TOGGLE: u32 = WM_APP + 13;
 const WM_HUD_CAPTURE_HIDE: u32 = WM_APP + 14;
+const WM_HUD_CLICK_PASSTHROUGH: u32 = WM_APP + 15;
 const WM_HOOK_SYNC_MOUSE: u32 = WM_APP + 101;
 
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
@@ -274,6 +276,7 @@ static PTT_HELD: AtomicBool = AtomicBool::new(false);
 static ALT_V_PTT_HELD: AtomicBool = AtomicBool::new(false);
 static HUD_CAPTURE_VISIBLE: AtomicBool = AtomicBool::new(true);
 static TEMP_CAPTURE_HIDE_DEPTH: AtomicU32 = AtomicU32::new(0);
+static TEMP_CLICK_PASSTHROUGH_DEPTH: AtomicU32 = AtomicU32::new(0);
 
 fn lock_windows() -> std::sync::MutexGuard<'static, Option<HudRuntimeWindows>> {
     GLOBAL_WINDOWS
@@ -576,6 +579,135 @@ pub(crate) fn begin_capture_exclusion_for_rect(capture_rect: Option<[i32; 4]>) -
 }
 
 impl Drop for CaptureExcludeGuard {
+    fn drop(&mut self) {
+        if !self.engaged {
+            return;
+        }
+        if self.depth.fetch_sub(1, Ordering::SeqCst) == 1 {
+            (self.on_restore)();
+        }
+    }
+}
+
+unsafe fn apply_hud_click_passthrough(hwnd: HWND, active: bool) {
+    if hud_webview::is_webview_active() {
+        WV_HOST.with(|cell| {
+            if let Ok(b) = cell.try_borrow() {
+                if let Some(wv) = b.as_ref() {
+                    wv.set_click_passthrough(active);
+                }
+            }
+        });
+    } else {
+        let want_interactive =
+            !active && (CONFIRM_ACTIVE.load(Ordering::Acquire) || !lock_state().user_hidden);
+        set_hud_interactive(hwnd, want_interactive);
+    }
+}
+
+fn post_restore_click_passthrough() {
+    // Allow the target window a brief settle window to process the final WM_LBUTTONUP /
+    // WM_RBUTTONUP from SendInput before restoring the always-on-top HUD card.
+    std::thread::sleep(Duration::from_millis(12));
+    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(h as *mut core::ffi::c_void),
+                WM_HUD_CLICK_PASSTHROUGH,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// RAII guard that temporarily makes KV-Dive's own HUD click-through (or briefly hidden for
+/// WebView2) ONLY when an automated click, drag, or stroke overlaps the active HUD screen
+/// rectangle (with a small margin), and restores the HUD cleanly on Drop.
+///
+/// Zero overhead when the pointer target does not overlap the HUD or when headless/hidden.
+/// Never bypasses an active Confirm modal (`CONFIRM_ACTIVE`).
+pub(crate) struct HudClickPassthroughGuard {
+    engaged: bool,
+    depth: &'static AtomicU32,
+    on_restore: fn(),
+}
+
+fn begin_click_passthrough_with(
+    overlaps_hud: bool,
+    has_hwnd: bool,
+    confirm_active: bool,
+    depth: &'static AtomicU32,
+    on_enter: impl FnOnce(),
+    on_restore: fn(),
+) -> HudClickPassthroughGuard {
+    if !overlaps_hud || !has_hwnd || confirm_active {
+        return HudClickPassthroughGuard {
+            engaged: false,
+            depth,
+            on_restore,
+        };
+    }
+    if depth.fetch_add(1, Ordering::SeqCst) == 0 {
+        on_enter();
+    }
+    HudClickPassthroughGuard {
+        engaged: true,
+        depth,
+        on_restore,
+    }
+}
+
+fn engage_click_passthrough_for_overlap(overlaps_hud: bool) -> HudClickPassthroughGuard {
+    let h = HUD_HWND_ATOMIC.load(Ordering::Acquire);
+    let confirm_active = CONFIRM_ACTIVE.load(Ordering::Acquire);
+    begin_click_passthrough_with(
+        overlaps_hud,
+        h != 0,
+        confirm_active,
+        &TEMP_CLICK_PASSTHROUGH_DEPTH,
+        || unsafe {
+            let mut res: usize = 0;
+            let _ = SendMessageTimeoutW(
+                HWND(h as *mut core::ffi::c_void),
+                WM_HUD_CLICK_PASSTHROUGH,
+                WPARAM(1),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                120,
+                Some(&mut res),
+            );
+            let _ = DwmFlush();
+            std::thread::sleep(Duration::from_millis(18));
+        },
+        post_restore_click_passthrough,
+    )
+}
+
+/// Temporarily pass clicks through the active HUD if screen coordinate `(x, y)` overlaps it.
+pub(crate) fn with_hud_click_passthrough_for_point(x: i32, y: i32) -> HudClickPassthroughGuard {
+    let overlaps = current_hud_screen_rect().is_some_and(|hr| {
+        point_overlaps_hud_rect(x, y, hr, HUD_CLICK_PASSTHROUGH_MARGIN_PX)
+    });
+    engage_click_passthrough_for_overlap(overlaps)
+}
+
+/// Temporarily pass pointer events through the active HUD if drag/stroke bounding box
+/// `(x1, y1)..(x2, y2)` overlaps it.
+pub(crate) fn with_hud_click_passthrough_for_rect(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+) -> HudClickPassthroughGuard {
+    let overlaps = current_hud_screen_rect().is_some_and(|hr| {
+        rect_overlaps_hud_rect(x1, y1, x2, y2, hr, HUD_CLICK_PASSTHROUGH_MARGIN_PX)
+    });
+    engage_click_passthrough_for_overlap(overlaps)
+}
+
+impl Drop for HudClickPassthroughGuard {
     fn drop(&mut self) {
         if !self.engaged {
             return;
@@ -3963,7 +4095,9 @@ unsafe fn tick_visuals(hwnd: HWND) {
             );
         }
     } else {
-        set_hud_interactive(hwnd, hud_visible);
+        let click_passthrough =
+            TEMP_CLICK_PASSTHROUGH_DEPTH.load(Ordering::Acquire) > 0 && confirm_snap.is_none();
+        set_hud_interactive(hwnd, hud_visible && !click_passthrough);
         let next_pinned = confirm_snap.is_none() && !st_snap.user_hidden && st_snap.drawer_pinned;
         if DRAWER_PINNED.swap(next_pinned, Ordering::SeqCst) != next_pinned {
             request_mouse_hook_sync();
@@ -4125,6 +4259,12 @@ unsafe extern "system" fn hud_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 u32::from(temp_hide),
             );
             apply_hud_display_affinity(excluded);
+            LRESULT(0)
+        }
+        WM_HUD_CLICK_PASSTHROUGH => {
+            let active = (wp.0 != 0 || TEMP_CLICK_PASSTHROUGH_DEPTH.load(Ordering::Acquire) > 0)
+                && !CONFIRM_ACTIVE.load(Ordering::Acquire);
+            apply_hud_click_passthrough(hwnd, active);
             LRESULT(0)
         }
         WM_HUD_BALLOON => {
@@ -4776,6 +4916,13 @@ impl HudHandle {
         }
     }
 
+    /// Push live per-turn KV-cache hit % and step progress to the HUD.
+    pub fn set_kv_metrics(&self, metrics: HudKvMetrics) {
+        if let Some(ref hub) = self.hub {
+            hub.set_kv_metrics(metrics);
+        }
+    }
+
     /// Sync procedural chime sound toggle state to the HUD UI.
     pub fn set_sound_enabled(&self, enabled: bool) {
         if let Some(ref hub) = self.hub {
@@ -5389,6 +5536,82 @@ mod tests {
                 0,
                 "dropping inner guard must not restore while outer capture is active"
             );
+            drop(outer);
+        }
+        assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn click_passthrough_guard_raii_handles_overlap_confirm_and_nesting() {
+        static TEST_DEPTH: AtomicU32 = AtomicU32::new(0);
+        static RESTORE_COUNT: AtomicU32 = AtomicU32::new(0);
+        fn count_restore() {
+            RESTORE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+
+        TEST_DEPTH.store(0, Ordering::SeqCst);
+        RESTORE_COUNT.store(0, Ordering::SeqCst);
+        let mut enter_count = 0u32;
+
+        // Non-overlapping, headless, or active Confirm modal -> zero-overhead no-op
+        {
+            let _g1 = begin_click_passthrough_with(
+                false,
+                true,
+                false,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                count_restore,
+            );
+            let _g2 = begin_click_passthrough_with(
+                true,
+                false,
+                false,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                count_restore,
+            );
+            let _g3 = begin_click_passthrough_with(
+                true,
+                true,
+                true,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                count_restore,
+            );
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(enter_count, 0);
+        assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
+
+        // Overlapping click/drag with nested guard enters once on 0->1 and restores once on 1->0
+        {
+            let outer = begin_click_passthrough_with(
+                true,
+                true,
+                false,
+                &TEST_DEPTH,
+                || enter_count += 1,
+                count_restore,
+            );
+            assert_eq!(enter_count, 1);
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            {
+                let inner = begin_click_passthrough_with(
+                    true,
+                    true,
+                    false,
+                    &TEST_DEPTH,
+                    || enter_count += 1,
+                    count_restore,
+                );
+                assert_eq!(enter_count, 1);
+                assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 2);
+                drop(inner);
+            }
+            assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 1);
+            assert_eq!(RESTORE_COUNT.load(Ordering::SeqCst), 0);
             drop(outer);
         }
         assert_eq!(TEST_DEPTH.load(Ordering::SeqCst), 0);

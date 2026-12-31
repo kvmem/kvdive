@@ -6,6 +6,17 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Normalize a HUD corner-dock identifier into one of the 4 canonical values.
+pub fn normalize_dock_corner(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top-right" | "top_right" | "topright" | "tr" => Some("top-right"),
+        "top-left" | "top_left" | "topleft" | "tl" => Some("top-left"),
+        "bottom-right" | "bottom_right" | "bottomright" | "br" => Some("bottom-right"),
+        "bottom-left" | "bottom_left" | "bottomleft" | "bl" => Some("bottom-left"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Preferences {
     pub allow_apps: bool,
@@ -16,6 +27,7 @@ pub struct Preferences {
     pub confirm_destructive: Option<bool>,
     pub fast_route_mode: Option<String>,
     pub sound_enabled: Option<bool>,
+    pub dock_corner: Option<String>,
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
     pub voice_idle_sec: Option<u64>,
@@ -40,6 +52,7 @@ pub struct PreferencesPatch {
     pub confirm_destructive: Option<bool>,
     pub fast_route_mode: Option<String>,
     pub sound_enabled: Option<bool>,
+    pub dock_corner: Option<String>,
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
     pub voice_idle_sec: Option<u64>,
@@ -71,6 +84,8 @@ struct RawSettings {
     fast_route_mode: Option<String>,
     #[serde(default, rename = "soundEnabled")]
     sound_enabled: Option<bool>,
+    #[serde(default, rename = "dockCorner", alias = "dock_corner")]
+    dock_corner: Option<String>,
     #[serde(default, rename = "voiceMode")]
     voice_mode: Option<String>,
     #[serde(default, rename = "echoSuppress")]
@@ -222,6 +237,12 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     }
     if let Some(sound) = patch.sound_enabled {
         obj.insert("soundEnabled".into(), serde_json::Value::Bool(sound));
+    }
+    if let Some(ref corner) = patch.dock_corner {
+        if let Some(norm) = normalize_dock_corner(corner) {
+            obj.remove("dock_corner");
+            obj.insert("dockCorner".into(), serde_json::Value::String(norm.into()));
+        }
     }
     if let Some(ref mode) = patch.voice_mode {
         let norm = match mode.trim().to_ascii_lowercase().as_str() {
@@ -420,6 +441,11 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         .as_deref()
                         .and_then(crate::types::FastRouteMode::parse_strict)
                         .map(|m| m.as_str().to_string());
+                    let dock_corner = parsed
+                        .dock_corner
+                        .as_deref()
+                        .and_then(normalize_dock_corner)
+                        .map(str::to_string);
                     let mut hints = Vec::new();
                     for (role, app) in &parsed.default_apps {
                         hints.push(format!(
@@ -437,6 +463,7 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         confirm_destructive: parsed.confirm_destructive,
                         fast_route_mode,
                         sound_enabled: parsed.sound_enabled,
+                        dock_corner,
                         voice_mode,
                         echo_suppress,
                         voice_idle_sec,
@@ -530,6 +557,7 @@ mod tests {
                 confirm_destructive: Some(false),
                 fast_route_mode: Some("direct".into()),
                 sound_enabled: Some(true),
+                dock_corner: Some("bottom-left".into()),
                 voice_mode: Some("session".into()),
                 echo_suppress: Some("gate".into()),
                 voice_idle_sec: Some(240),
@@ -564,6 +592,7 @@ mod tests {
         assert_eq!(loaded.confirm_destructive, Some(false));
         assert_eq!(loaded.fast_route_mode.as_deref(), Some("direct"));
         assert_eq!(loaded.sound_enabled, Some(true));
+        assert_eq!(loaded.dock_corner.as_deref(), Some("bottom-left"));
         assert_eq!(loaded.voice_mode.as_deref(), Some("session"));
         assert_eq!(loaded.echo_suppress.as_deref(), Some("gate"));
         assert_eq!(loaded.voice_idle_sec, Some(240));

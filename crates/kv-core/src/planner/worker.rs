@@ -495,6 +495,11 @@ impl BackgroundWorkerManager {
         let progress_run = Arc::clone(&progress);
         let mgr = Arc::clone(self);
         let gate_bg = Arc::clone(&self.exec_gate);
+        let fg_gate_bg = self
+            .foreground_gate
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         let job_id_bg = job_id.clone();
         let preview_bg = preview.clone();
         let dir_bg = resolved_dir.clone();
@@ -529,6 +534,7 @@ impl BackgroundWorkerManager {
                     None,
                     Some(progress_run.clone()),
                     Some(job_id_bg.as_str()),
+                    fg_gate_bg.clone(),
                 )
                 .await
             } else {
@@ -561,6 +567,7 @@ impl BackgroundWorkerManager {
                         Some(job_id_bg.as_str()),
                         proxy_url_bg.as_deref(),
                         mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                        fg_gate_bg.clone(),
                     )
                     .await
                 } else {
@@ -1605,6 +1612,7 @@ pub async fn run_worker_with_options(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1845,6 +1853,7 @@ pub async fn run_worker_with_proxy_and_mcp(
         None,
         proxy_base_url,
         mcp_bridge,
+        None,
     )
     .await
 }
@@ -1862,6 +1871,7 @@ async fn run_worker_detailed(
     job_label: Option<&str>,
     proxy_base_url: Option<&str>,
     mcp_bridge: Option<(&str, &str)>,
+    fg_gate: Option<Arc<crate::planner::worker_proxy::ForegroundGate>>,
 ) -> WorkerOutcome {
     let t0 = Instant::now();
     let (_program, workdir) = match validate_worker_launch(cfg, workdir_override) {
@@ -1919,6 +1929,7 @@ async fn run_worker_detailed(
         on_progress,
         live_progress,
         job_label,
+        fg_gate,
     )
     .await
 }
@@ -1934,6 +1945,7 @@ async fn run_worker_from_spawned(
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
     live_progress: Option<Arc<WorkerLiveProgress>>,
     job_label: Option<&str>,
+    fg_gate: Option<Arc<crate::planner::worker_proxy::ForegroundGate>>,
 ) -> WorkerOutcome {
     let t0 = Instant::now();
     let PreSpawnedWorker {
@@ -2039,6 +2051,14 @@ async fn run_worker_from_spawned(
                 let elapsed_ms = t0.elapsed().as_millis() as u64;
                 if let Some(cb) = on_progress {
                     cb(elapsed_ms);
+                }
+                // While the foreground fast brain owns the single local GPU, the background
+                // worker is legitimately parked on `WorkerPriorityProxy` / `ForegroundGate`.
+                // Refresh its silence clock and skip stall termination so yielding workers
+                // are never falsely killed as "hung".
+                if fg_gate.as_ref().is_some_and(|g| g.is_active()) {
+                    progress_shared.touch_activity();
+                    continue;
                 }
                 let elapsed_sec = elapsed_ms / 1000;
                 let wsnap = progress_shared.watchdog_snapshot(stall_policy.loop_repeat_threshold);
@@ -2946,5 +2966,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_touch_activity_resets_silence_while_yielding_to_foreground() {
+        let progress = WorkerLiveProgress::new();
+        let policy = WorkerStallPolicy {
+            silence_sec: 120,
+            ..Default::default()
+        };
+        let yielding_snap = progress.watchdog_snapshot(policy.loop_repeat_threshold);
+        assert!(
+            evaluate_worker_stall(policy, 130, &yielding_snap, false).is_none(),
+            "fresh activity touch during foreground yield must not trigger silence stall"
+        );
+        let stale_snap = WorkerWatchdogSnapshot {
+            silence_sec: 121,
+            ..yielding_snap
+        };
+        assert!(
+            evaluate_worker_stall(policy, 130, &stale_snap, false).is_some(),
+            "true silence without foreground activity must still trip stall watchdog"
+        );
     }
 }
