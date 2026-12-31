@@ -239,6 +239,8 @@ pub fn find_ax_window_for_target(target: &WindowInfo) -> Option<(CfRef, CfRef)> 
     unsafe {
         AXUIElementSetMessagingTimeout(app.as_ptr(), 0.25);
     }
+    // Enable on-demand Accessibility trees in Electron / Chromium apps on macOS.
+    let _ = ax_set_bool_attr(app.as_ptr(), "AXManualAccessibility", true);
 
     let target_rect = target.bounds.as_deref().and_then(parse_bounds_str);
     if let Some(wins_arr) = ax_copy_attr(app.as_ptr(), "AXWindows") {

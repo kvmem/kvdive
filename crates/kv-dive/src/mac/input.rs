@@ -67,9 +67,8 @@ fn post_key_event(vk: u16, key_down: bool, flags: u64, unicode: Option<&[u16]>) 
         return;
     };
     unsafe {
-        if flags != 0 {
-            CGEventSetFlags(ev.as_ptr(), flags);
-        }
+        // Explicitly clear/apply flags so stale system modifier state never leaks into key taps.
+        CGEventSetFlags(ev.as_ptr(), flags);
         if let Some(u) = unicode {
             CGEventKeyboardSetUnicodeString(ev.as_ptr(), u.len(), u.as_ptr());
         }

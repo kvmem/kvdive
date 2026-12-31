@@ -124,18 +124,31 @@ impl MacA11yCache {
 
             let title = ax_attr_string(node.as_ptr(), "AXTitle").unwrap_or_default();
             let desc = ax_attr_string(node.as_ptr(), "AXDescription").unwrap_or_default();
-            let name = if !title.trim().is_empty() {
-                title
-            } else {
-                desc
-            };
             let is_password = subrole == "AXSecureTextField";
             let value = if is_password {
                 None
             } else {
                 ax_attr_string(node.as_ptr(), "AXValue")
-                    .map(|s| s.chars().take(160).collect::<String>())
+                    .map(|s| {
+                        s.replace(['\u{200e}', '\u{200f}'], "")
+                            .trim()
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    })
                     .filter(|s| !s.is_empty())
+            };
+            // macOS `AXStaticText` places visible text in `AXValue` while leaving
+            // `AXTitle`/`AXDescription` empty; mirror it into `name` so `kv-core`
+            // text extraction (`e.kind == "Text" && !e.name.is_empty()`) sees it.
+            let name = if !title.trim().is_empty() {
+                title
+            } else if !desc.trim().is_empty() {
+                desc
+            } else if role == "AXStaticText" {
+                value.clone().unwrap_or_default()
+            } else {
+                String::new()
             };
 
             let interactive = is_interactive_ax_role(&role);
