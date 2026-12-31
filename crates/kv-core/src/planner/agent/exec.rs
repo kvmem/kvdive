@@ -127,6 +127,46 @@ pub(crate) fn is_about_blank_title(title: &str) -> bool {
     base == "about:blank"
 }
 
+fn title_looks_like_browser_shell(title: &str) -> bool {
+    let low = title.to_ascii_lowercase();
+    [
+        "firefox",
+        "chromium",
+        "microsoft edge",
+        "brave",
+        "vivaldi",
+        "opera",
+        "safari",
+        "浏览器",
+        "browser",
+    ]
+    .iter()
+    .any(|m| low.contains(m))
+}
+
+/// When `paste_text(non_url, submit=true)` on a browser window produces no window switch,
+/// title change, or visual change, guide the planner to click the visible Search button
+/// or autocomplete suggestion instead of repeating blind `Enter` presses.
+pub(crate) fn build_search_submit_noop_hint(
+    window_title: &str,
+    submitted_text: &str,
+    title_changed: bool,
+    active_window_changed: bool,
+    visual_changed: Option<bool>,
+    is_nav_url: bool,
+) -> Option<&'static str> {
+    if is_nav_url
+        || title_changed
+        || active_window_changed
+        || visual_changed == Some(true)
+        || submitted_text.trim().is_empty()
+        || !title_looks_like_browser_shell(window_title)
+    {
+        return None;
+    }
+    Some("Enter was already dispatched by paste_text(submit=true), but the browser showed no navigation or visual change. Inspect the page (`inspect_dom` or `screenshot`) and click the visible Search button or autocomplete item rather than repeating Enter.")
+}
+
 /// Resolve the local file path backing `w` for objective post-`Ctrl+S` save verification.
 /// Prefers `w.doc_path`; when absent (common on Windows Office windows), falls back to a
 /// unique existing path in `open_doc_paths` whose file stem appears in `w.title`.
@@ -3067,10 +3107,22 @@ pub(super) async fn execute_agent_tool(
                 receipt["auto_focused_address_bar"] = json!(true);
             }
             if submit_dispatched && !title_changed && !active_window_changed {
-                let hint_msg = if looks_like_nav_url(text) {
+                let is_nav_url = looks_like_nav_url(text);
+                let effective_title = active_title.as_deref().unwrap_or(&baseline_title);
+                let hint_msg = if is_nav_url {
                     "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Live webpages can take 1-2 seconds to load — inspect the window or take a screenshot before pressing Enter again or re-typing the URL."
                 } else {
-                    "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Check page or window state before pressing Enter again."
+                    build_search_submit_noop_hint(
+                        effective_title,
+                        text,
+                        title_changed,
+                        active_window_changed,
+                        visual_changed,
+                        is_nav_url,
+                    )
+                    .unwrap_or(
+                        "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Check page or window state before pressing Enter again.",
+                    )
                 };
                 receipt["hint"] = json!(hint_msg);
             }
@@ -6300,6 +6352,34 @@ mod tests {
         assert!(is_about_blank_title("about:blank"));
         assert!(!is_about_blank_title("New Tab - Google Chrome"));
         assert!(!is_about_blank_title("GitHub - Google Chrome"));
+
+        assert!(build_search_submit_noop_hint(
+            "Search Portal — Mozilla Firefox",
+            "weather today",
+            false,
+            false,
+            Some(false),
+            false,
+        )
+        .is_some());
+        assert!(build_search_submit_noop_hint(
+            "Search Portal — Mozilla Firefox",
+            "weather today",
+            false,
+            false,
+            Some(true),
+            false,
+        )
+        .is_none());
+        assert!(build_search_submit_noop_hint(
+            "notes.txt - Mousepad",
+            "weather today",
+            false,
+            false,
+            Some(false),
+            false,
+        )
+        .is_none());
 
         let tmp_dir = std::env::temp_dir().join(format!("kvdive_save_resolve_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);

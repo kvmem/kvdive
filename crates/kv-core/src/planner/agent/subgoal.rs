@@ -413,13 +413,28 @@ pub fn detect_human_verification_gate(title: &str, text_excerpt: &str) -> Option
     const PATTERNS: &[(&str, &str)] = &[
         ("client challenge", "anti-bot client challenge"),
         ("verify you are human", "human verification challenge"),
+        ("prove you are human", "human verification challenge"),
         ("are you a robot", "CAPTCHA verification"),
         ("captcha", "CAPTCHA verification"),
+        ("cf-turnstile", "anti-bot verification challenge"),
         ("just a moment...", "browser verification gate"),
         ("checking your browser", "browser verification gate"),
+        ("performing security verification", "browser verification gate"),
+        ("unusual traffic from your computer", "anti-bot traffic challenge"),
         ("人机验证", "人机验证页面"),
         ("安全验证", "安全验证页面"),
         ("滑块验证", "滑块验证页面"),
+        ("行为验证", "行为验证页面"),
+        ("请拖动滑块完成拼图", "滑块验证页面"),
+        ("two-factor authentication", "two-factor authentication prompt"),
+        ("2-step verification", "two-factor authentication prompt"),
+        ("enter verification code", "two-factor authentication prompt"),
+        ("两步验证", "两步验证页面"),
+        ("双重验证", "双重验证页面"),
+        ("短信验证码登录", "短信验证码登录页面"),
+        ("payment confirmation", "payment confirmation page"),
+        ("3d secure", "payment verification page"),
+        ("确认支付", "支付确认页面"),
     ];
     for &(needle, label) in PATTERNS {
         if combined.contains(needle) {
@@ -1437,6 +1452,23 @@ mod tests {
             .expect("anti-bot interstitial must trigger immediate human handoff");
         assert_eq!(gate_hit.kind, RecoveryKind::HumanHandoffNeeded);
         assert!(gate_hit.cue.contains("request_human_help"));
+
+        // 2FA and payment confirmation gates also trigger human handoff without false positives
+        assert_eq!(
+            detect_human_verification_gate("Sign in", "Enter verification code to continue"),
+            Some("two-factor authentication prompt")
+        );
+        assert_eq!(
+            detect_human_verification_gate("确认支付 - 订单", ""),
+            Some("支付确认页面")
+        );
+        assert!(
+            detect_human_verification_gate(
+                "Q4_Budget.ods - LibreOffice Calc",
+                "Sheet1 Revenue Expenses Total"
+            )
+            .is_none()
+        );
     }
 
     #[test]
