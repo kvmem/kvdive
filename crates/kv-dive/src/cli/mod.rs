@@ -170,6 +170,21 @@ pub enum CliCommand {
         #[arg(long)]
         file: Option<PathBuf>,
     },
+    /// Inspect Browser DOM Bridge status (extension + local CDP) or launch a managed CDP browser
+    BrowserBridge {
+        /// Launch a dedicated persistent browser profile with local remote-debugging enabled
+        #[arg(long)]
+        launch: bool,
+        /// Optional initial URL to open when used with --launch
+        #[arg(long)]
+        url: Option<String>,
+        /// Localhost remote-debugging port for --launch (default: 9222)
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run comprehensive environment, permissions, LLM, audio, and safety diagnostics
     Doctor {
         /// Output machine-readable JSON diagnostics
@@ -327,6 +342,26 @@ mod tests {
 
         let d = CliArgs::try_parse_from(["kv-dive", "doctor", "--json"]).unwrap();
         assert!(matches!(d.command, Some(CliCommand::Doctor { json: true })));
+
+        let br = CliArgs::try_parse_from([
+            "kv-dive",
+            "browser-bridge",
+            "--launch",
+            "--port",
+            "9223",
+            "--url",
+            "https://example.org",
+        ])
+        .unwrap();
+        assert!(matches!(
+            br.command,
+            Some(CliCommand::BrowserBridge {
+                launch: true,
+                port: 9223,
+                url: Some(ref u),
+                json: false,
+            }) if u == "https://example.org"
+        ));
 
         let e = CliArgs::try_parse_from(["kv-dive", "--dump-config"]).unwrap();
         assert!(e.dump_config);

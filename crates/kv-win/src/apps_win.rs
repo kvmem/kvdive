@@ -214,10 +214,11 @@ fn window_matches_local_path(w: &WindowInfo, target_path: &Path, label: Option<&
     }
     if target_path.is_dir() {
         if let Some(ref folder) = w.folder {
-            if normalize_win_path_key(folder) == normalize_win_path_key(&target_path.to_string_lossy())
-            {
-                return true;
-            }
+            // When the file manager reports its exact directory path, require an exact path
+            // match and NEVER fall back to basename title matching (which would falsely reuse a
+            // stale same-named folder window such as an old empty `inbox`).
+            return normalize_win_path_key(folder)
+                == normalize_win_path_key(&target_path.to_string_lossy());
         }
     }
     if let Some(lbl) = label {
@@ -270,7 +271,10 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         if (res.0 as isize) <= 32 {
             return Ok(None);
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Heavy office apps cold-starting from scratch routinely need 10-14s before their
+        // document title replaces the startup splash; keep polling up to 18s while still
+        // returning immediately (<500ms) once the real matching window appears.
+        let deadline = Instant::now() + Duration::from_secs(18);
         let mut fallback_new: Option<WindowInfo> = None;
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(220));
@@ -300,10 +304,12 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
                     })
                     .cloned();
             }
-            // If we have a non-splash new window and no label to match (or after 3.5s grace),
-            // return it cleanly without waiting the full 10s.
+            // If we have a non-splash new window and no label to match (or after 6s grace),
+            // return it cleanly without waiting the full 18s.
             if let Some(ref fb) = fallback_new {
-                if label.is_none() || deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(6) {
+                if label.is_none()
+                    || deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(12)
+                {
                     if let Some(h) = id_to_hwnd(&fb.id) {
                         let _ = bring_to_front(h);
                         std::thread::sleep(Duration::from_millis(120));
@@ -484,7 +490,21 @@ mod tests {
             folder: Some(dir.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        assert!(window_matches_local_path(&w_folder, &dir, None));
+        assert!(window_matches_local_path(&w_folder, &dir, Some("inbox")));
+
+        // Stale same-named folder window pointing to a different path must NEVER match!
+        let stale_dir = dir.parent().unwrap().join("old_deleted_run").join("inbox");
+        let w_stale_folder = WindowInfo {
+            id: "4".into(),
+            title: "inbox - File Explorer".into(),
+            folder: Some(stale_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(!window_matches_local_path(
+            &w_stale_folder,
+            &dir,
+            Some("inbox")
+        ));
 
         assert!(is_transient_splash_title(""));
         assert!(is_transient_splash_title("正在打开 - Document"));

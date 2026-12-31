@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "KV-Dive Browser DOM Bridge",
+  "version": "0.1.0",
+  "description": "Read-only localhost DOM geometry bridge for KV-Dive desktop automation. Works in your everyday browser profile without --remote-debugging-port.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "KV-Dive Browser DOM Bridge",
+    "default_popup": "popup.html"
+  }
+}

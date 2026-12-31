@@ -44,7 +44,7 @@ fn candidate_title_variants(title: &str) -> (String, String) {
     (full, stripped)
 }
 
-fn parse_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
+pub(crate) fn parse_bounds(w: &WindowInfo) -> Option<[i32; 4]> {
     let nums: Vec<i32> = w
         .bounds
         .as_deref()?
@@ -460,7 +460,7 @@ fn build_dom_inspect_js(
     }}
   }}
 
-  const defaultSel = 'button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], [role="slider"], [role="separator"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], [role="list"], [role="listbox"], [draggable="true"], [contenteditable="true"], h1, h2, h3, h4, label, [data-testid], [data-card], [data-tool]';
+  const defaultSel = 'button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], [role="slider"], [role="separator"], [role="switch"], [role="checkbox"], [role="radio"], [role="option"], [role="list"], [role="listbox"], [role="combobox"], [role="searchbox"], [role="textbox"], [draggable="true"], [contenteditable="true"], h1, h2, h3, h4, label, [data-testid], [data-card], [data-tool]';
   let nodes = [];
   try {{
     nodes = Array.from(document.querySelectorAll(customSel || defaultSel));
@@ -546,15 +546,33 @@ fn build_dom_inspect_js(
     )
 }
 
-/// Inspect live DOM layout and exact `0..1000` window-mapped element coordinates of a Chromium
-/// browser window via localhost CDP. Returns structured JSON (never panics; cleanly reports
-/// `cdp_available: false` when the browser was started without a remote-debugging port).
+/// Probe which configured local CDP ports currently respond to `/json/list`.
+pub async fn probe_cdp_ports_open() -> Vec<u16> {
+    let ports = parse_cdp_ports();
+    let results = join_all(ports.into_iter().map(fetch_cdp_pages_on_port)).await;
+    results
+        .into_iter()
+        .flatten()
+        .map(|(port, _)| port)
+        .collect()
+}
+
+/// Inspect live DOM layout and exact `0..1000` window-mapped element coordinates of a browser
+/// window. Tries the localhost Browser DOM Bridge extension first (`127.0.0.1:18203`, works in
+/// normal default profiles without `--remote-debugging-port`), then falls back to local CDP ports
+/// (`9222, 9223, 9229`). Cleanly reports `cdp_available: false` when neither bridge is active.
 pub async fn inspect_browser_dom(
     target: &WindowInfo,
     filter: &str,
     selector: &str,
     max_items: usize,
 ) -> (String, bool) {
+    if let Some(res) =
+        crate::grounding::browser_bridge::inspect_via_bridge(target, filter, selector, max_items)
+            .await
+    {
+        return res;
+    }
     let ports = parse_cdp_ports();
     inspect_browser_dom_on_ports(target, filter, selector, max_items, &ports).await
 }
@@ -597,6 +615,7 @@ pub async fn inspect_browser_dom_on_ports(
                 json!({
                     "ok": true,
                     "cdp_available": true,
+                    "bridge": "cdp",
                     "port": port,
                     "window_id": target.id,
                     "coord_note": "win_pt=[cx,cy] and win_box=[x1,y1,x2,y2] are exact normalized 0..1000 window coordinates — pass directly into click_point(x, y, refine=false) or drag_point.",

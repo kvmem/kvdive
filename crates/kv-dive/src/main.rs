@@ -16,7 +16,10 @@ use cli::modes::{
 };
 use cli::replay::{run_replay, ReplayOptions};
 use cli::routine::run_routine_command;
-use cli::setup::{run_doctor, run_init, run_mcp_config, InitOptions, McpConfigOptions};
+use cli::setup::{
+    run_browser_bridge, run_doctor, run_init, run_mcp_config, BrowserBridgeOptions, InitOptions,
+    McpConfigOptions,
+};
 use cli::{CliArgs, CliCommand};
 use kv_audio::capture::list_inputs;
 use kv_core::config::RuntimeConfigSnapshot;
@@ -158,6 +161,20 @@ async fn async_main(args: CliArgs) -> Result<()> {
             CliCommand::Audit { tail, json, file } => {
                 run_audit(AuditViewOptions { tail, json, file })
             }
+            CliCommand::BrowserBridge {
+                launch,
+                url,
+                port,
+                json,
+            } => {
+                run_browser_bridge(BrowserBridgeOptions {
+                    launch,
+                    url,
+                    port,
+                    json,
+                })
+                .await
+            }
             CliCommand::Doctor { json } => run_doctor(&cfg, &audio_dir, json).await,
             CliCommand::Replay {
                 last,
@@ -195,6 +212,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
     }
 
     if let Some(spoken) = args.run {
+        kv_core::grounding::browser_bridge::ensure_started();
         let backend = Arc::new(PlatformBackend::new(None));
         let engine = Arc::new(DesktopEngine::new(backend, cfg));
         if args.warm {
@@ -206,6 +224,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
     }
 
     if args.mcp {
+        kv_core::grounding::browser_bridge::ensure_started();
         #[cfg(target_os = "linux")]
         let _reaper = spawn_linux_reaper();
         let mcp_cfg = configure_automation_mode(cfg);
@@ -220,6 +239,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
     }
 
     if args.eval_server {
+        kv_core::grounding::browser_bridge::ensure_started();
         let eval_cfg = configure_automation_mode(cfg);
         let confirm_state = Arc::new(Mutex::new(EvalConfirmState::default()));
         let want_hud = std::env::var("DIVE_HUD").as_deref() == Ok("1") || args.hud;
@@ -256,6 +276,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
     }
 
     if args.chat {
+        kv_core::grounding::browser_bridge::ensure_started();
         #[cfg(target_os = "linux")]
         let _reaper = spawn_linux_reaper();
         let headless = std::env::var("DIVE_HUD").as_deref() == Ok("0") || args.headless;
@@ -278,6 +299,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
 
     // Default interactive full-duplex voice mode (`--mic`), falling back cleanly to
     // Spotlight text-only mode if local voice assets or microphones are absent.
+    kv_core::grounding::browser_bridge::ensure_started();
     let _instance_lock = if std::env::var("DIVE_NO_LOCK").as_deref() != Ok("1") {
         #[cfg(target_os = "linux")]
         {

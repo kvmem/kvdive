@@ -1286,6 +1286,9 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     // 8. Local GPU VRAM / KVMem flagship & OS scheduler priority guard (Track B.3)
     checks.push(probe_local_flagship_health(cfg, &kv).await);
 
+    // 9. Browser DOM Bridge (MV3 extension on 127.0.0.1:18203 or local CDP ports)
+    checks.push(probe_browser_dom_bridge_check().await);
+
     let overall_ok = checks.iter().all(|c| c.status != "fail");
     let report = DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1321,6 +1324,313 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     if !report.ok {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+pub struct BrowserBridgeOptions {
+    pub launch: bool,
+    pub url: Option<String>,
+    pub port: u16,
+    pub json: bool,
+}
+
+async fn probe_browser_dom_bridge_check() -> DoctorCheck {
+    let bridge_port = kv_core::grounding::browser_bridge::configured_bridge_port();
+    let (ext_health, cdp_ports) = tokio::join!(
+        async {
+            match bridge_port {
+                Some(p) => kv_core::grounding::browser_bridge::probe_bridge_health(p).await,
+                None => None,
+            }
+        },
+        kv_core::grounding::dom::probe_cdp_ports_open(),
+    );
+
+    let ext_connected = ext_health.as_ref().is_some_and(|h| h.connected);
+    if ext_connected || !cdp_ports.is_empty() {
+        let mut parts = Vec::new();
+        if let Some(ref h) = ext_health {
+            if h.connected {
+                parts.push(format!(
+                    "extension connected ({} client(s) on 127.0.0.1:{})",
+                    h.clients, h.port
+                ));
+            }
+        }
+        if !cdp_ports.is_empty() {
+            parts.push(format!("local CDP active on port(s) {:?}", cdp_ports));
+        }
+        DoctorCheck {
+            id: "browser_dom_bridge".into(),
+            status: "ok".into(),
+            summary: parts.join(" · "),
+            fix: None,
+        }
+    } else {
+        let port_note = bridge_port
+            .map(|p| format!("127.0.0.1:{}", p))
+            .unwrap_or_else(|| "disabled".into());
+        DoctorCheck {
+            id: "browser_dom_bridge".into(),
+            status: "ok".into(),
+            summary: format!(
+                "Not attached yet (optional; bridge port={}, no local CDP ports open)",
+                port_note
+            ),
+            fix: Some(
+                "Optional (faster/exact web DOM grounding): run `kv-dive browser-bridge` to install the read-only extension or `kv-dive browser-bridge --launch`"
+                    .into(),
+            ),
+        }
+    }
+}
+
+fn find_browser_bridge_extension_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(5) {
+            for rel in ["integrations/browser-bridge", "browser-bridge"] {
+                let cand = ancestor.join(rel);
+                if cand.join("manifest.json").is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join("integrations").join("browser-bridge");
+        if cand.join("manifest.json").is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn managed_browser_profile_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(lad) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(lad).join("KV-Dive").join("browser-profile");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("kv-dive")
+            .join("browser-profile");
+    }
+    std::env::temp_dir().join("kv-dive-browser-profile")
+}
+
+#[cfg(windows)]
+fn extract_exe_from_shell_open_cmd(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    let candidate = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let p = PathBuf::from(candidate);
+    p.is_file().then_some(p)
+}
+
+fn detect_chromium_compatible_browser() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        // 1. Respect the user's configured default HTTPS browser via Windows registry first.
+        if let Ok(out) = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+                "/v",
+                "ProgId",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if let Some(prog_id) = txt
+                    .lines()
+                    .find(|l| l.contains("ProgId"))
+                    .and_then(|l| l.split_whitespace().last())
+                {
+                    let key = format!(r"HKCR\{}\shell\open\command", prog_id);
+                    if let Ok(cmd_out) = std::process::Command::new("reg")
+                        .args(["query", &key, "/ve"])
+                        .output()
+                    {
+                        if cmd_out.status.success() {
+                            let cmd_txt = String::from_utf8_lossy(&cmd_out.stdout);
+                            if let Some(line) = cmd_txt.lines().find(|l| l.contains("REG_")) {
+                                if let Some(idx) = line.find("REG_") {
+                                    let after = &line[idx..];
+                                    if let Some(val) =
+                                        after.split_once(char::is_whitespace).map(|(_, r)| r.trim())
+                                    {
+                                        if let Some(exe) = extract_exe_from_shell_open_cmd(val) {
+                                            let stem = exe
+                                                .file_stem()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("")
+                                                .to_ascii_lowercase();
+                                            if !stem.contains("firefox") && !stem.contains("iexplore")
+                                            {
+                                                return Some(exe);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Fallback to built-in Windows Edge binary.
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let edge = PathBuf::from(base)
+                    .join("Microsoft")
+                    .join("Edge")
+                    .join("Application")
+                    .join("msedge.exe");
+                if edge.is_file() {
+                    return Some(edge);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for bin in [
+            "chromium",
+            "chromium-browser",
+            "brave-browser",
+            "microsoft-edge",
+            "vivaldi",
+        ] {
+            if let Ok(out) = std::process::Command::new("which").arg(bin).output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn run_browser_bridge(opts: BrowserBridgeOptions) -> Result<()> {
+    let bridge_port = kv_core::grounding::browser_bridge::configured_bridge_port();
+    let ext_dir = find_browser_bridge_extension_dir();
+    let profile_dir = managed_browser_profile_dir();
+
+    if opts.launch {
+        let Some(browser_exe) = detect_chromium_compatible_browser() else {
+            anyhow::bail!(
+                "No Chromium-compatible desktop browser found automatically. Launch your browser manually with --user-data-dir=<dir> --remote-debugging-port={}",
+                opts.port
+            );
+        };
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let mut cmd = std::process::Command::new(&browser_exe);
+        cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
+            .arg(format!("--remote-debugging-port={}", opts.port))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check");
+        if let Some(ref url) = opts.url {
+            if !url.trim().is_empty() {
+                cmd.arg(url.trim());
+            }
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "launched": true,
+                    "browser": browser_exe,
+                    "profile_dir": profile_dir,
+                    "cdp_port": opts.port,
+                    "url": opts.url,
+                }))?
+            );
+        } else {
+            println!("Launched managed browser with local CDP:");
+            println!("  Browser : {}", browser_exe.display());
+            println!("  Profile : {}", profile_dir.display());
+            println!("  CDP Port: 127.0.0.1:{}", opts.port);
+            println!("  `inspect_dom` will attach automatically (~15 ms exact DOM geometry).");
+        }
+        return Ok(());
+    }
+
+    let (ext_health, cdp_ports) = tokio::join!(
+        async {
+            match bridge_port {
+                Some(p) => kv_core::grounding::browser_bridge::probe_bridge_health(p).await,
+                None => None,
+            }
+        },
+        kv_core::grounding::dom::probe_cdp_ports_open(),
+    );
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "bridge_port": bridge_port,
+                "extension_bridge": ext_health,
+                "cdp_ports": cdp_ports,
+                "extension_dir": ext_dir,
+                "managed_profile_dir": profile_dir,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("KV-Dive Browser DOM Bridge");
+    println!(
+        "  Extension bridge: {}",
+        match (&ext_health, bridge_port) {
+            (Some(h), _) if h.connected => format!(
+                "CONNECTED ({} client(s) on ws://127.0.0.1:{}/ws)",
+                h.clients, h.port
+            ),
+            (Some(h), _) => format!("LISTENING (0 extensions connected on 127.0.0.1:{})", h.port),
+            (None, Some(p)) => format!(
+                "NOT RUNNING (kv-dive starts ws://127.0.0.1:{}/ws automatically when running)",
+                p
+            ),
+            (None, None) => "DISABLED (DIVE_BROWSER_BRIDGE_PORT=0)".into(),
+        }
+    );
+    println!(
+        "  Local CDP ports : {}",
+        if cdp_ports.is_empty() {
+            "none open (checked 9222, 9223, 9229)".into()
+        } else {
+            format!("{:?}", cdp_ports)
+        }
+    );
+    if let Some(dir) = ext_dir {
+        println!("  Extension folder: {}", dir.display());
+    }
+    println!();
+    println!("Option A — Everyday default browser (one-time, zero restart):");
+    println!("  1. Open your browser's Extensions page -> enable Developer mode.");
+    println!("  2. Click 'Load unpacked' and select the `integrations/browser-bridge` directory.");
+    println!("  3. Keep KV-Dive running; badge turns ON automatically (read-only, no form values read).");
+    println!();
+    println!("Option B — Instant zero-extension managed browser:");
+    println!("  kv-dive browser-bridge --launch");
     Ok(())
 }
 
