@@ -119,6 +119,17 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         notes: "Standard local OpenAI-compatible server on port 8080.",
     },
     ProviderPreset {
+        id: "minicpm-o",
+        display_name: "MiniCPM-o 5.5 (Local Omni Bridge)",
+        api_mode: LlmApiMode::OpenAiCompatible,
+        default_url: "http://127.0.0.1:18088",
+        default_model: "minicpm-o-5.5",
+        api_key_env: None,
+        requires_api_key: false,
+        is_local: true,
+        notes: "Local MiniCPM-o 5.5 vision, audio & 24 kHz native speech via integrations/minicpm-o/bridge.py.",
+    },
+    ProviderPreset {
         id: "kvmem",
         display_name: "Local KVMem (Full-Duplex Flagship)",
         api_mode: LlmApiMode::OpenAiCompatible,
@@ -149,6 +160,7 @@ pub fn find_provider_preset(query: &str) -> Option<&'static ProviderPreset> {
         "llama-server" | "llama_server" | "llama" | "llama.cpp" | "llamacpp" | "vllm" => {
             "llama-server"
         }
+        "minicpm-o" | "minicpm_o" | "minicpm" | "llama-omni" | "llama-omni-server" => "minicpm-o",
         "kvmem" | "local" | "strata" | "polystrata" => "kvmem",
         other => other,
     };
@@ -182,6 +194,9 @@ pub fn infer_provider_preset(url: &str, api_mode: LlmApiMode) -> Option<&'static
     if is_loopback_url(&lower) {
         if lower.contains(":11434") {
             return find_provider_preset("ollama");
+        }
+        if lower.contains(":18088") {
+            return find_provider_preset("minicpm-o");
         }
         if lower.contains(":18200") {
             return find_provider_preset("kvmem");
@@ -222,7 +237,7 @@ mod tests {
 
     #[test]
     fn resolves_all_presets_and_aliases() {
-        assert_eq!(PROVIDER_PRESETS.len(), 10);
+        assert_eq!(PROVIDER_PRESETS.len(), 11);
         assert_eq!(find_provider_preset("claude").unwrap().id, "anthropic");
         assert_eq!(find_provider_preset("bailian").unwrap().id, "dashscope");
         assert_eq!(find_provider_preset("google").unwrap().id, "gemini");
@@ -230,6 +245,7 @@ mod tests {
         assert_eq!(find_provider_preset("ds").unwrap().id, "deepseek");
         assert_eq!(find_provider_preset("llama.cpp").unwrap().id, "llama-server");
         assert_eq!(find_provider_preset("vllm").unwrap().id, "llama-server");
+        assert_eq!(find_provider_preset("minicpm").unwrap().id, "minicpm-o");
         assert_eq!(find_provider_preset("local").unwrap().id, "kvmem");
         assert!(find_provider_preset("nonexistent").is_none());
 

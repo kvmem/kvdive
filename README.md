@@ -73,7 +73,7 @@ No local GPU or voice pack required to start — pick a cloud API or local serve
 ### 1. 3-Line Claude Code / Codex MCP Setup
 
 ```bash
-kv-dive init --preset anthropic --yes                  # 8 presets: anthropic, openai, dashscope, deepseek, openrouter, ollama, llama-server, kvmem
+kv-dive init --preset anthropic --yes                  # 9 presets: anthropic, openai, dashscope, deepseek, openrouter, ollama, llama-server, minicpm-o, kvmem
 kv-dive mcp-config --client claude-code --install      # also: codex | cursor | windsurf (saves .bak backup; preview via --dry-run)
 kv-dive doctor
 ```

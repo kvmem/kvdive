@@ -46,6 +46,8 @@ jobs:
           fi
       - name: Run KVMem co-design protocol unit tests
         run: python3 integrations/kvmem/test_codesign.py
+      - name: Run MiniCPM-o bridge adapter unit tests
+        run: python3 integrations/minicpm-o/test_bridge.py
       - name: Run offline benchmark verifier self-tests
         run: python3 benchmarks/run_all.py --self-test
 

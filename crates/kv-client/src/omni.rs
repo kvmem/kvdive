@@ -34,7 +34,8 @@ pub fn is_omni_model(model: &str) -> bool {
             return true;
         }
     }
-    model.to_ascii_lowercase().contains("omni")
+    let lower = model.to_ascii_lowercase();
+    lower.contains("omni") || lower.contains("minicpm-o") || lower.contains("minicpm_o")
 }
 
 /// Whether an Omni request should ask the model to synthesize speech as well as
@@ -250,6 +251,12 @@ mod tests {
         let mut payload = json!({"model": "Qwen/Qwen3-Omni-30B-A3B-Instruct", "max_tokens": 32});
         apply_omni_request_fields(&mut payload, true);
         assert_eq!(payload["modalities"], json!(["text"]));
+
+        let mut minicpm = json!({"model": "minicpm-o-5.5", "max_tokens": 128});
+        apply_omni_request_fields_with_output(&mut minicpm, true, true, "http://127.0.0.1:18088");
+        assert_eq!(minicpm["modalities"], json!(["text", "audio"]));
+        assert!(is_omni_model("openbmb/MiniCPM-o-5_5"));
+        assert!(!is_omni_model("openbmb/MiniCPM-V-2_6"));
     }
 
     #[test]
