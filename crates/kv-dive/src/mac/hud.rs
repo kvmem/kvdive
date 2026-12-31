@@ -21,6 +21,7 @@ impl HudHandle {
     pub fn set_sound_enabled(&self, _enabled: bool) {}
     pub fn set_hud_paused(&self, _paused: bool) {}
     pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+    pub fn set_voice_test(&self, _state: Option<kv_core::hud_hub::HudVoiceTestState>) {}
     pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
     pub fn ptt_shortcut_label(&self) -> Option<String> {
         None

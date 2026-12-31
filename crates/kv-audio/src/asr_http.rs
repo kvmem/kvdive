@@ -188,6 +188,17 @@ pub fn build_multipart_wav_body(
     body
 }
 
+/// Runtime ASR overrides (persisted in `KV-Dive.settings.json` and hot-swapped from the HUD).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AsrRuntimeConfig {
+    pub backend: Option<AsrBackendKind>,
+    pub url: Option<String>,
+    pub model: Option<String>,
+    pub api_key: Option<String>,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+}
+
 /// Configuration for `DIVE_ASR_BACKEND=openai-audio`.
 #[derive(Debug, Clone)]
 pub struct OpenAiAudioConfig {
@@ -201,19 +212,36 @@ pub struct OpenAiAudioConfig {
 
 impl OpenAiAudioConfig {
     pub fn from_env() -> Self {
+        Self::from_runtime(&AsrRuntimeConfig::default(), true)
+    }
+
+    pub fn from_runtime(cfg: &AsrRuntimeConfig, env_override: bool) -> Self {
+        let pick = |env_k: &str, cfg_v: &Option<String>| -> Option<String> {
+            let clean_cfg = cfg_v
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if env_override {
+                env_non_empty(env_k).or(clean_cfg)
+            } else {
+                clean_cfg.or_else(|| env_non_empty(env_k))
+            }
+        };
         let base =
-            env_non_empty("DIVE_ASR_URL").unwrap_or_else(|| "https://api.openai.com".to_string());
+            pick("DIVE_ASR_URL", &cfg.url).unwrap_or_else(|| "https://api.openai.com".to_string());
         let url = resolve_transcriptions_url(&base);
-        let model = env_non_empty("DIVE_ASR_MODEL").unwrap_or_else(|| "whisper-1".to_string());
-        let api_key = env_non_empty("DIVE_ASR_API_KEY").or_else(|| {
+        let model = pick("DIVE_ASR_MODEL", &cfg.model).unwrap_or_else(|| "whisper-1".to_string());
+        let api_key = pick("DIVE_ASR_API_KEY", &cfg.api_key).or_else(|| {
             if url.starts_with("https://api.openai.com") {
                 env_non_empty("OPENAI_API_KEY")
             } else {
                 None
             }
         });
-        let language = env_non_empty("DIVE_ASR_LANG").filter(|l| !l.eq_ignore_ascii_case("auto"));
-        let prompt = env_non_empty("DIVE_ASR_PROMPT");
+        let language =
+            pick("DIVE_ASR_LANG", &cfg.language).filter(|l| !l.eq_ignore_ascii_case("auto"));
+        let prompt = pick("DIVE_ASR_PROMPT", &cfg.prompt);
         let timeout_secs = std::env::var("DIVE_ASR_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -341,16 +369,32 @@ pub struct OmniChatConfig {
 
 impl OmniChatConfig {
     pub fn from_env() -> Self {
-        let base = env_non_empty("DIVE_ASR_URL")
+        Self::from_runtime(&AsrRuntimeConfig::default(), true)
+    }
+
+    pub fn from_runtime(cfg: &AsrRuntimeConfig, env_override: bool) -> Self {
+        let pick = |env_k: &str, cfg_v: &Option<String>| -> Option<String> {
+            let clean_cfg = cfg_v
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if env_override {
+                env_non_empty(env_k).or(clean_cfg)
+            } else {
+                clean_cfg.or_else(|| env_non_empty(env_k))
+            }
+        };
+        let base = pick("DIVE_ASR_URL", &cfg.url)
             .or_else(|| env_non_empty("KVMEM_URL"))
             .or_else(|| env_non_empty("DIVE_KVMEM_URL"))
             .unwrap_or_else(|| "http://127.0.0.1:18200".to_string());
         let url = resolve_chat_completions_url(&base);
-        let model = env_non_empty("DIVE_ASR_MODEL")
+        let model = pick("DIVE_ASR_MODEL", &cfg.model)
             .or_else(|| env_non_empty("KVMEM_MODEL"))
             .unwrap_or_else(|| "qwen-omni".to_string());
-        let api_key = env_non_empty("DIVE_ASR_API_KEY");
-        let prompt = env_non_empty("DIVE_ASR_PROMPT");
+        let api_key = pick("DIVE_ASR_API_KEY", &cfg.api_key);
+        let prompt = pick("DIVE_ASR_PROMPT", &cfg.prompt);
         let timeout_secs = std::env::var("DIVE_ASR_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -903,5 +947,30 @@ mod tests {
         assert_eq!(dec.pcm16_16k.len(), 8000 * 2);
         let rms = crate::pcm_s16le_rms(&dec.pcm16_16k);
         assert!(rms > 0.25 && rms < 0.45, "unexpected resampled RMS {}", rms);
+    }
+
+    #[test]
+    fn runtime_asr_config_applies_url_model_lang_and_prompt() {
+        let rt = AsrRuntimeConfig {
+            backend: Some(AsrBackendKind::OpenAiAudio),
+            url: Some("https://api.example.com/openai".into()),
+            model: Some("whisper-large-v3-turbo".into()),
+            api_key: Some("test-key-123".into()),
+            language: Some("zh".into()),
+            prompt: Some("KV-Dive, Excalidraw".into()),
+        };
+        let oa = OpenAiAudioConfig::from_runtime(&rt, false);
+        assert_eq!(oa.url, "https://api.example.com/openai/v1/audio/transcriptions");
+        assert_eq!(oa.model, "whisper-large-v3-turbo");
+        assert_eq!(oa.api_key.as_deref(), Some("test-key-123"));
+        assert_eq!(oa.language.as_deref(), Some("zh"));
+        assert_eq!(oa.prompt.as_deref(), Some("KV-Dive, Excalidraw"));
+
+        let auto_rt = AsrRuntimeConfig {
+            language: Some("auto".into()),
+            ..rt
+        };
+        let oa_auto = OpenAiAudioConfig::from_runtime(&auto_rt, false);
+        assert!(oa_auto.language.is_none());
     }
 }

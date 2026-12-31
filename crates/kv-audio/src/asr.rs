@@ -1,6 +1,6 @@
 use crate::asr_http::{
-    asr_fallback_enabled_from_env, AsrBackendKind, OmniChatBackend, OmniChatConfig,
-    OpenAiAudioBackend, OpenAiAudioConfig,
+    asr_fallback_enabled_from_env, AsrBackendKind, AsrRuntimeConfig, OmniChatBackend,
+    OmniChatConfig, OpenAiAudioBackend, OpenAiAudioConfig,
 };
 use crate::vad::{find_sherpa_lib, SherpaLib, SherpaOfflineApi};
 use anyhow::{anyhow, Context, Result};
@@ -293,7 +293,12 @@ impl Drop for SenseVoiceHandle {
 }
 
 impl SenseVoiceHandle {
-    fn create(lib: Arc<SherpaLib>, model_path: &Path, tokens_path: &Path) -> Result<Self> {
+    fn create(
+        lib: Arc<SherpaLib>,
+        model_path: &Path,
+        tokens_path: &Path,
+        language: Option<&str>,
+    ) -> Result<Self> {
         if !lib.is_v2() {
             return Err(anyhow!(
                 "SenseVoice in-process ASR requires sherpa-onnx >= 2.0 (found '{}')",
@@ -306,7 +311,17 @@ impl SenseVoiceHandle {
 
         let model_c = CString::new(model_path.to_string_lossy().as_bytes())?;
         let tokens_c = CString::new(tokens_path.to_string_lossy().as_bytes())?;
-        let lang = std::env::var("DIVE_ASR_LANG").unwrap_or_else(|_| "auto".into());
+        let lang = language
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("DIVE_ASR_LANG")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "auto".into());
         let lang_c = CString::new(lang)?;
         let provider_c = CString::new("cpu")?;
         let decoding_c = CString::new("greedy_search")?;
@@ -383,6 +398,7 @@ struct SenseVoiceBackend {
     audio_dir: PathBuf,
     model_path: PathBuf,
     tokens_path: PathBuf,
+    language: Option<String>,
     shared_lib: Option<Arc<SherpaLib>>,
     handle: Arc<StdMutex<Option<SenseVoiceHandle>>>,
 }
@@ -401,6 +417,7 @@ impl SenseVoiceBackend {
         let audio_dir = self.audio_dir.clone();
         let model_path = self.model_path.clone();
         let tokens_path = self.tokens_path.clone();
+        let language = self.language.clone();
         let shared_lib = self.shared_lib.clone();
         let handle_slot = self.handle.clone();
         tokio::task::spawn_blocking(move || -> Result<u64> {
@@ -424,7 +441,8 @@ impl SenseVoiceBackend {
                     SherpaLib::load(&lib_path)?
                 }
             };
-            let handle = SenseVoiceHandle::create(lib, &model_path, &tokens_path)?;
+            let handle =
+                SenseVoiceHandle::create(lib, &model_path, &tokens_path, language.as_deref())?;
             *guard = Some(handle);
             Ok(t0.elapsed().as_millis() as u64)
         })
@@ -777,12 +795,14 @@ impl AsrServer {
 
     /// Construct an `openai-audio` HTTP backend directly (with optional local SenseVoice fallback).
     pub fn from_openai_audio(cfg: OpenAiAudioConfig, audio_dir: Option<PathBuf>, shared_lib: Option<Arc<SherpaLib>>) -> Self {
+        let lang = cfg.language.clone();
         let fallback = audio_dir.and_then(|dir| {
             find_sensevoice_assets(&dir).map(|(model_path, tokens_path)| {
                 LocalFallback::SenseVoice(SenseVoiceBackend {
                     audio_dir: dir,
                     model_path,
                     tokens_path,
+                    language: lang,
                     shared_lib,
                     handle: Arc::new(StdMutex::new(None)),
                 })
@@ -804,6 +824,7 @@ impl AsrServer {
                     audio_dir: dir,
                     model_path,
                     tokens_path,
+                    language: None,
                     shared_lib,
                     handle: Arc::new(StdMutex::new(None)),
                 })
@@ -817,44 +838,83 @@ impl AsrServer {
         }
     }
 
-    /// Select ASR backend from `DIVE_ASR_BACKEND`:
-    /// - `sensevoice` / default (`auto`): local zero-VRAM SenseVoice-Small INT8 ONNX (or Qwen3 GGUF fallback)
-    /// - `qwen3` / `llama`: local Qwen3-ASR via `llama-server`
-    /// - `openai-audio`: `POST {DIVE_ASR_URL}/v1/audio/transcriptions` multipart WAV (Whisper / Groq / faster-whisper / vLLM)
-    /// - `omni-chat`: `POST {DIVE_ASR_URL}/v1/chat/completions` `input_audio` WAV (Qwen-Omni / MiniCPM-o) with automatic fallback to local SenseVoice
+    /// Select ASR backend from `DIVE_ASR_BACKEND` (env-only convenience wrapper).
     pub fn from_audio_dir(audio_dir: PathBuf, shared_lib: Option<Arc<SherpaLib>>) -> Self {
-        let kind = AsrBackendKind::from_env();
-        let allow_fallback = asr_fallback_enabled_from_env();
-        let make_sensevoice_fallback = |dir: &Path, lib: Option<Arc<SherpaLib>>| -> Option<LocalFallback> {
-            if !allow_fallback {
-                return None;
-            }
-            find_sensevoice_assets(dir).map(|(model_path, tokens_path)| {
-                LocalFallback::SenseVoice(SenseVoiceBackend {
-                    audio_dir: dir.to_path_buf(),
-                    model_path,
-                    tokens_path,
-                    shared_lib: lib,
-                    handle: Arc::new(StdMutex::new(None)),
-                })
-            })
+        Self::from_audio_dir_with_config(audio_dir, shared_lib, &AsrRuntimeConfig::default(), true)
+    }
+
+    /// Select ASR backend combining runtime/settings config with environment variables:
+    /// - `env_override = true` (startup): `DIVE_ASR_*` env vars override persisted settings.
+    /// - `env_override = false` (live HUD hot-swap): `cfg` takes precedence immediately.
+    pub fn from_audio_dir_with_config(
+        audio_dir: PathBuf,
+        shared_lib: Option<Arc<SherpaLib>>,
+        cfg: &AsrRuntimeConfig,
+        env_override: bool,
+    ) -> Self {
+        let env_kind = std::env::var("DIVE_ASR_BACKEND")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| AsrBackendKind::parse_str(&v));
+        let kind = if env_override {
+            env_kind.or(cfg.backend).unwrap_or(AsrBackendKind::Auto)
+        } else {
+            cfg.backend.or(env_kind).unwrap_or(AsrBackendKind::Auto)
         };
+        let env_lang = std::env::var("DIVE_ASR_LANG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cfg_lang = cfg
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let resolved_lang = if env_override {
+            env_lang.or(cfg_lang)
+        } else {
+            cfg_lang.or(env_lang)
+        };
+        let allow_fallback = asr_fallback_enabled_from_env();
+        let make_sensevoice_fallback =
+            |dir: &Path, lib: Option<Arc<SherpaLib>>, lang: Option<String>| -> Option<LocalFallback> {
+                if !allow_fallback {
+                    return None;
+                }
+                find_sensevoice_assets(dir).map(|(model_path, tokens_path)| {
+                    LocalFallback::SenseVoice(SenseVoiceBackend {
+                        audio_dir: dir.to_path_buf(),
+                        model_path,
+                        tokens_path,
+                        language: lang,
+                        shared_lib: lib,
+                        handle: Arc::new(StdMutex::new(None)),
+                    })
+                })
+            };
 
         match kind {
             AsrBackendKind::OpenAiAudio => {
-                let fallback = make_sensevoice_fallback(&audio_dir, shared_lib);
+                let fallback = make_sensevoice_fallback(&audio_dir, shared_lib, resolved_lang);
                 Self {
                     backend: AsrBackend::OpenAiAudio {
-                        remote: OpenAiAudioBackend::new(OpenAiAudioConfig::from_env()),
+                        remote: OpenAiAudioBackend::new(OpenAiAudioConfig::from_runtime(
+                            cfg,
+                            env_override,
+                        )),
                         fallback,
                     },
                 }
             }
             AsrBackendKind::OmniChat => {
-                let fallback = make_sensevoice_fallback(&audio_dir, shared_lib);
+                let fallback = make_sensevoice_fallback(&audio_dir, shared_lib, resolved_lang);
                 Self {
                     backend: AsrBackend::OmniChat {
-                        remote: OmniChatBackend::new(OmniChatConfig::from_env()),
+                        remote: OmniChatBackend::new(OmniChatConfig::from_runtime(
+                            cfg,
+                            env_override,
+                        )),
                         fallback,
                     },
                 }
@@ -867,6 +927,7 @@ impl AsrServer {
                             audio_dir,
                             model_path,
                             tokens_path,
+                            language: resolved_lang,
                             shared_lib,
                             handle: Arc::new(StdMutex::new(None)),
                         }),

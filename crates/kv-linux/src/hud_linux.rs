@@ -2144,6 +2144,12 @@ Gtk.main()
             }
         }
 
+        pub fn set_voice_test(&self, state: Option<kv_core::hud_hub::HudVoiceTestState>) {
+            if let Some(ref hub) = self.hub {
+                hub.set_voice_test(state);
+            }
+        }
+
         pub fn set_voice_hotkey_mode(&self, mode: &str) {
             let code = match mode.trim().to_ascii_lowercase().as_str() {
                 "ptt" => 2,
@@ -2322,6 +2328,7 @@ mod stub_hud {
         pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn set_hud_paused(&self, _paused: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+        pub fn set_voice_test(&self, _state: Option<kv_core::hud_hub::HudVoiceTestState>) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn ptt_shortcut_label(&self) -> Option<String> {
