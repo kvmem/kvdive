@@ -747,10 +747,16 @@ mod launch_match_tests {
         let file = tmp.join("budget.xlsx");
         fs::write(&file, b"demo").unwrap();
 
-        let dir_s = tmp.to_string_lossy().into_owned();
-        let file_s = file.to_string_lossy().into_owned();
-        assert_eq!(resolve_existing_local_path(&[&dir_s]), Some(tmp.clone()));
-        assert_eq!(resolve_existing_local_path(&[&file_s]), Some(file.clone()));
+        let dir_s = tmp.to_string_lossy().replace('\\', "/");
+        let file_s = file.to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            resolve_existing_local_path(&[&dir_s]).as_deref(),
+            Some(Path::new(&dir_s))
+        );
+        assert_eq!(
+            resolve_existing_local_path(&[&file_s]).as_deref(),
+            Some(Path::new(&file_s))
+        );
         assert_eq!(resolve_existing_local_path(&["budget.xlsx"]), None);
         assert_eq!(resolve_existing_local_path(&["https://example.com/a"]), None);
         assert_eq!(
