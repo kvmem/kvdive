@@ -114,11 +114,40 @@ pub fn is_loopback_url(url: &str) -> bool {
     IpAddr::from_str(host).is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Join `base` and `path` cleanly without duplicating `/v1` when `base` already ends in `/v1`.
+/// Returns true when `base` already ends with a versioned OpenAI-compatible API prefix
+/// (e.g. `/v1`, `/v4`, or `/v1beta/openai`) so appending `/v1/...` would duplicate the version.
+fn base_has_versioned_api_suffix(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    let mut segs = trimmed.rsplit('/');
+    let Some(last) = segs.next() else {
+        return false;
+    };
+    let is_ver = |s: &str| {
+        s.strip_prefix('v')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if is_ver(last) {
+        return true;
+    }
+    if last == "openai" {
+        if let Some(prev) = segs.next() {
+            if let Some(rest) = prev.strip_prefix('v') {
+                if rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Join `base` and `path` cleanly without duplicating `/v1` when `base` already ends in a
+/// versioned API prefix such as `/v1`, `/v4`, or `/v1beta/openai`.
 pub fn join_endpoint_url(base: &str, path: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     let norm_path = format!("/{}", path.trim_start_matches('/'));
-    if base.ends_with("/v1") && norm_path.starts_with("/v1/") {
+    if base_has_versioned_api_suffix(base) && norm_path.starts_with("/v1/") {
         format!("{}{}", base, &norm_path[3..])
     } else {
         format!("{}{}", base, norm_path)
@@ -243,6 +272,24 @@ mod tests {
         assert_eq!(
             join_endpoint_url("https://proxy.example.com/openai/v1", "/v1/models"),
             "https://proxy.example.com/openai/v1/models"
+        );
+        assert_eq!(
+            join_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "/v1/chat/completions"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            join_endpoint_url("https://open.bigmodel.cn/api/paas/v4", "/v1/chat/completions"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            join_endpoint_url(
+                "https://dashscope.aliyuncs.com/compatible-mode",
+                "/v1/chat/completions"
+            ),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
         );
     }
 

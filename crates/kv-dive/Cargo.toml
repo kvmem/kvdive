@@ -34,5 +34,9 @@ kv-linux = { path = "../kv-linux" }
 libc = "0.2"
 x11rb = { version = "0.13", features = ["xtest"] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+image.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
 kv-win = { path = "../kv-win" }
