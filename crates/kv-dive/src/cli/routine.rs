@@ -10,9 +10,11 @@ use kv_core::routine::{
 };
 use kv_core::runtime::engine::DesktopEngine;
 use kv_core::types::EngineConfig;
+#[cfg(target_os = "macos")]
+use crate::mac::MacDesktopBackend as PlatformBackend;
 #[cfg(target_os = "linux")]
 use kv_linux::LinuxDesktopBackend as PlatformBackend;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 use kv_win::WinDesktopBackend as PlatformBackend;
 use serde::Serialize;
 use std::fs;

@@ -42,8 +42,8 @@ pub use hud_win::{HudHandle, HudSignal};
 pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
 #[cfg(windows)]
 pub use win_system::{
-    is_autostart_enabled, is_current_process_elevated, protect_secret_dpapi,
-    set_autostart_enabled, unprotect_secret_dpapi, InstanceLock,
+    hide_console_if_standalone, is_autostart_enabled, is_current_process_elevated,
+    protect_secret_dpapi, set_autostart_enabled, unprotect_secret_dpapi, InstanceLock,
 };
 
 #[cfg(not(windows))]
@@ -75,6 +75,7 @@ mod stub {
         pub fn set_sound_enabled(&self, _enabled: bool) {}
         pub fn set_hud_paused(&self, _paused: bool) {}
         pub fn set_settings(&self, _settings: kv_core::hud_hub::HudSettingsState) {}
+        pub fn set_voice_test(&self, _state: Option<kv_core::hud_hub::HudVoiceTestState>) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn ptt_shortcut_label(&self) -> Option<String> {
@@ -179,6 +180,10 @@ mod stub {
 #[cfg(not(windows))]
 pub use stub::{HudHandle, HudSignal, InstanceLock, WinDesktopBackend};
 
+#[cfg(not(windows))]
+pub fn hide_console_if_standalone(_force_hide: bool) -> bool {
+    false
+}
 #[cfg(not(windows))]
 pub fn is_autostart_enabled() -> bool {
     false

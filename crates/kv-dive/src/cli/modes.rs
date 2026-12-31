@@ -5,15 +5,16 @@ use kv_audio::asr::{find_sensevoice_assets, has_qwen_asr_assets};
 use kv_audio::capture::list_inputs;
 use kv_audio::vad::{find_sherpa_lib, SherpaLib};
 use kv_audio::{
-    resolve_audio_guard_policy, AudioGuardInput, AudioGuardMode, EchoSuppressMode,
-    ResolvedAudioGuard, VoiceEvent, VoiceMode, VoicePipeline,
+    resolve_audio_guard_policy, AsrBackendKind, AsrRuntimeConfig, AudioGuardInput, AudioGuardMode,
+    EchoSuppressMode, ResolvedAudioGuard, VoiceEvent, VoiceMode, VoicePipeline,
 };
 use kv_client::{KvMemClient, LlmApiMode};
-use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState};
+use kv_core::hud_hub::{HudSettingsPatch, HudSettingsState, HudVoiceTestState};
 use kv_core::mcp::McpServer;
 use kv_core::prefs::{
-    default_settings_write_path, load_preferences, normalize_dock_corner, save_preferences_patch,
-    Preferences, PreferencesPatch,
+    default_settings_write_path, load_preferences, normalize_asr_backend, normalize_asr_lang,
+    normalize_dock_corner, parse_hotwords_str, save_preferences_patch, Preferences,
+    PreferencesPatch,
 };
 use kv_core::runtime::engine::{DesktopEngine, PreviewAction, VisualDirtyReason};
 use kv_core::runtime::intent::{TurnMode, TurnTracker};
@@ -21,9 +22,11 @@ use kv_core::types::{
     clamp_thinking_budget, normalize_thinking_effort, DesktopBackend, EngineConfig, FastRouteMode,
     HudEvent, HudKvMetrics, ThinkingMode, WorkerHudStatus,
 };
+#[cfg(target_os = "macos")]
+use crate::mac::{HudHandle, HudSignal};
 #[cfg(target_os = "linux")]
 use kv_linux::{HudHandle, HudSignal};
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
 use kv_win::{HudHandle, HudSignal};
 
 #[cfg(target_os = "windows")]
@@ -74,7 +77,12 @@ pub fn emergency_release_os_inputs() {
     let _ = kv_linux::cancel_and_release_inputs_now();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn emergency_release_os_inputs() {
+    crate::mac::cancel_and_release_inputs_now();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn emergency_release_os_inputs() {}
 
 #[cfg(target_os = "linux")]
@@ -82,7 +90,12 @@ pub fn clear_os_input_cancel() {
     kv_linux::clear_input_cancel();
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn clear_os_input_cancel() {
+    crate::mac::clear_input_cancel();
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn clear_os_input_cancel() {}
 
 pub fn hud_state(hud: &HudHandle, state: &str, label: &str, detail: &str) {
@@ -524,6 +537,25 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
     );
     #[cfg(windows)]
     println!("  Platform: Windows (Win32/COM/UIA)");
+    #[cfg(target_os = "macos")]
+    {
+        let (_, _, dw, dh) = crate::mac::main_display_bounds();
+        println!(
+            "  Platform: macOS (CoreGraphics {}x{} pt · ScreenRecording: {} · Accessibility: {})",
+            dw,
+            dh,
+            if crate::mac::screen_recording_granted() {
+                "OK"
+            } else {
+                "MISSING"
+            },
+            if crate::mac::accessibility_trusted() {
+                "OK"
+            } else {
+                "MISSING"
+            }
+        );
+    }
     println!(
         "  LLM Endpoint ({} · {}): {}",
         cfg.kvmem_url,
@@ -850,6 +882,14 @@ struct RuntimeSettingsCtx {
     input_device: Option<String>,
     active_mic_name: String,
     available_mics: Vec<String>,
+    asr_backend: String,
+    asr_url: String,
+    asr_model: String,
+    asr_api_key: Option<String>,
+    asr_lang: String,
+    asr_hotwords: Vec<String>,
+    asr_sensevoice_available: bool,
+    asr_qwen3_available: bool,
     dock_corner: String,
     endpoint_ok: bool,
     endpoint_detail: String,
@@ -905,6 +945,50 @@ impl RuntimeSettingsCtx {
             .and_then(normalize_dock_corner)
             .unwrap_or("top-right")
             .to_string();
+        let audio_dir = find_audio_dir();
+        let asr_sensevoice_available = find_sensevoice_assets(&audio_dir).is_some();
+        let asr_qwen3_available = has_qwen_asr_assets(&audio_dir);
+        let asr_backend = std::env::var("DIVE_ASR_BACKEND")
+            .ok()
+            .as_deref()
+            .and_then(normalize_asr_backend)
+            .or_else(|| {
+                prefs
+                    .asr_backend
+                    .as_deref()
+                    .and_then(normalize_asr_backend)
+            })
+            .unwrap_or("auto")
+            .to_string();
+        let asr_url = std::env::var("DIVE_ASR_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| prefs.asr_url.clone())
+            .unwrap_or_default();
+        let asr_model = std::env::var("DIVE_ASR_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| prefs.asr_model.clone())
+            .unwrap_or_default();
+        let asr_api_key = std::env::var("DIVE_ASR_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                prefs
+                    .asr_api_key
+                    .as_deref()
+                    .and_then(platform_unprotect_secret)
+            });
+        let asr_lang = std::env::var("DIVE_ASR_LANG")
+            .ok()
+            .as_deref()
+            .and_then(normalize_asr_lang)
+            .or_else(|| prefs.asr_lang.as_deref().and_then(normalize_asr_lang))
+            .unwrap_or_else(|| "auto".into());
+        let asr_hotwords = prefs.asr_hotwords.clone();
         Self {
             settings_path: default_settings_write_path(prefs.source_path.as_deref()),
             voice_available: false,
@@ -918,9 +1002,33 @@ impl RuntimeSettingsCtx {
             input_device: prefs.input_device.clone(),
             active_mic_name: String::new(),
             available_mics: mics,
+            asr_backend,
+            asr_url,
+            asr_model,
+            asr_api_key,
+            asr_lang,
+            asr_hotwords,
+            asr_sensevoice_available,
+            asr_qwen3_available,
             dock_corner,
             endpoint_ok: false,
             endpoint_detail: "检测中…".into(),
+        }
+    }
+
+    fn to_asr_runtime_config(&self) -> AsrRuntimeConfig {
+        let prompt = if self.asr_hotwords.is_empty() {
+            None
+        } else {
+            Some(self.asr_hotwords.join(", "))
+        };
+        AsrRuntimeConfig {
+            backend: Some(AsrBackendKind::parse_str(&self.asr_backend)),
+            url: (!self.asr_url.trim().is_empty()).then(|| self.asr_url.clone()),
+            model: (!self.asr_model.trim().is_empty()).then(|| self.asr_model.clone()),
+            api_key: self.asr_api_key.clone(),
+            language: Some(self.asr_lang.clone()),
+            prompt,
         }
     }
 
@@ -1019,6 +1127,17 @@ impl RuntimeSettingsCtx {
             input_device: self.input_device.clone().unwrap_or_default(),
             active_mic_name: self.active_mic_name.clone(),
             available_mics: self.available_mics.clone(),
+            asr_backend: self.asr_backend.clone(),
+            asr_url: self.asr_url.clone(),
+            asr_model: self.asr_model.clone(),
+            has_asr_api_key: self
+                .asr_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            asr_lang: self.asr_lang.clone(),
+            asr_hotwords: self.asr_hotwords.join(", "),
+            asr_sensevoice_available: self.asr_sensevoice_available,
+            asr_qwen3_available: self.asr_qwen3_available,
             confirm_destructive: engine.confirm_destructive(),
             fast_route_mode: engine.fast_route_mode().as_str().into(),
             sound_enabled: kv_audio::is_sound_enabled(),
@@ -1118,6 +1237,67 @@ impl RuntimeSettingsCtx {
                 v.set_input_device(next_dev.clone());
             }
             pref_patch.input_device = Some(next_dev);
+        }
+
+        let mut asr_engine_changed = false;
+        let mut asr_hotwords_changed = false;
+        if let Some(ref backend) = patch.asr_backend {
+            if let Some(norm) = normalize_asr_backend(backend) {
+                if self.asr_backend != norm {
+                    self.asr_backend = norm.to_string();
+                    asr_engine_changed = true;
+                }
+                pref_patch.asr_backend = Some(norm.to_string());
+            }
+        }
+        if let Some(ref raw_url) = patch.asr_url {
+            let cleaned = raw_url.trim().trim_end_matches('/').to_string();
+            if self.asr_url != cleaned {
+                self.asr_url = cleaned.clone();
+                asr_engine_changed = true;
+            }
+            pref_patch.asr_url = Some((!cleaned.is_empty()).then_some(cleaned));
+        }
+        if let Some(ref raw_model) = patch.asr_model {
+            let cleaned = raw_model.trim().to_string();
+            if self.asr_model != cleaned {
+                self.asr_model = cleaned.clone();
+                asr_engine_changed = true;
+            }
+            pref_patch.asr_model = Some((!cleaned.is_empty()).then_some(cleaned));
+        }
+        if let Some(ref raw_key) = patch.asr_api_key {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                self.asr_api_key = None;
+                pref_patch.asr_api_key = Some(None);
+                asr_engine_changed = true;
+            } else {
+                self.asr_api_key = Some(trimmed.to_string());
+                match platform_protect_secret(trimmed) {
+                    Ok(enc) => pref_patch.asr_api_key = Some(Some(enc)),
+                    Err(e) => eprintln!("[设置] DPAPI 加密 ASR API Key 失败：{}", e),
+                }
+                asr_engine_changed = true;
+            }
+        }
+        if let Some(ref raw_lang) = patch.asr_lang {
+            if let Some(norm) = normalize_asr_lang(raw_lang) {
+                if self.asr_lang != norm {
+                    self.asr_lang = norm.clone();
+                    asr_engine_changed = true;
+                }
+                pref_patch.asr_lang = Some(norm);
+            }
+        }
+        if let Some(ref raw_hw) = patch.asr_hotwords {
+            let terms = parse_hotwords_str(raw_hw);
+            if self.asr_hotwords != terms {
+                self.asr_hotwords = terms.clone();
+                asr_hotwords_changed = true;
+            }
+            engine.set_asr_hotwords(terms.clone());
+            pref_patch.asr_hotwords = Some(terms);
         }
 
         if let Some(confirm) = patch.confirm_destructive {
@@ -1238,6 +1418,37 @@ impl RuntimeSettingsCtx {
 
         if let Err(e) = save_preferences_patch(&self.settings_path, &pref_patch) {
             eprintln!("[设置] 写入 {} 失败：{}", self.settings_path.display(), e);
+        }
+
+        if asr_engine_changed {
+            if let Some(v) = voice {
+                let next_cfg = self.to_asr_runtime_config();
+                match v.reconfigure_asr(next_cfg).await {
+                    Ok(label) => {
+                        self.voice_backend = label.to_string();
+                        println!(
+                            "[语音引擎] 已切换至：{}（lang={}，热词={}）",
+                            self.voice_backend,
+                            self.asr_lang,
+                            self.asr_hotwords.len()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[语音引擎] 切换失败：{}", e);
+                        hud.set_voice_test(Some(HudVoiceTestState {
+                            active: false,
+                            status: "error".into(),
+                            backend: self.voice_backend.clone(),
+                            error: format!("语音引擎切换失败：{}", e),
+                            ..Default::default()
+                        }));
+                    }
+                }
+            }
+        } else if asr_hotwords_changed {
+            if let Some(v) = voice {
+                v.set_prompt_bias(self.to_asr_runtime_config().prompt);
+            }
         }
 
         if endpoint_changed {
@@ -1526,7 +1737,9 @@ pub async fn run_chat_mode(
                     }
                     HudSignal::ToggleVoiceSession
                     | HudSignal::PttState(_)
-                    | HudSignal::HudInteracting(_) => {}
+                    | HudSignal::HudInteracting(_)
+                    | HudSignal::StartVoiceTest
+                    | HudSignal::CancelVoiceTest => {}
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
                         if let Err(e) = platform_set_autostart_enabled(next) {
@@ -1706,14 +1919,17 @@ pub async fn run_mic_mode(
     }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceEvent>();
+    engine.set_asr_hotwords(settings_ctx.asr_hotwords.clone());
+    let init_asr_cfg = settings_ctx.to_asr_runtime_config();
     let warm_fut = engine.warm();
-    let voice_fut = VoicePipeline::start_with_echo_and_options(
+    let voice_fut = VoicePipeline::start_with_asr_config(
         audio_dir,
         prefs.input_device.clone(),
         init_requested_echo,
         init_policy.headphone_aec_bypass,
         ev_tx,
         omni_direct_audio,
+        init_asr_cfg,
     );
     let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
     let voice: Option<VoicePipeline> = match voice_res {
@@ -1852,11 +2068,26 @@ pub async fn run_mic_mode(
 
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let voice_ev_open = voice.is_some();
+    let mut stdin_open = true;
+    let mut voice_test_started: Option<std::time::Instant> = None;
     let mut last_loopback_active = voice.as_ref().is_some_and(|v| v.is_loopback_active());
 
     loop {
         tokio::select! {
             _ = idle_tick.tick() => {
+                if voice_test_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
+                    voice_test_started = None;
+                    if let Some(ref v) = voice {
+                        v.set_voice_test_mode(false);
+                    }
+                    hud.set_voice_test(Some(HudVoiceTestState {
+                        active: false,
+                        status: "empty".into(),
+                        backend: settings_ctx.voice_backend.clone(),
+                        error: "12 秒内未检测到说话声音，请检查麦克风设备或音量后重试".into(),
+                        ..Default::default()
+                    }));
+                }
                 if let Some(ref v) = voice {
                     let cur_lb = v.is_loopback_active();
                     if cur_lb != last_loopback_active {
@@ -1973,7 +2204,11 @@ pub async fn run_mic_mode(
                 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 let _ = media_ev;
             }
-            Some(line) = stdin_rx.recv() => {
+            stdin_res = stdin_rx.recv(), if stdin_open => {
+                let Some(line) = stdin_res else {
+                    stdin_open = false;
+                    continue;
+                };
                 if line.is_empty() {
                     break;
                 }
@@ -2126,6 +2361,10 @@ pub async fn run_mic_mode(
                         let has_voice = voice.is_some();
                         if let Some(ref v) = voice {
                             v.set_hud_paused(active);
+                            if !active && voice_test_started.take().is_some() {
+                                v.set_voice_test_mode(false);
+                                hud.set_voice_test(None);
+                            }
                         }
                         if active && in_speech_ui {
                             in_speech_ui = false;
@@ -2135,6 +2374,47 @@ pub async fn run_mic_mode(
                             last_voice_activity = std::time::Instant::now();
                         }
                         hud.set_hud_paused(active && has_voice);
+                    }
+                    HudSignal::StartVoiceTest => {
+                        let is_busy = active_task
+                            .as_ref()
+                            .map(|h| !h.is_finished())
+                            .unwrap_or(false);
+                        if is_busy {
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: false,
+                                status: "error".into(),
+                                backend: settings_ctx.voice_backend.clone(),
+                                error: "当前有任务正在执行，请先停止后再测试语音识别".into(),
+                                ..Default::default()
+                            }));
+                        } else if let Some(ref v) = voice {
+                            v.set_muted(false);
+                            v.set_voice_test_mode(true);
+                            voice_test_started = Some(std::time::Instant::now());
+                            kv_audio::play_chime_async(kv_audio::ChimeKind::ListenStart);
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: true,
+                                status: "listening".into(),
+                                backend: settings_ctx.voice_backend.clone(),
+                                ..Default::default()
+                            }));
+                        } else {
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: false,
+                                status: "error".into(),
+                                backend: settings_ctx.voice_backend.clone(),
+                                error: "未检测到本地麦克风或语音组件".into(),
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                    HudSignal::CancelVoiceTest => {
+                        voice_test_started = None;
+                        if let Some(ref v) = voice {
+                            v.set_voice_test_mode(false);
+                        }
+                        hud.set_voice_test(None);
                     }
                     HudSignal::ToggleAutostart => {
                         let next = !platform_is_autostart_enabled();
@@ -2322,6 +2602,15 @@ pub async fn run_mic_mode(
                         settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     VoiceEvent::SpeechStart => {
+                        if voice_test_started.is_some() {
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: true,
+                                status: "listening".into(),
+                                backend: settings_ctx.voice_backend.clone(),
+                                ..Default::default()
+                            }));
+                            continue;
+                        }
                         if let Some(ref pb) = omni_playback {
                             pb.stop();
                         }
@@ -2344,6 +2633,16 @@ pub async fn run_mic_mode(
                         hud.set_audio_level(level);
                     }
                     VoiceEvent::PreviewText(txt) => {
+                        if voice_test_started.is_some() {
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: true,
+                                status: "listening".into(),
+                                raw_text: txt,
+                                backend: settings_ctx.voice_backend.clone(),
+                                ..Default::default()
+                            }));
+                            continue;
+                        }
                         last_voice_activity = std::time::Instant::now();
                         let is_busy = active_task
                             .as_ref()
@@ -2373,6 +2672,15 @@ pub async fn run_mic_mode(
                         }
                     }
                     VoiceEvent::Transcribing => {
+                        if voice_test_started.is_some() {
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: true,
+                                status: "transcribing".into(),
+                                backend: settings_ctx.voice_backend.clone(),
+                                ..Default::default()
+                            }));
+                            continue;
+                        }
                         let is_busy = active_task
                             .as_ref()
                             .map(|h| !h.is_finished())
@@ -2382,6 +2690,9 @@ pub async fn run_mic_mode(
                         }
                     }
                     VoiceEvent::SpeechEmpty => {
+                        if voice_test_started.is_some() {
+                            continue;
+                        }
                         let ptt_held = voice.as_ref().is_some_and(|v| v.is_ptt_active());
                         if !ptt_held {
                             in_speech_ui = false;
@@ -2399,6 +2710,19 @@ pub async fn run_mic_mode(
                         }
                     }
                     VoiceEvent::Error(e) => {
+                        if voice_test_started.take().is_some() {
+                            if let Some(ref v) = voice {
+                                v.set_voice_test_mode(false);
+                            }
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: false,
+                                status: "error".into(),
+                                backend: settings_ctx.voice_backend.clone(),
+                                error: e,
+                                ..Default::default()
+                            }));
+                            continue;
+                        }
                         in_speech_ui = false;
                         println!("[语音错误] {}", e);
                         hud_state(&hud, "error", "语音识别异常", &e);
@@ -2409,6 +2733,29 @@ pub async fn run_mic_mode(
                         asr_ms,
                         reused,
                     } => {
+                        if voice_test_started.take().is_some() {
+                            if let Some(ref v) = voice {
+                                v.set_voice_test_mode(false);
+                            }
+                            let repaired_out = engine.repair_asr_with_screen_context(&text).await;
+                            let hints = repaired_out
+                                .context_hints
+                                .iter()
+                                .map(|h| format!("{} → {}", h.spoken_span, h.matched_label))
+                                .collect();
+                            kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: false,
+                                status: "done".into(),
+                                raw_text: text,
+                                repaired_text: repaired_out.repaired,
+                                asr_ms,
+                                backend: settings_ctx.voice_backend.clone(),
+                                hints,
+                                error: String::new(),
+                            }));
+                            continue;
+                        }
                         in_speech_ui = false;
                         last_voice_activity = std::time::Instant::now();
                         let repaired_out = if text.trim().is_empty() {
@@ -2528,6 +2875,33 @@ pub async fn run_mic_mode(
                         }));
                     }
                     VoiceEvent::Transcript { text, asr_ms, reused } => {
+                        if voice_test_started.take().is_some() {
+                            if let Some(ref v) = voice {
+                                v.set_voice_test_mode(false);
+                            }
+                            let repaired_out = engine.repair_asr_with_screen_context(&text).await;
+                            let hints = repaired_out
+                                .context_hints
+                                .iter()
+                                .map(|h| format!("{} → {}", h.spoken_span, h.matched_label))
+                                .collect();
+                            kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
+                            println!(
+                                "[语音自检 {}ms | {}] 原始={} | 纠偏={}",
+                                asr_ms, settings_ctx.voice_backend, text, repaired_out.repaired
+                            );
+                            hud.set_voice_test(Some(HudVoiceTestState {
+                                active: false,
+                                status: "done".into(),
+                                raw_text: text,
+                                repaired_text: repaired_out.repaired,
+                                asr_ms,
+                                backend: settings_ctx.voice_backend.clone(),
+                                hints,
+                                error: String::new(),
+                            }));
+                            continue;
+                        }
                         in_speech_ui = false;
                         last_voice_activity = std::time::Instant::now();
                         let repaired_out = engine.repair_asr_with_screen_context(&text).await;
@@ -2688,6 +3062,8 @@ pub async fn run_mcp_mode(
                 | HudSignal::PttState(_)
                 | HudSignal::ToggleAutostart
                 | HudSignal::UpdateSettings(_)
+                | HudSignal::StartVoiceTest
+                | HudSignal::CancelVoiceTest
                 | HudSignal::ProbeHealth
                 | HudSignal::CancelWorkers
                 | HudSignal::PowerResume

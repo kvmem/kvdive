@@ -6,6 +6,54 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Normalize a comma/semicolon/newline-separated hotword list into clean, unique terms.
+pub fn parse_hotwords_str(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in raw.split([',', '，', ';', '；', '\n']) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Normalize a persisted ASR backend selector into one of the canonical values.
+pub fn normalize_asr_backend(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "sensevoice" | "sense-voice" | "sherpa" | "onnx" => Some("sensevoice"),
+        "qwen" | "qwen3" | "llama" | "llama-server" => Some("qwen3"),
+        "openai-audio" | "openai_audio" | "openai" | "whisper" | "http-whisper" => {
+            Some("openai-audio")
+        }
+        "omni-chat" | "omni_chat" | "omni" | "multimodal" => Some("omni-chat"),
+        _ => None,
+    }
+}
+
+/// Normalize a persisted ASR language preference (`auto` / `zh` / `en` / ISO code).
+pub fn normalize_asr_lang(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.as_str() {
+        "auto" | "zh" | "en" | "ja" | "ko" | "yue" => Some(trimmed),
+        _ if trimmed.len() <= 8 && trimmed.chars().all(|c| c.is_ascii_alphabetic() || c == '-') => {
+            Some(trimmed)
+        }
+        _ => None,
+    }
+}
+
 /// Normalize a HUD corner-dock identifier into one of the 4 canonical values.
 pub fn normalize_dock_corner(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -31,6 +79,12 @@ pub struct Preferences {
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
     pub voice_idle_sec: Option<u64>,
+    pub asr_backend: Option<String>,
+    pub asr_url: Option<String>,
+    pub asr_model: Option<String>,
+    pub asr_api_key: Option<String>,
+    pub asr_lang: Option<String>,
+    pub asr_hotwords: Vec<String>,
     pub kvmem_url: Option<String>,
     pub api_mode: Option<String>,
     pub model: Option<String>,
@@ -61,6 +115,12 @@ pub struct PreferencesPatch {
     pub voice_mode: Option<String>,
     pub echo_suppress: Option<String>,
     pub voice_idle_sec: Option<u64>,
+    pub asr_backend: Option<String>,
+    pub asr_url: Option<Option<String>>,
+    pub asr_model: Option<Option<String>>,
+    pub asr_api_key: Option<Option<String>>,
+    pub asr_lang: Option<String>,
+    pub asr_hotwords: Option<Vec<String>>,
     pub kvmem_url: Option<String>,
     pub api_mode: Option<String>,
     pub model: Option<String>,
@@ -102,6 +162,18 @@ struct RawSettings {
     echo_suppress: Option<String>,
     #[serde(default, rename = "voiceIdleSec")]
     voice_idle_sec: Option<u64>,
+    #[serde(default, rename = "asrBackend", alias = "asr_backend")]
+    asr_backend: Option<String>,
+    #[serde(default, rename = "asrUrl", alias = "asr_url")]
+    asr_url: Option<String>,
+    #[serde(default, rename = "asrModel", alias = "asr_model")]
+    asr_model: Option<String>,
+    #[serde(default, rename = "asrApiKey", alias = "asr_api_key")]
+    asr_api_key: Option<String>,
+    #[serde(default, rename = "asrLang", alias = "asr_lang")]
+    asr_lang: Option<String>,
+    #[serde(default, rename = "asrHotwords", alias = "asr_hotwords")]
+    asr_hotwords: Option<serde_json::Value>,
     #[serde(default, rename = "kvmemUrl")]
     kvmem_url: Option<String>,
     #[serde(default, rename = "apiMode")]
@@ -219,7 +291,7 @@ pub fn default_settings_write_path(existing: Option<&Path>) -> PathBuf {
 /// Atomically merge `patch` into `target_path`, preserving all existing JSON keys.
 pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> Result<()> {
     let mut obj = match std::fs::read_to_string(target_path) {
-        Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(raw) => match serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
             Ok(serde_json::Value::Object(map)) => map,
             _ => serde_json::Map::new(),
         },
@@ -285,6 +357,72 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
     }
     if let Some(idle_sec) = patch.voice_idle_sec {
         obj.insert("voiceIdleSec".into(), serde_json::Value::Number(idle_sec.into()));
+    }
+    if let Some(ref backend) = patch.asr_backend {
+        if let Some(norm) = normalize_asr_backend(backend) {
+            obj.remove("asr_backend");
+            obj.insert(
+                "asrBackend".into(),
+                serde_json::Value::String(norm.into()),
+            );
+        }
+    }
+    if let Some(ref url_opt) = patch.asr_url {
+        obj.remove("asr_url");
+        match url_opt
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => {
+                obj.insert("asrUrl".into(), serde_json::Value::String(u.to_string()));
+            }
+            None => {
+                obj.remove("asrUrl");
+            }
+        }
+    }
+    if let Some(ref model_opt) = patch.asr_model {
+        obj.remove("asr_model");
+        match model_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                obj.insert("asrModel".into(), serde_json::Value::String(m.to_string()));
+            }
+            None => {
+                obj.remove("asrModel");
+            }
+        }
+    }
+    if let Some(ref key_opt) = patch.asr_api_key {
+        obj.remove("asr_api_key");
+        match key_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(k) => {
+                obj.insert("asrApiKey".into(), serde_json::Value::String(k.to_string()));
+            }
+            None => {
+                obj.remove("asrApiKey");
+            }
+        }
+    }
+    if let Some(ref lang) = patch.asr_lang {
+        if let Some(norm) = normalize_asr_lang(lang) {
+            obj.remove("asr_lang");
+            obj.insert("asrLang".into(), serde_json::Value::String(norm));
+        }
+    }
+    if let Some(ref hotwords) = patch.asr_hotwords {
+        obj.remove("asr_hotwords");
+        let clean = parse_hotwords_str(&hotwords.join(", "));
+        if clean.is_empty() {
+            obj.remove("asrHotwords");
+        } else {
+            obj.insert(
+                "asrHotwords".into(),
+                serde_json::Value::Array(
+                    clean.into_iter().map(serde_json::Value::String).collect(),
+                ),
+            );
+        }
     }
     if let Some(ref url) = patch.kvmem_url {
         let trimmed = url.trim().trim_end_matches('/');
@@ -436,6 +574,10 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
         || obj
             .get("fastApiKey")
             .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        || obj
+            .get("asrApiKey")
+            .and_then(|v| v.as_str())
             .is_some_and(|s| !s.trim().is_empty());
     let pretty = serde_json::to_string_pretty(&serde_json::Value::Object(obj))?;
     let tmp_path = target_path.with_extension("json.tmp");
@@ -478,7 +620,7 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
     let mut first_parse_error: Option<(PathBuf, String)> = None;
     for path in candidates {
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            match serde_json::from_str::<RawSettings>(&raw) {
+            match serde_json::from_str::<RawSettings>(raw.trim_start_matches('\u{feff}')) {
                 Ok(parsed) => {
                     // Strictly require boolean true (never string "true")
                     let allow_apps = parsed.allow_desktop_apps.as_bool().unwrap_or(false);
@@ -496,6 +638,39 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         .map(|s| s.trim().to_ascii_lowercase())
                         .filter(|s| s == "aec" || s == "gate" || s == "off");
                     let voice_idle_sec = parsed.voice_idle_sec;
+                    let asr_backend = parsed
+                        .asr_backend
+                        .as_deref()
+                        .and_then(normalize_asr_backend)
+                        .map(str::to_string);
+                    let asr_url = parsed
+                        .asr_url
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty());
+                    let asr_model = parsed
+                        .asr_model
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let asr_api_key = parsed
+                        .asr_api_key
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let asr_lang = parsed
+                        .asr_lang
+                        .as_deref()
+                        .and_then(normalize_asr_lang);
+                    let asr_hotwords = match parsed.asr_hotwords {
+                        Some(serde_json::Value::Array(arr)) => {
+                            let joined = arr
+                                .into_iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            parse_hotwords_str(&joined)
+                        }
+                        Some(serde_json::Value::String(s)) => parse_hotwords_str(&s),
+                        _ => Vec::new(),
+                    };
                     let kvmem_url = parsed
                         .kvmem_url
                         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -569,6 +744,12 @@ pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
                         voice_mode,
                         echo_suppress,
                         voice_idle_sec,
+                        asr_backend,
+                        asr_url,
+                        asr_model,
+                        asr_api_key,
+                        asr_lang,
+                        asr_hotwords,
                         kvmem_url,
                         api_mode,
                         model,
@@ -811,6 +992,91 @@ mod tests {
         let (epath, emsg) = p.parse_error.expect("expected parse_error diagnostic");
         assert_eq!(epath, bad_path);
         assert!(!emsg.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_and_reloads_asr_backend_lang_and_hotwords() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-asr-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("KV-Dive.settings.json");
+
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                asr_backend: Some("openai-audio".into()),
+                asr_url: Some(Some("https://api.example.com/openai/".into())),
+                asr_model: Some(Some("whisper-large-v3-turbo".into())),
+                asr_api_key: Some(Some("asr-secret-token".into())),
+                asr_lang: Some("zh".into()),
+                asr_hotwords: Some(vec![
+                    "KV-Dive".into(),
+                    "Excalidraw".into(),
+                    "kv-dive".into(),
+                ]),
+                ..Default::default()
+            },
+        )
+        .expect("save asr patch");
+
+        let loaded = load_preferences(Some(&dir));
+        assert_eq!(loaded.asr_backend.as_deref(), Some("openai-audio"));
+        assert_eq!(
+            loaded.asr_url.as_deref(),
+            Some("https://api.example.com/openai")
+        );
+        assert_eq!(
+            loaded.asr_model.as_deref(),
+            Some("whisper-large-v3-turbo")
+        );
+        assert_eq!(loaded.asr_api_key.as_deref(), Some("asr-secret-token"));
+        assert_eq!(loaded.asr_lang.as_deref(), Some("zh"));
+        assert_eq!(loaded.asr_hotwords, vec!["KV-Dive", "Excalidraw"]);
+
+        // Clearing hotwords & api key removes them cleanly.
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                asr_api_key: Some(None),
+                asr_hotwords: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .expect("clear asr secret & hotwords");
+        let cleared = load_preferences(Some(&dir));
+        assert!(cleared.asr_api_key.is_none());
+        assert!(cleared.asr_hotwords.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_and_patches_utf8_bom_settings_json_cleanly() {
+        let dir = std::env::temp_dir().join(format!("kv-pref-bom-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("KV-Dive.settings.json");
+        fs::write(
+            &path,
+            "\u{feff}{\"allowDesktopApps\":true,\"allowSystemInput\":true,\"asrLang\":\"zh\"}",
+        )
+        .unwrap();
+
+        let loaded = load_preferences(Some(&dir));
+        assert!(loaded.parse_error.is_none());
+        assert!(loaded.allow_apps);
+        assert!(loaded.allow_system_input);
+        assert_eq!(loaded.asr_lang.as_deref(), Some("zh"));
+
+        save_preferences_patch(
+            &path,
+            &PreferencesPatch {
+                asr_hotwords: Some(vec!["KV-Dive".into()]),
+                ..Default::default()
+            },
+        )
+        .expect("patch BOM file");
+        let after = load_preferences(Some(&dir));
+        assert!(after.allow_apps, "existing keys must survive BOM patch");
+        assert_eq!(after.asr_hotwords, vec!["KV-Dive"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

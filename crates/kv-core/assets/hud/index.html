@@ -678,7 +678,14 @@
   .shell.mode-drawer .body::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 999px; }
   .shell.mode-drawer .body::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
 
+  .prompt-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
   .prompt-caption {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: 12.2px;
     line-height: 1.45;
     color: var(--text-secondary);
@@ -691,6 +698,77 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .prompt-edit-btn {
+    flex: 0 0 auto;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.8px;
+    font-weight: 550;
+    color: var(--text-tertiary);
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    white-space: nowrap;
+  }
+  .prompt-edit-btn:hover {
+    background: var(--surface-hover);
+    color: var(--apple-blue);
+    border-color: var(--apple-blue);
+  }
+  .prompt-edit-btn svg {
+    width: 11px;
+    height: 11px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .voice-test-card {
+    margin-top: 4px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11.6px;
+    line-height: 1.45;
+  }
+  .voice-test-card.listening { border-color: rgba(10, 132, 255, 0.45); background: rgba(10, 132, 255, 0.08); }
+  .voice-test-card.done { border-color: rgba(48, 209, 88, 0.42); background: rgba(48, 209, 88, 0.07); }
+  .voice-test-card.err { border-color: rgba(255, 69, 58, 0.42); background: rgba(255, 69, 58, 0.08); }
+  .vt-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .vt-line { color: var(--text-primary); word-break: break-word; user-select: text; -webkit-user-select: text; }
+  .vt-repaired { color: var(--apple-green); font-weight: 600; word-break: break-word; user-select: text; -webkit-user-select: text; }
+  .vt-meta { font-size: 10.6px; color: var(--text-tertiary); font-family: var(--font-mono); }
+  .vt-hints { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .vt-chip {
+    font-size: 10.4px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--surface-card);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+  .asr-preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
   }
 
   /* Live single-line calm status card */
@@ -1204,6 +1282,7 @@
     gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
     refresh: '<svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
     dock: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><rect x="12" y="6" width="6" height="5" rx="1" fill="currentColor" stroke="none"/></svg>',
+    edit: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   };
 
   async function sendAction(payload) {
@@ -1302,7 +1381,7 @@
     kv_hit_pct: null, kv_prompt_tokens: 0, kv_cached_tokens: 0, step_count: 0,
     steps: [], artifacts: [], history: [], worker: null, confirm: null,
     drawer_open: false, spotlight_open: false, spotlight_shortcut: "Alt+Space", sound_enabled: true,
-    hud_paused: false,
+    hud_paused: false, voice_test: null,
     settings: {
       kvmem_url: "http://127.0.0.1:18200", api_mode: "openai_compatible", model: "qwen4-35b-a3b", has_api_key: false,
       endpoint_ok: false, endpoint_detail: "检测中…",
@@ -1311,6 +1390,8 @@
       voice_backend: "文字模式", voice_mode: "session", voice_session_active: false, ptt_shortcut: "Alt+V",
       echo_suppress: "aec", loopback_active: false, echo_bypass_headphones: false, media_paused: false, voice_idle_sec: 180,
       input_device: "", active_mic_name: "", available_mics: [],
+      asr_backend: "auto", asr_url: "", asr_model: "", has_asr_api_key: false, asr_lang: "auto",
+      asr_hotwords: "", asr_sensevoice_available: false, asr_qwen3_available: false,
       confirm_destructive: true, fast_route_mode: "slim", sound_enabled: true, dock_corner: "top-right",
       autostart_supported: false, autostart_enabled: false,
     },
@@ -1325,21 +1406,33 @@
   let workerStepsExpanded = false;
   let settingsOpen = false;
   let endpointOpen = false;
+  let asrOpen = false;
   const PROVIDER_PRESETS = {
+    kvmem: { url: "http://127.0.0.1:18200", apiMode: "openai_compatible", model: "qwen4-35b-a3b" },
+    deepseek: { url: "https://api.deepseek.com", apiMode: "openai_compatible", model: "deepseek-chat" },
+    gemini: { url: "https://generativelanguage.googleapis.com/v1beta/openai", apiMode: "openai_compatible", model: "gemini-2.5-flash" },
+    zhipu: { url: "https://open.bigmodel.cn/api/paas/v4", apiMode: "openai_compatible", model: "glm-4v-flash" },
+    dashscope: { url: "https://dashscope.aliyuncs.com/compatible-mode", apiMode: "openai_compatible", model: "qwen-vl-max" },
     openai: { url: "https://api.openai.com", apiMode: "openai_responses", model: "gpt-4o" },
     anthropic: { url: "https://api.anthropic.com", apiMode: "anthropic_messages", model: "claude-sonnet-4-20250514" },
-    dashscope: { url: "https://dashscope.aliyuncs.com/compatible-mode", apiMode: "openai_compatible", model: "qwen-vl-max" },
     openrouter: { url: "https://openrouter.ai/api/v1", apiMode: "openai_compatible", model: "openai/gpt-4o" },
-    deepseek: { url: "https://api.deepseek.com", apiMode: "openai_compatible", model: "deepseek-chat" },
     ollama: { url: "http://127.0.0.1:11434", apiMode: "openai_compatible", model: "qwen2.5vl:7b" },
     "llama-server": { url: "http://127.0.0.1:8080", apiMode: "openai_compatible", model: "local-vlm" },
-    "minicpm-o": { url: "http://127.0.0.1:18088", apiMode: "openai_compatible", model: "minicpm-o-5.5" },
-    kvmem: { url: "http://127.0.0.1:18200", apiMode: "openai_compatible", model: "qwen4-35b-a3b" }
+    "minicpm-o": { url: "http://127.0.0.1:18088", apiMode: "openai_compatible", model: "minicpm-o-5.5" }
+  };
+  const ASR_HTTP_PRESETS = {
+    groq: { backend: "openai-audio", url: "https://api.groq.com/openai", model: "whisper-large-v3-turbo" },
+    siliconflow: { backend: "openai-audio", url: "https://api.siliconflow.cn", model: "FunAudioLLM/SenseVoiceSmall" },
+    "openai-whisper": { backend: "openai-audio", url: "https://api.openai.com", model: "whisper-1" },
+    "local-whisper": { backend: "openai-audio", url: "http://127.0.0.1:8000", model: "Systran/faster-whisper-large-v3" }
   };
   let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", dirty: false };
+  let asrDraft = { backend: "auto", lang: "auto", url: "", model: "", apiKey: "", hotwords: "", dirty: false };
   let thinkingBudgetDraft = null;
   let settingsSavedMsg = "";
   let settingsSavedTimer = null;
+  let asrSavedMsg = "";
+  let asrSavedTimer = null;
   let copyFlashTimer = null;
   let copyFlashed = false;
   let draftText = "";
@@ -1409,12 +1502,13 @@
       ? (st.active_mic_name || st.input_device || "系统默认麦克风")
       : "未检测到麦克风（文字模式可用）";
     const quickProviders = [
-      { id: "openai", label: "OpenAI" },
-      { id: "anthropic", label: "Anthropic" },
-      { id: "dashscope", label: "DashScope" },
+      { id: "kvmem", label: "KVMem 本地旗舰" },
       { id: "deepseek", label: "DeepSeek" },
+      { id: "gemini", label: "Gemini 免费" },
+      { id: "zhipu", label: "智谱 免费" },
+      { id: "dashscope", label: "DashScope" },
+      { id: "openai", label: "OpenAI" },
       { id: "ollama", label: "Ollama 本地" },
-      { id: "kvmem", label: "KVMem 旗舰" },
     ];
     return (
       '<div class="quick-setup-card">' +
@@ -1467,6 +1561,43 @@
     return { echoSub, activeMicText };
   }
 
+  function renderVoiceTestCardHtml(vt) {
+    if (!vt) return "";
+    const status = vt.status || "";
+    if (vt.active) {
+      const msg = status === "transcribing"
+        ? ("正在用 " + (vt.backend || "ASR") + " 转写…")
+        : (vt.raw_text ? ("实时预览：“" + vt.raw_text + "”") : "正在聆听… 请直接说一句日常指令（不会触发桌面操作）");
+      return (
+        '<div class="voice-test-card listening">' +
+          '<div class="vt-head"><span>● 自检监听中（安全模式）</span><span class="vt-meta">' + escHtml(vt.backend || "") + '</span></div>' +
+          '<div class="vt-line">' + escHtml(msg) + '</div>' +
+        '</div>'
+      );
+    }
+    if (status === "error" || status === "empty") {
+      return (
+        '<div class="voice-test-card err">' +
+          '<div class="vt-head"><span>语音自检提示</span><span class="vt-meta">' + escHtml(vt.backend || "") + '</span></div>' +
+          '<div class="vt-line">' + escHtml(vt.error || "未识别到有效语音") + '</div>' +
+        '</div>'
+      );
+    }
+    if (status === "done") {
+      const repairedDiff = vt.repaired_text && vt.repaired_text !== vt.raw_text;
+      const hints = Array.isArray(vt.hints) ? vt.hints.filter(Boolean) : [];
+      return (
+        '<div class="voice-test-card done">' +
+          '<div class="vt-head"><span>✓ 识别完成（未执行桌面操作）</span><span class="vt-meta">' + escHtml((vt.backend || "ASR") + " · " + (vt.asr_ms || 0) + "ms") + '</span></div>' +
+          '<div class="vt-line">原始识别：' + escHtml(vt.raw_text || "（空）") + '</div>' +
+          (repairedDiff ? '<div class="vt-repaired">热词/屏幕纠偏：' + escHtml(vt.repaired_text) + '</div>' : '') +
+          (hints.length ? '<div class="vt-hints">' + hints.map(h => '<span class="vt-chip">' + escHtml(h) + '</span>').join("") + '</div>' : '') +
+        '</div>'
+      );
+    }
+    return "";
+  }
+
   // Update live status readouts in-place while Settings is open so background SSE ticks
   // never rebuild shellEl.innerHTML or disrupt open native <select> popups / text inputs.
   function syncSettingsLiveStatus() {
@@ -1478,7 +1609,8 @@
 
     const badge = document.getElementById("set-hud-paused-badge");
     if (badge) {
-      badge.style.display = (voiceOk && (snap.hud_paused || settingsOpen)) ? "" : "none";
+      const testOn = !!(snap.voice_test && snap.voice_test.active);
+      badge.style.display = (voiceOk && !testOn && (snap.hud_paused || settingsOpen)) ? "" : "none";
     }
     const epDot = document.getElementById("set-ep-dot");
     if (epDot) epDot.className = "status-dot" + (epOk ? "" : " err");
@@ -1495,6 +1627,25 @@
     if (micSub) micSub.textContent = copy.activeMicText;
     const echoSub = document.getElementById("set-echo-sub");
     if (echoSub) echoSub.textContent = copy.echoSub;
+    const vtBtn = document.getElementById("set-voice-test-btn");
+    if (vtBtn) {
+      const active = !!(snap.voice_test && snap.voice_test.active);
+      vtBtn.dataset.act = active ? "cancel-voice-test" : "start-voice-test";
+      vtBtn.className = "pill-btn" + (active ? " danger" : "");
+      vtBtn.textContent = active ? "停止自检" : "测麦识别";
+    }
+    const vtSub = document.getElementById("set-vt-engine-sub");
+    if (vtSub) {
+      vtSub.textContent = (st.voice_backend || "SenseVoice") + " · 语言：" + (st.asr_lang || "auto");
+    }
+    const vtBox = document.getElementById("set-voice-test-box");
+    if (vtBox) {
+      const nextHtml = renderVoiceTestCardHtml(snap.voice_test);
+      if (vtBox.innerHTML !== nextHtml) {
+        vtBox.innerHTML = nextHtml;
+        syncWindowSize();
+      }
+    }
     const micSel = document.getElementById("set-mic-select");
     if (micSel && document.activeElement !== micSel && Array.isArray(st.available_mics)) {
       const curVals = Array.from(micSel.options).map(o => o.value).join("\0");
@@ -1854,7 +2005,12 @@
           '</div>' +
         '</div>' +
         '<div class="body">' +
-          (snap.prompt ? '<div class="prompt-caption" data-act="open-drawer">“' + escHtml(snap.prompt) + '”</div>' : '') +
+          (snap.prompt
+            ? ('<div class="prompt-row">' +
+                '<div class="prompt-caption" data-act="open-drawer">“' + escHtml(snap.prompt) + '”</div>' +
+                '<button type="button" class="prompt-edit-btn" data-edit-prompt="' + encodeURIComponent(snap.prompt) + '" title="听错或想改指令？立即停下并改字重发">' + ICONS.edit + '改字</button>' +
+               '</div>')
+            : '') +
           activeLine +
           (!snap.turn_active && snap.reply ? '<div class="reply-card" data-act="open-drawer">' + renderMarkdown(snap.reply) + '</div>' : '') +
           (!snap.turn_active ? renderArtifacts(snap.artifacts) : '') +
@@ -1904,6 +2060,16 @@
       const modelVal = endpointDraft.dirty ? endpointDraft.model : (st.model || "");
       const keyVal = endpointDraft.dirty ? endpointDraft.apiKey : "";
       const keyPlaceholder = st.has_api_key ? "已加密保存（留空保持不变）" : "可选（本地 KVMem 无需填写）";
+
+      const asrBackendVal = asrDraft.dirty ? asrDraft.backend : (st.asr_backend || "auto");
+      const asrLangVal = asrDraft.dirty ? asrDraft.lang : (st.asr_lang || "auto");
+      const asrUrlVal = asrDraft.dirty ? asrDraft.url : (st.asr_url || "");
+      const asrModelVal = asrDraft.dirty ? asrDraft.model : (st.asr_model || "");
+      const asrKeyVal = asrDraft.dirty ? asrDraft.apiKey : "";
+      const asrHotwordsVal = asrDraft.dirty ? asrDraft.hotwords : (st.asr_hotwords || "");
+      const asrUsesHttp = asrBackendVal === "openai-audio" || asrBackendVal === "omni-chat";
+      const asrKeyPlaceholder = st.has_asr_api_key ? "已加密保存（留空保持不变）" : "填写对应 ASR 服务 API Key";
+      const vtActive = !!(snap.voice_test && snap.voice_test.active);
 
       const thinkMode = (st.thinking_mode === "on" || st.thinking_mode === "off" || st.thinking_mode === "server")
         ? st.thinking_mode
@@ -2074,7 +2240,79 @@
                     '</div>' +
                   '</div>' +
                   '<select id="set-mic-select" class="mac-select">' + micOptions + '</select>' +
+                '</div>' +
+                '<div class="set-row-col">' +
+                  '<div class="set-row-head">' +
+                    '<div class="set-label-wrap">' +
+                      '<div class="set-label">3 秒语音识别自检</div>' +
+                      '<div id="set-vt-engine-sub" class="set-sub">' + escHtml((st.voice_backend || "SenseVoice") + " · 语言：" + (st.asr_lang || "auto")) + '</div>' +
+                    '</div>' +
+                    '<button type="button" id="set-voice-test-btn" class="pill-btn' + (vtActive ? ' danger' : '') + '" data-act="' + (vtActive ? 'cancel-voice-test' : 'start-voice-test') + '">' + (vtActive ? '停止自检' : '测麦识别') + '</button>' +
+                  '</div>' +
+                  '<div id="set-voice-test-box">' + renderVoiceTestCardHtml(snap.voice_test) + '</div>' +
                 '</div>'
+              ) : '') +
+            '</div>' +
+            '<div style="margin-top:6px;">' +
+              '<button type="button" class="disclosure-btn' + (asrOpen ? ' open' : '') + '" data-act="toggle-asr-panel">' +
+                '<span class="disclosure-left">' + ICONS.chevRight + '<span>语音识别引擎与常用热词（提升识别率）</span></span>' +
+                '<span>' + (asrOpen ? '收起' : '配置') + '</span>' +
+              '</button>' +
+              (asrOpen ? (
+                '<form id="asr-form" class="set-group" style="margin-top:6px;">' +
+                  '<div class="set-row-col">' +
+                    '<div>' +
+                      '<div class="set-field-lbl">语音识别后端（ASR）</div>' +
+                      '<select id="set-asr-backend" class="mac-select">' +
+                        '<option value="auto"' + (asrBackendVal === 'auto' ? ' selected' : '') + '>自动（优先本地零显存 SenseVoice）</option>' +
+                        '<option value="sensevoice"' + (asrBackendVal === 'sensevoice' ? ' selected' : '') + '>SenseVoice-Small 本地 ONNX（0 显存' + (st.asr_sensevoice_available ? ' · 已就绪' : ' · 未安装') + '）</option>' +
+                        '<option value="qwen3"' + (asrBackendVal === 'qwen3' ? ' selected' : '') + '>Qwen3-ASR 本地 GGUF（' + (st.asr_qwen3_available ? '已就绪' : '需安装 audio/gg') + '）</option>' +
+                        '<option value="openai-audio"' + (asrBackendVal === 'openai-audio' ? ' selected' : '') + '>Whisper 兼容 API（Groq / 硅基流动 / OpenAI / 本地）</option>' +
+                        '<option value="omni-chat"' + (asrBackendVal === 'omni-chat' ? ' selected' : '') + '>Omni 多模态音频接口</option>' +
+                      '</select>' +
+                    '</div>' +
+                    '<div>' +
+                      '<div class="set-field-lbl">识别语言偏好</div>' +
+                      '<select id="set-asr-lang" class="mac-select">' +
+                        '<option value="auto"' + (asrLangVal === 'auto' ? ' selected' : '') + '>自动检测（中英混说）</option>' +
+                        '<option value="zh"' + (asrLangVal === 'zh' ? ' selected' : '') + '>中文优先（减少短句误判外语）</option>' +
+                        '<option value="en"' + (asrLangVal === 'en' ? ' selected' : '') + '>English 优先</option>' +
+                      '</select>' +
+                    '</div>' +
+                    (asrUsesHttp ? (
+                      '<div>' +
+                        '<div class="set-field-lbl">快捷 API 预设</div>' +
+                        '<div class="asr-preset-row">' +
+                          '<button type="button" class="qs-chip" data-asr-preset="groq">Groq Whisper Turbo</button>' +
+                          '<button type="button" class="qs-chip" data-asr-preset="siliconflow">硅基流动 SenseVoice</button>' +
+                          '<button type="button" class="qs-chip" data-asr-preset="openai-whisper">OpenAI Whisper</button>' +
+                          '<button type="button" class="qs-chip" data-asr-preset="local-whisper">本地 Whisper</button>' +
+                        '</div>' +
+                      '</div>' +
+                      '<div>' +
+                        '<div class="set-field-lbl">ASR 接口地址</div>' +
+                        '<input id="set-asr-url" class="mac-input" type="text" autocomplete="off" placeholder="https://api.groq.com/openai" value="' + escHtml(asrUrlVal) + '" />' +
+                      '</div>' +
+                      '<div>' +
+                        '<div class="set-field-lbl">ASR 模型名</div>' +
+                        '<input id="set-asr-model" class="mac-input" type="text" autocomplete="off" placeholder="whisper-large-v3-turbo" value="' + escHtml(asrModelVal) + '" />' +
+                      '</div>' +
+                      '<div>' +
+                        '<div class="set-field-lbl">ASR API Key（DPAPI / 0600 加密）</div>' +
+                        '<input id="set-asr-key" class="mac-input" type="password" autocomplete="off" placeholder="' + escHtml(asrKeyPlaceholder) + '" value="' + escHtml(asrKeyVal) + '" />' +
+                      '</div>'
+                    ) : '') +
+                    '<div>' +
+                      '<div class="set-field-lbl">常用热词 / 专有名词（逗号分隔，实时纠偏 + 识别先验）</div>' +
+                      '<input id="set-asr-hotwords" class="mac-input" type="text" autocomplete="off" placeholder="如：KV-Dive, Excalidraw, GitHub, Obsidian" value="' + escHtml(asrHotwordsVal) + '" />' +
+                    '</div>' +
+                    '<div class="set-form-actions">' +
+                      '<span id="set-asr-saved-msg" class="set-saved-msg">' + escHtml(asrSavedMsg) + '</span>' +
+                      (asrUsesHttp && st.has_asr_api_key ? '<button type="button" class="pill-btn danger" data-act="clear-asr-key">清除密钥</button>' : '') +
+                      '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.8px;">保存语音配置</button>' +
+                    '</div>' +
+                  '</div>' +
+                '</form>'
               ) : '') +
             '</div>' +
           '</div>' +
@@ -2148,15 +2386,17 @@
                     '<div class="set-field-lbl">快速预设（零显卡云端 / 本地引擎）</div>' +
                     '<select id="set-ep-preset" class="mac-select">' +
                       '<option value="">选择服务商自动填充…</option>' +
+                      '<option value="kvmem">KVMem 本地旗舰 (18200 · RTX 全双工协同)</option>' +
+                      '<option value="deepseek">DeepSeek API (deepseek-chat / deepseek-flash)</option>' +
+                      '<option value="gemini">Google Gemini (gemini-2.5-flash · 免费档)</option>' +
+                      '<option value="zhipu">智谱 BigModel (glm-4v-flash · 免费档)</option>' +
+                      '<option value="dashscope">阿里云百炼 DashScope (qwen-vl-max)</option>' +
                       '<option value="openai">OpenAI (gpt-4o · Responses API)</option>' +
                       '<option value="anthropic">Anthropic Claude (Sonnet · Messages API)</option>' +
-                      '<option value="dashscope">阿里云百炼 DashScope (qwen-vl-max)</option>' +
                       '<option value="openrouter">OpenRouter (多模型视觉网关)</option>' +
-                      '<option value="deepseek">DeepSeek API (deepseek-chat)</option>' +
                       '<option value="ollama">Ollama 本地 (11434 · qwen2.5vl:7b)</option>' +
                       '<option value="llama-server">llama.cpp / vLLM 本地 (8080)</option>' +
                       '<option value="minicpm-o">MiniCPM-o 5.5 本地 (18088 · Omni 视听桥接)</option>' +
-                      '<option value="kvmem">KVMem 本地旗舰 (18200 · 全双工协同)</option>' +
                     '</select>' +
                   '</div>' +
                   '<div>' +
@@ -2294,7 +2534,12 @@
         quickMicBar +
         '<div class="body">' +
           epWarnBanner +
-          (view.prompt ? '<div class="prompt-caption">“' + escHtml(view.prompt) + '”</div>' : '') +
+          (view.prompt
+            ? ('<div class="prompt-row">' +
+                '<div class="prompt-caption">“' + escHtml(view.prompt) + '”</div>' +
+                '<button type="button" class="prompt-edit-btn" data-edit-prompt="' + encodeURIComponent(view.prompt) + '" title="修改这条指令并重新发送">' + ICONS.edit + '改字</button>' +
+               '</div>')
+            : '') +
           orderedMain +
           guideBlock +
         '</div>' +
@@ -2541,6 +2786,77 @@
           }
         });
       }
+      const asrForm = document.getElementById("asr-form");
+      if (asrForm) {
+        const bEl = document.getElementById("set-asr-backend");
+        const lEl = document.getElementById("set-asr-lang");
+        const uEl = document.getElementById("set-asr-url");
+        const mEl = document.getElementById("set-asr-model");
+        const kEl = document.getElementById("set-asr-key");
+        const hwEl = document.getElementById("set-asr-hotwords");
+        const syncAsrDraft = () => {
+          asrDraft = {
+            backend: bEl ? bEl.value : (asrDraft.backend || "auto"),
+            lang: lEl ? lEl.value : (asrDraft.lang || "auto"),
+            url: uEl ? uEl.value : asrDraft.url,
+            model: mEl ? mEl.value : asrDraft.model,
+            apiKey: kEl ? kEl.value : asrDraft.apiKey,
+            hotwords: hwEl ? hwEl.value : asrDraft.hotwords,
+            dirty: true,
+          };
+        };
+        if (bEl) {
+          bEl.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+          bEl.addEventListener("change", () => {
+            syncAsrDraft();
+            render();
+          });
+        }
+        if (lEl) {
+          lEl.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+          lEl.addEventListener("change", syncAsrDraft);
+        }
+        for (const el of [uEl, mEl, kEl, hwEl]) {
+          if (!el) continue;
+          el.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+          el.addEventListener("input", syncAsrDraft);
+        }
+        asrForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          syncAsrDraft();
+          const patch = {
+            type: "update_settings",
+            asr_backend: (asrDraft.backend || "auto").trim(),
+            asr_lang: (asrDraft.lang || "auto").trim(),
+            asr_hotwords: (asrDraft.hotwords || "").trim(),
+          };
+          if (asrDraft.backend === "openai-audio" || asrDraft.backend === "omni-chat") {
+            patch.asr_url = (asrDraft.url || "").trim();
+            patch.asr_model = (asrDraft.model || "").trim();
+            const k = (asrDraft.apiKey || "").trim();
+            if (k) patch.asr_api_key = k;
+          }
+          asrDraft.apiKey = "";
+          asrDraft.dirty = false;
+          if (snap.settings) {
+            snap.settings.asr_backend = patch.asr_backend;
+            snap.settings.asr_lang = patch.asr_lang;
+            snap.settings.asr_hotwords = patch.asr_hotwords;
+            if (patch.asr_url !== undefined) snap.settings.asr_url = patch.asr_url;
+            if (patch.asr_model !== undefined) snap.settings.asr_model = patch.asr_model;
+          }
+          sendAction(patch);
+          asrSavedMsg = "已保存并实时生效";
+          clearTimeout(asrSavedTimer);
+          render();
+          asrSavedTimer = setTimeout(() => {
+            asrSavedMsg = "";
+            const msgEl = document.getElementById("set-asr-saved-msg");
+            if (msgEl) msgEl.textContent = "";
+          }, 2200);
+        });
+      }
+
       const epForm = document.getElementById("endpoint-form");
       if (epForm) {
         const presetEl = document.getElementById("set-ep-preset");
@@ -2765,6 +3081,53 @@
       render();
       return;
     }
+    const editPromptBtn = e.target.closest("[data-edit-prompt]");
+    if (editPromptBtn) {
+      const txt = decodeURIComponent(editPromptBtn.dataset.editPrompt || "").trim();
+      if (snap.turn_active) {
+        sendAction({ type: "stop" });
+      }
+      draftText = txt;
+      settingsOpen = false;
+      snap.drawer_open = false;
+      snap.spotlight_open = true;
+      sendAction({ type: "spotlight_changed", open: true });
+      syncHudInteractiveState();
+      render();
+      requestAnimationFrame(() => {
+        const spInp = document.getElementById("spotlight-input");
+        if (spInp) {
+          ensureHostFocusableForControl();
+          spInp.focus();
+          spInp.setSelectionRange(spInp.value.length, spInp.value.length);
+        }
+      });
+      return;
+    }
+    const asrPresetBtn = e.target.closest("[data-asr-preset]");
+    if (asrPresetBtn) {
+      const ap = ASR_HTTP_PRESETS[asrPresetBtn.dataset.asrPreset];
+      if (ap) {
+        asrDraft = {
+          backend: ap.backend,
+          lang: asrDraft.dirty ? asrDraft.lang : ((snap.settings && snap.settings.asr_lang) || "auto"),
+          url: ap.url,
+          model: ap.model,
+          apiKey: asrDraft.apiKey || "",
+          hotwords: asrDraft.dirty ? asrDraft.hotwords : ((snap.settings && snap.settings.asr_hotwords) || ""),
+          dirty: true,
+        };
+        render();
+        requestAnimationFrame(() => {
+          const kEl = document.getElementById("set-asr-key");
+          if (kEl) {
+            ensureHostFocusableForControl();
+            kEl.focus();
+          }
+        });
+      }
+      return;
+    }
     const quickPresetBtn = e.target.closest("[data-quick-preset]");
     if (quickPresetBtn) {
       const pid = quickPresetBtn.dataset.quickPreset;
@@ -2804,9 +3167,13 @@
       sendAction({ type: "drawer_changed", open: true });
       render();
     } else if (act === "close-drawer") {
+      if (snap.voice_test && snap.voice_test.active) {
+        sendAction({ type: "cancel_voice_test" });
+      }
       snap.drawer_open = false;
       settingsOpen = false;
       endpointDraft.dirty = false;
+      asrDraft.dirty = false;
       thinkingBudgetDraft = null;
       selectedHistIdx = null;
       stepsExpanded = false;
@@ -2818,19 +3185,43 @@
     } else if (act === "open-settings") {
       settingsOpen = true;
       endpointDraft.dirty = false;
+      asrDraft.dirty = false;
       thinkingBudgetDraft = null;
       composerFocused = false;
       if (snap.settings && snap.settings.endpoint_ok === false) endpointOpen = true;
       syncHudInteractiveState();
       render();
     } else if (act === "close-settings") {
+      if (snap.voice_test && snap.voice_test.active) {
+        sendAction({ type: "cancel_voice_test" });
+      }
       settingsOpen = false;
       endpointDraft.dirty = false;
+      asrDraft.dirty = false;
       thinkingBudgetDraft = null;
       composerFocused = false;
       syncHudInteractiveState();
       if (pendingSseRender) pendingSseRender = false;
       render();
+    } else if (act === "toggle-asr-panel") {
+      asrOpen = !asrOpen;
+      render();
+    } else if (act === "start-voice-test") {
+      sendAction({ type: "start_voice_test" });
+    } else if (act === "cancel-voice-test") {
+      sendAction({ type: "cancel_voice_test" });
+    } else if (act === "clear-asr-key") {
+      if (snap.settings) snap.settings.has_asr_api_key = false;
+      asrDraft.apiKey = "";
+      sendAction({ type: "update_settings", asr_api_key: "" });
+      asrSavedMsg = "已清除 ASR 密钥";
+      clearTimeout(asrSavedTimer);
+      render();
+      asrSavedTimer = setTimeout(() => {
+        asrSavedMsg = "";
+        const msgEl = document.getElementById("set-asr-saved-msg");
+        if (msgEl) msgEl.textContent = "";
+      }, 2200);
     } else if (act === "toggle-endpoint") {
       endpointOpen = !endpointOpen;
       render();

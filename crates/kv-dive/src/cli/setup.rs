@@ -356,7 +356,7 @@ pub async fn run_init(
             probe_url,
             probe_mode.display_label()
         );
-        println!("         Tip: run `kv-dive init --preset openai` / `anthropic` / `dashscope` / `ollama` for zero-GPU or local setup.");
+        println!("         Tip: run `kv-dive init --preset gemini` / `zhipu` / `deepseek` / `openai` / `ollama` for free-tier cloud or local setup.");
     }
 
     // Check optional local voice assets
@@ -378,8 +378,10 @@ pub async fn run_init(
         println!("         - MCP server works now:         kv-dive mcp-config --client claude-code");
         #[cfg(windows)]
         println!("         - For voice (`--mic`), run:     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\setup-win.ps1 (add -UseMirror in CN)");
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         println!("         - For voice (`--mic`), run:     bash scripts/setup-linux.sh (add --mirror in CN; assets saved under {})", audio_dir.display());
+        #[cfg(target_os = "macos")]
+        println!("         - For voice (`--mic`), place macOS sherpa-onnx dylibs + silero_vad.onnx + SenseVoice ONNX under {}", audio_dir.display());
     }
     println!("\nNext steps:");
     println!("  1. Verify everything:  kv-dive doctor");
@@ -968,6 +970,57 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
             summary: "Windows Win32/COM/UIA backend available".into(),
             fix: None,
         });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (_, _, dw, dh) = crate::mac::main_display_bounds();
+        if dw > 0 && dh > 0 {
+            checks.push(DoctorCheck {
+                id: "display".into(),
+                status: "ok".into(),
+                summary: format!("macOS CoreGraphics display reachable ({}x{} pt)", dw, dh),
+                fix: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "display".into(),
+                status: "fail".into(),
+                summary: "macOS CoreGraphics main display unreachable".into(),
+                fix: Some("Run kv-dive inside an active macOS Aqua GUI login session".into()),
+            });
+        }
+
+        if crate::mac::screen_recording_granted() {
+            checks.push(DoctorCheck {
+                id: "mac_screen_recording".into(),
+                status: "ok".into(),
+                summary: "macOS Screen Recording permission granted".into(),
+                fix: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "mac_screen_recording".into(),
+                status: "warn".into(),
+                summary: "macOS Screen Recording permission not granted (screenshots disabled until enabled)".into(),
+                fix: Some("Open System Settings -> Privacy & Security -> Screen & System Audio Recording, enable your terminal/app, then restart the terminal".into()),
+            });
+        }
+
+        if crate::mac::accessibility_trusted() {
+            checks.push(DoctorCheck {
+                id: "mac_accessibility".into(),
+                status: "ok".into(),
+                summary: "macOS Accessibility (AXUIElement / CGEvent) permission granted".into(),
+                fix: None,
+            });
+        } else {
+            checks.push(DoctorCheck {
+                id: "mac_accessibility".into(),
+                status: "warn".into(),
+                summary: "macOS Accessibility permission not granted (AX tree & GUI clicks disabled until enabled)".into(),
+                fix: Some("Open System Settings -> Privacy & Security -> Accessibility, enable your terminal/app, then restart the terminal".into()),
+            });
+        }
     }
 
     // 2. Permissions & settings.json

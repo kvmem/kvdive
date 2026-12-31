@@ -5315,7 +5315,7 @@ impl AgentSession {
                         .and_then(|v| v.get("overlay_popup_detected"))
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
-                    if (repeat_count >= 2 && (tc.name != "inspect_window" || is_err))
+                    if (repeat_count >= 2 && track_same_out)
                         || exact_sig_streak >= 4
                         || two_cycle_detected_cycles >= 3
                         || visual_noop_streak >= 4
