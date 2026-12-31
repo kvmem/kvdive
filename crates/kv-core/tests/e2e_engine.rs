@@ -16560,6 +16560,93 @@ async fn e2e_paste_text_round9_focus_confirm_window_id_repeat_and_visual_mode_gu
 }
 
 #[tokio::test]
+async fn e2e_noop_modifier_shortcut_reports_visual_changed_false_and_streams_kv_metrics() {
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let mut buf = Vec::new();
+    RgbImage::from_pixel(320, 200, Rgb([42, 48, 60]))
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .unwrap();
+    let static_png = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&buf)
+    );
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::ToolCalls(vec![(
+            "sc1".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "h", "mods": ["ctrl"]}]}),
+        )]),
+        MockReply::Content("快捷键未生效，已转为直接检查界面控件。".into()),
+    ])
+    .await;
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Document Editor".into(),
+        bounds: "0,0,1280,720".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Document Editor")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![
+            static_png.clone(),
+            static_png.clone(),
+            static_png.clone(),
+            static_png,
+        ]),
+        mutate_on_action: false,
+        ..Default::default()
+    });
+    let kv_events = Arc::new(std::sync::Mutex::new(Vec::<kv_core::types::HudKvMetrics>::new()));
+    let kv_events_sink = kv_events.clone();
+    let engine = make_engine(backend, url, false).with_kv_metrics_sink(Arc::new(move |m| {
+        kv_events_sink.lock().unwrap().push(m);
+    }));
+
+    let out = engine
+        .run("In the current editor window, open Find and Replace with Ctrl+H and replace the target text if the dialog appears.")
+        .await;
+    assert_eq!(out.steps, vec!["send_keys"]);
+
+    let reqs = rec.lock().unwrap();
+    let receipt_str = reqs
+        .last()
+        .unwrap()
+        .body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .expect("missing send_keys tool receipt");
+    let receipt: serde_json::Value = serde_json::from_str(receipt_str).unwrap();
+    assert_eq!(receipt["ok"], json!(true));
+    assert_eq!(receipt["visual_changed"], json!(false));
+    let hint = receipt["hint"]
+        .as_str()
+        .expect("expected actionable hint for zero-visual-change modifier shortcut");
+    assert!(hint.contains("inspect_window") && hint.contains("double-click"));
+
+    let streamed = kv_events.lock().unwrap();
+    assert!(
+        !streamed.is_empty(),
+        "expected live HudKvMetrics events streamed on LLM calls"
+    );
+    assert!(
+        streamed.last().unwrap().kv_hit_pct.is_some(),
+        "expected non-None kv_hit_pct in live HUD metrics: {:?}",
+        *streamed
+    );
+}
+
+#[tokio::test]
 async fn e2e_subgoal_progressing_32_step_task_extends_and_succeeds() {
     let dir = std::env::temp_dir().join(format!("kvdive-e2e-32step-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

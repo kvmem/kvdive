@@ -16,8 +16,7 @@ use crate::runtime::intent::{
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
     ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, FastRouteMode,
-    ThinkingSettings,
-    WindowAction, WindowInfo,
+    HudKvMetrics, KvMetricsSink, ThinkingSettings, WindowAction, WindowInfo,
 };
 use base64::Engine as _;
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
@@ -73,6 +72,7 @@ pub struct TurnTelemetry {
     soft_hold_epoch: Arc<AtomicU64>,
     soft_hold_notify: Arc<Notify>,
     sink: Option<ActivitySink>,
+    kv_metrics_sink: Option<KvMetricsSink>,
 }
 
 impl TurnTelemetry {
@@ -99,6 +99,16 @@ impl TurnTelemetry {
         soft_hold_notify: Arc<Notify>,
         sink: Option<ActivitySink>,
     ) -> Self {
+        Self::with_sinks_and_epoch(soft_hold, soft_hold_epoch, soft_hold_notify, sink, None)
+    }
+
+    pub(crate) fn with_sinks_and_epoch(
+        soft_hold: Arc<AtomicBool>,
+        soft_hold_epoch: Arc<AtomicU64>,
+        soft_hold_notify: Arc<Notify>,
+        sink: Option<ActivitySink>,
+        kv_metrics_sink: Option<KvMetricsSink>,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
             actions: std::sync::Mutex::new(Vec::new()),
@@ -110,6 +120,7 @@ impl TurnTelemetry {
             soft_hold_epoch,
             soft_hold_notify,
             sink,
+            kv_metrics_sink,
         }
     }
 
@@ -223,7 +234,7 @@ impl TurnTelemetry {
 
     pub fn record_llm_call(&self, lane: &str, step: usize, res: &kv_client::ChatResult) {
         let decode_ms = res.elapsed_ms.saturating_sub(res.ttft_ms);
-        if let Ok(mut g) = self.llm_calls.lock() {
+        let live_metrics = if let Ok(mut g) = self.llm_calls.lock() {
             g.push(LlmCallProfile {
                 lane: lane.to_string(),
                 step,
@@ -234,6 +245,23 @@ impl TurnTelemetry {
                 cached_tokens: res.usage.cached_tokens,
                 completion_tokens: res.usage.completion_tokens,
             });
+            let prompt_tokens: u64 = g.iter().map(|c| c.prompt_tokens).sum();
+            let cached_tokens: u64 = g.iter().map(|c| c.cached_tokens).sum();
+            let kv_hit_pct = cached_tokens
+                .saturating_mul(100)
+                .checked_div(prompt_tokens)
+                .map(|pct| pct.min(100) as u8);
+            Some(HudKvMetrics {
+                kv_hit_pct,
+                prompt_tokens,
+                cached_tokens,
+                llm_steps: g.len(),
+            })
+        } else {
+            None
+        };
+        if let (Some(sink), Some(metrics)) = (&self.kv_metrics_sink, live_metrics) {
+            sink(metrics);
         }
     }
 
@@ -382,6 +410,7 @@ pub struct DesktopEngine {
     bg_compact_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     bg_compact_settle_ms: AtomicU64,
     activity_sink: Option<ActivitySink>,
+    kv_metrics_sink: Option<KvMetricsSink>,
 }
 
 impl DesktopEngine {
@@ -451,6 +480,7 @@ impl DesktopEngine {
                     .unwrap_or(250),
             ),
             activity_sink: None,
+            kv_metrics_sink: None,
         }
     }
 
@@ -628,6 +658,11 @@ impl DesktopEngine {
 
     pub fn with_activity_sink(mut self, sink: ActivitySink) -> Self {
         self.activity_sink = Some(sink);
+        self
+    }
+
+    pub fn with_kv_metrics_sink(mut self, sink: KvMetricsSink) -> Self {
+        self.kv_metrics_sink = Some(sink);
         self
     }
 
@@ -1317,11 +1352,12 @@ impl DesktopEngine {
 
         let cancel_arc = Arc::new(CancellationToken::new());
         let cancel = (*cancel_arc).clone();
-        let telemetry = Arc::new(TurnTelemetry::with_sink_and_epoch(
+        let telemetry = Arc::new(TurnTelemetry::with_sinks_and_epoch(
             self.soft_hold.clone(),
             self.soft_hold_epoch.clone(),
             self.soft_hold_notify.clone(),
             self.activity_sink.clone(),
+            self.kv_metrics_sink.clone(),
         ));
         let was_active = {
             let mut slot = self.active_turn.lock().await;

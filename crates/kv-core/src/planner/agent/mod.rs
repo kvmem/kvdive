@@ -5977,7 +5977,7 @@ impl AgentSession {
                 visual_noop_nudged = true;
                 self.history.push(json!({
                     "role": "user",
-                    "content": "SYSTEM CHECK: Your last 2 identical visual actions (clicks/drags/draw_path) produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target (or whether the active drawing tool / editable canvas area needs to be selected) — close any blocking popup (`×` / `Not Now` / `Escape`) before retrying! Otherwise use the numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`) or re-read X/Y from the 4-edge rulers."
+                    "content": "SYSTEM CHECK: Your last 2 identical visual actions (clicks/drags/draw_path) produced `visual_changed=false`. Check FIRST whether a floating popup, modal dialog, or browser translation bubble is blocking the target (or whether the active drawing tool / editable canvas area needs to be selected) — close any blocking popup (`×` / `Not Now` / `Escape`) before retrying! Otherwise inspect active controls (`inspect_window`), use numbered Set-of-Mark `#1..#24` badges (`click_point(candidate_id=...)`), or double-click directly on the editable canvas/text element instead of retrying the same toolbar spot."
                 }));
             } else if nearby_noop_streak == 2 && !nearby_noop_nudged && repeat_count == 0 {
                 nearby_noop_nudged = true;
@@ -5991,7 +5991,7 @@ impl AgentSession {
                     )
                 } else {
                     format!(
-                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or pick a distinct Set-of-Mark `#id` / different target cell instead of nudging nearby again.",
+                        "SYSTEM CHECK: Your last 2 clicks near ({}, {}) both produced `visual_changed=false`. Check whether an obstructing popup/modal is intercepting clicks (dismiss it via `×` or `Escape` first), or inspect active controls (`inspect_window`), pick a distinct Set-of-Mark `#id`, or double-click directly on the editable canvas/text element instead of nudging the same zero-change toolbar/ribbon spot again.",
                         nx, ny
                     )
                 };

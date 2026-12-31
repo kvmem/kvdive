@@ -1,0 +1,36 @@
+# Created for Windows Package Manager (WinGet) 1.6 schema
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: KVMem.KVDive
+PackageVersion: 0.2.1
+PackageLocale: en-US
+Publisher: KVMem
+PublisherUrl: https://github.com/kvmem
+PublisherSupportUrl: https://github.com/kvmem/kvdive/issues
+Author: KVMem Contributors
+PackageName: KV-Dive
+PackageUrl: https://github.com/kvmem/kvdive
+License: MIT
+LicenseUrl: https://github.com/kvmem/kvdive/blob/main/LICENSE
+Copyright: Copyright (c) KVMem Contributors
+ShortDescription: Native Rust local voice and MCP desktop agent for Windows and Linux.
+Description: >-
+  KV-Dive is a single-binary native Rust desktop agent for Windows and Linux.
+  It combines accessibility-tree grounding (Windows UIA / Linux AT-SPI2),
+  visual servoing, declarative parameterized desktop routines, append-only
+  redacted audit logs with pre-edit file rollback snapshots, and a 16-tool
+  stdio MCP server for Claude Code, Codex CLI, Cursor, and Windsurf.
+Moniker: kv-dive
+Tags:
+- desktop-agent
+- mcp
+- voice-assistant
+- computer-use
+- rust
+- automation
+ReleaseNotesUrl: https://github.com/kvmem/kvdive/releases/tag/v0.2.1
+Documentations:
+- DocumentLabel: Documentation
+  DocumentUrl: https://github.com/kvmem/kvdive/tree/main/docs
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

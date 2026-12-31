@@ -1,0 +1,64 @@
+{
+  "id": "weekly-status-brief",
+  "name": "Weekly Project Status Brief",
+  "description": "Snapshot the previous HTML status brief, compile workspace updates for a target project into a fresh HTML summary, and verify the output file.",
+  "version": "1.0.0",
+  "triggers": [
+    "weekly status brief",
+    "compile weekly status",
+    "generate project status report"
+  ],
+  "params": [
+    {
+      "name": "project_name",
+      "type": "string",
+      "description": "Project title displayed in the status brief header.",
+      "required": true
+    },
+    {
+      "name": "workspace_dir",
+      "type": "path",
+      "description": "Workspace directory containing notes, CSV metrics, and draft summaries.",
+      "default": "~/KV-Dive-Workspace",
+      "required": false
+    },
+    {
+      "name": "output_html",
+      "type": "path",
+      "description": "Destination HTML file for the compiled weekly brief.",
+      "default": "~/KV-Dive-Workspace/weekly-status.html",
+      "required": false
+    },
+    {
+      "name": "max_highlights",
+      "type": "integer",
+      "description": "Maximum number of top highlights to feature in the executive summary.",
+      "default": "5",
+      "required": false
+    }
+  ],
+  "confirm_before_run": true,
+  "steps": [
+    {
+      "kind": "snapshot",
+      "paths": [
+        "{{output_html}}"
+      ]
+    },
+    {
+      "kind": "confirm",
+      "message": "Compile weekly brief for '{{project_name}}' from {{workspace_dir}} into {{output_html}}?"
+    },
+    {
+      "kind": "agent_step",
+      "prompt": "Inspect recent notes and data files in {{workspace_dir}} for project '{{project_name}}', synthesize up to {{max_highlights}} top highlights plus open risks and next steps, and write a clean self-contained HTML report to {{output_html}}.",
+      "timeout_sec": 180
+    },
+    {
+      "kind": "check_file",
+      "path": "{{output_html}}",
+      "must_exist": true,
+      "non_empty": true
+    }
+  ]
+}

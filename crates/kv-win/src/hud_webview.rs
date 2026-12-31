@@ -64,6 +64,44 @@ const TIMER_GUARD_NOACTIVATE: usize = 201;
 // while clicking composer / spotlight / settings inputs still cancels the timer cleanly.
 const NOACTIVATE_GUARD_MS: u32 = 220;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DockCorner {
+    #[default]
+    TopRight,
+    TopLeft,
+    BottomRight,
+    BottomLeft,
+}
+
+impl DockCorner {
+    fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "top_left" | "topleft" | "tl" => Self::TopLeft,
+            "bottom-right" | "bottom_right" | "bottomright" | "br" => Self::BottomRight,
+            "bottom-left" | "bottom_left" | "bottomleft" | "bl" => Self::BottomLeft,
+            _ => Self::TopRight,
+        }
+    }
+}
+
+pub(crate) fn compute_dock_origin(
+    work: [i32; 4],
+    w: i32,
+    h: i32,
+    margin: i32,
+    corner: DockCorner,
+) -> (i32, i32) {
+    let raw = match corner {
+        DockCorner::TopRight => (work[2] - w - margin, work[1] + margin),
+        DockCorner::TopLeft => (work[0] + margin, work[1] + margin),
+        DockCorner::BottomRight => (work[2] - w - margin, work[3] - h - margin),
+        DockCorner::BottomLeft => (work[0] + margin, work[3] - h - margin),
+    };
+    let nx = raw.0.clamp(work[0], (work[2] - w).max(work[0]));
+    let ny = raw.1.clamp(work[1], (work[3] - h).max(work[1]));
+    (nx, ny)
+}
+
 #[derive(Default)]
 struct WebViewGeoState {
     hud_owner_hwnd: isize,
@@ -72,7 +110,9 @@ struct WebViewGeoState {
     w: i32,
     h: i32,
     user_dragged: bool,
+    dock_corner: DockCorner,
     hidden: bool,
+    click_passthrough: bool,
     prev_fg: isize,
 }
 
@@ -157,6 +197,9 @@ enum HostMsg {
     },
     SetTheme {
         theme: String,
+    },
+    SetDockCorner {
+        corner: String,
     },
     CopyText {
         text: String,
@@ -433,7 +476,13 @@ unsafe fn handle_host_message(
                 } else if g.user_dragged {
                     (g.x, g.y)
                 } else {
-                    (work.right - phys_w - margin, work.top + margin)
+                    compute_dock_origin(
+                        [work.left, work.top, work.right, work.bottom],
+                        phys_w,
+                        phys_h,
+                        margin,
+                        g.dock_corner,
+                    )
                 };
                 let nx = raw_x.clamp(work.left, (work.right - phys_w).max(work.left));
                 let ny = raw_y.clamp(work.top, (work.bottom - phys_h).max(work.top));
@@ -562,6 +611,31 @@ unsafe fn handle_host_message(
                 std::mem::size_of_val(&dark_val) as u32,
             );
         }
+        HostMsg::SetDockCorner { corner } => {
+            let parsed = DockCorner::from_str_lossy(&corner);
+            let work = primary_work_area();
+            let margin = (18.0 * base_scale).round() as i32;
+            let (nx, ny, w, h, hidden) = {
+                let mut g = lock_geo();
+                g.dock_corner = parsed;
+                g.user_dragged = false;
+                let (nx, ny) = compute_dock_origin(
+                    [work.left, work.top, work.right, work.bottom],
+                    g.w,
+                    g.h,
+                    margin,
+                    parsed,
+                );
+                g.x = nx;
+                g.y = ny;
+                (nx, ny, g.w, g.h, g.hidden)
+            };
+            let ctrl_ref = ctrl_holder.borrow();
+            apply_window_bounds(hwnd, ctrl_ref.as_ref(), nx, ny, w, h);
+            if hidden {
+                update_hud_screen_rect([0, 0, 0, 0]);
+            }
+        }
         HostMsg::CopyText { text } => {
             let _ = copy_text_to_clipboard(hwnd, &text);
         }
@@ -687,7 +761,9 @@ impl WebViewHudHost {
                 w: init_w,
                 h: init_h,
                 user_dragged: false,
+                dock_corner: DockCorner::TopRight,
                 hidden: false,
+                click_passthrough: false,
                 prev_fg: 0,
             };
         }
@@ -831,21 +907,48 @@ impl WebViewHudHost {
     }
 
     pub unsafe fn set_visible(&self, visible: bool) {
-        let rect = {
+        let (rect, passthrough) = {
             let mut g = lock_geo();
             let want_hidden = !visible;
             if g.hidden == want_hidden {
                 return;
             }
             g.hidden = want_hidden;
-            [g.x, g.y, g.x + g.w, g.y + g.h]
+            ([g.x, g.y, g.x + g.w, g.y + g.h], g.click_passthrough)
         };
         if visible {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             update_hud_screen_rect(rect);
+            if !passthrough {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
         } else {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             update_hud_screen_rect([0, 0, 0, 0]);
+        }
+    }
+
+    /// Temporarily hide the WebView2 host window from Win32 hit-testing while KV-Dive
+    /// dispatches an automated click or drag over the HUD rectangle, preserving logical
+    /// `hidden` state and `HUD_SCREEN_RECT_ATOMIC` so nested guards remain accurate.
+    pub unsafe fn set_click_passthrough(&self, active: bool) {
+        if self.hwnd.0 as isize == 0 {
+            return;
+        }
+        let should_apply = {
+            let mut g = lock_geo();
+            if g.click_passthrough == active {
+                return;
+            }
+            g.click_passthrough = active;
+            !g.hidden
+        };
+        if !should_apply {
+            return;
+        }
+        if active {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        } else {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
@@ -978,5 +1081,32 @@ mod tests {
         ));
         assert!(!should_keep_focusable_on_deactivate(false, 0, cur_pid, 0));
         assert!(!should_keep_focusable_on_deactivate(false, 0, 0, 0));
+    }
+
+    #[test]
+    fn dock_origin_places_window_cleanly_in_all_four_corners() {
+        let work = [0, 0, 1920, 1040];
+        assert_eq!(
+            compute_dock_origin(work, 400, 120, 18, DockCorner::TopRight),
+            (1502, 18)
+        );
+        assert_eq!(
+            compute_dock_origin(work, 400, 120, 18, DockCorner::TopLeft),
+            (18, 18)
+        );
+        assert_eq!(
+            compute_dock_origin(work, 400, 120, 18, DockCorner::BottomRight),
+            (1502, 902)
+        );
+        assert_eq!(
+            compute_dock_origin(work, 400, 120, 18, DockCorner::BottomLeft),
+            (18, 902)
+        );
+        // Negative-origin external monitor
+        let left_work = [-1920, 0, 0, 1040];
+        assert_eq!(
+            compute_dock_origin(left_work, 400, 120, 20, DockCorner::BottomLeft),
+            (-1900, 900)
+        );
     }
 }
