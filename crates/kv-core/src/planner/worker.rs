@@ -867,6 +867,12 @@ fn resolve_workdir(cfg: &WorkerConfig) -> PathBuf {
         .unwrap_or_else(|| home_dir().join("KV-Dive-Workspace"))
 }
 
+/// Resolve the active workspace directory path without creating or opening it.
+pub fn default_workspace_dir(cfg: Option<&WorkerConfig>) -> PathBuf {
+    cfg.map(resolve_workdir)
+        .unwrap_or_else(|| home_dir().join("KV-Dive-Workspace"))
+}
+
 /// Resolve (and ensure existence of) the slow-brain workspace directory and open it
 /// in the system file explorer.
 pub fn open_worker_workspace(cfg: Option<&WorkerConfig>) -> bool {

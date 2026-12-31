@@ -44,7 +44,12 @@ pub struct RuntimeConfigSnapshot {
     pub takeover_enabled: bool,
     pub vad_threshold: f32,
     pub vad_silence_ms: u32,
+    pub vad_adaptive_pause: bool,
+    pub vad_adaptive_grace_ms: u32,
+    pub vad_max_silence_ms: u32,
     pub vad_preroll_ms: u32,
+    pub chatter_guard: bool,
+    pub asr_repair: bool,
     pub voice_mode: String,
     pub echo_suppress: String,
     pub media_guard: String,
@@ -115,8 +120,20 @@ impl RuntimeConfigSnapshot {
     pub fn from_engine_config(cfg: &EngineConfig) -> Self {
         let mut warnings = Vec::new();
         let vad_threshold = env_f32_clamped("DIVE_VAD_THRESHOLD", 0.45, 0.20, 0.90, &mut warnings);
-        let vad_silence_ms = env_u32_clamped("DIVE_VAD_SILENCE_MS", 650, 250, 3000, &mut warnings);
+        let vad_silence_ms = env_u32_clamped("DIVE_VAD_SILENCE_MS", 750, 300, 2500, &mut warnings);
+        let vad_adaptive_pause = env_bool("DIVE_VAD_ADAPTIVE_PAUSE", true);
+        let vad_adaptive_grace_ms =
+            env_u32_clamped("DIVE_VAD_ADAPTIVE_GRACE_MS", 450, 0, 1200, &mut warnings);
+        let vad_max_silence_ms = env_u32_clamped(
+            "DIVE_VAD_MAX_SILENCE_MS",
+            1400,
+            vad_silence_ms,
+            3000,
+            &mut warnings,
+        );
         let vad_preroll_ms = env_u32_clamped("DIVE_VAD_PREROLL_MS", 650, 150, 2000, &mut warnings);
+        let chatter_guard = env_bool("DIVE_CHATTER_GUARD", true);
+        let asr_repair = env_bool("DIVE_ASR_REPAIR", true);
         let vision_window_max =
             env_u32_clamped("DIVE_VISION_WINDOW_MAX", 28, 0, 64, &mut warnings) as usize;
         let visual_followup_edge =
@@ -218,7 +235,12 @@ impl RuntimeConfigSnapshot {
             takeover_enabled: env_bool("DIVE_TAKEOVER", true),
             vad_threshold,
             vad_silence_ms,
+            vad_adaptive_pause,
+            vad_adaptive_grace_ms,
+            vad_max_silence_ms,
             vad_preroll_ms,
+            chatter_guard,
+            asr_repair,
             voice_mode: std::env::var("DIVE_VOICE_MODE")
                 .ok()
                 .filter(|s| !s.trim().is_empty())

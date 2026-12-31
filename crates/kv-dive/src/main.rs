@@ -9,7 +9,7 @@ use cli::audit::{run_audit, run_undo, AuditViewOptions, UndoOptions};
 use cli::eval::{run_eval_server, EvalBackendWrapper, EvalConfirmState};
 use cli::modes::{
     apply_prefs_to_config, env_is_set, find_audio_dir, make_activity_sink, make_kv_metrics_sink,
-    run_chat_mode, run_check, run_mcp_mode, run_mic_mode, run_test_audio,
+    run_chat_mode, run_check, run_mcp_mode, run_mic_mode, run_replay_wav, run_test_audio,
     wire_worker_completion_sink, worker_terminal_env_override,
 };
 use cli::replay::{run_replay, ReplayOptions};
@@ -179,6 +179,10 @@ async fn async_main(args: CliArgs) -> Result<()> {
             PathBuf::from(raw_wav)
         };
         return run_test_audio(&wav_path).await;
+    }
+
+    if let Some(wav_path) = args.replay_wav {
+        return run_replay_wav(&wav_path, args.context_vocab.as_deref()).await;
     }
 
     if let Some(spoken) = args.run {

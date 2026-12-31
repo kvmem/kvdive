@@ -1294,6 +1294,89 @@ impl DesktopEngine {
         self.run_inner(spoken, None).await
     }
 
+    /// Collect dynamic runtime `ScreenVocab` from active/visible window titles, visible
+    /// UIA/AT-SPI control labels (reusing any prewarmed snapshot at zero extra latency),
+    /// session memory entities, and workspace filenames.
+    pub async fn collect_screen_vocab(&self) -> crate::asr_repair::ScreenVocab {
+        let windows = tokio::time::timeout(
+            Duration::from_millis(150),
+            self.backend.list_windows(false, false),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+        let active_win = windows
+            .iter()
+            .find(|w| w.active && !w.min && !w.is_self_window())
+            .cloned();
+
+        let cached_snap = {
+            let pw = self.prewarmed_screen.lock().await;
+            pw.as_ref().and_then(|(_, s)| {
+                let matches_active = active_win
+                    .as_ref()
+                    .map(|w| w.id == s.window_id)
+                    .unwrap_or(true);
+                (matches_active && s.prefilled_at.elapsed() <= Duration::from_secs(15))
+                    .then(|| s.snap.clone())
+            })
+        };
+
+        let uia_snap = match (cached_snap, active_win.as_ref()) {
+            (Some(snap), _) => Some(snap),
+            (None, Some(win)) => tokio::time::timeout(
+                Duration::from_millis(120),
+                self.backend.read_uia(win, 120, 24, false),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok()),
+            (None, None) => None,
+        };
+
+        let mem_terms: Vec<String> = {
+            let mem = self.memory.lock().await;
+            mem.entities()
+                .iter()
+                .take(16)
+                .map(|e| e.label.clone())
+                .collect()
+        };
+
+        let ws_dir = crate::planner::worker::default_workspace_dir(self.cfg.worker.as_ref());
+        let ws_opt = ws_dir.is_dir().then_some(ws_dir);
+
+        crate::asr_repair::ScreenVocab::from_runtime_sources(
+            &windows,
+            uia_snap.as_ref(),
+            ws_opt.as_deref(),
+            &mem_terms,
+        )
+    }
+
+    /// Repair a raw voice ASR transcript against live desktop & workspace context with zero
+    /// LLM latency (`DIVE_ASR_REPAIR=0` opts out).
+    pub async fn repair_asr_with_screen_context(
+        &self,
+        raw: &str,
+    ) -> crate::asr_repair::AsrRepairOutcome {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !crate::asr_repair::asr_repair_enabled_from_env() {
+            return crate::asr_repair::AsrRepairOutcome {
+                raw: trimmed.to_string(),
+                repaired: trimmed.to_string(),
+                planner_text: trimmed.to_string(),
+                stripped_fillers: Vec::new(),
+                token_repairs: Vec::new(),
+                context_hints: Vec::new(),
+            };
+        }
+        let vocab = self.collect_screen_vocab().await;
+        crate::asr_repair::repair_transcript(trimmed, &vocab)
+    }
+
     /// Run one foreground turn with a microphone WAV attached directly to the
     /// OpenAI-compatible Omni request. The ordinary text-only entry point above
     /// remains unchanged for every existing model and caller.

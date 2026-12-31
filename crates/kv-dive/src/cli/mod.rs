@@ -56,6 +56,14 @@ pub struct CliArgs {
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     pub test_audio: Option<String>,
 
+    /// Replay a mono/stereo 16 kHz or 48 kHz WAV through the live VAD + ASR + repair pipeline (prints JSON)
+    #[arg(long, value_name = "PATH")]
+    pub replay_wav: Option<PathBuf>,
+
+    /// Optional comma-separated visible screen/workspace terms for `--replay-wav` ASR repair
+    #[arg(long, value_name = "TERMS")]
+    pub context_vocab: Option<String>,
+
     /// Disable desktop HUD overlay
     #[arg(long)]
     pub headless: bool,
@@ -285,6 +293,20 @@ mod tests {
 
         let g = CliArgs::try_parse_from(["kv-dive", "--test-audio", "sample.wav"]).unwrap();
         assert_eq!(g.test_audio.as_deref(), Some("sample.wav"));
+
+        let rw = CliArgs::try_parse_from([
+            "kv-dive",
+            "--replay-wav",
+            "recording.wav",
+            "--context-vocab",
+            "3. Pending,Status: Draft,Q4_Budget.xlsx",
+        ])
+        .unwrap();
+        assert_eq!(rw.replay_wav, Some(PathBuf::from("recording.wav")));
+        assert_eq!(
+            rw.context_vocab.as_deref(),
+            Some("3. Pending,Status: Draft,Q4_Budget.xlsx")
+        );
 
         let h = CliArgs::try_parse_from([
             "kv-dive",

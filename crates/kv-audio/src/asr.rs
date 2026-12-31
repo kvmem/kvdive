@@ -1,3 +1,7 @@
+use crate::asr_http::{
+    asr_fallback_enabled_from_env, AsrBackendKind, OmniChatBackend, OmniChatConfig,
+    OpenAiAudioBackend, OpenAiAudioConfig,
+};
 use crate::vad::{find_sherpa_lib, SherpaLib, SherpaOfflineApi};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -708,12 +712,56 @@ impl LlamaAsrBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Unified AsrServer facade
+// Unified AsrServer facade (pluggable local ONNX / local GGUF / HTTP backends)
 // ---------------------------------------------------------------------------
+
+enum LocalFallback {
+    SenseVoice(SenseVoiceBackend),
+    #[cfg(test)]
+    Static(String),
+}
+
+impl LocalFallback {
+    async fn ensure_started(&self, force_restart: bool) -> Result<u64> {
+        match self {
+            Self::SenseVoice(sv) => sv.ensure_loaded(force_restart).await,
+            #[cfg(test)]
+            Self::Static(_) => Ok(0),
+        }
+    }
+
+    async fn transcribe(&self, pcm: &[u8], cancel: CancellationToken) -> Result<AsrResult> {
+        match self {
+            Self::SenseVoice(sv) => sv.transcribe(pcm, cancel).await,
+            #[cfg(test)]
+            Self::Static(s) => Ok(AsrResult {
+                text: s.clone(),
+                ms: 1,
+                audio_ms: (pcm.len() / 32) as u64,
+            }),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Self::SenseVoice(sv) => sv.shutdown(),
+            #[cfg(test)]
+            Self::Static(_) => {}
+        }
+    }
+}
 
 enum AsrBackend {
     SenseVoice(SenseVoiceBackend),
     Llama(LlamaAsrBackend),
+    OpenAiAudio {
+        remote: OpenAiAudioBackend,
+        fallback: Option<LocalFallback>,
+    },
+    OmniChat {
+        remote: OmniChatBackend,
+        fallback: Option<LocalFallback>,
+    },
 }
 
 pub struct AsrServer {
@@ -727,37 +775,123 @@ impl AsrServer {
         }
     }
 
-    /// Auto-select in-process SenseVoice-Small INT8 ONNX when present (0 VRAM, ~40-130ms CPU),
-    /// or fall back to Qwen3-ASR via `llama-server` (`DIVE_ASR_BACKEND=sensevoice|qwen3` overrides).
+    /// Construct an `openai-audio` HTTP backend directly (with optional local SenseVoice fallback).
+    pub fn from_openai_audio(cfg: OpenAiAudioConfig, audio_dir: Option<PathBuf>, shared_lib: Option<Arc<SherpaLib>>) -> Self {
+        let fallback = audio_dir.and_then(|dir| {
+            find_sensevoice_assets(&dir).map(|(model_path, tokens_path)| {
+                LocalFallback::SenseVoice(SenseVoiceBackend {
+                    audio_dir: dir,
+                    model_path,
+                    tokens_path,
+                    shared_lib,
+                    handle: Arc::new(StdMutex::new(None)),
+                })
+            })
+        });
+        Self {
+            backend: AsrBackend::OpenAiAudio {
+                remote: OpenAiAudioBackend::new(cfg),
+                fallback,
+            },
+        }
+    }
+
+    /// Construct an `omni-chat` multimodal HTTP backend directly (with optional local SenseVoice fallback).
+    pub fn from_omni_chat(cfg: OmniChatConfig, audio_dir: Option<PathBuf>, shared_lib: Option<Arc<SherpaLib>>) -> Self {
+        let fallback = audio_dir.and_then(|dir| {
+            find_sensevoice_assets(&dir).map(|(model_path, tokens_path)| {
+                LocalFallback::SenseVoice(SenseVoiceBackend {
+                    audio_dir: dir,
+                    model_path,
+                    tokens_path,
+                    shared_lib,
+                    handle: Arc::new(StdMutex::new(None)),
+                })
+            })
+        });
+        Self {
+            backend: AsrBackend::OmniChat {
+                remote: OmniChatBackend::new(cfg),
+                fallback,
+            },
+        }
+    }
+
+    /// Select ASR backend from `DIVE_ASR_BACKEND`:
+    /// - `sensevoice` / default (`auto`): local zero-VRAM SenseVoice-Small INT8 ONNX (or Qwen3 GGUF fallback)
+    /// - `qwen3` / `llama`: local Qwen3-ASR via `llama-server`
+    /// - `openai-audio`: `POST {DIVE_ASR_URL}/v1/audio/transcriptions` multipart WAV (Whisper / Groq / faster-whisper / vLLM)
+    /// - `omni-chat`: `POST {DIVE_ASR_URL}/v1/chat/completions` `input_audio` WAV (Qwen-Omni / MiniCPM-o) with automatic fallback to local SenseVoice
     pub fn from_audio_dir(audio_dir: PathBuf, shared_lib: Option<Arc<SherpaLib>>) -> Self {
-        let pref = std::env::var("DIVE_ASR_BACKEND")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let use_sensevoice = match pref.as_str() {
-            "qwen" | "qwen3" | "llama" => false,
-            "sensevoice" | "sherpa" => true,
-            _ => find_sensevoice_assets(&audio_dir).is_some(),
+        let kind = AsrBackendKind::from_env();
+        let allow_fallback = asr_fallback_enabled_from_env();
+        let make_sensevoice_fallback = |dir: &Path, lib: Option<Arc<SherpaLib>>| -> Option<LocalFallback> {
+            if !allow_fallback {
+                return None;
+            }
+            find_sensevoice_assets(dir).map(|(model_path, tokens_path)| {
+                LocalFallback::SenseVoice(SenseVoiceBackend {
+                    audio_dir: dir.to_path_buf(),
+                    model_path,
+                    tokens_path,
+                    shared_lib: lib,
+                    handle: Arc::new(StdMutex::new(None)),
+                })
+            })
         };
-        if use_sensevoice {
-            if let Some((model_path, tokens_path)) = find_sensevoice_assets(&audio_dir) {
-                return Self {
-                    backend: AsrBackend::SenseVoice(SenseVoiceBackend {
-                        audio_dir,
-                        model_path,
-                        tokens_path,
-                        shared_lib,
-                        handle: Arc::new(StdMutex::new(None)),
-                    }),
-                };
+
+        match kind {
+            AsrBackendKind::OpenAiAudio => {
+                let fallback = make_sensevoice_fallback(&audio_dir, shared_lib);
+                Self {
+                    backend: AsrBackend::OpenAiAudio {
+                        remote: OpenAiAudioBackend::new(OpenAiAudioConfig::from_env()),
+                        fallback,
+                    },
+                }
+            }
+            AsrBackendKind::OmniChat => {
+                let fallback = make_sensevoice_fallback(&audio_dir, shared_lib);
+                Self {
+                    backend: AsrBackend::OmniChat {
+                        remote: OmniChatBackend::new(OmniChatConfig::from_env()),
+                        fallback,
+                    },
+                }
+            }
+            AsrBackendKind::LlamaQwen3 => Self::new(audio_dir.join("gg")),
+            AsrBackendKind::SenseVoice | AsrBackendKind::Auto => {
+                if let Some((model_path, tokens_path)) = find_sensevoice_assets(&audio_dir) {
+                    return Self {
+                        backend: AsrBackend::SenseVoice(SenseVoiceBackend {
+                            audio_dir,
+                            model_path,
+                            tokens_path,
+                            shared_lib,
+                            handle: Arc::new(StdMutex::new(None)),
+                        }),
+                    };
+                }
+                Self::new(audio_dir.join("gg"))
             }
         }
-        Self::new(audio_dir.join("gg"))
+    }
+
+    pub fn backend_kind(&self) -> AsrBackendKind {
+        match &self.backend {
+            AsrBackend::SenseVoice(_) => AsrBackendKind::SenseVoice,
+            AsrBackend::Llama(_) => AsrBackendKind::LlamaQwen3,
+            AsrBackend::OpenAiAudio { .. } => AsrBackendKind::OpenAiAudio,
+            AsrBackend::OmniChat { .. } => AsrBackendKind::OmniChat,
+        }
     }
 
     pub fn backend_name(&self) -> &'static str {
         match &self.backend {
             AsrBackend::SenseVoice(_) => "SenseVoice-Small (CPU ONNX)",
             AsrBackend::Llama(_) => "Qwen3-ASR (llama-server)",
+            AsrBackend::OpenAiAudio { .. } => "OpenAI Audio HTTP",
+            AsrBackend::OmniChat { .. } => "Omni Chat HTTP",
         }
     }
 
@@ -765,6 +899,15 @@ impl AsrServer {
         match &self.backend {
             AsrBackend::SenseVoice(sv) => sv.ensure_loaded(force_restart).await,
             AsrBackend::Llama(ll) => ll.ensure_started(force_restart).await,
+            AsrBackend::OpenAiAudio { fallback, .. } | AsrBackend::OmniChat { fallback, .. } => {
+                // Lazily warm local SenseVoice fallback if present (never fail startup if absent).
+                if let Some(fb) = fallback {
+                    if let Err(e) = fb.ensure_started(force_restart).await {
+                        tracing::debug!("optional local ASR fallback warmup skipped: {}", e);
+                    }
+                }
+                Ok(0)
+            }
         }
     }
 
@@ -774,9 +917,70 @@ impl AsrServer {
         preview: bool,
         cancel: CancellationToken,
     ) -> Result<AsrResult> {
+        self.transcribe_with_prompt(pcm, preview, None, cancel)
+            .await
+    }
+
+    /// Transcribe 16 kHz mono s16le PCM with an optional dynamic context prompt bias
+    /// (forwarded as Whisper `prompt` on `openai-audio` or instruction vocab on `omni-chat`).
+    pub async fn transcribe_with_prompt(
+        &self,
+        pcm: &[u8],
+        preview: bool,
+        prompt_hint: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<AsrResult> {
         match &self.backend {
             AsrBackend::SenseVoice(sv) => sv.transcribe(pcm, cancel).await,
             AsrBackend::Llama(ll) => ll.transcribe(pcm, preview, cancel).await,
+            AsrBackend::OpenAiAudio { remote, fallback } => {
+                // For low-latency rolling previews, use local SenseVoice when available so
+                // preview calls don't incur remote HTTP round-trip cost.
+                if preview {
+                    if let Some(fb) = fallback {
+                        if let Ok(r) = fb.transcribe(pcm, cancel.clone()).await {
+                            return Ok(r);
+                        }
+                    }
+                }
+                match remote.transcribe(pcm, prompt_hint, cancel.clone()).await {
+                    Ok(r) => Ok(r),
+                    Err(e) if !cancel.is_cancelled() => {
+                        if let Some(fb) = fallback {
+                            tracing::warn!(
+                                "openai-audio ASR failed ({}); falling back to local SenseVoice",
+                                e
+                            );
+                            return fb.transcribe(pcm, cancel).await;
+                        }
+                        Err(e)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            AsrBackend::OmniChat { remote, fallback } => {
+                if preview {
+                    if let Some(fb) = fallback {
+                        if let Ok(r) = fb.transcribe(pcm, cancel.clone()).await {
+                            return Ok(r);
+                        }
+                    }
+                }
+                match remote.transcribe(pcm, prompt_hint, cancel.clone()).await {
+                    Ok(r) => Ok(r),
+                    Err(e) if !cancel.is_cancelled() => {
+                        if let Some(fb) = fallback {
+                            tracing::warn!(
+                                "omni-chat ASR failed ({}); falling back to local SenseVoice",
+                                e
+                            );
+                            return fb.transcribe(pcm, cancel).await;
+                        }
+                        Err(e)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         }
     }
 
@@ -784,6 +988,11 @@ impl AsrServer {
         match &self.backend {
             AsrBackend::SenseVoice(sv) => sv.shutdown(),
             AsrBackend::Llama(ll) => ll.shutdown().await,
+            AsrBackend::OpenAiAudio { fallback, .. } | AsrBackend::OmniChat { fallback, .. } => {
+                if let Some(fb) = fallback {
+                    fb.shutdown();
+                }
+            }
         }
     }
 }
@@ -880,5 +1089,75 @@ mod tests {
             std::mem::offset_of!(SherpaOnnxOfflineRecognizerConfig, decoding_method),
             544
         );
+    }
+
+    #[tokio::test]
+    async fn omni_chat_and_openai_audio_fall_back_gracefully_on_http_error() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let omni_srv = AsrServer {
+            backend: AsrBackend::OmniChat {
+                remote: OmniChatBackend::new(OmniChatConfig {
+                    url: format!("http://{}/v1/chat/completions", addr),
+                    model: "qwen-omni".into(),
+                    api_key: None,
+                    prompt: None,
+                    timeout_secs: 4,
+                }),
+                fallback: Some(LocalFallback::Static("本地兜底转写".into())),
+            },
+        };
+        assert_eq!(omni_srv.backend_kind(), AsrBackendKind::OmniChat);
+        assert_eq!(omni_srv.backend_name(), "Omni Chat HTTP");
+        let r1 = omni_srv
+            .transcribe(&vec![0u8; 3200], false, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(r1.text, "本地兜底转写");
+
+        let oai_srv = AsrServer {
+            backend: AsrBackend::OpenAiAudio {
+                remote: OpenAiAudioBackend::new(OpenAiAudioConfig {
+                    url: format!("http://{}/v1/audio/transcriptions", addr),
+                    model: "whisper-1".into(),
+                    api_key: None,
+                    language: None,
+                    prompt: None,
+                    timeout_secs: 4,
+                }),
+                fallback: Some(LocalFallback::Static("本地SenseVoice兜底".into())),
+            },
+        };
+        assert_eq!(oai_srv.backend_kind(), AsrBackendKind::OpenAiAudio);
+        let r2 = oai_srv
+            .transcribe(&vec![0u8; 3200], false, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(r2.text, "本地SenseVoice兜底");
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn asr_backend_kind_parses_all_aliases() {
+        assert_eq!(AsrBackendKind::parse_str(""), AsrBackendKind::Auto);
+        assert_eq!(AsrBackendKind::parse_str("sensevoice"), AsrBackendKind::SenseVoice);
+        assert_eq!(AsrBackendKind::parse_str("qwen3"), AsrBackendKind::LlamaQwen3);
+        assert_eq!(AsrBackendKind::parse_str("openai-audio"), AsrBackendKind::OpenAiAudio);
+        assert_eq!(AsrBackendKind::parse_str("whisper"), AsrBackendKind::OpenAiAudio);
+        assert_eq!(AsrBackendKind::parse_str("omni-chat"), AsrBackendKind::OmniChat);
+        assert_eq!(AsrBackendKind::parse_str("omni"), AsrBackendKind::OmniChat);
     }
 }

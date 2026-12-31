@@ -379,20 +379,579 @@ pub enum VadOutput {
     Final(Vec<u8>),
 }
 
+pub const DEFAULT_VAD_SILENCE_MS: u64 = 750;
+pub const DEFAULT_VAD_ADAPTIVE_GRACE_MS: u64 = 450;
+pub const DEFAULT_VAD_SHORT_UTTERANCE_MS: u64 = 1800;
+pub const DEFAULT_VAD_MAX_SILENCE_MS: u64 = 1400;
+pub const DEFAULT_VAD_PREROLL_MS: usize = 650;
+
+fn parse_env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                default
+            } else {
+                t != "0"
+                    && !t.eq_ignore_ascii_case("false")
+                    && !t.eq_ignore_ascii_case("off")
+                    && !t.eq_ignore_ascii_case("no")
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+/// Configuration for adaptive pause extension inside `UtteranceDetector`.
+///
+/// When enabled, short utterances (`< short_utterance_ms` of active speech) or utterances whose
+/// streaming preview ends with a hesitation/clause-continuation pattern automatically receive
+/// an extra grace window (`grace_ms`, capped so `base_silence_ms + grace <= max_silence_ms`)
+/// before finalizing. Longer completed commands and urgent short stop commands finalize with
+/// zero extra wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptivePauseConfig {
+    pub enabled: bool,
+    pub base_silence_ms: u64,
+    pub grace_ms: u64,
+    pub short_utterance_ms: u64,
+    pub max_silence_ms: u64,
+    pub max_merges: usize,
+}
+
+impl AdaptivePauseConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            base_silence_ms: DEFAULT_VAD_SILENCE_MS,
+            grace_ms: 0,
+            short_utterance_ms: DEFAULT_VAD_SHORT_UTTERANCE_MS,
+            max_silence_ms: DEFAULT_VAD_MAX_SILENCE_MS,
+            max_merges: 0,
+        }
+    }
+
+    pub fn new(base_silence_ms: u64) -> Self {
+        let base = base_silence_ms.clamp(300, 2500);
+        let max_s = DEFAULT_VAD_MAX_SILENCE_MS.max(base);
+        Self {
+            enabled: true,
+            base_silence_ms: base,
+            grace_ms: DEFAULT_VAD_ADAPTIVE_GRACE_MS,
+            short_utterance_ms: DEFAULT_VAD_SHORT_UTTERANCE_MS,
+            max_silence_ms: max_s,
+            max_merges: 3,
+        }
+    }
+
+    pub fn from_env(base_silence_ms: u64) -> Self {
+        let enabled = parse_env_bool("DIVE_VAD_ADAPTIVE_PAUSE", true);
+        let base = base_silence_ms.clamp(300, 2500);
+        let grace_ms = std::env::var("DIVE_VAD_ADAPTIVE_GRACE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_VAD_ADAPTIVE_GRACE_MS)
+            .clamp(0, 1200);
+        let short_utterance_ms = std::env::var("DIVE_VAD_SHORT_UTTERANCE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_VAD_SHORT_UTTERANCE_MS)
+            .clamp(300, 5000);
+        let max_silence_ms = std::env::var("DIVE_VAD_MAX_SILENCE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_VAD_MAX_SILENCE_MS)
+            .clamp(base, 3000);
+        Self {
+            enabled,
+            base_silence_ms: base,
+            grace_ms,
+            short_utterance_ms,
+            max_silence_ms,
+            max_merges: 3,
+        }
+    }
+
+    pub fn effective_grace_ms(&self) -> u64 {
+        if !self.enabled || self.grace_ms == 0 {
+            return 0;
+        }
+        self.grace_ms
+            .min(self.max_silence_ms.saturating_sub(self.base_silence_ms))
+    }
+
+    pub fn effective_grace_frames(&self) -> usize {
+        let ms = self.effective_grace_ms();
+        if ms == 0 {
+            0
+        } else {
+            (ms as usize).div_ceil(32).max(1)
+        }
+    }
+}
+
+/// Complete VAD tuning configuration for `UtteranceDetector::from_sherpa_lib_with_config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VadConfig {
+    pub silence_ms: u64,
+    pub pre_roll_ms: usize,
+    pub rolling_ms: Option<usize>,
+    pub adaptive: AdaptivePauseConfig,
+}
+
+impl VadConfig {
+    pub fn from_env() -> Self {
+        let silence_ms: u64 = std::env::var("DIVE_VAD_SILENCE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(DEFAULT_VAD_SILENCE_MS)
+            .clamp(300, 2500);
+        let pre_roll_ms = std::env::var("DIVE_VAD_PREROLL_MS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(DEFAULT_VAD_PREROLL_MS);
+        let rolling_ms = if std::env::var("DIVE_STREAM_ASR").as_deref() == Ok("0") {
+            None
+        } else {
+            let ms = std::env::var("DIVE_STREAM_ASR_MS")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(960);
+            Some(ms)
+        };
+        let adaptive = AdaptivePauseConfig::from_env(silence_ms);
+        Self {
+            silence_ms,
+            pre_roll_ms,
+            rolling_ms,
+            adaptive,
+        }
+    }
+}
+
+/// Strip punctuation and surrounding whitespace to inspect clean lexical stems.
+fn strip_edge_punctuation(raw: &str) -> &str {
+    raw.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '。' | '，' | ',' | '.' | '！' | '!' | '？' | '?' | '；' | ';' | '：' | ':'
+                    | '、' | '…' | '~' | '～' | '"' | '\'' | '“' | '”' | '‘' | '’' | '(' | ')'
+                    | '（' | '）' | '[' | ']' | '【' | '】' | '-' | '—'
+            )
+    })
+}
+
+/// Returns `true` for urgent short stop/cancel control words that must NEVER wait for
+/// an adaptive pause grace window (keeps voice barge-in instant).
+pub fn is_urgent_short_control(text: &str) -> bool {
+    let clean = strip_edge_punctuation(text).to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "停" | "停下"
+            | "停止"
+            | "停一下"
+            | "别动"
+            | "别动了"
+            | "取消"
+            | "算了"
+            | "不用了"
+            | "不要了"
+            | "stop"
+            | "cancel"
+            | "abort"
+            | "wait"
+    )
+}
+
+/// Returns `true` when an in-progress preview transcript ends with a natural hesitation
+/// or incomplete clause-continuation cue (e.g., `"嗯，接下来是我的一些。"`,
+/// `"呃，帮我把当前这些PPT呃"`, `"open the"`), signaling the speaker is mid-thought.
+pub fn has_continuation_cue(text: &str) -> bool {
+    let clean = strip_edge_punctuation(text);
+    if clean.is_empty() || is_urgent_short_control(clean) {
+        return false;
+    }
+    const ZH_CONTINUATION_SUFFIXES: &[&str] = &[
+        "嗯",
+        "呃",
+        "额",
+        "啊",
+        "那个",
+        "这个",
+        "就是",
+        "然后",
+        "接下来",
+        "并且",
+        "而且",
+        "或者",
+        "但是",
+        "不过",
+        "如果",
+        "因为",
+        "所以",
+        "还有",
+        "另外",
+        "以及",
+        "先把",
+        "再把",
+        "帮我把",
+        "帮我",
+        "给我",
+        "的一些",
+        "一些",
+        "里面",
+        "里的",
+        "里的这",
+        "把",
+        "的",
+        "改成",
+        "换成",
+        "变成",
+        "变成这",
+        "打开这",
+    ];
+    if ZH_CONTINUATION_SUFFIXES
+        .iter()
+        .any(|suf| clean.ends_with(suf))
+    {
+        return true;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if let Some(last_word) = lower.split_whitespace().last() {
+        let lw = strip_edge_punctuation(last_word);
+        if matches!(
+            lw,
+            "uh" | "um"
+                | "er"
+                | "erm"
+                | "and"
+                | "or"
+                | "but"
+                | "to"
+                | "into"
+                | "from"
+                | "with"
+                | "for"
+                | "the"
+                | "a"
+                | "an"
+                | "then"
+                | "so"
+                | "that"
+                | "of"
+                | "in"
+                | "on"
+                | "at"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Non-Command / Filler / Ambient Chatter Guard (hands-free session modes)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatterFilterReason {
+    EmptyOrPunctuation,
+    PureFillerOrInterjection,
+    UltraShortNonCommand,
+    AmbientHallucinationOrExclamation,
+}
+
+impl ChatterFilterReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptyOrPunctuation => "empty_or_punctuation",
+            Self::PureFillerOrInterjection => "pure_filler_or_interjection",
+            Self::UltraShortNonCommand => "ultra_short_non_command",
+            Self::AmbientHallucinationOrExclamation => "ambient_hallucination_or_exclamation",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatterDecision {
+    Allow,
+    Filter(ChatterFilterReason),
+}
+
+impl ChatterDecision {
+    pub fn is_filtered(self) -> bool {
+        matches!(self, Self::Filter(_))
+    }
+
+    pub fn reason(self) -> Option<ChatterFilterReason> {
+        match self {
+            Self::Allow => None,
+            Self::Filter(r) => Some(r),
+        }
+    }
+}
+
+/// Whether the hands-free non-command/filler chatter guard is active (`DIVE_CHATTER_GUARD`, default ON).
+pub fn chatter_guard_enabled_from_env() -> bool {
+    parse_env_bool("DIVE_CHATTER_GUARD", true)
+}
+
+/// Explicit allowlist of genuine short voice control, confirmation, negation, and navigation words
+/// that must NEVER be blocked by the chatter guard.
+pub fn is_protected_short_command(raw: &str) -> bool {
+    let clean = strip_edge_punctuation(raw);
+    if clean.is_empty() {
+        return false;
+    }
+    let compact: String = clean
+        .chars()
+        .filter(|c| !c.is_whitespace() && !is_separator_punct(*c))
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    const PROTECTED_EXACT: &[&str] = &[
+        // Chinese control / confirm / stop / undo / navigation
+        "停", "停下", "停止", "停一下", "别动", "别动了", "取消", "算了", "算了吧", "不用",
+        "不用了", "不要", "不要了", "确认", "确定", "好", "好的", "对", "对的", "是", "是的",
+        "行", "可以", "继续", "撤销", "重做", "重试", "返回", "后退", "前进", "关闭", "打开",
+        "退出", "保存", "发送", "删除", "复制", "粘贴", "剪切", "刷新", "搜索", "截图", "放大",
+        "缩小", "全屏", "静音", "闭麦", "待命", "休眠", "别听了", "不对", "不是", "换一个",
+        "下一页", "上一页", "向下", "向上", "向左", "向右", "左", "右", "上", "下", "快", "慢",
+        "回车", "提交", "跳过", "接受", "拒绝", "同意", "允许",
+        // English control / confirm / stop / undo / navigation
+        "stop", "cancel", "abort", "confirm", "yes", "no", "ok", "okay", "go", "run", "continue",
+        "resume", "undo", "redo", "retry", "back", "close", "open", "save", "send", "delete",
+        "copy", "paste", "cut", "refresh", "search", "mute", "pause", "wait", "next", "prev",
+        "previous", "up", "down", "left", "right", "help", "sleep", "standby", "exit", "quit",
+        "enter", "submit", "skip", "accept", "reject", "allow", "deny",
+    ];
+    if PROTECTED_EXACT.contains(&compact.as_str()) {
+        return true;
+    }
+    // Also allow protected keyword prefixed by a single hesitation filler like "嗯，好" / "呃，停"
+    for prefix in ["嗯", "呃", "额", "啊", "哦"] {
+        if let Some(rest) = compact.strip_prefix(prefix) {
+            if !rest.is_empty() && PROTECTED_EXACT.contains(&rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_separator_punct(c: char) -> bool {
+    matches!(
+        c,
+        '。' | '，' | ',' | '.' | '！' | '!' | '？' | '?' | '；' | ';' | '：' | ':' | '、'
+            | '…' | '~' | '～' | '"' | '\'' | '“' | '”' | '‘' | '’' | '(' | ')' | '（' | '）'
+            | '[' | ']' | '【' | '】' | '-' | '—' | '/' | '\\'
+    )
+}
+
+fn is_pure_filler_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        // Chinese fillers / sighs / exclamations
+        "嗯" | "嗯嗯" | "嗯嗯嗯" | "嗯哼" | "嗯啊" | "呃" | "呃呃" | "额" | "额额" | "啊"
+            | "啊啊" | "啊啊啊" | "哦" | "哦哦" | "噢" | "噢噢" | "唉" | "唉呀" | "哎"
+            | "哎呀" | "哎哟" | "哎呦" | "诶" | "欸" | "嘿" | "嘿嘿" | "哈" | "哈哈"
+            | "哈哈哈" | "呵" | "呵呵" | "嘶" | "嘘" | "哼" | "呜" | "哇" | "哇塞" | "呀"
+            | "哟" | "喂" | "呐" | "嘛" | "啦" | "呢" | "吧" | "咯" | "呗" | "咳" | "咳咳"
+            | "那个" | "就是" | "然后" | "这个" | "好吧" | "行吧" | "卧槽" | "我去"
+            | "我擦" | "天哪" | "不是吧"
+            // English fillers / sighs / ambient interjections
+            // Note: "yes", "no", "ok", "okay" are intentionally PROTECTED, not filtered.
+            | "uh" | "um" | "umm" | "er" | "erm" | "ah" | "ahh" | "oh" | "ooh" | "hm" | "hmm"
+            | "hmmm" | "mm" | "mmm" | "mhm" | "uhh" | "uhhuh" | "huh" | "ugh" | "sigh"
+            | "yeah" | "yea" | "yep" | "yup" | "nah" | "nope" | "hey" | "yo" | "wow" | "whoa"
+            | "oops" | "oof" | "meh" | "ha" | "haha" | "hahaha" | "lol" | "well" | "like"
+            | "so" | "actually" | "basically"
+    )
+}
+
+fn contains_command_action_cue(text: &str) -> bool {
+    const ACTION_CUES: &[&str] = &[
+        "打开", "关闭", "关掉", "启动", "切换", "搜索", "查", "找", "看", "写", "改", "换",
+        "删", "保存", "发送", "新建", "创建", "复制", "粘贴", "点击", "点", "按", "输入",
+        "滚动", "滑", "翻页", "截图", "运行", "执行", "帮我", "请", "把", "调", "设", "装",
+        "下载", "上传", "整理", "总结", "翻译", "解释", "生成", "画", "做", "算", "问",
+    ];
+    ACTION_CUES.iter().any(|k| text.contains(k))
+}
+
+fn is_ambient_hallucination_or_exclamation(clean: &str, compact_lower: &str) -> bool {
+    // Common ASR subtitle/silence hallucinations and short non-command self-talk exclamations
+    const EXACT_CHATTER: &[&str] = &[
+        "拉完了我",
+        "拉完了",
+        "完了我",
+        "完了完了",
+        "累死我了",
+        "吓死我了",
+        "笑死我了",
+        "真是的",
+        "啥玩意",
+        "啥玩意儿",
+        "什么鬼",
+        "搞什么",
+        "谢谢观看",
+        "感谢观看",
+        "感谢收看",
+        "请订阅",
+        "请点赞",
+        "字幕由",
+        "thankyouforwatching",
+        "thanksforwatching",
+        "pleasesubscribe",
+        "subscribetomychannel",
+        "you",
+        "bye",
+        "byebye",
+    ];
+    if EXACT_CHATTER.contains(&compact_lower) {
+        return true;
+    }
+    let lower = clean.to_ascii_lowercase();
+    lower.starts_with("thank you for watching")
+        || lower.starts_with("thanks for watching")
+        || lower.starts_with("subscribe to ")
+        || clean.starts_with("字幕由")
+        || clean.starts_with("感谢收看")
+        || clean.starts_with("谢谢观看")
+}
+
+/// Evaluate whether a hands-free transcript is ambient chatter/filler/sigh that should be
+/// suppressed rather than dispatched as a live desktop command.
+///
+/// - `audio_ms`: captured audio duration in ms (pass `0` if unknown).
+/// - `rms`: normalized RMS energy in `0.0..=1.0` (pass `1.0` if unknown).
+pub fn evaluate_chatter_guard(text: &str, audio_ms: u64, rms: f32) -> ChatterDecision {
+    let clean = strip_edge_punctuation(text);
+    if clean.is_empty() {
+        return ChatterDecision::Filter(ChatterFilterReason::EmptyOrPunctuation);
+    }
+
+    // Rule 0 (Highest priority): NEVER block protected short control / confirm / cancel words!
+    if is_protected_short_command(clean) {
+        return ChatterDecision::Allow;
+    }
+
+    // Check if the utterance is purely whitespace/punctuation-delimited fillers/interjections
+    // (e.g., "嗯", "嗯...", "Yeah.", "uh um", "啊，呃...").
+    let tokens: Vec<&str> = clean
+        .split(|c: char| c.is_whitespace() || is_separator_punct(c))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return ChatterDecision::Filter(ChatterFilterReason::EmptyOrPunctuation);
+    }
+    if tokens.iter().all(|t| is_pure_filler_token(t)) {
+        return ChatterDecision::Filter(ChatterFilterReason::PureFillerOrInterjection);
+    }
+
+    let compact_lower: String = tokens.join("").to_ascii_lowercase();
+    if is_pure_filler_token(&compact_lower) {
+        return ChatterDecision::Filter(ChatterFilterReason::PureFillerOrInterjection);
+    }
+
+    // Known ambient hallucinations / non-command self-talk exclamations
+    if is_ambient_hallucination_or_exclamation(clean, &compact_lower) {
+        return ChatterDecision::Filter(ChatterFilterReason::AmbientHallucinationOrExclamation);
+    }
+
+    // Strip leading/trailing pure filler tokens to measure substantive content length
+    let mut start = 0usize;
+    let mut end = tokens.len();
+    while start < end && is_pure_filler_token(tokens[start]) {
+        start += 1;
+    }
+    while end > start && is_pure_filler_token(tokens[end - 1]) {
+        end -= 1;
+    }
+    if start >= end {
+        return ChatterDecision::Filter(ChatterFilterReason::PureFillerOrInterjection);
+    }
+    let core_tokens = &tokens[start..end];
+    let core_joined = core_tokens.join(" ");
+    let core_compact: String = core_tokens.concat();
+    let core_chars = core_compact.chars().count();
+    let has_cjk = core_compact
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+
+    // Ultra-short non-command fragments (< 3 meaningful chars for CJK, or single short non-command
+    // Latin token < 4 chars) that did not match the protected control allowlist.
+    if has_cjk {
+        if core_chars < 3 && !contains_command_action_cue(&core_compact) {
+            return ChatterDecision::Filter(ChatterFilterReason::UltraShortNonCommand);
+        }
+        // Very brief low-energy mic bump / ambient murmur hallucination (<= 4 CJK chars,
+        // no command verb/action cue, very short audio < 550ms and quiet RMS < 0.015).
+        if audio_ms > 0
+            && audio_ms < 550
+            && rms < 0.015
+            && core_chars <= 4
+            && !contains_command_action_cue(&core_compact)
+        {
+            return ChatterDecision::Filter(ChatterFilterReason::AmbientHallucinationOrExclamation);
+        }
+    } else {
+        // Pure Latin / ASCII utterance
+        if core_tokens.len() == 1 && core_chars < 4 {
+            return ChatterDecision::Filter(ChatterFilterReason::UltraShortNonCommand);
+        }
+        if audio_ms > 0 && audio_ms < 450 && rms < 0.012 && core_tokens.len() == 1 {
+            return ChatterDecision::Filter(ChatterFilterReason::AmbientHallucinationOrExclamation);
+        }
+    }
+
+    let _ = core_joined;
+    ChatterDecision::Allow
+}
+
+struct PendingSegment {
+    pcm: Vec<u8>,
+    start_sample: usize,
+    end_sample: usize,
+    speech_end_global: usize,
+    active_speech_samples: usize,
+    grace_remaining_frames: usize,
+    merges: usize,
+}
+
+struct ContinuedPrefix {
+    pcm: Vec<u8>,
+    start_sample: usize,
+    end_sample: usize,
+    active_speech_samples: usize,
+    merges: usize,
+}
+
 /// Exact Rust port of `audio/detect.cjs`: dual-threshold Silero VAD with
-/// 650ms pre-roll, rolling snapshots, and trailing RMS silence walkback.
+/// 650ms pre-roll, rolling snapshots, trailing RMS silence walkback,
+/// and adaptive pause extension for natural human speech.
 pub struct UtteranceDetector {
     preview: Option<Box<dyn VadBackend>>,
     final_vad: Box<dyn VadBackend>,
     pre_roll_samples: usize,
     rolling_enabled: bool,
     rolling_period: usize,
+    adaptive: AdaptivePauseConfig,
     history_frames: VecDeque<Vec<u8>>,
     history_base_sample: usize,
     last_final_end: usize,
     prev_speech: bool,
+    utterance_open: bool,
     leftover: Vec<u8>,
     rolling_frames: VecDeque<Vec<u8>>,
+    pending_final: Option<PendingSegment>,
+    continued_prefix: Option<ContinuedPrefix>,
+    last_preview_text: Option<String>,
+    last_final_span: (usize, usize),
+    last_final_merges: usize,
+    total_adaptive_merges: usize,
 }
 
 impl UtteranceDetector {
@@ -413,13 +972,56 @@ impl UtteranceDetector {
             pre_roll_samples,
             rolling_enabled,
             rolling_period: period,
+            adaptive: AdaptivePauseConfig::disabled(),
             history_frames: VecDeque::with_capacity(904),
             history_base_sample: 0,
             last_final_end: 0,
             prev_speech: false,
+            utterance_open: false,
             leftover: Vec::new(),
             rolling_frames: VecDeque::new(),
+            pending_final: None,
+            continued_prefix: None,
+            last_preview_text: None,
+            last_final_span: (0, 0),
+            last_final_merges: 0,
+            total_adaptive_merges: 0,
         }
+    }
+
+    /// Enable or configure adaptive pause extension on this detector.
+    pub fn with_adaptive_pause(mut self, adaptive: AdaptivePauseConfig) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+
+    /// Feed back the latest streaming/candidate preview transcript so adaptive pause
+    /// extension can grant extra grace on hesitation/clause-continuation endings and
+    /// finalize immediately on urgent short stop words.
+    pub fn set_last_preview_text(&mut self, text: Option<String>) {
+        self.last_preview_text = text.and_then(|s| {
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        });
+    }
+
+    /// Sample span `(start_sample, end_sample)` at 16 kHz of the most recently emitted `Final`.
+    pub fn last_final_span_samples(&self) -> (usize, usize) {
+        self.last_final_span
+    }
+
+    /// Number of pause-extension merges folded into the most recently emitted `Final`.
+    pub fn last_final_merge_count(&self) -> usize {
+        self.last_final_merges
+    }
+
+    /// Cumulative number of pause-extension merges across the detector's lifetime.
+    pub fn total_adaptive_merges(&self) -> usize {
+        self.total_adaptive_merges
+    }
+
+    pub fn adaptive_config(&self) -> AdaptivePauseConfig {
+        self.adaptive
     }
 
     pub fn from_sherpa(audio_dir: &Path) -> Result<Self> {
@@ -434,83 +1036,154 @@ impl UtteranceDetector {
     }
 
     pub fn from_sherpa_lib(lib: Arc<SherpaLib>, audio_dir: &Path) -> Result<Self> {
+        Self::from_sherpa_lib_with_config(lib, audio_dir, VadConfig::from_env())
+    }
+
+    pub fn from_sherpa_lib_with_config(
+        lib: Arc<SherpaLib>,
+        audio_dir: &Path,
+        cfg: VadConfig,
+    ) -> Result<Self> {
         let model = audio_dir.join("silero_vad.onnx");
         if !model.is_file() {
             return Err(anyhow!("silero_vad.onnx not found at {}", model.display()));
         }
-        let silence_ms: u64 = std::env::var("DIVE_VAD_SILENCE_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(650)
-            .clamp(350, 2000);
-        let silence_sec: f32 = silence_ms as f32 / 1000.0;
+        let silence_sec: f32 = cfg.silence_ms.clamp(300, 2500) as f32 / 1000.0;
         let preview_sec = (silence_sec - (10.0 * 512.0 / 16000.0)).max(0.25);
         let preview = Box::new(SherpaVad::new(lib.clone(), &model, preview_sec)?);
         let final_vad = Box::new(SherpaVad::new(lib, &model, silence_sec)?);
-        let pre_roll_ms = std::env::var("DIVE_VAD_PREROLL_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(650);
-        let rolling = if std::env::var("DIVE_STREAM_ASR").as_deref() == Ok("0") {
-            None
-        } else {
-            let ms = std::env::var("DIVE_STREAM_ASR_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(960);
-            Some(ms)
-        };
-        Ok(Self::new(Some(preview), final_vad, pre_roll_ms, rolling))
+        Ok(
+            Self::new(Some(preview), final_vad, cfg.pre_roll_ms, cfg.rolling_ms)
+                .with_adaptive_pause(cfg.adaptive),
+        )
     }
 
-    fn slice_history(&self, from: usize, to: usize) -> Vec<u8> {
-        if from >= to || from < self.history_base_sample {
+    fn slice_history_from_parts(
+        hist: &VecDeque<Vec<u8>>,
+        base: usize,
+        from: usize,
+        to: usize,
+    ) -> Vec<u8> {
+        if from >= to || from < base {
             return Vec::new();
         }
-        let f0 = (from - self.history_base_sample) / 512;
-        let f1 = (to - 1 - self.history_base_sample) / 512;
+        let f0 = (from - base) / 512;
+        let f1 = (to - 1 - base) / 512;
         let mut out = Vec::with_capacity((to - from) * 2);
         for f in f0..=f1 {
-            let Some(chunk) = self.history_frames.get(f) else {
+            let Some(chunk) = hist.get(f) else {
                 return Vec::new();
             };
-            let s = if f == f0 {
-                (from - self.history_base_sample) % 512
-            } else {
-                0
-            };
-            let e = if f == f1 {
-                to - self.history_base_sample - f * 512
-            } else {
-                512
-            };
+            let s = if f == f0 { (from - base) % 512 } else { 0 };
+            let e = if f == f1 { to - base - f * 512 } else { 512 };
             out.extend_from_slice(&chunk[s * 2..e * 2]);
         }
         out
     }
 
-    fn drain_one(
+    fn slice_history(&self, from: usize, to: usize) -> Vec<u8> {
+        Self::slice_history_from_parts(&self.history_frames, self.history_base_sample, from, to)
+    }
+
+    /// Measure `(active_speech_samples, speech_end_local_padded)` for a popped VAD segment.
+    fn measure_segment_speech(samples: &[f32]) -> (usize, usize) {
+        let len = samples.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        let mut speech_start = 0usize;
+        let mut pos = 0usize;
+        while pos + 512 <= len {
+            let sum: f32 = samples[pos..pos + 512].iter().map(|x| x * x).sum();
+            if (sum / 512.0).sqrt() > 0.012 {
+                speech_start = pos;
+                break;
+            }
+            pos += 512;
+            speech_start = pos;
+        }
+
+        let mut speech_end_raw = len;
+        let mut speech_end_padded = len;
+        let mut p = len;
+        while p >= 512 {
+            let sum: f32 = samples[p - 512..p].iter().map(|x| x * x).sum();
+            if (sum / 512.0).sqrt() > 0.015 {
+                speech_end_raw = p;
+                speech_end_padded = len.min(p + 1024);
+                break;
+            }
+            speech_end_raw = p - 512;
+            speech_end_padded = p - 512;
+            p -= 512;
+        }
+        let active = speech_end_raw.saturating_sub(speech_start);
+        (active, speech_end_padded.max(512.min(len)))
+    }
+
+    fn compute_grace_frames(&self, active_speech_samples: usize, merges: usize) -> usize {
+        if !self.adaptive.enabled {
+            return 0;
+        }
+        let grace_frames = self.adaptive.effective_grace_frames();
+        if grace_frames == 0 || merges >= self.adaptive.max_merges {
+            return 0;
+        }
+        // Cap total merged speech to ~18 s so long monologues still dispatch promptly.
+        if active_speech_samples >= 18 * 16_000 {
+            return 0;
+        }
+        if let Some(ref preview) = self.last_preview_text {
+            if is_urgent_short_control(preview) {
+                return 0;
+            }
+            if has_continuation_cue(preview) {
+                return grace_frames;
+            }
+        }
+        let active_ms = (active_speech_samples as u64) / 16;
+        if active_ms < self.adaptive.short_utterance_ms {
+            return grace_frames;
+        }
+        0
+    }
+
+    fn finalize_pending(&mut self, pending: PendingSegment) -> Vec<u8> {
+        self.last_final_end = self.last_final_end.max(pending.speech_end_global);
+        self.last_final_span = (pending.start_sample, pending.end_sample);
+        self.last_final_merges = pending.merges;
+        self.utterance_open = false;
+        self.last_preview_text = None;
+        pending.pcm
+    }
+
+    /// Emit any pending adaptive-pause utterance immediately (e.g. at EOF of an offline WAV).
+    pub fn flush_pending(&mut self) -> Option<Vec<u8>> {
+        let pending = self.pending_final.take()?;
+        Some(self.finalize_pending(pending))
+    }
+
+    fn drain_preview_segments(
         vad: &mut dyn VadBackend,
+        history_frames: &VecDeque<Vec<u8>>,
         history_base_sample: usize,
         pre_roll_samples: usize,
-        last_final_end: &mut usize,
-        is_final: bool,
-        slice_fn: &dyn Fn(usize, usize) -> Vec<u8>,
+        last_final_end: usize,
     ) -> Vec<Vec<u8>> {
         let mut emitted = Vec::new();
         while let Some(seg) = vad.pop_segment() {
-            let mut body = Vec::with_capacity(seg.samples.len() * 2);
+            let mut pcm = Vec::with_capacity(seg.samples.len() * 2);
             for &s in &seg.samples {
                 let v = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
-                body.extend_from_slice(&v.to_le_bytes());
+                pcm.extend_from_slice(&v.to_le_bytes());
             }
-            let mut pcm = body;
             if seg.start > 0 && pre_roll_samples > 0 {
                 let from = history_base_sample
-                    .max(*last_final_end)
+                    .max(last_final_end)
                     .max(seg.start.saturating_sub(pre_roll_samples));
                 if from < seg.start {
-                    let prefix = slice_fn(from, seg.start);
+                    let prefix =
+                        Self::slice_history_from_parts(history_frames, history_base_sample, from, seg.start);
                     if !prefix.is_empty() {
                         let mut joined = Vec::with_capacity(prefix.len() + pcm.len());
                         joined.extend_from_slice(&prefix);
@@ -518,20 +1191,6 @@ impl UtteranceDetector {
                         pcm = joined;
                     }
                 }
-            }
-            if is_final {
-                let mut speech_end = seg.samples.len();
-                let mut p = seg.samples.len();
-                while p >= 512 {
-                    let sum: f32 = seg.samples[p - 512..p].iter().map(|x| x * x).sum();
-                    if (sum / 512.0).sqrt() > 0.015 {
-                        speech_end = seg.samples.len().min(p + 1024);
-                        break;
-                    }
-                    speech_end = p - 512;
-                    p -= 512;
-                }
-                *last_final_end = (*last_final_end).max(seg.start + speech_end.max(512));
             }
             emitted.push(pcm);
         }
@@ -565,41 +1224,42 @@ impl UtteranceDetector {
             self.final_vad.accept_waveform(&frame);
 
             let speech = self.final_vad.is_detected();
-            if speech && !self.prev_speech {
-                events.push(VadOutput::SpeechStart);
+
+            // If we were waiting in an adaptive grace window and speech resumed, promote the
+            // pending utterance into `continued_prefix` so the resumed clause stitches seamlessly
+            // without emitting a duplicate `SpeechStart`.
+            if speech {
+                if let Some(pending) = self.pending_final.take() {
+                    self.continued_prefix = Some(ContinuedPrefix {
+                        pcm: pending.pcm,
+                        start_sample: pending.start_sample,
+                        end_sample: pending.end_sample,
+                        active_speech_samples: pending.active_speech_samples,
+                        merges: pending.merges + 1,
+                    });
+                }
+                if !self.utterance_open {
+                    self.utterance_open = true;
+                    self.last_preview_text = None;
+                    events.push(VadOutput::SpeechStart);
+                }
             }
 
             if let Some(preview) = self.preview.as_mut() {
-                let base = self.history_base_sample;
-                let pre = self.pre_roll_samples;
-                let hist_ref = &self.history_frames;
-                let slicer = |from: usize, to: usize| -> Vec<u8> {
-                    if from >= to || from < base {
-                        return Vec::new();
-                    }
-                    let f0 = (from - base) / 512;
-                    let f1 = (to - 1 - base) / 512;
-                    let mut out = Vec::with_capacity((to - from) * 2);
-                    for f in f0..=f1 {
-                        let Some(c) = hist_ref.get(f) else {
-                            return Vec::new();
-                        };
-                        let s = if f == f0 { (from - base) % 512 } else { 0 };
-                        let e = if f == f1 { to - base - f * 512 } else { 512 };
-                        out.extend_from_slice(&c[s * 2..e * 2]);
-                    }
-                    out
-                };
-                let mut dummy_end = self.last_final_end;
-                let cand =
-                    Self::drain_one(preview.as_mut(), base, pre, &mut dummy_end, false, &slicer);
+                let cand = Self::drain_preview_segments(
+                    preview.as_mut(),
+                    &self.history_frames,
+                    self.history_base_sample,
+                    self.pre_roll_samples,
+                    self.last_final_end,
+                );
                 for pcm in cand {
                     events.push(VadOutput::Candidate(pcm));
                 }
             }
 
             if self.rolling_enabled {
-                if !speech && self.prev_speech {
+                if !speech && self.prev_speech && self.pending_final.is_none() {
                     self.rolling_frames.clear();
                 }
                 if !speech && self.rolling_frames.len() >= 20 {
@@ -626,37 +1286,113 @@ impl UtteranceDetector {
 
             self.prev_speech = speech;
 
-            let base = self.history_base_sample;
-            let pre = self.pre_roll_samples;
-            let hist_ref = &self.history_frames;
-            let slicer = |from: usize, to: usize| -> Vec<u8> {
-                if from >= to || from < base {
-                    return Vec::new();
+            let mut popped_this_frame = false;
+            while let Some(seg) = self.final_vad.pop_segment() {
+                popped_this_frame = true;
+                // If an earlier segment was still parked in `pending_final`, stitch into it.
+                if let Some(pending) = self.pending_final.take() {
+                    self.continued_prefix = Some(ContinuedPrefix {
+                        pcm: pending.pcm,
+                        start_sample: pending.start_sample,
+                        end_sample: pending.end_sample,
+                        active_speech_samples: pending.active_speech_samples,
+                        merges: pending.merges + 1,
+                    });
                 }
-                let f0 = (from - base) / 512;
-                let f1 = (to - 1 - base) / 512;
-                let mut out = Vec::with_capacity((to - from) * 2);
-                for f in f0..=f1 {
-                    let Some(c) = hist_ref.get(f) else {
-                        return Vec::new();
+
+                let (seg_active, speech_end_padded) = Self::measure_segment_speech(&seg.samples);
+                let seg_end_sample = seg.start + seg.samples.len();
+                let speech_end_global = seg.start + speech_end_padded;
+
+                let mut body = Vec::with_capacity(seg.samples.len() * 2);
+                for &s in &seg.samples {
+                    let v = (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                    body.extend_from_slice(&v.to_le_bytes());
+                }
+
+                let (pcm, start_sample, active_speech_samples, merges) =
+                    if let Some(prefix) = self.continued_prefix.take() {
+                        let mut merged = prefix.pcm;
+                        if seg.start > prefix.end_sample {
+                            let gap = self.slice_history(prefix.end_sample, seg.start);
+                            merged.extend_from_slice(&gap);
+                            merged.extend_from_slice(&body);
+                        } else {
+                            let overlap_samples = prefix.end_sample - seg.start;
+                            let skip_bytes = (overlap_samples * 2).min(body.len());
+                            merged.extend_from_slice(&body[skip_bytes..]);
+                        }
+                        self.total_adaptive_merges += 1;
+                        (
+                            merged,
+                            prefix.start_sample,
+                            prefix.active_speech_samples + seg_active,
+                            prefix.merges,
+                        )
+                    } else {
+                        let mut pcm = body;
+                        let mut start_s = seg.start;
+                        if seg.start > 0 && self.pre_roll_samples > 0 {
+                            let from = self
+                                .history_base_sample
+                                .max(self.last_final_end)
+                                .max(seg.start.saturating_sub(self.pre_roll_samples));
+                            if from < seg.start {
+                                let prefix = self.slice_history(from, seg.start);
+                                if !prefix.is_empty() {
+                                    let mut joined = Vec::with_capacity(prefix.len() + pcm.len());
+                                    joined.extend_from_slice(&prefix);
+                                    joined.extend_from_slice(&pcm);
+                                    pcm = joined;
+                                    start_s = from;
+                                }
+                            }
+                        }
+                        (pcm, start_s, seg_active, 0)
                     };
-                    let s = if f == f0 { (from - base) % 512 } else { 0 };
-                    let e = if f == f1 { to - base - f * 512 } else { 512 };
-                    out.extend_from_slice(&c[s * 2..e * 2]);
+
+                let grace_frames = self.compute_grace_frames(active_speech_samples, merges);
+                if grace_frames > 0 {
+                    self.pending_final = Some(PendingSegment {
+                        pcm,
+                        start_sample,
+                        end_sample: seg_end_sample,
+                        speech_end_global,
+                        active_speech_samples,
+                        grace_remaining_frames: grace_frames,
+                        merges,
+                    });
+                } else {
+                    let finalized = self.finalize_pending(PendingSegment {
+                        pcm,
+                        start_sample,
+                        end_sample: seg_end_sample,
+                        speech_end_global,
+                        active_speech_samples,
+                        grace_remaining_frames: 0,
+                        merges,
+                    });
+                    events.push(VadOutput::Final(finalized));
                 }
-                out
-            };
-            let finals = Self::drain_one(
-                self.final_vad.as_mut(),
-                base,
-                pre,
-                &mut self.last_final_end,
-                true,
-                &slicer,
-            );
-            for pcm in finals {
-                events.push(VadOutput::Final(pcm));
             }
+
+            // Tick down any parked adaptive-pause segment on silent frames.
+            if !popped_this_frame && !speech {
+                let expired = if let Some(ref mut pending) = self.pending_final {
+                    pending.grace_remaining_frames =
+                        pending.grace_remaining_frames.saturating_sub(1);
+                    pending.grace_remaining_frames == 0
+                } else {
+                    false
+                };
+                if expired {
+                    if let Some(pending) = self.pending_final.take() {
+                        let finalized = self.finalize_pending(pending);
+                        events.push(VadOutput::Final(finalized));
+                    }
+                }
+            }
+
             pos += 1024;
         }
         self.leftover = buf[pos..].to_vec();
@@ -670,10 +1406,15 @@ impl UtteranceDetector {
     pub fn flush_silence_reset(&mut self) {
         self.leftover.clear();
         self.rolling_frames.clear();
+        self.pending_final = None;
+        self.continued_prefix = None;
+        self.last_preview_text = None;
         let quiet = [0u8; 1024];
-        // Up to 70 x 32ms (~2.24s) covers the maximum configurable DIVE_VAD_SILENCE_MS (2000ms).
-        for _ in 0..70 {
+        // Up to 80 x 32ms (~2.56s) covers the maximum configurable DIVE_VAD_SILENCE_MS (2500ms).
+        for _ in 0..80 {
             let any_detected = self.prev_speech
+                || self.utterance_open
+                || self.pending_final.is_some()
                 || self.final_vad.is_detected()
                 || self.preview.as_ref().is_some_and(|p| p.is_detected());
             if !any_detected {
@@ -682,6 +1423,10 @@ impl UtteranceDetector {
             let _ = self.feed(&quiet);
         }
         self.prev_speech = false;
+        self.utterance_open = false;
+        self.pending_final = None;
+        self.continued_prefix = None;
+        self.last_preview_text = None;
         self.rolling_frames.clear();
     }
 }
@@ -786,5 +1531,235 @@ mod tests {
         let pcm = final_pcm.expect("expected final utterance");
         // 3 loud + 4 trailing quiet = 7 frames + 2 frames pre-roll = 9 frames = 9216 bytes
         assert_eq!(pcm.len(), 9 * 1024);
+    }
+
+    #[test]
+    fn adaptive_pause_merges_short_utterance_across_natural_hesitation_without_duplicate_start() {
+        let adaptive = AdaptivePauseConfig {
+            enabled: true,
+            base_silence_ms: 450,
+            grace_ms: 160, // 5 frames of extra grace
+            short_utterance_ms: 1800,
+            max_silence_ms: 1400,
+            max_merges: 3,
+        };
+        let mut det = UtteranceDetector::new(
+            Some(Box::new(EnergyMockVad::new(2))),
+            Box::new(EnergyMockVad::new(4)),
+            64,
+            None,
+        )
+        .with_adaptive_pause(adaptive);
+
+        let quiet = vec![0u8; 1024];
+        let loud: Vec<u8> = (0..512).flat_map(|_| (12000i16).to_le_bytes()).collect();
+
+        let mut starts = 0usize;
+        let mut finals = Vec::new();
+        let feed_frames =
+            |det: &mut UtteranceDetector, frame: &[u8], count: usize, starts: &mut usize, finals: &mut Vec<Vec<u8>>| {
+                for _ in 0..count {
+                    for ev in det.feed(frame) {
+                        match ev {
+                            VadOutput::SpeechStart => *starts += 1,
+                            VadOutput::Final(b) => finals.push(b),
+                            _ => {}
+                        }
+                    }
+                }
+            };
+
+        // 4 quiet -> 6 loud (192ms < 1800ms) -> 6 quiet (exceeds base 4, inside 4+5 grace!) -> 6 loud -> 12 quiet
+        feed_frames(&mut det, &quiet, 4, &mut starts, &mut finals);
+        feed_frames(&mut det, &loud, 6, &mut starts, &mut finals);
+        feed_frames(&mut det, &quiet, 6, &mut starts, &mut finals);
+        assert!(finals.is_empty(), "should still be holding inside grace window");
+
+        feed_frames(&mut det, &loud, 6, &mut starts, &mut finals);
+        feed_frames(&mut det, &quiet, 12, &mut starts, &mut finals);
+
+        assert_eq!(starts, 1, "merged utterance must emit exactly one SpeechStart");
+        assert_eq!(finals.len(), 1, "hesitation pause must merge into a single Final");
+        assert_eq!(det.last_final_merge_count(), 1);
+        assert_eq!(det.total_adaptive_merges(), 1);
+        // Combined PCM must contain pre-roll (2) + 6 loud + 6 gap + 6 loud + 4 trailing = 24 frames
+        assert_eq!(finals[0].len(), 24 * 1024);
+    }
+
+    #[test]
+    fn adaptive_pause_finalizes_long_completed_utterance_and_urgent_stop_immediately() {
+        let adaptive = AdaptivePauseConfig {
+            enabled: true,
+            base_silence_ms: 750,
+            grace_ms: 350, // 11 extra frames if triggered
+            short_utterance_ms: 1800,
+            max_silence_ms: 1400,
+            max_merges: 3,
+        };
+        let mut det = UtteranceDetector::new(
+            Some(Box::new(EnergyMockVad::new(2))),
+            Box::new(EnergyMockVad::new(4)),
+            64,
+            None,
+        )
+        .with_adaptive_pause(adaptive);
+
+        let quiet = vec![0u8; 1024];
+        let loud: Vec<u8> = (0..512).flat_map(|_| (12000i16).to_le_bytes()).collect();
+
+        // 1. Long completed utterance (>= 1.8s = 60 loud frames = 1920ms): finishes right at base 4 quiet frames!
+        for _ in 0..60 {
+            det.feed(&loud);
+        }
+        det.set_last_preview_text(Some("帮我把当前页面的文档保存一下".into()));
+        let mut long_finals = 0usize;
+        for _ in 0..4 {
+            for ev in det.feed(&quiet) {
+                if matches!(ev, VadOutput::Final(_)) {
+                    long_finals += 1;
+                }
+            }
+        }
+        assert_eq!(
+            long_finals, 1,
+            "completed long utterance must finalize immediately without extra grace"
+        );
+
+        // 2. Urgent short stop command ("停"): even though < 1.8s, finalizes immediately!
+        for _ in 0..4 {
+            det.feed(&loud);
+        }
+        det.set_last_preview_text(Some("停".into()));
+        let mut stop_finals = 0usize;
+        for _ in 0..4 {
+            for ev in det.feed(&quiet) {
+                if matches!(ev, VadOutput::Final(_)) {
+                    stop_finals += 1;
+                }
+            }
+        }
+        assert_eq!(
+            stop_finals, 1,
+            "urgent short stop command must finalize with zero extra grace"
+        );
+
+        // 3. Long utterance ending with a continuation cue ("嗯，接下来是我的一些。") STILL gets grace!
+        for _ in 0..60 {
+            det.feed(&loud);
+        }
+        det.set_last_preview_text(Some("嗯，接下来是我的一些。".into()));
+        let mut cont_finals = 0usize;
+        for _ in 0..4 {
+            for ev in det.feed(&quiet) {
+                if matches!(ev, VadOutput::Final(_)) {
+                    cont_finals += 1;
+                }
+            }
+        }
+        assert_eq!(
+            cont_finals, 0,
+            "clause-continuation preview must hold inside grace window"
+        );
+        // After remaining 11 grace frames, it finalizes cleanly
+        for _ in 0..11 {
+            for ev in det.feed(&quiet) {
+                if matches!(ev, VadOutput::Final(_)) {
+                    cont_finals += 1;
+                }
+            }
+        }
+        assert_eq!(cont_finals, 1);
+    }
+
+    #[test]
+    fn adaptive_pause_respects_max_silence_ms_cap() {
+        let cfg = AdaptivePauseConfig {
+            enabled: true,
+            base_silence_ms: 1250,
+            grace_ms: 350,
+            short_utterance_ms: 1800,
+            max_silence_ms: 1400,
+            max_merges: 3,
+        };
+        assert_eq!(cfg.effective_grace_ms(), 150);
+
+        let capped_zero = AdaptivePauseConfig {
+            enabled: true,
+            base_silence_ms: 1400,
+            grace_ms: 350,
+            short_utterance_ms: 1800,
+            max_silence_ms: 1400,
+            max_merges: 3,
+        };
+        assert_eq!(capped_zero.effective_grace_ms(), 0);
+    }
+
+    #[test]
+    fn chatter_guard_filters_fillers_and_ambient_chatter_while_protecting_short_commands() {
+        // Must NEVER block genuine short voice control / confirm / cancel words
+        for cmd in [
+            "停",
+            "停止",
+            "停下！",
+            "取消",
+            "确认",
+            "好",
+            "好的。",
+            "对",
+            "继续",
+            "撤销",
+            "嗯，停",
+            "stop",
+            "Stop.",
+            "cancel",
+            "yes",
+            "no",
+            "ok",
+            "okay",
+            "帮我把当前这页PPT里的3. Pending改成3. Shipped",
+            "打开设置",
+            "open terminal",
+        ] {
+            assert_eq!(
+                evaluate_chatter_guard(cmd, 800, 0.05),
+                ChatterDecision::Allow,
+                "must allow genuine command {:?}",
+                cmd
+            );
+        }
+
+        // Must filter pure fillers, sighs, exclamations, and ultra-short ambient fragments
+        for noise in [
+            "",
+            "...",
+            "嗯",
+            "嗯...",
+            "呃",
+            "啊",
+            "哦。",
+            "uh",
+            "um",
+            "Yeah.",
+            "yeah",
+            "嗯，呃...",
+            "拉完了我",
+            "谢谢观看",
+            "我",
+            "这个",
+            "eh",
+        ] {
+            assert!(
+                evaluate_chatter_guard(noise, 600, 0.04).is_filtered(),
+                "expected chatter guard to filter {:?}",
+                noise
+            );
+        }
+
+        // Brief low-energy ambient ghost hallucination filtered, while loud longer phrase allowed
+        assert!(evaluate_chatter_guard("什么东西", 400, 0.008).is_filtered());
+        assert_eq!(
+            evaluate_chatter_guard("什么东西", 1200, 0.05),
+            ChatterDecision::Allow
+        );
     }
 }

@@ -1,3 +1,4 @@
+pub mod asr_repair;
 pub mod audit;
 pub mod config;
 pub mod folder;
