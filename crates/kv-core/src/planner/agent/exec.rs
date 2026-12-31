@@ -94,18 +94,34 @@ pub(crate) fn split_visual_select_all_clear_prefix(
             break;
         }
     }
-    // Only split when Ctrl+A is paired with Delete/Backspace or followed by replacement text
-    // (a bare Ctrl+A followed by Ctrl+C is a copy, not a clear-and-replace).
+    // Require an explicit Delete/Backspace after Ctrl+A (`split_idx >= 2`). Bare `Ctrl+A`
+    // followed directly by replacement text legitimately produces zero visual diff whenever the
+    // field is already selected or empty (such as a browser address bar), so splitting bare
+    // `Ctrl+A` would falsely block real typing.
+    if split_idx < 2 {
+        return None;
+    }
     let next_is_copy = chords
         .get(split_idx)
         .is_some_and(|(k, m)| k.eq_ignore_ascii_case("c") && is_ctrl_mod(m));
     if next_is_copy {
         return None;
     }
-    if split_idx == 1 && chords.len() == 1 {
-        return None;
-    }
     Some((chords[..split_idx].to_vec(), chords[split_idx..].to_vec()))
+}
+
+fn looks_like_nav_url(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+fn is_native_text_input_control(focused_control: Option<&str>) -> bool {
+    focused_control.is_some_and(|kind| {
+        matches!(
+            kind.trim(),
+            "ControlType.Edit" | "ControlType.ComboBox" | "Edit" | "ComboBox"
+        )
+    })
 }
 
 /// True when `send_keys` executes in-field text editing shortcuts on a pure-visual/canvas
@@ -1952,7 +1968,15 @@ pub(super) async fn execute_agent_tool(
                     } else {
                         false
                     };
-                    if clear_sent && !clear_changed {
+                    let native_edit_focused = if clear_sent && !clear_changed {
+                        let active_now = query_active_window(backend).await;
+                        is_native_text_input_control(
+                            active_now.as_ref().and_then(|aw| aw.control.as_deref()),
+                        )
+                    } else {
+                        false
+                    };
+                    if clear_sent && !clear_changed && !native_edit_focused {
                         let hint = if rest_chords.is_empty() {
                             "Ctrl+A/Delete produced no visible change in this custom visual/canvas input. Custom canvas text editors often ignore Ctrl+A/Delete and only accept Backspace; erase existing text using repeated Backspace keys (e.g. chords=[{\"key\":\"backspace\",\"repeat\":12}]) and verify it is empty before typing."
                         } else {
@@ -2481,7 +2505,13 @@ pub(super) async fn execute_agent_tool(
                                 visual_changed = None;
                             }
                             observed_active = Some(aw);
-                            for (idx, wait_ms) in [70u64, 110, 160, 220].iter().enumerate() {
+                            let nav_url_submit = looks_like_nav_url(text);
+                            let poll_waits: &[u64] = if nav_url_submit {
+                                &[120, 200, 300, 400, 500]
+                            } else {
+                                &[70, 110, 160, 220]
+                            };
+                            for (idx, wait_ms) in poll_waits.iter().enumerate() {
                                 if idx > 0 || enter_watch_tok.is_none() {
                                     tokio::time::sleep(Duration::from_millis(*wait_ms)).await;
                                 }
@@ -2569,9 +2599,12 @@ pub(super) async fn execute_agent_tool(
                 receipt["cancelled"] = json!(true);
             }
             if submit_dispatched && !title_changed && !active_window_changed {
-                receipt["hint"] = json!(
+                let hint_msg = if looks_like_nav_url(text) {
+                    "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Live webpages can take 1-2 seconds to load — inspect the window or take a screenshot before pressing Enter again or re-typing the URL."
+                } else {
                     "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Check page or window state before pressing Enter again."
-                );
+                };
+                receipt["hint"] = json!(hint_msg);
             }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
@@ -4974,6 +5007,23 @@ mod tests {
             ("c".into(), vec!["ctrl".into()]),
         ];
         assert!(split_visual_select_all_clear_prefix(&select_and_copy).is_none());
+
+        // Bare Ctrl+A + replacement text (without Delete/Backspace) must NOT split, because
+        // Ctrl+A on an empty or already-selected browser address bar has zero visual diff.
+        let select_and_type = vec![
+            ("a".into(), vec!["ctrl".into()]),
+            ("\0lit:https://example.com".into(), vec![]),
+        ];
+        assert!(split_visual_select_all_clear_prefix(&select_and_type).is_none());
+
+        assert!(looks_like_nav_url("https://example.com"));
+        assert!(looks_like_nav_url("  http://localhost:8080/test "));
+        assert!(!looks_like_nav_url("search query"));
+        assert!(is_native_text_input_control(Some("ControlType.Edit")));
+        assert!(is_native_text_input_control(Some("ControlType.ComboBox")));
+        assert!(is_native_text_input_control(Some("Edit")));
+        assert!(!is_native_text_input_control(Some("ControlType.Document")));
+        assert!(!is_native_text_input_control(None));
 
         assert!(is_canvas_edit_shortcut(&clear_and_type));
         assert!(!is_canvas_edit_shortcut(&[("w".into(), vec!["ctrl".into()])]));

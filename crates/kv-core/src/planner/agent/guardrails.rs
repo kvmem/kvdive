@@ -140,8 +140,18 @@ pub(crate) fn normalize_chords(chords: Vec<(String, Vec<String>)>) -> Vec<(Strin
     for (idx, (key, mut mods)) in chords.into_iter().enumerate() {
         let is_lit = mods.is_empty() && key.starts_with("\0lit:");
         let has_next_non_lit = chords_has_later_non_lit_hint(idx, len);
-        if !is_lit && mods.is_empty() && has_next_non_lit {
+        let mods_only_modifiers = mods
+            .iter()
+            .all(|m| is_standalone_modifier_key(m).is_some());
+        if !is_lit && mods_only_modifiers && has_next_non_lit {
             if let Some(norm_mod) = is_standalone_modifier_key(&key) {
+                for m in &mods {
+                    if let Some(em) = is_standalone_modifier_key(m) {
+                        if !pending_mods.iter().any(|p| p == em) {
+                            pending_mods.push(em.to_string());
+                        }
+                    }
+                }
                 if !pending_mods.iter().any(|m| m == norm_mod) {
                     pending_mods.push(norm_mod.to_string());
                 }
@@ -2108,5 +2118,23 @@ mod tests {
         assert!(should_refine_target(None, "Export icon", false));
         assert!(should_refine_target(None, "H1 heading", false));
         assert!(should_refine_target(None, "F2 key", false));
+    }
+
+    #[test]
+    fn normalize_chords_merges_self_mod_standalone_modifier_into_following_key() {
+        let merged = normalize_chords(vec![
+            ("ctrl".into(), vec!["ctrl".into()]),
+            ("s".into(), vec![]),
+        ]);
+        assert_eq!(merged, vec![("s".into(), vec!["ctrl".into()])]);
+
+        let merged_combo = normalize_chords(vec![
+            ("shift".into(), vec!["ctrl".into()]),
+            ("t".into(), vec![]),
+        ]);
+        assert_eq!(
+            merged_combo,
+            vec![("t".into(), vec!["ctrl".into(), "shift".into()])]
+        );
     }
 }

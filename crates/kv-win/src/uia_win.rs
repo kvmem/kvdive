@@ -4,7 +4,7 @@ use crate::input_win::click_point_raw;
 use crate::uia_tree::{
     compute_uia_write_capabilities, is_inspectable_kind, walk_uia_tree, UiaTreeSource,
 };
-use crate::windows_win::{id_to_hwnd, window_rect_dpi, window_title};
+use crate::windows_win::{id_to_hwnd, window_class_name, window_rect_dpi, window_title};
 use anyhow::{anyhow, Result};
 use kv_core::types::{HaloStyle, HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
 use std::collections::{HashMap, HashSet};
@@ -270,7 +270,7 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
-        if !self.wait_until_not_busy(240).await {
+        if !self.wait_until_not_busy(450).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
@@ -300,7 +300,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(240).await {
+        if !self.wait_until_not_busy(450).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -327,7 +327,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(240).await {
+        if !self.wait_until_not_busy(450).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -353,7 +353,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(240).await {
+        if !self.wait_until_not_busy(450).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -466,7 +466,9 @@ fn inspect_element(
 
         let mut value = None;
         let mut value_pattern_ro: Option<bool> = None;
-        if matches!(kind, "Edit" | "Document" | "ComboBox" | "Text") {
+        // Skip redundant cross-process ValuePattern IPC on static Text nodes that already expose
+        // their label via CurrentName(), cutting real-webpage UIA COM calls significantly.
+        if matches!(kind, "Edit" | "Document" | "ComboBox") || (kind == "Text" && name.is_empty()) {
             if let Ok(vp) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             {
                 let ro = vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true);
@@ -622,6 +624,9 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
         shallow: bool,
         include_text: bool,
     ) -> Option<UiaElement> {
+        if self.is_expired() {
+            return None;
+        }
         inspect_element(node, ct, inside_doc, shallow, include_text)
     }
 
@@ -643,13 +648,18 @@ fn read_tree_sync(
     cache_hwnd: &mut isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<UiaTreeSnapshot> {
-    let walk_ms = if max_elements <= 360 { 550 } else { 1200 };
+    // Keep the COM walk budget well below the async timeout so large real webpages always
+    // return a usable partial snapshot instead of hanging the worker thread.
+    let walk_ms = if max_elements <= 360 { 420 } else { 1100 };
     let deadline = Instant::now() + Duration::from_millis(walk_ms);
     let root = unsafe { auto.ElementFromHandle(hwnd)? };
     let walker: IUIAutomationTreeWalker = unsafe { auto.ControlViewWalker()? };
 
-    *cache_hwnd = hwnd.0 as isize;
-    cache.clear();
+    let hwnd_raw = hwnd.0 as isize;
+    if *cache_hwnd != hwnd_raw || max_elements > 360 || cache.len() > 2400 {
+        *cache_hwnd = hwnd_raw;
+        cache.clear();
+    }
 
     let mut source = UiaComTreeSource {
         walker: &walker,
@@ -809,6 +819,15 @@ fn invoke_sync(
     Ok((false, None))
 }
 
+/// Standard Win32 common dialogs (`#32770`: File Open, Save As, Export, Find/Replace, Print)
+/// and legacy SDM dialogs (`bosa_sdm*`) host wrapper Edit/ComboBox controls whose internal
+/// state only updates on authentic user input notifications (`EN_CHANGE` / `CBN_EDITCHANGE`),
+/// not silent `ValuePattern::SetValue` writes.
+pub(crate) fn requires_real_input_for_set_value(window_class: &str) -> bool {
+    let c = window_class.trim();
+    c == "#32770" || c.to_ascii_lowercase().starts_with("bosa_sdm")
+}
+
 fn set_value_sync(
     auto: &IUIAutomation,
     hwnd: HWND,
@@ -817,6 +836,11 @@ fn set_value_sync(
     cache_hwnd: isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<(bool, Option<HaloTarget>)> {
+    if !text.is_empty() && requires_real_input_for_set_value(&window_class_name(hwnd)) {
+        // Decline ValuePattern so caller runs focus + Ctrl+A + real paste/keyboard input,
+        // firing EN_CHANGE / CBN_EDITCHANGE so common Save/Open dialogs honor the full path.
+        return Ok((false, None));
+    }
     let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
     };
@@ -1520,5 +1544,18 @@ mod tests {
         );
         assert_eq!(sanitize_control_text("\u{E700}\u{E701}", 48), "");
         assert_eq!(sanitize_control_text("abcdefghij", 6), "abcde…");
+    }
+
+    #[test]
+    fn common_win32_dialogs_require_real_input_for_set_value() {
+        assert!(super::requires_real_input_for_set_value("#32770"));
+        assert!(super::requires_real_input_for_set_value(" #32770 "));
+        assert!(super::requires_real_input_for_set_value("bosa_sdm_rich"));
+        assert!(super::requires_real_input_for_set_value("BOSA_SDM_Dialog"));
+        assert!(!super::requires_real_input_for_set_value("Notepad"));
+        assert!(!super::requires_real_input_for_set_value(
+            "ApplicationFrameWindow"
+        ));
+        assert!(!super::requires_real_input_for_set_value(""));
     }
 }

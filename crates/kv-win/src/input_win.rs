@@ -1007,12 +1007,30 @@ fn parse_chord<'a>(key: &'a str, mods: &'a [String]) -> (String, Vec<String>) {
     (key.to_string(), mods.to_vec())
 }
 
+/// Modifier shortcuts that open a new tab, focus an address bar, or open a modal dialog
+/// (`Ctrl+T`, `Ctrl+N`, `Ctrl+L`, `Alt+D`, `Ctrl+O`, `Ctrl+S`, `Ctrl+H`) need a short focus
+/// settle pause before a subsequent chord in the same batch fires.
+fn chord_needs_focus_settle(key: &str, mods: &[String]) -> bool {
+    if mods.is_empty() {
+        return false;
+    }
+    let k = key.trim().to_ascii_lowercase();
+    let has_ctrl = mods
+        .iter()
+        .any(|m| matches!(m.to_ascii_lowercase().as_str(), "ctrl" | "control"));
+    let has_alt = mods
+        .iter()
+        .any(|m| matches!(m.to_ascii_lowercase().as_str(), "alt" | "menu"));
+    (has_ctrl && matches!(k.as_str(), "t" | "n" | "l" | "o" | "s" | "h"))
+        || (has_alt && k == "d")
+}
+
 pub fn send_keys_sync(
     target: &WindowInfo,
     chords: &[(String, Vec<String>)],
 ) -> std::result::Result<(), String> {
     let _hwnd = resolve_foreground_hwnd(target)?;
-    for (raw_key, raw_mods) in chords {
+    for (chord_idx, (raw_key, raw_mods)) in chords.iter().enumerate() {
         // Explicit IME-bypassing literal text sequence from agent `send_keys(text=...)`
         if raw_mods.is_empty() {
             if let Some(lit) = raw_key.strip_prefix("\0lit:") {
@@ -1127,7 +1145,13 @@ pub fn send_keys_sync(
         if !up_ok {
             return Err(SENDINPUT_BLOCKED_ERR.into());
         }
-        let gap_ms = if pressed_mods.is_empty() { 14 } else { 30 };
+        let gap_ms = if pressed_mods.is_empty() {
+            14
+        } else if chord_idx + 1 < chords.len() && chord_needs_focus_settle(&key, &mods) {
+            120
+        } else {
+            30
+        };
         std::thread::sleep(Duration::from_millis(gap_ms));
     }
     Ok(())
@@ -1295,5 +1319,11 @@ mod tests {
         assert_eq!(split_scroll_chunks(-3), vec![-3]);
         assert_eq!(split_scroll_chunks(-10), vec![-4, -4, -2]);
         assert_eq!(split_scroll_chunks(9), vec![4, 4, 1]);
+
+        assert!(chord_needs_focus_settle("t", &["ctrl".into()]));
+        assert!(chord_needs_focus_settle("l", &["ctrl".into()]));
+        assert!(chord_needs_focus_settle("d", &["alt".into()]));
+        assert!(!chord_needs_focus_settle("a", &["ctrl".into()]));
+        assert!(!chord_needs_focus_settle("t", &[]));
     }
 }

@@ -146,10 +146,7 @@ pub fn walk_uia_tree<S: UiaTreeSource>(
     let mut visited = 0usize;
     while let Some((node, depth)) = stack.pop() {
         visited += 1;
-        #[allow(clippy::manual_is_multiple_of)]
-        if visited > PASS1_MAX_VISITED
-            || ((visited == 1 || visited % 4 == 0) && source.is_expired())
-        {
+        if visited > PASS1_MAX_VISITED || source.is_expired() {
             truncated = true;
             break;
         }
@@ -219,10 +216,7 @@ pub fn walk_uia_tree<S: UiaTreeSource>(
     let mut doc_visited = 0usize;
     while let Some((node, depth, is_doc_root)) = doc_stack.pop() {
         doc_visited += 1;
-        #[allow(clippy::manual_is_multiple_of)]
-        if doc_visited > PASS2_MAX_VISITED
-            || ((doc_visited == 1 || doc_visited % 4 == 0) && source.is_expired())
-        {
+        if doc_visited > PASS2_MAX_VISITED || source.is_expired() {
             truncated = true;
             break;
         }

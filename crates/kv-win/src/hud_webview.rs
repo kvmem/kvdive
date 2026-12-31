@@ -675,6 +675,41 @@ unsafe fn handle_host_message(
     }
 }
 
+fn is_dir_writable_probe(dir: &std::path::Path, pid: u32) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".wv2-write-probe-{}", pid));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Choose a guaranteed-writable WebView2 user-data directory so switching user contexts or
+/// inheriting a read-only `LOCALAPPDATA` never triggers WebView2's blocking native modal
+/// `"We couldn't create the data directory"` error popup.
+pub(crate) fn resolve_writable_webview_udf_dir(
+    local_app_data: Option<std::path::PathBuf>,
+    temp_dir: std::path::PathBuf,
+    pid: u32,
+) -> std::path::PathBuf {
+    if let Some(base) = local_app_data {
+        let candidate = base.join("KV-Dive").join("hud-webview-data");
+        if is_dir_writable_probe(&candidate, pid) {
+            return candidate;
+        }
+    }
+    let fallback = temp_dir
+        .join("KV-Dive")
+        .join(format!("hud-webview-data-{}", pid));
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
 impl WebViewHudHost {
     /// Create the transparent Acrylic WebView2 host window on the HUD STA thread and
     /// begin asynchronously loading `url`.
@@ -785,11 +820,11 @@ impl WebViewHudHost {
         opts.set_additional_browser_arguments(extra_args.to_string());
         let env_opts: ICoreWebView2EnvironmentOptions = opts.into();
 
-        let udf_base = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("KV-Dive")
-            .join("hud-webview-data");
+        let udf_base = resolve_writable_webview_udf_dir(
+            std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from),
+            std::env::temp_dir(),
+            GetCurrentProcessId(),
+        );
         let udf_w = HSTRING::from(udf_base.to_string_lossy().as_ref());
 
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
@@ -1108,5 +1143,42 @@ mod tests {
             compute_dock_origin(left_work, 400, 120, 20, DockCorner::BottomLeft),
             (-1900, 900)
         );
+    }
+
+    #[test]
+    fn webview_udf_dir_falls_back_to_temp_when_primary_unwritable() {
+        let root = std::env::temp_dir().join(format!(
+            "kvdive_wv_udf_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+
+        // Writable primary LOCALAPPDATA -> uses KV-Dive/hud-webview-data
+        let good_primary = root.join("local");
+        let temp_fallback = root.join("tmp");
+        let resolved = resolve_writable_webview_udf_dir(
+            Some(good_primary.clone()),
+            temp_fallback.clone(),
+            4242,
+        );
+        assert_eq!(resolved, good_primary.join("KV-Dive").join("hud-webview-data"));
+
+        // Unwritable primary (blocked by an existing regular file at KV-Dive) -> falls back cleanly
+        let bad_primary = root.join("blocked");
+        let _ = std::fs::create_dir_all(&bad_primary);
+        let _ = std::fs::write(bad_primary.join("KV-Dive"), b"not-a-dir");
+        let resolved_fb = resolve_writable_webview_udf_dir(
+            Some(bad_primary),
+            temp_fallback.clone(),
+            4242,
+        );
+        assert_eq!(
+            resolved_fb,
+            temp_fallback.join("KV-Dive").join("hud-webview-data-4242")
+        );
+        assert!(resolved_fb.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

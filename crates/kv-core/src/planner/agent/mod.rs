@@ -4911,6 +4911,14 @@ impl AgentSession {
                         && parsed_receipt.as_ref().is_some_and(|v| {
                             v.get("effect_verified").and_then(|x| x.as_bool()) == Some(false)
                         });
+                    let ui_diff_changed = parsed_receipt.as_ref().is_some_and(|v| {
+                        v.get("ui_added")
+                            .and_then(|x| x.as_array())
+                            .is_some_and(|a| !a.is_empty())
+                            || v.get("ui_changed")
+                                .and_then(|x| x.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                    });
                     let non_focus_change = if explicit_visual_unchanged {
                         false
                     } else {
@@ -4920,20 +4928,20 @@ impl AgentSession {
                                     == Some(true)
                                 || v.get("visual_changed").and_then(|x| x.as_bool()) == Some(true)
                                 || v.get("screen_changed").and_then(|x| x.as_bool()) == Some(true)
-                                || (!paste_explicitly_unverified
-                                    && (v
-                                        .get("ui_added")
-                                        .and_then(|x| x.as_array())
-                                        .is_some_and(|a| !a.is_empty())
-                                        || v
-                                            .get("ui_changed")
-                                            .and_then(|x| x.as_array())
-                                            .is_some_and(|a| !a.is_empty())))
+                                || (!paste_explicitly_unverified && ui_diff_changed)
                         })
                     };
+                    // Focusing a different native input field inside a dialog moves only a 1px
+                    // caret (often below whole-window MAD threshold), so never let whole-window
+                    // `explicit_visual_unchanged` override a verified OS focus or UIA diff change
+                    // on `click_point`.
+                    let click_focus_or_ui_changed =
+                        tc.name == "click_point" && (focused_changed || ui_diff_changed);
                     let had_change = if is_mutating_gui && !is_err {
-                        if explicit_visual_unchanged || paste_explicitly_unverified {
+                        if paste_explicitly_unverified {
                             false
+                        } else if explicit_visual_unchanged {
+                            click_focus_or_ui_changed
                         } else {
                             focused_changed || non_focus_change
                         }

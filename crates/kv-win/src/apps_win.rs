@@ -4,6 +4,8 @@ use crate::windows_win::{bring_to_front, id_to_hwnd, list_windows_sync};
 use anyhow::Result;
 use kv_core::types::{AppEntry, WindowInfo};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -14,7 +16,30 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+type AppsFolderCacheEntry = (Instant, Vec<(String, String)>);
+
+static APPS_FOLDER_CACHE: OnceLock<Mutex<Option<AppsFolderCacheEntry>>> = OnceLock::new();
+const APPS_FOLDER_CACHE_TTL: Duration = Duration::from_secs(60);
+
 fn enumerate_apps_folder() -> Vec<(String, String)> {
+    let cache = APPS_FOLDER_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, ref items)) = *guard {
+            if at.elapsed() < APPS_FOLDER_CACHE_TTL && !items.is_empty() {
+                return items.clone();
+            }
+        }
+    }
+    let out = enumerate_apps_folder_uncached();
+    if !out.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), out.clone()));
+        }
+    }
+    out
+}
+
+fn enumerate_apps_folder_uncached() -> Vec<(String, String)> {
     let mut out = Vec::new();
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -111,7 +136,96 @@ fn score_match(hay: &str, needle: &str) -> i32 {
     if h.contains(&n) {
         return 60;
     }
+    // Multi-word queries often carry a vendor or OS prefix before the actual app name
+    // (e.g. "<Vendor> <App>" matching installed display name "<App>").
+    let n_tokens: Vec<&str> = n.split_whitespace().collect();
+    if n_tokens.len() >= 2 {
+        let h_chars = h.chars().count();
+        if h_chars >= 2 && (n.ends_with(&format!(" {}", h)) || n_tokens.iter().any(|t| *t == h)) {
+            return 75;
+        }
+        if n_tokens.iter().all(|t| !t.is_empty() && h.contains(t)) {
+            return 70;
+        }
+    }
     0
+}
+
+fn resolve_existing_local_path(queries: &[&str]) -> Option<PathBuf> {
+    for raw in queries {
+        let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        // Only treat inputs containing a drive prefix, UNC prefix, or path separator as paths
+        // so bare app names never accidentally match a same-named file in CWD.
+        let looks_like_path = cleaned.contains('\\')
+            || cleaned.contains('/')
+            || (cleaned.len() >= 2 && cleaned.as_bytes()[1] == b':');
+        if !looks_like_path {
+            continue;
+        }
+        let pb = PathBuf::from(cleaned);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+fn path_match_label(path: &Path) -> Option<String> {
+    let raw = if path.is_dir() {
+        path.file_name().and_then(|s| s.to_str())
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .or_else(|| path.file_name().and_then(|s| s.to_str()))
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn normalize_win_path_key(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_transient_splash_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    t.is_empty()
+        || t.starts_with("opening")
+        || t.starts_with("starting")
+        || t.starts_with("loading")
+        || t.contains("正在打开")
+        || t.contains("正在启动")
+        || t.contains("正在加载")
+}
+
+fn window_matches_local_path(w: &WindowInfo, target_path: &Path, label: Option<&str>) -> bool {
+    if w.is_self_window() || w.min {
+        return false;
+    }
+    if target_path.is_dir() {
+        if let Some(ref folder) = w.folder {
+            if normalize_win_path_key(folder) == normalize_win_path_key(&target_path.to_string_lossy())
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(lbl) = label {
+        if score_match(&w.title, lbl) >= 60 {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowInfo>> {
@@ -125,8 +239,83 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         return Ok(None);
     }
 
-    // 1. Check already-running windows first
     let before = list_windows_sync(false, false, None);
+
+    // 0. Direct existing local file or folder path: open in its associated desktop app or file
+    // manager without accidentally focusing an unrelated already-open document window.
+    if let Some(local_path) = resolve_existing_local_path(&queries) {
+        let label = path_match_label(&local_path);
+        if let Some(existing) = before
+            .iter()
+            .find(|w| window_matches_local_path(w, &local_path, label.as_deref()))
+        {
+            if let Some(h) = id_to_hwnd(&existing.id) {
+                let _ = bring_to_front(h);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            return Ok(Some(existing.clone()));
+        }
+        let before_ids: HashSet<String> = before.iter().map(|w| w.id.clone()).collect();
+        let target_w = HSTRING::from(local_path.to_string_lossy().as_ref());
+        let res = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                w!("open"),
+                PCWSTR(target_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut fallback_new: Option<WindowInfo> = None;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(220));
+            let now = list_windows_sync(false, false, None);
+            // Prefer a window whose title/folder explicitly matches the opened file/folder
+            // (skipping transient empty/loading splash windows while the real document opens).
+            if let Some(w) = now.iter().find(|w| {
+                !w.is_self_window()
+                    && !w.min
+                    && !is_transient_splash_title(&w.title)
+                    && window_matches_local_path(w, &local_path, label.as_deref())
+            }) {
+                if let Some(h) = id_to_hwnd(&w.id) {
+                    let _ = bring_to_front(h);
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                return Ok(Some(w.clone()));
+            }
+            if fallback_new.is_none() {
+                fallback_new = now
+                    .iter()
+                    .find(|w| {
+                        !w.is_self_window()
+                            && !w.min
+                            && !before_ids.contains(&w.id)
+                            && !is_transient_splash_title(&w.title)
+                    })
+                    .cloned();
+            }
+            // If we have a non-splash new window and no label to match (or after 3.5s grace),
+            // return it cleanly without waiting the full 10s.
+            if let Some(ref fb) = fallback_new {
+                if label.is_none() || deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(6) {
+                    if let Some(h) = id_to_hwnd(&fb.id) {
+                        let _ = bring_to_front(h);
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    return Ok(Some(fb.clone()));
+                }
+            }
+        }
+        return Ok(fallback_new);
+    }
+
+    // 1. Check already-running windows first
     let mut best_run: Option<(i32, WindowInfo)> = None;
     for w in &before {
         if w.is_self_window() {
@@ -231,4 +420,76 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_match_handles_vendor_prefixed_and_localized_app_names() {
+        assert_eq!(score_match("Settings", "Settings"), 100);
+        assert_eq!(score_match("Excel", "Microsoft Excel"), 75);
+        assert_eq!(score_match("EXCEL", "Microsoft Excel"), 75);
+        assert_eq!(score_match("Word", "Microsoft Word"), 75);
+        assert_eq!(score_match("File Explorer", "Windows File Explorer"), 75);
+        assert_eq!(score_match("设置", "Windows 设置"), 75);
+        assert_eq!(score_match("记事本", "Windows 记事本"), 75);
+        assert_eq!(score_match("Windows File Explorer", "File Explorer"), 60);
+        assert_eq!(score_match("a", "foo a"), 0);
+        assert_eq!(score_match("Notepad", "Calculator"), 0);
+    }
+
+    #[test]
+    fn path_match_helpers_identify_files_and_folders_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "kvdive_apps_win_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("q4_sales.xlsx");
+        let _ = std::fs::write(&file, b"demo");
+
+        let found_file = resolve_existing_local_path(&[file.to_str().unwrap()]);
+        assert_eq!(found_file.as_deref(), Some(file.as_path()));
+        assert_eq!(path_match_label(&file).as_deref(), Some("q4_sales"));
+
+        let found_dir = resolve_existing_local_path(&[dir.to_str().unwrap()]);
+        assert_eq!(found_dir.as_deref(), Some(dir.as_path()));
+        assert_eq!(
+            path_match_label(&dir).as_deref(),
+            dir.file_name().and_then(|s| s.to_str())
+        );
+
+        // Bare app name without path separators must never resolve as local path
+        assert!(resolve_existing_local_path(&["Notepad", "Settings"]).is_none());
+
+        let w_match = WindowInfo {
+            id: "1".into(),
+            title: "q4_sales - Spreadsheet".into(),
+            ..Default::default()
+        };
+        let w_other = WindowInfo {
+            id: "2".into(),
+            title: "Q4_Budget - Spreadsheet".into(),
+            ..Default::default()
+        };
+        assert!(window_matches_local_path(&w_match, &file, Some("q4_sales")));
+        assert!(!window_matches_local_path(&w_other, &file, Some("q4_sales")));
+
+        let w_folder = WindowInfo {
+            id: "3".into(),
+            title: "inbox".into(),
+            folder: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(window_matches_local_path(&w_folder, &dir, None));
+
+        assert!(is_transient_splash_title(""));
+        assert!(is_transient_splash_title("正在打开 - Document"));
+        assert!(is_transient_splash_title("Opening - App"));
+        assert!(!is_transient_splash_title("plan_v1 - Document"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
