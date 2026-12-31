@@ -93,18 +93,18 @@ impl Drop for BusyGuard {
     }
 }
 
-pub struct UiaWorker {
+struct UiaLane {
     tx: Sender<UiaCmd>,
     busy: Arc<AtomicBool>,
 }
 
-impl UiaWorker {
-    pub fn spawn() -> Self {
+impl UiaLane {
+    fn spawn(thread_name: &'static str) -> Self {
         let (tx, rx) = mpsc::channel::<UiaCmd>();
         let busy = Arc::new(AtomicBool::new(false));
         let busy_bg = busy.clone();
         std::thread::Builder::new()
-            .name("kv-uia-com".into())
+            .name(thread_name.into())
             .spawn(move || {
                 unsafe {
                     let _ =
@@ -235,40 +235,6 @@ impl UiaWorker {
         Self { tx, busy }
     }
 
-    pub async fn focused_control(&self) -> Option<(u32, String)> {
-        if self.busy.load(Ordering::Acquire) {
-            return None;
-        }
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        if self.tx.send(UiaCmd::FocusedControl { reply }).is_err() {
-            return None;
-        }
-        tokio::time::timeout(Duration::from_millis(120), rx)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
-    }
-
-    pub async fn element_at_point(&self, x: i32, y: i32) -> Option<String> {
-        if self.busy.load(Ordering::Acquire) {
-            return None;
-        }
-        let (reply, rx) = tokio::sync::oneshot::channel();
-        if self
-            .tx
-            .send(UiaCmd::ElementAtPoint { x, y, reply })
-            .is_err()
-        {
-            return None;
-        }
-        tokio::time::timeout(Duration::from_millis(100), rx)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
-    }
-
     async fn wait_until_not_busy(&self, max_wait_ms: u64) -> bool {
         if !self.busy.load(Ordering::Acquire) {
             return true;
@@ -282,6 +248,58 @@ impl UiaWorker {
         }
         true
     }
+}
+
+/// Dual-lane COM UIA worker: isolates explicit foreground tool calls (`inspect_window` /
+/// `act_control`, with their own warm element cache) from shallow background `attach_ui_diff`
+/// and passive focus/hit-test probes so a slow webpage diff crawl never starves explicit actions.
+pub struct UiaWorker {
+    fg: UiaLane,
+    bg: UiaLane,
+}
+
+impl UiaWorker {
+    pub fn spawn() -> Self {
+        Self {
+            fg: UiaLane::spawn("kv-uia-fg"),
+            bg: UiaLane::spawn("kv-uia-bg"),
+        }
+    }
+
+    pub async fn focused_control(&self) -> Option<(u32, String)> {
+        if self.bg.busy.load(Ordering::Acquire) {
+            return None;
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self.bg.tx.send(UiaCmd::FocusedControl { reply }).is_err() {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_millis(120), rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
+    }
+
+    pub async fn element_at_point(&self, x: i32, y: i32) -> Option<String> {
+        if self.bg.busy.load(Ordering::Acquire) {
+            return None;
+        }
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        if self
+            .bg
+            .tx
+            .send(UiaCmd::ElementAtPoint { x, y, reply })
+            .is_err()
+        {
+            return None;
+        }
+        tokio::time::timeout(Duration::from_millis(100), rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
+    }
 
     pub async fn read_tree(
         &self,
@@ -290,13 +308,17 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
-        let wait_ms = if max_elements <= 360 { 250 } else { 1100 };
-        if !self.wait_until_not_busy(wait_ms).await {
+        let (lane, wait_ms, timeout_ms) = if max_elements <= 360 {
+            (&self.bg, 250, 1100)
+        } else {
+            (&self.fg, 1100, 2400)
+        };
+        if !lane.wait_until_not_busy(wait_ms).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
+        lane.tx
             .send(UiaCmd::ReadTree {
                 hwnd: hwnd.0 as isize,
                 max_elements,
@@ -305,7 +327,6 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        let timeout_ms = if max_elements <= 360 { 1100 } else { 2400 };
         tokio::time::timeout(Duration::from_millis(timeout_ms), rx)
             .await
             .map_err(|_| anyhow!("UIA read timed out"))?
@@ -321,11 +342,12 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(1100).await {
+        if !self.fg.wait_until_not_busy(1100).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
+        self.fg
+            .tx
             .send(UiaCmd::Invoke {
                 hwnd: hwnd_raw,
                 key: key.to_string(),
@@ -348,11 +370,12 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(1100).await {
+        if !self.fg.wait_until_not_busy(1100).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
+        self.fg
+            .tx
             .send(UiaCmd::SetValue {
                 hwnd: hwnd_raw,
                 key: key.to_string(),
@@ -374,11 +397,12 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.wait_until_not_busy(1100).await {
+        if !self.fg.wait_until_not_busy(1100).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
+        self.fg
+            .tx
             .send(UiaCmd::Click {
                 hwnd: hwnd_raw,
                 key: key.to_string(),

@@ -87,6 +87,7 @@ pub fn is_system_input_ghost_window(proc_name: &str, title: &str, class_name: &s
             | "tablet pc input panel"
             | "touch keyboard"
             | "tabtip"
+            | "popuphost"
     ) || matches!(trimmed_title, "触摸键盘" | "手写面板")
     {
         return true;
@@ -102,6 +103,7 @@ pub fn is_system_input_ghost_window(proc_name: &str, title: &str, class_name: &s
                 | "shell_handwriting_canvas"
                 | "shell_inputswitchtoplevelwindow"
                 | "shell_inputswitchdismissoverlay"
+                | "xaml_windowedpopupclass"
         )
 }
 
@@ -1187,5 +1189,19 @@ mod tests {
                 );
             }
         }
+
+        // WinUI 3 floating PopupHost overlays (e.g., Notepad flyout/menu host) must be excluded.
+        assert!(is_system_input_ghost_window(
+            "Notepad",
+            "PopupHost",
+            "Xaml_WindowedPopupClass"
+        ));
+        assert!(!should_include_listed_window(
+            "Notepad",
+            None,
+            "PopupHost",
+            "Xaml_WindowedPopupClass",
+            false
+        ));
     }
 }

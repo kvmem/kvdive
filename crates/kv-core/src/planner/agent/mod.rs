@@ -2227,16 +2227,22 @@ impl AgentSession {
                     && !stopped_by_repeat
                     && !SAFETY_REFUSAL_RE.is_match(&candidate)
                 {
-                    let active_title_opt = if !steps.is_empty() && edited_gui_content {
+                    let active_win_fv = if !steps.is_empty() && (edited_gui_content || visual_mutations > 0) {
                         backend
                             .list_windows(true, false)
                             .await
                             .ok()
                             .and_then(|ws| ws.into_iter().find(|w| w.active && !w.min))
-                            .map(|w| w.title)
                     } else {
                         None
                     };
+                    let active_title_opt = active_win_fv.as_ref().map(|w| w.title.clone());
+                    let active_window_is_folder = active_win_fv
+                        .as_ref()
+                        .is_some_and(|w| w.folder.is_some())
+                        || last_active_win
+                            .as_ref()
+                            .is_some_and(|w| w.folder.is_some());
                     let (launch_reused_existing, _) = launch_evidence.effective_state();
                     if let Some(nudge) = final_verify::evaluate_final_verification(
                         &final_verify::FinalVerifyInput {
@@ -2255,6 +2261,7 @@ impl AgentSession {
                                 && !non_launch_action_succeeded,
                             launch_reused_existing,
                             active_window_title: active_title_opt.as_deref(),
+                            active_window_is_folder,
                             ctrl_map: &last_ctrl_map,
                             default_cwd: default_cwd.as_deref(),
                             open_doc_paths: &open_doc_paths,

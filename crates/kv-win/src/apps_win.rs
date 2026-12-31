@@ -315,10 +315,10 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         return Ok(fallback_new);
     }
 
-    // 1. Check already-running windows first
+    // 1. Check already-running windows first (skipping transient splash/empty windows)
     let mut best_run: Option<(i32, WindowInfo)> = None;
     for w in &before {
-        if w.is_self_window() {
+        if w.is_self_window() || is_transient_splash_title(&w.title) {
             continue;
         }
         let mut s = 0;
@@ -397,6 +397,7 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         if let Some(w) = now.iter().find(|w| {
             !w.is_self_window()
                 && !w.min
+                && !is_transient_splash_title(&w.title)
                 && (!before_ids.contains(&w.id)
                     || queries.iter().any(|q| {
                         score_match(&w.name, q) >= 60

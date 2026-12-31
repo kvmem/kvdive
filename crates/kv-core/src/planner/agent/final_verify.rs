@@ -1212,6 +1212,7 @@ pub(crate) struct FinalVerifyInput<'a> {
     pub only_launch_app_action: bool,
     pub launch_reused_existing: Option<bool>,
     pub active_window_title: Option<&'a str>,
+    pub active_window_is_folder: bool,
     pub ctrl_map: &'a BTreeMap<String, String>,
     pub default_cwd: Option<&'a str>,
     pub open_doc_paths: &'a [String],
@@ -1293,14 +1294,22 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
 
     // 6. Visual turn mutated UI/canvas after its last screenshot without inspecting the result
     // (including turns that drew via a cross-turn SavedWindowShot whose auto-screenshot failed).
-    if let Some(nudge) = check_unseen_visual_mutation(
-        input.candidate_reply,
-        input.took_screenshot_this_turn || input.used_saved_draw_shot,
-        input.action_since_last_shot,
-        input.visual_mutations,
-        input.edited_gui_content,
-    ) {
-        return Some(nudge);
+    // Skip redundant trailing screenshots when a non-visual document editor already passed
+    // disk/title save verification (`saw_explicit_save_after_edit`) or when acting in a
+    // file-manager folder window (`active_window_is_folder`) where there is no canvas artwork.
+    let skip_trailing_visual_shot = !input.visual_only_window
+        && !input.used_saved_draw_shot
+        && (input.saw_explicit_save_after_edit || input.active_window_is_folder);
+    if !skip_trailing_visual_shot {
+        if let Some(nudge) = check_unseen_visual_mutation(
+            input.candidate_reply,
+            input.took_screenshot_this_turn || input.used_saved_draw_shot,
+            input.action_since_last_shot,
+            input.visual_mutations,
+            input.edited_gui_content,
+        ) {
+            return Some(nudge);
+        }
     }
 
     None
@@ -1538,6 +1547,7 @@ mod tests {
             only_launch_app_action: false,
             launch_reused_existing: None,
             active_window_title: None,
+            active_window_is_folder: false,
             ctrl_map: &ctrl_map,
             default_cwd: None,
             open_doc_paths: &[],
@@ -1943,6 +1953,7 @@ mod tests {
             only_launch_app_action: true,
             launch_reused_existing: Some(true),
             active_window_title: None,
+            active_window_is_folder: false,
             ctrl_map: &BTreeMap::new(),
             default_cwd: None,
             open_doc_paths: &[],
@@ -1993,6 +2004,7 @@ mod tests {
             only_launch_app_action: false,
             launch_reused_existing: None,
             active_window_title: None,
+            active_window_is_folder: false,
             ctrl_map: &BTreeMap::new(),
             default_cwd: dir.to_str(),
             open_doc_paths: &[],
@@ -2020,6 +2032,7 @@ mod tests {
             only_launch_app_action: false,
             launch_reused_existing: None,
             active_window_title: None,
+            active_window_is_folder: false,
             ctrl_map: &BTreeMap::new(),
             default_cwd: dir.to_str(),
             open_doc_paths: &[],
@@ -2052,5 +2065,63 @@ mod tests {
             extract_requested_output_files(real),
             vec!["reading_list.md".to_string()]
         );
+    }
+
+    #[test]
+    fn non_visual_saved_doc_and_folder_windows_skip_redundant_trailing_screenshot_nudge() {
+        let ctrl_map = BTreeMap::new();
+        let saved_doc = FinalVerifyInput {
+            prompt: "保存结果到 output.txt",
+            candidate_reply: "已保存到 output.txt。",
+            steps_count: 4,
+            edited_gui_content: true,
+            saw_explicit_save_after_edit: true,
+            visual_only_window: false,
+            visual_mutations: 0,
+            commit_action_performed: true,
+            took_screenshot_this_turn: true,
+            used_saved_draw_shot: false,
+            action_since_last_shot: true,
+            only_launch_app_action: false,
+            launch_reused_existing: None,
+            active_window_title: Some("output.txt - Editor"),
+            active_window_is_folder: false,
+            ctrl_map: &ctrl_map,
+            default_cwd: None,
+            open_doc_paths: &[],
+            turn_started_sys: SystemTime::now(),
+        };
+        assert!(evaluate_final_verification(&saved_doc).is_none());
+
+        let folder_win = FinalVerifyInput {
+            prompt: "把两个文件移动到子文件夹中",
+            candidate_reply: "已将两个文件移动到子文件夹。",
+            steps_count: 6,
+            edited_gui_content: true,
+            saw_explicit_save_after_edit: false,
+            visual_only_window: false,
+            visual_mutations: 2,
+            commit_action_performed: false,
+            took_screenshot_this_turn: true,
+            used_saved_draw_shot: false,
+            action_since_last_shot: true,
+            only_launch_app_action: false,
+            launch_reused_existing: None,
+            active_window_title: Some("inbox"),
+            active_window_is_folder: true,
+            ctrl_map: &ctrl_map,
+            default_cwd: None,
+            open_doc_paths: &[],
+            turn_started_sys: SystemTime::now(),
+        };
+        assert!(evaluate_final_verification(&folder_win).is_none());
+
+        // Pure-visual canvas window must STILL trigger trailing screenshot check even after save!
+        let canvas_win = FinalVerifyInput {
+            visual_only_window: true,
+            visual_mutations: 2,
+            ..saved_doc
+        };
+        assert!(evaluate_final_verification(&canvas_win).is_some());
     }
 }
