@@ -15,31 +15,39 @@ use std::time::{Duration, Instant};
 use windows::core::{BSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
-use windows::Win32::System::Variant::VT_BOOL;
+use windows::Win32::System::Variant::{VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
-    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTextEditPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
     IUIAutomationTreeWalker, IUIAutomationValuePattern, ToggleState_Indeterminate,
-    ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsReadOnlyAttributeId,
-    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId,
-    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
-    UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TextEditPatternId, UIA_TextPatternId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+    ToggleState_Off, ToggleState_On, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+    UIA_HeaderItemControlTypeId, UIA_HelpTextPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
+    UIA_IsReadOnlyAttributeId, UIA_IsSelectionItemPatternAvailablePropertyId,
+    UIA_IsTextEditPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
+    UIA_IsValuePatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValuePatternId,
+    UIA_RuntimeIdPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextEditPatternId, UIA_TextPatternId,
+    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId,
+    UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId, UIA_ValueIsReadOnlyPropertyId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -113,6 +121,9 @@ impl UiaLane {
                 }
                 let uia: Option<IUIAutomation> =
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+                let tree_cache_req = uia.as_ref().and_then(build_tree_cache_request);
+                let point_cache_req = uia.as_ref().and_then(build_point_cache_request);
+                let rid_cache_req = uia.as_ref().and_then(build_rid_cache_request);
                 let mut cache_hwnd: isize = 0;
                 let mut cache: HashMap<String, IUIAutomationElement> = HashMap::new();
 
@@ -151,7 +162,8 @@ impl UiaLane {
                             if reply.is_closed() {
                                 continue;
                             }
-                            let res = element_at_point_sync(auto, x, y);
+                            let res =
+                                element_at_point_sync(auto, point_cache_req.as_ref(), x, y);
                             let _ = reply.send(res);
                         }
                         UiaCmd::ReadTree {
@@ -167,6 +179,7 @@ impl UiaLane {
                             let canceled = || reply.is_closed();
                             let res = read_tree_sync(
                                 auto,
+                                tree_cache_req.as_ref(),
                                 HWND(hwnd as *mut core::ffi::c_void),
                                 max_elements,
                                 max_depth,
@@ -188,6 +201,7 @@ impl UiaLane {
                             }
                             let res = invoke_sync(
                                 auto,
+                                rid_cache_req.as_ref(),
                                 HWND(hwnd as *mut core::ffi::c_void),
                                 &key,
                                 select_only,
@@ -207,6 +221,7 @@ impl UiaLane {
                             }
                             let res = set_value_sync(
                                 auto,
+                                rid_cache_req.as_ref(),
                                 HWND(hwnd as *mut core::ffi::c_void),
                                 &key,
                                 &text,
@@ -221,6 +236,7 @@ impl UiaLane {
                             }
                             let res = click_sync(
                                 auto,
+                                rid_cache_req.as_ref(),
                                 HWND(hwnd as *mut core::ffi::c_void),
                                 &key,
                                 cache_hwnd,
@@ -274,7 +290,7 @@ impl UiaWorker {
         if self.bg.tx.send(UiaCmd::FocusedControl { reply }).is_err() {
             return None;
         }
-        tokio::time::timeout(Duration::from_millis(120), rx)
+        tokio::time::timeout(Duration::from_millis(45), rx)
             .await
             .ok()?
             .ok()
@@ -481,6 +497,296 @@ unsafe fn variant_strict_bool(v: &VARIANT) -> Option<bool> {
     }
 }
 
+unsafe fn variant_strict_i32(v: &VARIANT) -> Option<i32> {
+    if v.as_raw().Anonymous.Anonymous.vt == VT_I4.0 {
+        i32::try_from(v).ok()
+    } else {
+        None
+    }
+}
+
+unsafe fn variant_strict_string(v: &VARIANT) -> Option<String> {
+    if v.as_raw().Anonymous.Anonymous.vt == VT_BSTR.0 {
+        BSTR::try_from(v).ok().map(|b| b.to_string())
+    } else {
+        None
+    }
+}
+
+unsafe fn variant_runtime_id(v: &VARIANT) -> Option<String> {
+    if v.as_raw().Anonymous.Anonymous.vt != (VT_ARRAY.0 | VT_I4.0) {
+        return None;
+    }
+    let psa = v.as_raw().Anonymous.Anonymous.Anonymous.parray as *const SAFEARRAY;
+    if psa.is_null() {
+        return None;
+    }
+    let lb = SafeArrayGetLBound(psa, 1).ok()?;
+    let ub = SafeArrayGetUBound(psa, 1).ok()?;
+    if ub < lb {
+        return None;
+    }
+    let len = (ub - lb + 1) as usize;
+    let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    if SafeArrayAccessData(psa, &mut ptr).is_err() || ptr.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr as *const i32, len);
+    let out = slice
+        .iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    let _ = SafeArrayUnaccessData(psa);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Build a reusable `IUIAutomationCacheRequest` that marshals all element metadata and pattern
+/// properties in ONE cross-process COM call per traversed node (replacing 12-17 separate IPCs per
+/// element on everyday Chromium/Edge/Office/Explorer trees).
+fn build_tree_cache_request(auto: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = auto.CreateCacheRequest().ok()?;
+        for prop in [
+            UIA_ControlTypePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_RuntimeIdPropertyId,
+            UIA_NamePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
+            UIA_IsRangeValuePatternAvailablePropertyId,
+            UIA_RangeValueIsReadOnlyPropertyId,
+            UIA_IsTextEditPatternAvailablePropertyId,
+            UIA_IsInvokePatternAvailablePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+        Some(req)
+    }
+}
+
+/// Minimal `IUIAutomationCacheRequest` for hit-testing (`ElementFromPointBuildCache`) + parent
+/// promotion so post-click control identification uses 1 IPC instead of ~12.
+fn build_point_cache_request(auto: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = auto.CreateCacheRequest().ok()?;
+        for prop in [
+            UIA_ControlTypePropertyId,
+            UIA_NamePropertyId,
+            UIA_HelpTextPropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_IsTogglePatternAvailablePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_IsSelectionItemPatternAvailablePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+        ] {
+            let _ = req.AddProperty(prop);
+        }
+        Some(req)
+    }
+}
+
+/// Minimal `IUIAutomationCacheRequest` for cache-miss fallback walks (`find_cached_or_walk`).
+fn build_rid_cache_request(auto: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+    unsafe {
+        let req = auto.CreateCacheRequest().ok()?;
+        let _ = req.AddProperty(UIA_RuntimeIdPropertyId);
+        Some(req)
+    }
+}
+
+unsafe fn cached_bool_prop(
+    el: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<bool> {
+    let v = el.GetCachedPropertyValue(prop).ok()?;
+    variant_strict_bool(&v)
+}
+
+unsafe fn cached_i32_prop(
+    el: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<i32> {
+    let v = el.GetCachedPropertyValue(prop).ok()?;
+    variant_strict_i32(&v)
+}
+
+unsafe fn cached_string_prop(
+    el: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<String> {
+    let v = el.GetCachedPropertyValue(prop).ok()?;
+    variant_strict_string(&v)
+}
+
+fn cached_runtime_id(el: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        if let Ok(v) = el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) {
+            if let Some(id) = variant_runtime_id(&v) {
+                return Some(id);
+            }
+        }
+    }
+    runtime_id_string(el)
+}
+
+fn inspect_element_cached(
+    el: &IUIAutomationElement,
+    ct: UIA_CONTROLTYPE_ID,
+    inside_doc: bool,
+    shallow: bool,
+    include_text: bool,
+) -> Option<UiaElement> {
+    unsafe {
+        let (kind, _) = control_type_name(ct);
+        if !is_inspectable_kind(kind, include_text) {
+            return None;
+        }
+        if el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let key = cached_runtime_id(el)?;
+        let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
+        let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+        let focused = el
+            .CachedHasKeyboardFocus()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+
+        let mut value = None;
+        let mut value_pattern_ro: Option<bool> = None;
+        if (matches!(kind, "Edit" | "Document" | "ComboBox") || (kind == "Text" && name.is_empty()))
+            && cached_bool_prop(el, UIA_IsValuePatternAvailablePropertyId).unwrap_or(false)
+        {
+            let ro = cached_bool_prop(el, UIA_ValueIsReadOnlyPropertyId).unwrap_or(true);
+            value_pattern_ro = Some(ro);
+            if !password {
+                if let Some(s) = cached_string_prop(el, UIA_ValueValuePropertyId) {
+                    if !s.is_empty() {
+                        value = Some(s.chars().take(160).collect());
+                    }
+                }
+            }
+        }
+
+        let mut range_value_pattern_ro: Option<bool> = None;
+        if kind == "Edit"
+            && enabled
+            && !matches!(value_pattern_ro, Some(true))
+            && cached_bool_prop(el, UIA_IsRangeValuePatternAvailablePropertyId).unwrap_or(false)
+        {
+            let ro = cached_bool_prop(el, UIA_RangeValueIsReadOnlyPropertyId).unwrap_or(true);
+            range_value_pattern_ro = Some(ro);
+        }
+
+        let mut has_text_edit = false;
+        let mut text_pattern_ro: Option<bool> = None;
+        if kind == "Document" && enabled && !matches!(value_pattern_ro, Some(true)) {
+            has_text_edit =
+                cached_bool_prop(el, UIA_IsTextEditPatternAvailablePropertyId).unwrap_or(false);
+            // At most one Document root per window checks TextPattern IsReadOnly attribute live.
+            text_pattern_ro = el
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()
+                .and_then(|tp| tp.DocumentRange().ok())
+                .and_then(|range| range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok())
+                .and_then(|v| variant_strict_bool(&v));
+        }
+
+        let (value_writable, text_editable) = compute_uia_write_capabilities(
+            kind,
+            enabled,
+            value_pattern_ro,
+            range_value_pattern_ro,
+            has_text_edit,
+            text_pattern_ro,
+        );
+
+        let mut invoke_pattern = matches!(
+            kind,
+            "Button" | "Hyperlink" | "MenuItem" | "CheckBox" | "RadioButton" | "ListItem"
+        ) && cached_bool_prop(el, UIA_IsInvokePatternAvailablePropertyId)
+            .unwrap_or(false);
+
+        let (select_pattern, mut selected) =
+            if matches!(kind, "TabItem" | "RadioButton" | "ListItem")
+                && cached_bool_prop(el, UIA_IsSelectionItemPatternAvailablePropertyId)
+                    .unwrap_or(false)
+            {
+                (
+                    true,
+                    cached_bool_prop(el, UIA_SelectionItemIsSelectedPropertyId).unwrap_or(false),
+                )
+            } else {
+                (false, false)
+            };
+
+        if matches!(kind, "CheckBox" | "Button" | "MenuItem")
+            && cached_bool_prop(el, UIA_IsTogglePatternAvailablePropertyId).unwrap_or(false)
+        {
+            if let Some(raw_ts) = cached_i32_prop(el, UIA_ToggleToggleStatePropertyId) {
+                let ts = match raw_ts {
+                    v if v == ToggleState_On.0 => Some(ToggleStateKind::On),
+                    v if v == ToggleState_Off.0 => Some(ToggleStateKind::Off),
+                    v if v == ToggleState_Indeterminate.0 => Some(ToggleStateKind::Indeterminate),
+                    _ => None,
+                };
+                if let Some(ts) = ts {
+                    invoke_pattern = true;
+                    if kind == "CheckBox" {
+                        selected = ts == ToggleStateKind::On;
+                    }
+                }
+            }
+        }
+
+        let bounds = el.CachedBoundingRectangle().ok().and_then(|r| {
+            if r.right > r.left && r.bottom > r.top {
+                Some([r.left, r.top, r.right, r.bottom])
+            } else {
+                None
+            }
+        });
+
+        Some(UiaElement {
+            key,
+            kind: kind.to_string(),
+            name,
+            value,
+            focused,
+            enabled,
+            value_writable,
+            text_editable,
+            invoke_pattern,
+            select_pattern,
+            selected,
+            password,
+            inside_doc,
+            shallow,
+            bounds,
+        })
+    }
+}
+
 fn inspect_element(
     el: &IUIAutomationElement,
     ct: UIA_CONTROLTYPE_ID,
@@ -615,6 +921,7 @@ fn inspect_element(
 
 struct UiaComTreeSource<'a> {
     walker: &'a IUIAutomationTreeWalker,
+    cache_req: Option<&'a IUIAutomationCacheRequest>,
     cache: &'a mut HashMap<String, IUIAutomationElement>,
     deadline: Instant,
     canceled: &'a dyn Fn() -> bool,
@@ -625,7 +932,14 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
     type ControlType = UIA_CONTROLTYPE_ID;
 
     fn control_type(&mut self, node: &Self::Node) -> Self::ControlType {
-        unsafe { node.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0)) }
+        unsafe {
+            if self.cache_req.is_some() {
+                if let Ok(ct) = node.CachedControlType() {
+                    return ct;
+                }
+            }
+            node.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0))
+        }
     }
 
     fn kind_for(&self, ct: Self::ControlType) -> &'static str {
@@ -643,7 +957,13 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
     fn children(&mut self, node: &Self::Node) -> (Vec<Self::Node>, bool) {
         const MAX_TREE_SIBLINGS: usize = 600;
         let mut out = Vec::new();
-        if let Ok(mut cur) = unsafe { self.walker.GetFirstChildElement(node) } {
+        let first = unsafe {
+            match self.cache_req {
+                Some(req) => self.walker.GetFirstChildElementBuildCache(node, req),
+                None => self.walker.GetFirstChildElement(node),
+            }
+        };
+        if let Ok(mut cur) = first {
             loop {
                 out.push(cur.clone());
                 if out.len() >= MAX_TREE_SIBLINGS {
@@ -653,7 +973,13 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
                 if out.len() % 4 == 0 && self.is_expired() {
                     return (out, true);
                 }
-                match unsafe { self.walker.GetNextSiblingElement(&cur) } {
+                let next_res = unsafe {
+                    match self.cache_req {
+                        Some(req) => self.walker.GetNextSiblingElementBuildCache(&cur, req),
+                        None => self.walker.GetNextSiblingElement(&cur),
+                    }
+                };
+                match next_res {
                     Ok(next) => cur = next,
                     Err(_) => break,
                 }
@@ -673,7 +999,11 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
         if self.is_expired() {
             return None;
         }
-        inspect_element(node, ct, inside_doc, shallow, include_text)
+        if self.cache_req.is_some() {
+            inspect_element_cached(node, ct, inside_doc, shallow, include_text)
+        } else {
+            inspect_element(node, ct, inside_doc, shallow, include_text)
+        }
     }
 
     fn on_keep(&mut self, key: &str, node: &Self::Node) {
@@ -688,6 +1018,7 @@ impl UiaTreeSource for UiaComTreeSource<'_> {
 #[allow(clippy::too_many_arguments)]
 fn read_tree_sync(
     auto: &IUIAutomation,
+    cache_req: Option<&IUIAutomationCacheRequest>,
     hwnd: HWND,
     max_elements: usize,
     max_depth: usize,
@@ -700,7 +1031,12 @@ fn read_tree_sync(
     // return a usable partial snapshot instead of hanging the worker thread.
     let walk_ms = if max_elements <= 360 { 420 } else { 1100 };
     let deadline = Instant::now() + Duration::from_millis(walk_ms);
-    let root = unsafe { auto.ElementFromHandle(hwnd)? };
+    let root = unsafe {
+        match cache_req {
+            Some(req) => auto.ElementFromHandleBuildCache(hwnd, req)?,
+            None => auto.ElementFromHandle(hwnd)?,
+        }
+    };
     let walker: IUIAutomationTreeWalker = unsafe { auto.ControlViewWalker()? };
 
     let hwnd_raw = hwnd.0 as isize;
@@ -711,6 +1047,7 @@ fn read_tree_sync(
 
     let mut source = UiaComTreeSource {
         walker: &walker,
+        cache_req,
         cache,
         deadline,
         canceled,
@@ -732,6 +1069,7 @@ fn read_tree_sync(
 
 fn find_cached_or_walk(
     auto: &IUIAutomation,
+    rid_cache_req: Option<&IUIAutomationCacheRequest>,
     hwnd: HWND,
     key: &str,
     cache_hwnd: isize,
@@ -747,7 +1085,12 @@ fn find_cached_or_walk(
     const MAX_WALK_VISITED: usize = 1200;
     const MAX_WALK_SIBLINGS: usize = 512;
     let deadline = Instant::now() + Duration::from_millis(750);
-    let root = unsafe { auto.ElementFromHandle(hwnd).ok()? };
+    let root = unsafe {
+        match rid_cache_req {
+            Some(req) => auto.ElementFromHandleBuildCache(hwnd, req).ok()?,
+            None => auto.ElementFromHandle(hwnd).ok()?,
+        }
+    };
     let walker = unsafe { auto.ControlViewWalker().ok()? };
     let mut stack = vec![(root, 0usize)];
     let mut seen_rids: HashSet<String> = HashSet::with_capacity(256);
@@ -758,7 +1101,12 @@ fn find_cached_or_walk(
         if visited > MAX_WALK_VISITED || (visited % 4 == 0 && Instant::now() >= deadline) {
             break;
         }
-        if let Some(rid) = runtime_id_string(&node) {
+        let rid_opt = if rid_cache_req.is_some() {
+            cached_runtime_id(&node)
+        } else {
+            runtime_id_string(&node)
+        };
+        if let Some(rid) = rid_opt {
             if rid == key {
                 if cache_hwnd == hwnd.0 as isize {
                     cache.insert(rid, node.clone());
@@ -772,7 +1120,13 @@ fn find_cached_or_walk(
         if depth >= 42 {
             continue;
         }
-        if let Ok(mut cur) = unsafe { walker.GetFirstChildElement(&node) } {
+        let first = unsafe {
+            match rid_cache_req {
+                Some(req) => walker.GetFirstChildElementBuildCache(&node, req),
+                None => walker.GetFirstChildElement(&node),
+            }
+        };
+        if let Ok(mut cur) = first {
             let mut sibs = 0usize;
             loop {
                 sibs += 1;
@@ -781,7 +1135,13 @@ fn find_cached_or_walk(
                 if sibs >= MAX_WALK_SIBLINGS || (sibs % 8 == 0 && Instant::now() >= deadline) {
                     break;
                 }
-                match unsafe { walker.GetNextSiblingElement(&cur) } {
+                let next_res = unsafe {
+                    match rid_cache_req {
+                        Some(req) => walker.GetNextSiblingElementBuildCache(&cur, req),
+                        None => walker.GetNextSiblingElement(&cur),
+                    }
+                };
+                match next_res {
                     Ok(next) => cur = next,
                     Err(_) => break,
                 }
@@ -823,13 +1183,14 @@ fn element_halo(el: &IUIAutomationElement, verb: &str) -> Option<HaloTarget> {
 
 fn invoke_sync(
     auto: &IUIAutomation,
+    rid_cache_req: Option<&IUIAutomationCacheRequest>,
     hwnd: HWND,
     key: &str,
     select_only: bool,
     cache_hwnd: isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<(bool, Option<HaloTarget>)> {
-    let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
+    let Some(el) = find_cached_or_walk(auto, rid_cache_req, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
     };
     let halo = element_halo(&el, if select_only { "选择" } else { "点击" });
@@ -879,6 +1240,7 @@ pub(crate) fn requires_real_input_for_set_value(window_class: &str) -> bool {
 
 fn set_value_sync(
     auto: &IUIAutomation,
+    rid_cache_req: Option<&IUIAutomationCacheRequest>,
     hwnd: HWND,
     key: &str,
     text: &str,
@@ -890,7 +1252,7 @@ fn set_value_sync(
         // firing EN_CHANGE / CBN_EDITCHANGE so common Save/Open dialogs honor the full path.
         return Ok((false, None));
     }
-    let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
+    let Some(el) = find_cached_or_walk(auto, rid_cache_req, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
     };
     let halo = element_halo(&el, "输入");
@@ -909,12 +1271,13 @@ fn set_value_sync(
 
 fn click_sync(
     auto: &IUIAutomation,
+    rid_cache_req: Option<&IUIAutomationCacheRequest>,
     hwnd: HWND,
     key: &str,
     cache_hwnd: isize,
     cache: &mut HashMap<String, IUIAutomationElement>,
 ) -> Result<(bool, Option<HaloTarget>)> {
-    let Some(el) = find_cached_or_walk(auto, hwnd, key, cache_hwnd, cache) else {
+    let Some(el) = find_cached_or_walk(auto, rid_cache_req, hwnd, key, cache_hwnd, cache) else {
         return Ok((false, None));
     };
     let halo = element_halo(&el, "点击");
@@ -1288,10 +1651,103 @@ fn inspect_point_element(el: &IUIAutomationElement) -> Option<PointControlInfo> 
     }
 }
 
-fn element_at_point_sync(auto: &IUIAutomation, x: i32, y: i32) -> Option<String> {
+fn inspect_point_element_cached(el: &IUIAutomationElement) -> Option<PointControlInfo> {
+    unsafe {
+        let ct = el.CachedControlType().ok()?;
+        let kind = point_control_type_name(ct);
+        if is_container_boundary_kind(kind) {
+            return Some(PointControlInfo {
+                kind,
+                ..Default::default()
+            });
+        }
+        let mut name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
+        if sanitize_control_text(&name, 48).is_empty() {
+            if let Some(h) = cached_string_prop(el, UIA_HelpTextPropertyId) {
+                if !sanitize_control_text(&h, 48).is_empty() {
+                    name = h;
+                }
+            }
+        }
+        let enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+        let password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+
+        let value = if !password
+            && matches!(kind, "Edit" | "ComboBox" | "Slider" | "Spinner")
+            && cached_bool_prop(el, UIA_IsValuePatternAvailablePropertyId).unwrap_or(false)
+        {
+            cached_string_prop(el, UIA_ValueValuePropertyId).filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+
+        let check_patterns = is_primary_interactive_kind(kind) || kind == "Custom";
+        let toggle_state = if check_patterns
+            && cached_bool_prop(el, UIA_IsTogglePatternAvailablePropertyId).unwrap_or(false)
+        {
+            cached_i32_prop(el, UIA_ToggleToggleStatePropertyId).and_then(|v| match v {
+                x if x == ToggleState_On.0 => Some(ToggleStateKind::On),
+                x if x == ToggleState_Off.0 => Some(ToggleStateKind::Off),
+                x if x == ToggleState_Indeterminate.0 => Some(ToggleStateKind::Indeterminate),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let selected = if check_patterns
+            && cached_bool_prop(el, UIA_IsSelectionItemPatternAvailablePropertyId).unwrap_or(false)
+        {
+            Some(cached_bool_prop(el, UIA_SelectionItemIsSelectedPropertyId).unwrap_or(false))
+        } else {
+            None
+        };
+        let expanded = if matches!(
+            kind,
+            "ComboBox" | "SplitButton" | "Button" | "MenuItem" | "TreeItem"
+        ) && cached_bool_prop(el, UIA_IsExpandCollapsePatternAvailablePropertyId)
+            .unwrap_or(false)
+        {
+            cached_i32_prop(el, UIA_ExpandCollapseExpandCollapseStatePropertyId).and_then(|v| {
+                match v {
+                    x if x == ExpandCollapseState_Expanded.0 => Some(ExpandStateKind::Expanded),
+                    x if x == ExpandCollapseState_Collapsed.0 => Some(ExpandStateKind::Collapsed),
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        };
+
+        Some(PointControlInfo {
+            kind,
+            name,
+            value,
+            enabled,
+            toggle_state,
+            selected,
+            expanded,
+        })
+    }
+}
+
+fn element_at_point_sync(
+    auto: &IUIAutomation,
+    point_cache_req: Option<&IUIAutomationCacheRequest>,
+    x: i32,
+    y: i32,
+) -> Option<String> {
     let _hud_guard = crate::hud_win::with_hud_click_passthrough_for_point(x, y);
-    let leaf = unsafe { auto.ElementFromPoint(POINT { x, y }).ok()? };
-    let leaf_info = inspect_point_element(&leaf)?;
+    let leaf = unsafe {
+        match point_cache_req {
+            Some(req) => auto.ElementFromPointBuildCache(POINT { x, y }, req).ok()?,
+            None => auto.ElementFromPoint(POINT { x, y }).ok()?,
+        }
+    };
+    let leaf_info = if point_cache_req.is_some() {
+        inspect_point_element_cached(&leaf)?
+    } else {
+        inspect_point_element(&leaf)?
+    };
     if is_container_boundary_kind(leaf_info.kind) {
         return None;
     }
@@ -1305,10 +1761,21 @@ fn element_at_point_sync(auto: &IUIAutomation, x: i32, y: i32) -> Option<String>
     if let Ok(walker) = unsafe { auto.ControlViewWalker() } {
         let mut cur = leaf;
         for _ in 0..3 {
-            let Ok(parent) = (unsafe { walker.GetParentElement(&cur) }) else {
+            let parent_res = unsafe {
+                match point_cache_req {
+                    Some(req) => walker.GetParentElementBuildCache(&cur, req),
+                    None => walker.GetParentElement(&cur),
+                }
+            };
+            let Ok(parent) = parent_res else {
                 break;
             };
-            if let Some(pinfo) = inspect_point_element(&parent) {
+            let pinfo_opt = if point_cache_req.is_some() {
+                inspect_point_element_cached(&parent)
+            } else {
+                inspect_point_element(&parent)
+            };
+            if let Some(pinfo) = pinfo_opt {
                 let stop = is_container_boundary_kind(pinfo.kind);
                 chain.push(pinfo);
                 if stop {

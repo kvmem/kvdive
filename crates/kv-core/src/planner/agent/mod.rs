@@ -4404,6 +4404,15 @@ impl AgentSession {
                             } else {
                                 true
                             };
+                            let click_focused_native_input = tc.name == "click_point"
+                                && !visual_only_window
+                                && !last_ctrl_map.is_empty()
+                                && v.get("visual_changed").and_then(|x| x.as_bool()) != Some(false)
+                                && v.get("focused_control")
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|fc| {
+                                        fc.contains("] Edit ") || fc.contains("] ComboBox ")
+                                    });
                             let force_canvas_auto_shot =
                                 matches!(tc.name.as_str(), "draw_path" | "drag_point")
                                     || is_zero_uia_tab_nav;
@@ -4415,6 +4424,7 @@ impl AgentSession {
                                 && !cancelled_gate
                                 && !is_hover
                                 && !switched_away
+                                && !click_focused_native_input
                                 && send_keys_allows_auto
                                 && (visual_only_window
                                     || last_visual.is_some()

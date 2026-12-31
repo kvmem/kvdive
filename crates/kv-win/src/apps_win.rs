@@ -213,13 +213,14 @@ fn window_matches_local_path(w: &WindowInfo, target_path: &Path, label: Option<&
         return false;
     }
     if target_path.is_dir() {
+        let want = normalize_win_path_key(&target_path.to_string_lossy());
         if let Some(ref folder) = w.folder {
-            // When the file manager reports its exact directory path, require an exact path
-            // match and NEVER fall back to basename title matching (which would falsely reuse a
-            // stale same-named folder window such as an old empty `inbox`).
-            return normalize_win_path_key(folder)
-                == normalize_win_path_key(&target_path.to_string_lossy());
+            return normalize_win_path_key(folder) == want;
         }
+        // Background file-manager windows leave `w.folder` unset; NEVER fall back to bare
+        // basename title matching (which would reuse a stale same-named folder window from
+        // another path). Only match without `w.folder` when the window title carries the full path.
+        return !want.is_empty() && normalize_win_path_key(&w.title).contains(&want);
     }
     if let Some(lbl) = label {
         if score_match(&w.title, lbl) >= 60 {
@@ -502,6 +503,19 @@ mod tests {
         };
         assert!(!window_matches_local_path(
             &w_stale_folder,
+            &dir,
+            Some("inbox")
+        ));
+
+        // Background Explorer window with `folder: None` and matching basename must ALSO not match!
+        let w_bg_unknown_folder = WindowInfo {
+            id: "5".into(),
+            title: "inbox - File Explorer".into(),
+            folder: None,
+            ..Default::default()
+        };
+        assert!(!window_matches_local_path(
+            &w_bg_unknown_folder,
             &dir,
             Some("inbox")
         ));

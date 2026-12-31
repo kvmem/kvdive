@@ -160,10 +160,10 @@ fn decode_http_body(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
-    // Generous localhost timeouts so an active Chromium tab under heavy local LLM CPU load
-    // never drops, while closed ports still fail quickly in parallel via `join_all`.
+    // Fast loopback connect timeout: listening localhost ports accept in <2 ms, while closed
+    // ports on Windows otherwise stall SYN retries for ~2 s.
     let mut stream = match tokio::time::timeout(
-        Duration::from_millis(700),
+        Duration::from_millis(180),
         TcpStream::connect(("127.0.0.1", port)),
     )
     .await
@@ -174,7 +174,7 @@ async fn fetch_cdp_pages_on_port(port: u16) -> Option<(u16, Vec<Value>)> {
             return None;
         }
         Err(_) => {
-            tracing::warn!("cdp port {} connect timed out (>700ms)", port);
+            tracing::debug!("cdp port {} not listening (>180ms)", port);
             return None;
         }
     };

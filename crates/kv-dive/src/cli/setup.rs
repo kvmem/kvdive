@@ -1374,13 +1374,10 @@ async fn probe_browser_dom_bridge_check() -> DoctorCheck {
             id: "browser_dom_bridge".into(),
             status: "ok".into(),
             summary: format!(
-                "Not attached yet (optional; bridge port={}, no local CDP ports open)",
+                "Native OS browser accessibility active (zero plugin required); optional DOM bridge idle ({})",
                 port_note
             ),
-            fix: Some(
-                "Optional (faster/exact web DOM grounding): run `kv-dive browser-bridge` to install the read-only extension or `kv-dive browser-bridge --launch`"
-                    .into(),
-            ),
+            fix: None,
         }
     }
 }

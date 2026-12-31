@@ -6,6 +6,10 @@ use kv_core::types::{WindowAction, WindowInfo};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, Interface, GUID, PCWSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -440,11 +444,111 @@ fn extract_existing_file_arg_for_title(cmdline: &str, title: &str) -> Option<Str
     candidates.pop()
 }
 
+struct ShellComQuery {
+    hwnd_raw: isize,
+    reply: mpsc::SyncSender<(Option<String>, Vec<String>)>,
+}
+
+struct ShellComLane {
+    tx: Sender<ShellComQuery>,
+    busy: Arc<AtomicBool>,
+}
+
+struct ShellCacheEntry {
+    hwnd_raw: isize,
+    title: String,
+    at: Instant,
+    folder: Option<String>,
+    selected_files: Vec<String>,
+}
+
+static SHELL_COM_LANE: OnceLock<ShellComLane> = OnceLock::new();
+static EXPLORER_FOLDER_CACHE: OnceLock<Mutex<Option<ShellCacheEntry>>> = OnceLock::new();
+
+fn shell_com_lane() -> &'static ShellComLane {
+    SHELL_COM_LANE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ShellComQuery>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_bg = busy.clone();
+        std::thread::Builder::new()
+            .name("kv-shell-com".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                }
+                while let Ok(q) = rx.recv() {
+                    busy_bg.store(true, Ordering::Release);
+                    let res = explorer_folder_and_selection_raw(HWND(
+                        q.hwnd_raw as *mut core::ffi::c_void,
+                    ));
+                    busy_bg.store(false, Ordering::Release);
+                    let _ = q.reply.send(res);
+                }
+            })
+            .expect("spawn kv-shell-com worker");
+        ShellComLane { tx, busy }
+    })
+}
+
+/// Bounded-latency, short-TTL cached Explorer folder + selection query.
+/// Prevents out-of-process `ShellWindows` COM RPC stalls (5-12s during modal popups or folder
+/// transitions) from freezing repeated `list_windows` / `click_point` calls, while refreshing
+/// immediately whenever the Explorer window HWND or title changes.
+fn explorer_folder_and_selection_cached(
+    target_hwnd: HWND,
+    title: &str,
+) -> (Option<String>, Vec<String>) {
+    let hwnd_raw = target_hwnd.0 as isize;
+    let cache = EXPLORER_FOLDER_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(ref entry) = *guard {
+            if entry.hwnd_raw == hwnd_raw
+                && entry.title == title
+                && entry.at.elapsed() <= Duration::from_millis(1500)
+            {
+                return (entry.folder.clone(), entry.selected_files.clone());
+            }
+        }
+    }
+
+    let lane = shell_com_lane();
+    if lane.busy.load(Ordering::Acquire) {
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref entry) = *guard {
+                if entry.hwnd_raw == hwnd_raw && entry.title == title {
+                    return (entry.folder.clone(), entry.selected_files.clone());
+                }
+            }
+        }
+        return (None, Vec::new());
+    }
+
+    let (rtx, rrx) = mpsc::sync_channel(1);
+    if lane.tx.send(ShellComQuery { hwnd_raw, reply: rtx }).is_err() {
+        return (None, Vec::new());
+    }
+    match rrx.recv_timeout(Duration::from_millis(350)) {
+        Ok((folder, selected_files)) => {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some(ShellCacheEntry {
+                    hwnd_raw,
+                    title: title.to_string(),
+                    at: Instant::now(),
+                    folder: folder.clone(),
+                    selected_files: selected_files.clone(),
+                });
+            }
+            (folder, selected_files)
+        }
+        Err(_) => (None, Vec::new()),
+    }
+}
+
 /// Query active Explorer folder path AND selected file/folder paths via ShellWindows COM
 /// without spawning PowerShell. On Windows 11 tabbed File Explorer, all tabs share the same
 /// top-level `CabinetWClass` HWND, so we match `IShellBrowser::GetWindow()` against the
 /// active `ShellTabWindowClass` child window (first in Z-order) rather than always returning Tab 1.
-fn explorer_folder_and_selection(target_hwnd: HWND) -> (Option<String>, Vec<String>) {
+fn explorer_folder_and_selection_raw(target_hwnd: HWND) -> (Option<String>, Vec<String>) {
     unsafe {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let need_uninit = hr.is_ok();
@@ -709,7 +813,7 @@ pub fn list_windows_sync(
         let app_id = window_app_id(h);
         let (folder, selected_files) =
             if !foreground_only && active && name.eq_ignore_ascii_case("explorer") {
-                let (com_folder, sel) = explorer_folder_and_selection(h);
+                let (com_folder, sel) = explorer_folder_and_selection_cached(h, &title);
                 let resolved_folder = com_folder.or_else(|| {
                     let cand = title.split(" - ").next().unwrap_or("").trim();
                     if cand.len() >= 3 && cand.as_bytes()[1] == b':' && Path::new(cand).is_dir() {

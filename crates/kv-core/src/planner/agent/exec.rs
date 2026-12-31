@@ -1985,7 +1985,11 @@ pub(super) async fn execute_agent_tool(
                         false
                     };
                     let native_edit_focused = if clear_sent && !clear_changed {
-                        let active_now = query_active_window(backend).await;
+                        let active_now = backend
+                            .list_windows(true, true)
+                            .await
+                            .ok()
+                            .and_then(|v| v.into_iter().find(|w| w.active && !w.min));
                         is_native_text_input_control(
                             active_now.as_ref().and_then(|aw| aw.control.as_deref()),
                         )
@@ -3408,12 +3412,15 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
-            if ok && is_transient_nav_title(&after_title) {
-                let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+            // Only wait on a transient loading title when the click actually triggered a title
+            // transition into that transient state (never spin 3.5s when clicking inside an
+            // already-open `about:blank` or `Untitled` window), and poll lightweight metadata.
+            if ok && is_transient_nav_title(&after_title) && after_title != before_win.title {
+                let deadline = std::time::Instant::now() + Duration::from_millis(2200);
                 while std::time::Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
                     if let Some(aw) = backend
-                        .list_windows(true, cfg.verify_enabled)
+                        .list_windows(true, false)
                         .await
                         .ok()
                         .and_then(|v| v.into_iter().find(|x| x.active && !x.min))

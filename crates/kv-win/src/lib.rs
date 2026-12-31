@@ -258,7 +258,15 @@ mod win_impl {
             foreground_only: bool,
             with_frame: bool,
         ) -> Result<Vec<WindowInfo>> {
-            let focused_ctrl = self.uia.focused_control().await;
+            // Skip cross-process UIA `GetFocusedElement` IPC on lightweight foreground identity
+            // checks (`foreground_only=true, with_frame=false`) used by `resolve_window_arg`,
+            // focus guards, and title polling — keeps hot-path window queries <1ms and avoids
+            // contending with the background UIA lane.
+            let focused_ctrl = if with_frame || !foreground_only {
+                self.uia.focused_control().await
+            } else {
+                None
+            };
             tokio::task::spawn_blocking(move || {
                 windows_win::list_windows_sync(foreground_only, with_frame, focused_ctrl)
             })
