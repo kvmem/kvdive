@@ -12,7 +12,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, BHID_EnumItems, FindExecutableW, IEnumShellItems, IShellItem,
-    SHCreateItemFromParsingName, ShellExecuteW, ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME,
+    SHCreateItemFromParsingName, ShellExecuteW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE,
     SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -240,9 +240,32 @@ fn resolve_associated_exe_stem(local_path: &Path) -> Option<String> {
     }
 }
 
-/// Fast Win32 check for whether `local_path`'s extension has any registered default desktop/UWP
-/// handler (`AssocQueryStringW`), avoiding 18-second waits when opening unassociated extensions
-/// (e.g. `.md` on a clean Windows installation).
+fn is_valid_associated_exe_path(exe_str: &str) -> bool {
+    let trimmed = exe_str.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if stem.is_empty() || stem == "openwith" || stem == "rundll32" {
+        return false;
+    }
+    // If Windows resolved an explicit absolute executable path (e.g. an uninstalled or
+    // other-user binary), verify it actually exists before calling ShellExecuteW.
+    if p.is_absolute() && !p.exists() {
+        return false;
+    }
+    true
+}
+
+/// Fast Win32 check for whether `local_path`'s extension has a real registered handler
+/// (`ASSOCSTR_EXECUTABLE`), rejecting Windows 11's fallback `OpenWith.exe` ("Pick an app")
+/// and missing executables so `launch_app` fails in <10ms instead of waiting 18 seconds.
 fn has_registered_file_association(local_path: &Path) -> bool {
     if local_path.is_dir() {
         return true;
@@ -255,18 +278,24 @@ fn has_registered_file_association(local_path: &Path) -> bool {
         return false;
     }
     let dot_ext = HSTRING::from(format!(".{}", ext_trimmed));
-    let mut out_len: u32 = 0;
+    let mut out_buf = [0u16; 520];
+    let mut out_len: u32 = out_buf.len() as u32;
     let hr = unsafe {
         AssocQueryStringW(
             ASSOCF_NONE,
-            ASSOCSTR_FRIENDLYAPPNAME,
+            ASSOCSTR_EXECUTABLE,
             PCWSTR(dot_ext.as_ptr()),
             PCWSTR::null(),
-            PWSTR::null(),
+            PWSTR(out_buf.as_mut_ptr()),
             &mut out_len,
         )
     };
-    hr.is_ok() && out_len > 1
+    if hr.is_err() || out_len <= 1 {
+        return false;
+    }
+    let nul = out_buf.iter().position(|&c| c == 0).unwrap_or(out_buf.len());
+    let exe_str = String::from_utf16_lossy(&out_buf[..nul]);
+    is_valid_associated_exe_path(&exe_str)
 }
 
 fn window_matches_expected_exe(w: &WindowInfo, expected_stem: &str) -> bool {
@@ -340,7 +369,8 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
             return Ok(Some(existing.clone()));
         }
         let before_ids: HashSet<String> = before.iter().map(|w| w.id.clone()).collect();
-        let expected_exe_stem = resolve_associated_exe_stem(&local_path);
+        let expected_exe_stem = resolve_associated_exe_stem(&local_path)
+            .filter(|s| s != "openwith" && s != "rundll32");
         if local_path.is_file()
             && expected_exe_stem.is_none()
             && !has_registered_file_association(&local_path)
@@ -645,6 +675,18 @@ mod tests {
         };
         assert!(window_matches_expected_exe(&w_excel, "excel"));
         assert!(!window_matches_expected_exe(&w_chrome, "excel"));
+
+        assert!(!is_valid_associated_exe_path(
+            r"C:\WINDOWS\system32\OpenWith.exe"
+        ));
+        assert!(!is_valid_associated_exe_path(
+            r"C:\Windows\System32\rundll32.exe"
+        ));
+        assert!(!is_valid_associated_exe_path(""));
+        assert!(is_valid_associated_exe_path("notepad.exe"));
+        assert!(!is_valid_associated_exe_path(
+            r"C:\NonExistent_KV_Dir_12345\MissingApp.exe"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
