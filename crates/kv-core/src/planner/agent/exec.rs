@@ -13,8 +13,9 @@ use super::reanchor::{
     roi_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH,
 };
 use super::tools_io::{
-    tool_edit_file, tool_fetch_url, tool_list_dir, tool_move_file, tool_open_file,
-    tool_preview_doc, tool_read_file, tool_search_files, tool_write_file,
+    capture_pending_gui_snapshot, tool_calc, tool_edit_file, tool_fetch_url, tool_list_dir,
+    tool_move_file, tool_open_file, tool_preview_doc, tool_read_file, tool_search_files,
+    tool_write_file,
 };
 use super::ui::{clean_control_name, resolve_window_arg, FRAME_CHROME_BTN_RE};
 use super::visual_annotate::annotate_zoom_crop;
@@ -1564,14 +1565,20 @@ pub(super) async fn execute_agent_tool(
             };
             let alt = args.get("alt").and_then(|v| v.as_str());
             let pre_windows = backend.list_windows(false, false).await.ok();
+            let pending_gui_snap = capture_pending_gui_snapshot(app_name, default_cwd, true);
             if !telemetry.gate_action(&cancel).await {
                 return ("error: cancelled by user".into(), None, true);
             }
             match backend.launch_app(app_name, alt).await {
                 Ok(Some(w)) => {
                     let post_fg = backend.list_windows(true, false).await.ok();
-                    let receipt =
+                    let mut receipt =
                         build_launch_app_receipt(&w, pre_windows.as_deref(), post_fg.as_deref());
+                    if receipt.get("reused_existing").and_then(|v| v.as_bool()) != Some(true) {
+                        if let Some(sid) = pending_gui_snap.and_then(|s| s.commit("launch_app")) {
+                            receipt["snapshot_id"] = json!(sid);
+                        }
+                    }
                     set_trace_target(&mut trace, &w);
                     let active_after = post_fg
                         .as_deref()
@@ -5506,6 +5513,17 @@ pub(super) async fn execute_agent_tool(
                     );
                 }
             }
+            (out, None, is_err)
+        }
+        "calc" => {
+            if !cfg.shell_actions && !cfg.folder_actions {
+                return (
+                    "error: calculator tool is disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_calc(args);
             (out, None, is_err)
         }
         "fetch_url" => {

@@ -1058,6 +1058,105 @@ fn auto_snapshot_with_store(
     Some(outcome.manifest.id)
 }
 
+fn is_executable_or_shortcut_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "dll"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "lnk"
+            | "app"
+            | "sh"
+            | "ps1"
+            | "vbs"
+            | "scr"
+            | "pif"
+            | "url"
+    )
+}
+
+/// Pre-open byte buffer for a local file about to be handed to a GUI application (`launch_app`
+/// or `open_file`). Capturing bytes *before* launch avoids Windows exclusive-lock sharing errors
+/// (e.g. Office locking `.docx`/`.xlsx`), while committing only after the launch succeeds avoids
+/// recording spurious snapshots on failed opens.
+pub(crate) struct PendingGuiSnapshot {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl PendingGuiSnapshot {
+    pub(crate) fn commit_with_store(
+        self,
+        store: &SnapshotStore,
+        tool_name: &str,
+    ) -> Option<String> {
+        let outcome = store
+            .create_snapshot_from_bytes(&self.path, &self.bytes, &format!("auto:{}", tool_name))
+            .ok()?;
+        if outcome.manifest.files.is_empty() {
+            return None;
+        }
+        Some(outcome.manifest.id)
+    }
+
+    pub(crate) fn commit(self, tool_name: &str) -> Option<String> {
+        let path_display = self.path.display().to_string();
+        let store = SnapshotStore::default_store();
+        let snap_id = self.commit_with_store(&store, tool_name)?;
+        let _ = AuditLogger::default_logger().record(
+            AuditActionKind::FileMutation,
+            format!("{}: pre-open GUI snapshot for {}", tool_name, path_display),
+            Some(path_display),
+            AuditOutcome::Ok,
+            Some(snap_id.clone()),
+        );
+        Some(snap_id)
+    }
+}
+
+pub(crate) fn capture_pending_gui_snapshot(
+    raw: &str,
+    default_cwd: Option<&str>,
+    require_path_sep: bool,
+) -> Option<PendingGuiSnapshot> {
+    if !auto_snapshot_enabled() {
+        return None;
+    }
+    let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if require_path_sep {
+        let looks_like_path = cleaned.contains('/')
+            || cleaned.contains('\\')
+            || cleaned.starts_with("~/")
+            || (cleaned.len() >= 2 && cleaned.as_bytes()[1] == b':');
+        if !looks_like_path {
+            return None;
+        }
+    }
+    let path = resolve_user_path(cleaned, default_cwd);
+    if is_protected_write_path(&path) || is_executable_or_shortcut_ext(&path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > AUTO_SNAPSHOT_MAX_BYTES
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    Some(PendingGuiSnapshot { path, bytes })
+}
+
 fn auto_snapshot_before_mutation(path: &Path, tool_name: &str) -> Option<String> {
     if !auto_snapshot_enabled() {
         return None;
@@ -2057,27 +2156,31 @@ pub(crate) async fn tool_open_file(
             true,
         );
     }
-    if let Ok(wins) = backend.list_windows(false, false).await {
-        if let Some(existing) = find_already_open_file_window(&path, &wins) {
-            let _ = backend
-                .window_action(existing, crate::types::WindowAction::Focus)
-                .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            return (
-                json!({
-                    "ok": true,
-                    "already_open": true,
-                    "focused_existing_window": true,
-                    "window_id": existing.id,
-                    "path": path.to_string_lossy(),
-                    "active_title": existing.title,
-                    "active_app": existing.name,
-                })
-                .to_string(),
-                false,
-            );
-        }
+    let pre_windows = backend.list_windows(false, false).await.unwrap_or_default();
+    if let Some(existing) = find_already_open_file_window(&path, &pre_windows) {
+        let _ = backend
+            .window_action(existing, crate::types::WindowAction::Focus)
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        return (
+            json!({
+                "ok": true,
+                "already_open": true,
+                "focused_existing_window": true,
+                "window_id": existing.id,
+                "path": path.to_string_lossy(),
+                "active_title": existing.title,
+                "active_app": existing.name,
+            })
+            .to_string(),
+            false,
+        );
     }
+    let pending_snap = if path.is_file() {
+        capture_pending_gui_snapshot(&path.to_string_lossy(), None, false)
+    } else {
+        None
+    };
     if !open_in_default_viewer(&path) {
         return (
             format!(
@@ -2088,18 +2191,460 @@ pub(crate) async fn tool_open_file(
         );
     }
     tokio::time::sleep(Duration::from_millis(850)).await;
-    let active = backend
-        .list_windows(false, false)
-        .await
-        .ok()
-        .and_then(|wins| wins.into_iter().find(|w| w.active && !w.min));
-    let (active_title, active_app) = active.map(|w| (w.title, w.name)).unwrap_or_default();
+    let post_windows = backend.list_windows(false, false).await.unwrap_or_default();
+    let pre_ids: std::collections::HashSet<&str> =
+        pre_windows.iter().map(|w| w.id.as_str()).collect();
+    let active = post_windows.iter().find(|w| w.active && !w.min);
+    let any_new = post_windows
+        .iter()
+        .any(|w| !w.is_self_window() && !w.min && !pre_ids.contains(w.id.as_str()));
+    let matched_after = find_already_open_file_window(&path, &post_windows).is_some();
+    let (active_title, active_app) = active
+        .map(|w| (w.title.clone(), w.name.clone()))
+        .unwrap_or_default();
+    if path.is_file()
+        && (active_app.eq_ignore_ascii_case("OpenWith")
+            || (active_app.is_empty() && !any_new && !matched_after))
+    {
+        return (
+            format!(
+                "error: no default application opened '{}' (the file type may have no registered default viewer on this system); launch a specific editor or viewer application first and open the file there",
+                path.display()
+            ),
+            true,
+        );
+    }
+    let snapshot_id = pending_snap.and_then(|s| s.commit("open_file"));
+    let mut receipt = json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "active_title": active_title,
+        "active_app": active_app,
+    });
+    if let Some(sid) = snapshot_id {
+        receipt["snapshot_id"] = json!(sid);
+    }
+    (receipt.to_string(), false)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum CalcTok {
+    Num(f64),
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    LParen,
+    RParen,
+    Comma,
+}
+
+fn normalize_calc_expr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '×' | '＊' => out.push('*'),
+            '÷' | '／' => out.push('/'),
+            '−' | '–' | '—' | '－' => out.push('-'),
+            '＋' => out.push('+'),
+            '，' => out.push(','),
+            '（' => out.push('('),
+            '）' => out.push(')'),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn tokenize_calc(src: &str) -> Result<Vec<CalcTok>, String> {
+    let mut tokens = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'+' => {
+                tokens.push(CalcTok::Plus);
+                i += 1;
+            }
+            b'-' => {
+                tokens.push(CalcTok::Minus);
+                i += 1;
+            }
+            b'*' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    tokens.push(CalcTok::Caret);
+                    i += 2;
+                } else {
+                    tokens.push(CalcTok::Star);
+                    i += 1;
+                }
+            }
+            b'/' => {
+                tokens.push(CalcTok::Slash);
+                i += 1;
+            }
+            b'%' => {
+                tokens.push(CalcTok::Percent);
+                i += 1;
+            }
+            b'^' => {
+                tokens.push(CalcTok::Caret);
+                i += 1;
+            }
+            b'(' => {
+                tokens.push(CalcTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(CalcTok::RParen);
+                i += 1;
+            }
+            b',' => {
+                tokens.push(CalcTok::Comma);
+                i += 1;
+            }
+            b'0'..=b'9' | b'.' => {
+                let start = i;
+                let mut saw_dot = false;
+                let mut saw_exp = false;
+                let mut buf = String::new();
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c.is_ascii_digit() {
+                        buf.push(c as char);
+                        i += 1;
+                    } else if c == b'_' {
+                        i += 1;
+                    } else if c == b'.' && !saw_dot && !saw_exp {
+                        saw_dot = true;
+                        buf.push('.');
+                        i += 1;
+                    } else if (c == b'e' || c == b'E') && !saw_exp && !buf.is_empty() {
+                        saw_exp = true;
+                        buf.push('e');
+                        i += 1;
+                        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                            buf.push(bytes[i] as char);
+                            i += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let val = buf
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid number '{}' at offset {}", &src[start..i], start))?;
+                tokens.push(CalcTok::Num(val));
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                tokens.push(CalcTok::Ident(src[start..i].to_ascii_lowercase()));
+            }
+            _ => {
+                return Err(format!(
+                    "unexpected character '{}' at offset {}",
+                    src[i..].chars().next().unwrap_or('?'),
+                    i
+                ));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+struct CalcParser<'a> {
+    toks: &'a [CalcTok],
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> CalcParser<'a> {
+    const MAX_DEPTH: usize = 64;
+    const MAX_ARGS: usize = 256;
+
+    fn peek(&self) -> Option<&CalcTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn parse_expr(&mut self) -> Result<f64, String> {
+        if self.depth >= Self::MAX_DEPTH {
+            return Err("expression nesting too deep".into());
+        }
+        self.depth += 1;
+        let res = self.parse_add();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_add(&mut self) -> Result<f64, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            match self.peek() {
+                Some(CalcTok::Plus) => {
+                    self.pos += 1;
+                    lhs += self.parse_mul()?;
+                }
+                Some(CalcTok::Minus) => {
+                    self.pos += 1;
+                    lhs -= self.parse_mul()?;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<f64, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            match self.peek() {
+                Some(CalcTok::Star) => {
+                    self.pos += 1;
+                    lhs *= self.parse_unary()?;
+                }
+                Some(CalcTok::Slash) => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0.0 {
+                        return Err("division by zero".into());
+                    }
+                    lhs /= rhs;
+                }
+                Some(CalcTok::Percent) => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0.0 {
+                        return Err("modulo by zero".into());
+                    }
+                    lhs %= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<f64, String> {
+        match self.peek() {
+            Some(CalcTok::Plus) => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            Some(CalcTok::Minus) => {
+                self.pos += 1;
+                Ok(-self.parse_unary()?)
+            }
+            _ => self.parse_pow(),
+        }
+    }
+
+    fn parse_pow(&mut self) -> Result<f64, String> {
+        let base = self.parse_primary()?;
+        if matches!(self.peek(), Some(CalcTok::Caret)) {
+            self.pos += 1;
+            let exp = self.parse_unary()?;
+            Ok(base.powf(exp))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<f64, String> {
+        match self.peek().cloned() {
+            Some(CalcTok::Num(v)) => {
+                self.pos += 1;
+                Ok(v)
+            }
+            Some(CalcTok::LParen) => {
+                self.pos += 1;
+                let v = self.parse_expr()?;
+                if !matches!(self.peek(), Some(CalcTok::RParen)) {
+                    return Err("missing closing ')'".into());
+                }
+                self.pos += 1;
+                Ok(v)
+            }
+            Some(CalcTok::Ident(name)) => {
+                self.pos += 1;
+                if name == "pi" && !matches!(self.peek(), Some(CalcTok::LParen)) {
+                    return Ok(std::f64::consts::PI);
+                }
+                if name == "e" && !matches!(self.peek(), Some(CalcTok::LParen)) {
+                    return Ok(std::f64::consts::E);
+                }
+                if !matches!(self.peek(), Some(CalcTok::LParen)) {
+                    return Err(format!("unknown identifier '{}'", name));
+                }
+                self.pos += 1;
+                let mut args = Vec::new();
+                if !matches!(self.peek(), Some(CalcTok::RParen)) {
+                    loop {
+                        if args.len() >= Self::MAX_ARGS {
+                            return Err("too many function arguments".into());
+                        }
+                        args.push(self.parse_expr()?);
+                        if matches!(self.peek(), Some(CalcTok::Comma)) {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !matches!(self.peek(), Some(CalcTok::RParen)) {
+                    return Err(format!("missing ')' after {}()", name));
+                }
+                self.pos += 1;
+                eval_calc_fn(&name, &args)
+            }
+            _ => Err("expected number, function, or '('".into()),
+        }
+    }
+}
+
+fn eval_calc_fn(name: &str, args: &[f64]) -> Result<f64, String> {
+    match name {
+        "sum" => {
+            if args.is_empty() {
+                return Err("sum() requires at least 1 argument".into());
+            }
+            Ok(args.iter().copied().sum())
+        }
+        "avg" | "mean" => {
+            if args.is_empty() {
+                return Err(format!("{}() requires at least 1 argument", name));
+            }
+            Ok(args.iter().copied().sum::<f64>() / (args.len() as f64))
+        }
+        "min" => args
+            .iter()
+            .copied()
+            .reduce(f64::min)
+            .ok_or_else(|| "min() requires at least 1 argument".into()),
+        "max" => args
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .ok_or_else(|| "max() requires at least 1 argument".into()),
+        "count" => Ok(args.len() as f64),
+        "abs" => {
+            if args.len() != 1 {
+                return Err("abs() requires exactly 1 argument".into());
+            }
+            Ok(args[0].abs())
+        }
+        "floor" => {
+            if args.len() != 1 {
+                return Err("floor() requires exactly 1 argument".into());
+            }
+            Ok(args[0].floor())
+        }
+        "ceil" => {
+            if args.len() != 1 {
+                return Err("ceil() requires exactly 1 argument".into());
+            }
+            Ok(args[0].ceil())
+        }
+        "sqrt" => {
+            if args.len() != 1 {
+                return Err("sqrt() requires exactly 1 argument".into());
+            }
+            if args[0] < 0.0 {
+                return Err("sqrt() of negative number".into());
+            }
+            Ok(args[0].sqrt())
+        }
+        "round" => match args.len() {
+            1 => Ok(args[0].round()),
+            2 => {
+                let digits = args[1].round() as i32;
+                if !(-12..=12).contains(&digits) {
+                    return Err("round() precision must be between -12 and 12".into());
+                }
+                let factor = 10_f64.powi(digits);
+                Ok((args[0] * factor).round() / factor)
+            }
+            _ => Err("round() requires 1 or 2 arguments".into()),
+        },
+        _ => Err(format!("unknown function '{}'", name)),
+    }
+}
+
+fn format_calc_number(mut val: f64) -> String {
+    if val == 0.0 {
+        val = 0.0; // normalize -0.0
+    }
+    if val.abs() < 1e15 && (val - val.round()).abs() < 1e-11 {
+        return format!("{}", val.round() as i64);
+    }
+    let s = format!("{:.10}", val);
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Safe, zero-side-effect pure-Rust arithmetic & aggregation evaluator so the agent never
+/// has to rely on fragile mental math when shell execution is disabled (`DIVE_SHELL=0`).
+pub(crate) fn tool_calc(args: &Value) -> (String, bool) {
+    let Some(raw) = args
+        .get("expression")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ("error: missing non-empty expression".into(), true);
+    };
+    if raw.chars().count() > 2048 {
+        return ("error: expression exceeds 2048 character limit".into(), true);
+    }
+    let normalized = normalize_calc_expr(raw);
+    let toks = match tokenize_calc(&normalized) {
+        Ok(t) if !t.is_empty() => t,
+        Ok(_) => return ("error: empty expression".into(), true),
+        Err(e) => return (format!("error: {}", e), true),
+    };
+    let mut parser = CalcParser {
+        toks: &toks,
+        pos: 0,
+        depth: 0,
+    };
+    let val = match parser.parse_expr() {
+        Ok(v) => v,
+        Err(e) => return (format!("error: {}", e), true),
+    };
+    if parser.pos != toks.len() {
+        return ("error: unexpected trailing tokens in expression".into(), true);
+    }
+    if !val.is_finite() {
+        return ("error: arithmetic result is not finite (overflow or NaN)".into(), true);
+    }
+    let formatted = format_calc_number(val);
+    let json_num = formatted
+        .parse::<i64>()
+        .map(|n| json!(n))
+        .or_else(|_| formatted.parse::<f64>().map(|f| json!(f)))
+        .unwrap_or_else(|_| json!(val));
     (
         json!({
             "ok": true,
-            "path": path.to_string_lossy(),
-            "active_title": active_title,
-            "active_app": active_app,
+            "expression": raw,
+            "result": formatted,
+            "value": json_num,
         })
         .to_string(),
         false,
@@ -2897,6 +3442,62 @@ wzip(d / "deck.odp", "application/vnd.oasis.opendocument.presentation", '''<?xml
             "original content v1\n"
         );
 
+        // Pending GUI snapshot captures pre-open bytes cleanly and restores after corruption,
+        // while ignoring bare app names and executable paths.
+        let doc = dir.join("report_draft.docx");
+        std::fs::write(&doc, b"PK\x03\x04original-docx-bytes").unwrap();
+        assert!(capture_pending_gui_snapshot("notepad", Some(&dir_s), true).is_none());
+        let exe_path = dir.join("tool.exe");
+        std::fs::write(&exe_path, b"MZ-fake").unwrap();
+        assert!(capture_pending_gui_snapshot(&exe_path.to_string_lossy(), None, true).is_none());
+
+        let pending = capture_pending_gui_snapshot(&doc.to_string_lossy(), None, true)
+            .expect("docx pending snapshot captured");
+        let gui_snap_id = pending
+            .commit_with_store(&store, "launch_app")
+            .expect("gui snapshot committed");
+        std::fs::write(&doc, b"corrupted-by-gui-editor").unwrap();
+        store
+            .restore_snapshot(Some(&gui_snap_id), false)
+            .expect("gui snapshot restored");
+        assert_eq!(
+            std::fs::read(&doc).unwrap(),
+            b"PK\x03\x04original-docx-bytes"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_calc_evaluates_exact_arithmetic_aggregations_and_rejects_errors() {
+        let eval = |expr: &str| -> (Value, bool) {
+            let (out, err) = tool_calc(&json!({"expression": expr}));
+            (serde_json::from_str(&out).unwrap_or(json!({"raw": out})), err)
+        };
+        let (v1, e1) = eval("1850 + 420 + 630 + 350");
+        assert!(!e1);
+        assert_eq!(v1["result"], "3250");
+        assert_eq!(v1["value"], 3250);
+
+        let (v2, e2) = eval("sum(1480, 320, 260, 440) - 2200");
+        assert!(!e2);
+        assert_eq!(v2["result"], "300");
+
+        let (v3, e3) = eval("0.1 + 0.2");
+        assert!(!e3);
+        assert_eq!(v3["result"], "0.3");
+
+        let (v4, e4) = eval("round(avg(10， 20， 35) × 2, 2)");
+        assert!(!e4);
+        assert_eq!(v4["result"], "43.33");
+
+        let (v5, e5) = eval("2 ^ 3 ^ 2 + min(9, 4) * max(2, 5)");
+        assert!(!e5);
+        assert_eq!(v5["result"], "532");
+
+        let (_, e_div) = eval("10 / 0");
+        assert!(e_div);
+        let (_, e_bad) = eval("import_os()");
+        assert!(e_bad);
     }
 }

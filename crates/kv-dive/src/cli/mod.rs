@@ -157,6 +157,9 @@ pub enum CliCommand {
         /// Validate snapshot integrity and preview files to restore without modifying disk
         #[arg(long)]
         dry_run: bool,
+        /// Confirm restore without prompting (accepted for convenience; restore applies immediately unless --dry-run is set)
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -353,6 +356,17 @@ mod tests {
                 ..
             })
         ));
+        let u_yes = CliArgs::try_parse_from(["kv-dive", "undo", "--yes"]).unwrap();
+        assert!(matches!(
+            u_yes.command,
+            Some(CliCommand::Undo {
+                yes: true,
+                dry_run: false,
+                ..
+            })
+        ));
+        let u_y = CliArgs::try_parse_from(["kv-dive", "undo", "-y"]).unwrap();
+        assert!(matches!(u_y.command, Some(CliCommand::Undo { yes: true, .. })));
 
         let au = CliArgs::try_parse_from(["kv-dive", "audit", "--tail", "50", "--json"]).unwrap();
         assert!(matches!(

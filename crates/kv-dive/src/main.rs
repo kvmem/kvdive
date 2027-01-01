@@ -153,6 +153,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 list,
                 id,
                 dry_run,
+                yes: _,
                 json,
                 snapshot_dir,
             } => run_undo(UndoOptions {

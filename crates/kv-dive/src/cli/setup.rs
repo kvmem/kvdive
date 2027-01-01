@@ -1479,17 +1479,15 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
     } else {
         checks.push(DoctorCheck {
             id: "audio_pipeline".into(),
-            status: "warn".into(),
+            status: "info".into(),
             summary: format!(
-                "Incomplete local voice assets in {} (silero={}, sherpa={}, sensevoice={}, qwen3={}, mic_inputs={})",
-                audio_dir.display(),
-                silero_ok,
-                lib_path.is_some(),
-                sv_ok,
-                qwen_ok,
+                "Optional voice pipeline not configured (text/chat/MCP modes ready; mic_inputs={})",
                 inputs_cnt
             ),
-            fix: Some("Run `kv-dive init --asr-preset dashscope-omni --asr-api-key <KEY>` (or groq/siliconflow/openai-whisper) for instant zero-download cloud voice, OR install local Silero/SenseVoice assets into DIVE_AUDIO_DIR (optional for --chat/--mcp)".into()),
+            fix: Some(format!(
+                "Optional for voice mode: run `kv-dive init --asr-preset dashscope-omni --asr-api-key <KEY>` (zero-download cloud voice) or install local Silero/SenseVoice assets into {}",
+                audio_dir.display()
+            )),
         });
     }
 
@@ -1646,6 +1644,7 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
         for c in &report.checks {
             let tag = match c.status.as_str() {
                 "ok" => "OK  ",
+                "info" => "INFO",
                 "warn" => "WARN",
                 _ => "FAIL",
             };

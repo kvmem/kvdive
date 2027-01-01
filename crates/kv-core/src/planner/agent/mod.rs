@@ -1632,6 +1632,9 @@ impl AgentSession {
         let mut input_file_grounding_nudged = false;
         let mut known_spreadsheet_windows: HashSet<String> = HashSet::new();
         let mut spreadsheet_needs_cell_nav: HashSet<String> = HashSet::new();
+        let mut document_needs_target_nav: HashSet<String> = HashSet::new();
+        let mut doc_backspace_steps: usize = 0;
+        let mut doc_undo_nudged = false;
         let mut last_plain_typed_text: Option<(String, String)> = None;
         if let Some(fw) = focused.filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window()) {
             if fw
@@ -3189,6 +3192,10 @@ impl AgentSession {
                                     && spreadsheet_needs_cell_nav.contains(spreadsheet_target_wid)
                                     && !prompt_explicitly_mentions_a1(prompt)
                                     && is_blind_spreadsheet_value_send_keys(&args);
+                                let blocked_blind_document_typing = tc.name == "send_keys"
+                                    && !spreadsheet_target_wid.is_empty()
+                                    && document_needs_target_nav.contains(spreadsheet_target_wid)
+                                    && is_blind_spreadsheet_value_send_keys(&args);
                                 let current_plain_typed = if tc.name == "send_keys"
                                     && is_blind_spreadsheet_value_send_keys(&args)
                                 {
@@ -3270,6 +3277,22 @@ impl AgentSession {
                                     (
                                         format!(
                                             "error: BLOCKED blind cell text entry '{}' immediately after opening/focusing spreadsheet window (window_id={}) — the active cell defaults to A1 (often a column header). Navigate to the destination cell FIRST (click/fill the Name Box + Enter, press Ctrl+G + Enter, or click the target cell) before typing values.",
+                                            val_preview, spreadsheet_target_wid
+                                        ),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_blind_document_typing {
+                                    let val_preview: String = args
+                                        .get("text")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(32)
+                                        .collect();
+                                    (
+                                        format!(
+                                            "error: BLOCKED blind text entry '{}' immediately after opening existing document window (window_id={}) — the cursor defaults to the very beginning of the document (often the title/heading). Open Find & Replace (Ctrl+H), click the target location, or move the cursor (e.g. Ctrl+End / arrow keys) FIRST before typing text.",
                                             val_preview, spreadsheet_target_wid
                                         ),
                                         None,
@@ -3581,6 +3604,7 @@ impl AgentSession {
                                 .unwrap_or_else(|| last_active_win_id.clone());
                             if !nav_wid.is_empty() {
                                 spreadsheet_needs_cell_nav.remove(&nav_wid);
+                                document_needs_target_nav.remove(&nav_wid);
                             }
                         } else if tc.name == "send_keys" {
                             if let Ok(a) = serde_json::from_str::<Value>(&tc.arguments) {
@@ -3593,6 +3617,7 @@ impl AgentSession {
                                 if !is_blind_spreadsheet_value_send_keys(&a) {
                                     if !nav_wid.is_empty() {
                                         spreadsheet_needs_cell_nav.remove(&nav_wid);
+                                        document_needs_target_nav.remove(&nav_wid);
                                     }
                                     last_plain_typed_text = None;
                                 } else if let Some(t) = a
@@ -3602,6 +3627,13 @@ impl AgentSession {
                                     .filter(|s| !s.is_empty())
                                 {
                                     last_plain_typed_text = Some((nav_wid, t.to_string()));
+                                }
+                                if !visual_only_window {
+                                    if is_undo_shortcut_send_keys(&a) {
+                                        doc_backspace_steps = 0;
+                                    } else if has_plain_backspace_or_delete_chord(&a) {
+                                        doc_backspace_steps += 1;
+                                    }
                                 }
                             } else {
                                 last_plain_typed_text = None;
@@ -3801,6 +3833,14 @@ impl AgentSession {
                                 {
                                     known_spreadsheet_windows.insert(wid.to_string());
                                     spreadsheet_needs_cell_nav.insert(wid.to_string());
+                                }
+                                if args_for_rich_doc_launch(&tc.arguments)
+                                    || launched_window_info
+                                        .as_ref()
+                                        .and_then(|w| w.doc_path.as_deref())
+                                        .is_some_and(arg_looks_like_rich_doc_path)
+                                {
+                                    document_needs_target_nav.insert(wid.to_string());
                                 }
                                 let identity_changed = window_identity_changed(
                                     last_active_win.as_ref(),
@@ -6358,6 +6398,16 @@ impl AgentSession {
                     "role": "user",
                     "content": "SYSTEM CHECK: `Ctrl+A` / `Delete` had NO effect in this custom visual/canvas text field. STOP sending `Ctrl+A` or `Delete` — use repeated `Backspace` keys (`send_keys(chords=[{\"key\":\"backspace\",\"repeat\":16}])`) to erase the existing text first, verify it is cleared in the screenshot, and only then type the new text."
                 }));
+            } else if doc_backspace_steps >= 2
+                && !doc_undo_nudged
+                && !visual_only_window
+                && !stopped_by_repeat
+            {
+                doc_undo_nudged = true;
+                self.history.push(json!({
+                    "role": "user",
+                    "content": "SYSTEM CHECK: Repeated Backspace/Delete keystrokes inside a document editor risk accidentally erasing surrounding titles or body text. In standard desktop editors, use Ctrl+Z (Cmd+Z on macOS) to cleanly undo an accidental edit, or use Find & Replace (Ctrl+H) to remove an exact mistaken string instead of counting Backspace presses."
+                }));
             } else if visual_noop_streak == 2
                 && !visual_noop_nudged
                 && repeat_count == 0
@@ -7515,7 +7565,13 @@ fn format_repeated_empty_inspect_nudge(
 fn is_parallel_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "list_dir" | "read_file" | "search_files" | "fetch_url" | "list_windows" | "inspect_dom"
+        "list_dir"
+            | "read_file"
+            | "search_files"
+            | "fetch_url"
+            | "calc"
+            | "list_windows"
+            | "inspect_dom"
     )
 }
 
@@ -8636,6 +8692,7 @@ fn friendly_stream_tool_label(name: &str) -> &'static str {
         "write_file" => "文件内容",
         "edit_file" => "局部修改",
         "move_file" => "移动归档",
+        "calc" => "数值计算",
         "run_command" => "终端脚本",
         "delegate_worker" => "深度任务指令",
         "read_file" => "读取参数",
@@ -9122,6 +9179,10 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
             let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             (ActivityKind::Observe, format!("抓取网页 · {}", clip(u, 24)))
         }
+        "calc" => {
+            let expr = args.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Observe, format!("数值计算 · {}", clip(expr, 24)))
+        }
         "run_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             (
@@ -9427,6 +9488,17 @@ fn arg_looks_like_spreadsheet_path(raw: &str) -> bool {
     low.ends_with(".xlsx") || low.ends_with(".xls") || low.ends_with(".ods")
 }
 
+fn arg_looks_like_rich_doc_path(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low.ends_with(".docx")
+        || low.ends_with(".doc")
+        || low.ends_with(".odt")
+        || low.ends_with(".rtf")
+        || low.ends_with(".pptx")
+        || low.ends_with(".ppt")
+        || low.ends_with(".odp")
+}
+
 fn args_for_spreadsheet_launch(raw_args: &str) -> bool {
     serde_json::from_str::<Value>(raw_args)
         .ok()
@@ -9437,6 +9509,67 @@ fn args_for_spreadsheet_launch(raw_args: &str) -> bool {
                 .map(arg_looks_like_spreadsheet_path)
         })
         .unwrap_or(false)
+}
+
+fn args_for_rich_doc_launch(raw_args: &str) -> bool {
+    serde_json::from_str::<Value>(raw_args)
+        .ok()
+        .and_then(|v| {
+            v.get("name")
+                .or_else(|| v.get("path"))
+                .and_then(|x| x.as_str())
+                .map(arg_looks_like_rich_doc_path)
+        })
+        .unwrap_or(false)
+}
+
+fn has_plain_backspace_or_delete_chord(args: &Value) -> bool {
+    args.get("chords")
+        .and_then(|v| v.as_array())
+        .is_some_and(|chords| {
+            chords.iter().any(|c| {
+                let key = c
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let plain_mods = c
+                    .get("mods")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|m| m.is_empty());
+                plain_mods && matches!(key.as_str(), "backspace" | "bs" | "delete" | "del")
+            })
+        })
+}
+
+fn is_undo_shortcut_send_keys(args: &Value) -> bool {
+    args.get("chords")
+        .and_then(|v| v.as_array())
+        .is_some_and(|chords| {
+            chords.iter().any(|c| {
+                let key = c
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let has_undo_mod = c
+                    .get("mods")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|m| {
+                        m.iter().any(|x| {
+                            x.as_str().is_some_and(|s| {
+                                matches!(
+                                    s.trim().to_ascii_lowercase().as_str(),
+                                    "ctrl" | "control" | "cmd" | "meta" | "super"
+                                )
+                            })
+                        })
+                    });
+                key == "z" && has_undo_mod
+            })
+        })
 }
 
 fn prompt_explicitly_mentions_a1(prompt: &str) -> bool {
@@ -9575,7 +9708,20 @@ mod tests {
         assert!(hybrid_daily.iter().any(|n| n == "edit_file"));
         assert!(hybrid_daily.iter().any(|n| n == "move_file"));
         assert!(hybrid_daily.iter().any(|n| n == "open_file"));
+        assert!(hybrid_daily.iter().any(|n| n == "calc"));
         assert!(!hybrid_daily.iter().any(|n| n == "run_command"));
+        assert!(is_parallel_readonly_tool("calc"));
+        assert!(arg_looks_like_rich_doc_path("C:\\Temp\\report_draft.docx"));
+        assert!(!arg_looks_like_rich_doc_path("C:\\Temp\\notes.txt"));
+        assert!(has_plain_backspace_or_delete_chord(&json!({
+            "chords": [{"key": "home", "mods": ["ctrl"]}, {"key": "backspace"}]
+        })));
+        assert!(!has_plain_backspace_or_delete_chord(&json!({
+            "chords": [{"key": "z", "mods": ["ctrl"]}]
+        })));
+        assert!(is_undo_shortcut_send_keys(&json!({
+            "chords": [{"key": "z", "mods": ["ctrl"]}]
+        })));
 
         // When external slow-brain worker is active, lightweight safe file tools remain available
         // in Hybrid mode while arbitrary shell execution (`run_command`) stays cleanly delegated.

@@ -7,12 +7,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FindExecutableW, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
-    ShellExecuteW, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
+    AssocQueryStringW, BHID_EnumItems, FindExecutableW, IEnumShellItems, IShellItem,
+    SHCreateItemFromParsingName, ShellExecuteW, ASSOCF_NONE, ASSOCSTR_FRIENDLYAPPNAME,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -239,6 +240,35 @@ fn resolve_associated_exe_stem(local_path: &Path) -> Option<String> {
     }
 }
 
+/// Fast Win32 check for whether `local_path`'s extension has any registered default desktop/UWP
+/// handler (`AssocQueryStringW`), avoiding 18-second waits when opening unassociated extensions
+/// (e.g. `.md` on a clean Windows installation).
+fn has_registered_file_association(local_path: &Path) -> bool {
+    if local_path.is_dir() {
+        return true;
+    }
+    let Some(ext) = local_path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let ext_trimmed = ext.trim();
+    if ext_trimmed.is_empty() {
+        return false;
+    }
+    let dot_ext = HSTRING::from(format!(".{}", ext_trimmed));
+    let mut out_len: u32 = 0;
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(dot_ext.as_ptr()),
+            PCWSTR::null(),
+            PWSTR::null(),
+            &mut out_len,
+        )
+    };
+    hr.is_ok() && out_len > 1
+}
+
 fn window_matches_expected_exe(w: &WindowInfo, expected_stem: &str) -> bool {
     let want = expected_stem.trim().to_ascii_lowercase();
     if want.is_empty() {
@@ -311,6 +341,21 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         }
         let before_ids: HashSet<String> = before.iter().map(|w| w.id.clone()).collect();
         let expected_exe_stem = resolve_associated_exe_stem(&local_path);
+        if local_path.is_file()
+            && expected_exe_stem.is_none()
+            && !has_registered_file_association(&local_path)
+        {
+            let ext = local_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| format!(".{}", s))
+                .unwrap_or_else(|| "(no extension)".to_string());
+            anyhow::bail!(
+                "file '{}' has no default associated application for '{}' on this system; launch a specific editor or viewer application first and open the file there",
+                local_path.display(),
+                ext
+            );
+        }
         let target_w = HSTRING::from(local_path.to_string_lossy().as_ref());
         let res = unsafe {
             ShellExecuteW(

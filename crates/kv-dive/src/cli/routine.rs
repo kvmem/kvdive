@@ -61,9 +61,9 @@ pub enum RoutineCommand {
     },
     /// Save the most recently completed desktop run as a reusable parameterized routine
     SaveLast {
-        /// New kebab-case routine ID (e.g. "weekly-budget-sync")
-        id: String,
-        /// Optional human-readable display name
+        /// New kebab-case routine ID (e.g. "weekly-budget-sync"); optional when --name is provided
+        id: Option<String>,
+        /// Optional human-readable display name (also derives the routine ID if positional <ID> is omitted)
         #[arg(long)]
         name: Option<String>,
         /// Optional voice/text trigger phrase (e.g. "同步本周预算")
@@ -358,6 +358,7 @@ pub async fn run_routine_command(cmd: RoutineCommand, cfg: &EngineConfig) -> Res
             force,
             json,
         } => {
+            let resolved_id = resolve_save_last_id(id.as_deref(), name.as_deref())?;
             let record = match from_prompt {
                 Some(p) => LastRunRecord {
                     spoken: p,
@@ -367,7 +368,7 @@ pub async fn run_routine_command(cmd: RoutineCommand, cfg: &EngineConfig) -> Res
                 None => load_last_run()?,
             };
             let routine = distill_routine_from_run(
-                &id,
+                &resolved_id,
                 name.as_deref(),
                 trigger.as_deref(),
                 &record,
@@ -857,6 +858,37 @@ pub async fn run_routine_command(cmd: RoutineCommand, cfg: &EngineConfig) -> Res
     }
 }
 
+fn resolve_save_last_id(id: Option<&str>, name: Option<&str>) -> Result<String> {
+    if let Some(raw) = id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(raw.to_string());
+    }
+    let Some(raw_name) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+        bail!(
+            "Missing routine identifier: pass a positional <ID> (e.g. `kv-dive routine save-last weekly-sync`) or `--name <NAME>`"
+        );
+    };
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.len() >= 2 && slug.as_bytes()[0].is_ascii_alphanumeric() {
+        return Ok(slug);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(format!("routine-{}", ts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +954,24 @@ mod tests {
         assert!(check_file_assertion(&f, false, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_save_last_id_supports_positional_and_name_fallback() {
+        assert_eq!(
+            resolve_save_last_id(Some("weekly-budget-sync"), None).unwrap(),
+            "weekly-budget-sync"
+        );
+        assert_eq!(
+            resolve_save_last_id(None, Some("Weekly Budget Sync!")).unwrap(),
+            "weekly-budget-sync"
+        );
+        assert_eq!(
+            resolve_save_last_id(None, Some("my_flow_01")).unwrap(),
+            "my-flow-01"
+        );
+        let cjk_id = resolve_save_last_id(None, Some("每周报销汇总")).unwrap();
+        assert!(cjk_id.starts_with("routine-"));
+        assert!(resolve_save_last_id(None, None).is_err());
     }
 }

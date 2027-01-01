@@ -40,7 +40,33 @@ function Stop-RunningKvDive {
   if ($procs) {
     Write-Host "[STOP] Stopping running kv-dive.exe instance(s) before upgrade..." -ForegroundColor Yellow
     $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Milliseconds 200
+      if (-not (Get-Process -Name "kv-dive" -ErrorAction SilentlyContinue)) { break }
+    }
+  }
+}
+
+function Copy-KvDiveBinarySafely {
+  param(
+    [Parameter(Mandatory=$true)][string]$SourcePath,
+    [Parameter(Mandatory=$true)][string]$DestPath
+  )
+  if (Test-Path $DestPath) {
+    Copy-Item -Path $DestPath -Destination "$DestPath.bak" -Force -ErrorAction SilentlyContinue
+  }
+  try {
+    Copy-Item -Path $SourcePath -Destination $DestPath -Force
+  } catch {
+    # On Windows, a locked executable held by another session or scanner can still be renamed aside.
+    $stale = "$DestPath.old"
+    if (Test-Path $stale) { Remove-Item -Path $stale -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $DestPath) {
+      Move-Item -Path $DestPath -Destination $stale -Force
+      Write-Host "[WARN] Previous kv-dive.exe was still in use and moved to $stale (safe to delete after restart)." -ForegroundColor Yellow
+    }
+    Copy-Item -Path $SourcePath -Destination $DestPath -Force
   }
 }
 
@@ -53,10 +79,7 @@ if ($LocalBinary) {
     throw "Local binary not found: $LocalBinary"
   }
   Stop-RunningKvDive
-  if (Test-Path $destExe) {
-    Copy-Item -Path $destExe -Destination "$destExe.bak" -Force
-  }
-  Copy-Item -Path $srcBin -Destination $destExe -Force
+  Copy-KvDiveBinarySafely -SourcePath $srcBin -DestPath $destExe
   if ($PSScriptRoot) {
     $localSetup = Join-Path $PSScriptRoot "setup-win.ps1"
     if (Test-Path $localSetup) {
@@ -139,12 +162,14 @@ if ($LocalBinary) {
     $pkgRoot = $extractedExe.DirectoryName
 
     Stop-RunningKvDive
-    if (Test-Path $destExe) {
-      Copy-Item -Path $destExe -Destination "$destExe.bak" -Force
-    }
     foreach ($item in (Get-ChildItem -Path $pkgRoot -Force)) {
       if ($item.Name -ieq "audio") { continue }
-      Copy-Item -Path $item.FullName -Destination (Join-Path $InstallDir $item.Name) -Recurse -Force
+      $destItem = Join-Path $InstallDir $item.Name
+      if ($item.Name -ieq "kv-dive.exe") {
+        Copy-KvDiveBinarySafely -SourcePath $item.FullName -DestPath $destItem
+      } else {
+        Copy-Item -Path $item.FullName -Destination $destItem -Recurse -Force
+      }
     }
     Write-Host "[OK] Installed $relTag into $InstallDir" -ForegroundColor Green
   } finally {

@@ -771,6 +771,104 @@ impl SnapshotStore {
         })
     }
 
+    /// Snapshot a single target file from pre-captured in-memory bytes (e.g. captured right
+    /// before launching a GUI editor that acquires an exclusive OS lock on the file).
+    /// Applies the exact same path-traversal, symlink, SHA-256, and retention guarantees as
+    /// [`Self::create_snapshot`].
+    pub fn create_snapshot_from_bytes(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        reason: &str,
+    ) -> Result<SnapshotCreateOutcome> {
+        reject_parent_dir_components(path, "snapshot source")?;
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        reject_parent_dir_components(&abs, "snapshot source")?;
+        ensure_path_not_symlink(&abs, "snapshot source")?;
+
+        let parent = abs
+            .parent()
+            .ok_or_else(|| anyhow!("Snapshot source has no parent: '{}'", abs.display()))?;
+        ensure_path_not_symlink(parent, "snapshot source parent")?;
+        let canon_parent = fs::canonicalize(parent).with_context(|| {
+            format!("canonicalize snapshot source parent '{}'", parent.display())
+        })?;
+        let file_name = abs
+            .file_name()
+            .ok_or_else(|| anyhow!("Snapshot source has no file name: '{}'", abs.display()))?;
+        let canon_path = canon_parent.join(file_name);
+
+        let created_epoch_ms = now_epoch_ms();
+        let id = self.next_snapshot_id(created_epoch_ms);
+        validate_snapshot_id(&id)?;
+
+        let snap_dir = self.root_dir.join(&id);
+        let files_dir = snap_dir.join("files");
+        fs::create_dir_all(&files_dir)
+            .with_context(|| format!("create snapshot directory '{}'", files_dir.display()))?;
+
+        let sha256 = sha256_bytes_hex(bytes);
+        let size_bytes = bytes.len() as u64;
+        let blob_name = format!("0000_{}.blob", &sha256[..16]);
+        let stored_rel_path = format!("files/{}", blob_name);
+        let blob_dest = files_dir.join(&blob_name);
+        if let Err(err) = fs::write(&blob_dest, bytes).with_context(|| {
+            format!(
+                "write snapshot bytes for '{}' into '{}'",
+                abs.display(),
+                blob_dest.display()
+            )
+        }) {
+            let _ = fs::remove_dir_all(&snap_dir);
+            return Err(err);
+        }
+
+        #[cfg(unix)]
+        let unix_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&abs)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let unix_mode = None;
+
+        let manifest = SnapshotManifest {
+            id: id.clone(),
+            created_epoch_ms,
+            created_utc: format_utc_iso8601(created_epoch_ms),
+            reason: sanitize_audit_text(reason),
+            total_bytes: size_bytes,
+            files: vec![SnapshotFileEntry {
+                original_path: canon_path.to_string_lossy().into_owned(),
+                stored_rel_path,
+                sha256,
+                size_bytes,
+                unix_mode,
+            }],
+        };
+
+        let manifest_path = snap_dir.join("manifest.json");
+        let pretty = serde_json::to_string_pretty(&manifest)?;
+        if let Err(err) = fs::write(&manifest_path, format!("{}\n", pretty))
+            .with_context(|| format!("write snapshot manifest '{}'", manifest_path.display()))
+        {
+            let _ = fs::remove_dir_all(&snap_dir);
+            return Err(err);
+        }
+
+        let pruned_ids = self.prune_to_limits(Some(&id))?;
+        Ok(SnapshotCreateOutcome {
+            manifest,
+            skipped_missing: Vec::new(),
+            pruned_ids,
+        })
+    }
+
     /// List all valid snapshots sorted newest-first.
     pub fn list_snapshots(&self) -> Result<Vec<SnapshotManifest>> {
         if !self.root_dir.is_dir() {
@@ -1567,6 +1665,30 @@ mod tests {
 
         let err = store.create_snapshot(&[missing], "none", true).unwrap_err();
         assert!(err.to_string().contains("No existing regular files"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_from_bytes_restores_exact_original_after_overwrite() {
+        let dir = temp_dir("from-bytes");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let doc = ws.join("draft.docx");
+        let orig = b"PK\x03\x04original-content-12345";
+        fs::write(&doc, orig).unwrap();
+
+        let store = SnapshotStore::new(dir.join("snaps"), SnapshotLimits::default());
+        let out = store
+            .create_snapshot_from_bytes(&doc, orig, "auto:launch_app")
+            .unwrap();
+        assert_eq!(out.manifest.files.len(), 1);
+        assert_eq!(out.manifest.total_bytes, orig.len() as u64);
+
+        fs::write(&doc, b"corrupted-by-editor").unwrap();
+        let restored = store.restore_snapshot(Some(&out.manifest.id), false).unwrap();
+        assert_eq!(restored.items.len(), 1);
+        assert_eq!(fs::read(&doc).unwrap(), orig);
 
         let _ = fs::remove_dir_all(&dir);
     }
