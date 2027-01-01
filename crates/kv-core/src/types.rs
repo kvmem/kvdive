@@ -676,7 +676,7 @@ impl FastRouteMode {
 /// Default base agent step budget before progress-aware extensions.
 pub const DEFAULT_AGENT_BASE_STEPS: usize = 28;
 /// Default ceiling for dynamically extended agent turns (`DIVE_MAX_EXTENDED_STEPS`).
-pub const DEFAULT_MAX_EXTENDED_STEPS: usize = 48;
+pub const DEFAULT_MAX_EXTENDED_STEPS: usize = 64;
 /// Hard upper bound for `DIVE_MAX_EXTENDED_STEPS`.
 pub const MAX_ALLOWED_EXTENDED_STEPS: usize = 96;
 

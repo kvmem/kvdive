@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package a reproducible Linux x86_64 release archive for KV-Dive.
+# Package a reproducible Linux or macOS release archive for KV-Dive.
 #
 # Usage:
 #   bash scripts/package-release.sh [--no-build] [--out-dir dist]
@@ -31,10 +31,29 @@ if [[ -z "$VERSION" ]]; then
   exit 1
 fi
 
-ARCH="$(uname -m)"
-if [[ "$ARCH" != "x86_64" && "$ARCH" != "aarch64" ]]; then
-  echo "WARN: unexpected architecture '$ARCH', packaging anyway" >&2
-fi
+OS_RAW="$(uname -s)"
+ARCH_RAW="$(uname -m)"
+case "$OS_RAW" in
+  Darwin)
+    PLATFORM="macos"
+    case "$ARCH_RAW" in
+      arm64|aarch64) ARCH="arm64" ;;
+      x86_64) ARCH="x86_64" ;;
+      *) ARCH="$ARCH_RAW" ;;
+    esac
+    ;;
+  Linux)
+    PLATFORM="linux"
+    ARCH="$ARCH_RAW"
+    if [[ "$ARCH" != "x86_64" && "$ARCH" != "aarch64" ]]; then
+      echo "WARN: unexpected architecture '$ARCH', packaging anyway" >&2
+    fi
+    ;;
+  *)
+    PLATFORM="$(echo "$OS_RAW" | tr '[:upper:]' '[:lower:]')"
+    ARCH="$ARCH_RAW"
+    ;;
+esac
 
 if [[ "$NO_BUILD" -eq 0 ]]; then
   echo "[package-release] Building kv-dive v${VERSION} (release, locked)..."
@@ -56,7 +75,7 @@ if [[ "$GOT_VER" != "$EXPECTED_VER" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
-PKG_NAME="kv-dive-v${VERSION}-linux-${ARCH}"
+PKG_NAME="kv-dive-v${VERSION}-${PLATFORM}-${ARCH}"
 ARCHIVE_NAME="${PKG_NAME}.tar.gz"
 ARCHIVE_PATH="${OUT_DIR}/${ARCHIVE_NAME}"
 
@@ -67,7 +86,12 @@ mkdir -p "$STAGE_DIR"
 
 install -m 0755 "$BIN" "$STAGE_DIR/kv-dive"
 mkdir -p "$STAGE_DIR/scripts"
-install -m 0755 "$REPO/scripts/setup-linux.sh" "$STAGE_DIR/scripts/setup-linux.sh"
+if [[ "$PLATFORM" == "macos" ]]; then
+  install -m 0755 "$REPO/scripts/install-macos.sh" "$STAGE_DIR/scripts/install-macos.sh"
+else
+  install -m 0755 "$REPO/scripts/setup-linux.sh" "$STAGE_DIR/scripts/setup-linux.sh"
+  install -m 0755 "$REPO/scripts/install-linux.sh" "$STAGE_DIR/scripts/install-linux.sh"
+fi
 for doc in LICENSE THIRD_PARTY_NOTICES.md README.md README.zh-CN.md SECURITY.md CHANGELOG.md KV-Dive.settings.example.json; do
   if [[ ! -f "$REPO/$doc" ]]; then
     echo "ERROR: required release file missing: $doc" >&2

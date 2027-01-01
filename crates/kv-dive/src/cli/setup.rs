@@ -18,7 +18,10 @@ use kv_core::prefs::{
     default_user_settings_path, load_preferences, save_preferences_patch, write_default_settings,
     PreferencesPatch,
 };
-use kv_core::runtime::trace::resolve_trace_path;
+use kv_core::runtime::trace::{
+    default_trace_path_ignoring_disable, load_trace_records, resolve_trace_path, scrub_pii_text,
+    TurnTraceRecord,
+};
 use kv_core::types::{EngineConfig, WorkerAdapterKind, WorkerConfig};
 use serde::Serialize;
 use std::io::{self, IsTerminal, Write};
@@ -952,7 +955,7 @@ pub fn run_mcp_config(opts: McpConfigOptions, cfg: &EngineConfig) -> Result<()> 
     Ok(())
 }
 
-pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) -> Result<()> {
+pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> DoctorReport {
     let mut checks = Vec::new();
     let prefs = load_preferences(None);
     let snap = RuntimeConfigSnapshot::from_engine_config(cfg);
@@ -1331,12 +1334,16 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     checks.push(probe_browser_dom_bridge_check().await);
 
     let overall_ok = checks.iter().all(|c| c.status != "fail");
-    let report = DoctorReport {
+    DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         ok: overall_ok,
         checks,
         config: snap,
-    };
+    }
+}
+
+pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) -> Result<()> {
+    let report = collect_doctor_report(cfg, audio_dir).await;
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1364,6 +1371,175 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
     }
     if !report.ok {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct BugreportOptions {
+    pub last: usize,
+    pub out: Option<PathBuf>,
+}
+
+/// Scrub home directories, OS usernames, and potential bearer/API tokens from diagnostic strings.
+pub(crate) fn sanitize_diagnostic_text(raw: &str) -> String {
+    let mut out = scrub_pii_text(raw);
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim().trim_end_matches(['/', '\\']);
+            if trimmed.len() >= 4 {
+                out = out.replace(trimmed, "~");
+                let slash_norm = trimmed.replace('\\', "/");
+                if slash_norm != trimmed {
+                    out = out.replace(&slash_norm, "~");
+                }
+            }
+        }
+    }
+    // Redact any residual token-like prefixes (`sk-...`, `Bearer ...`) defensively.
+    let mut redacted = String::with_capacity(out.len());
+    let mut chars = out.as_str();
+    while !chars.is_empty() {
+        if chars.starts_with("sk-")
+            && chars.as_bytes().get(3..11).is_some_and(|b| {
+                b.iter()
+                    .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+            })
+        {
+            redacted.push_str("<redacted-key>");
+            let skip = chars
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+                .count();
+            chars = &chars[skip..];
+        } else {
+            let ch = chars.chars().next().unwrap();
+            redacted.push(ch);
+            chars = &chars[ch.len_utf8()..];
+        }
+    }
+    redacted
+}
+
+pub(crate) fn render_bugreport_markdown(
+    report: &DoctorReport,
+    recent_turns: &[TurnTraceRecord],
+) -> String {
+    let mut md = String::new();
+    md.push_str("## KV-Dive Diagnostic Bundle (PII-Scrubbed)\n\n");
+    md.push_str(&format!(
+        "- **Version**: `kv-dive {}`\n",
+        report.version
+    ));
+    md.push_str(&format!(
+        "- **Platform**: `{}/{}`\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    md.push_str(&format!(
+        "- **Endpoint**: `{}` (`api_mode={}`, `model={}`, `fast_route={}`, `thinking={}`)\n",
+        sanitize_diagnostic_text(&report.config.kvmem_url),
+        report.config.api_mode,
+        report.config.model,
+        report.config.fast_route_mode,
+        report.config.thinking_mode
+    ));
+    md.push_str(&format!(
+        "- **Overall Doctor Status**: `{}`\n\n",
+        if report.ok { "READY" } else { "ACTION REQUIRED" }
+    ));
+
+    md.push_str("### Doctor Checks\n\n");
+    md.push_str("| Check | Status | Summary |\n|---|---|---|\n");
+    for c in &report.checks {
+        let sum = sanitize_diagnostic_text(&c.summary).replace('|', "\\|");
+        md.push_str(&format!(
+            "| `{}` | `{}` | {} |\n",
+            c.id,
+            c.status.to_ascii_uppercase(),
+            sum
+        ));
+    }
+
+    md.push_str("\n### Recent Anonymized Turn Traces\n\n");
+    if recent_turns.is_empty() {
+        md.push_str("_No recent trace records found (or `DIVE_TRACE=0`)._\n");
+    } else {
+        md.push_str("| # | Route | Elapsed | TTFA | KV Hit | LLM Calls | Steps | Anomalies |\n");
+        md.push_str("|---|---|---|---|---|---|---|---|\n");
+        for (idx, t) in recent_turns.iter().enumerate() {
+            let tools: Vec<&str> = t.tool_steps.iter().map(|s| s.name.as_str()).collect();
+            let steps_str = if tools.is_empty() {
+                format!("{} actions", t.actions)
+            } else {
+                let shown: Vec<&str> = tools.iter().copied().take(6).collect();
+                if tools.len() > 6 {
+                    format!("{} (+{} more)", shown.join("→"), tools.len() - 6)
+                } else {
+                    shown.join("→")
+                }
+            };
+            let anom = if t.anomaly_flags.is_empty() {
+                "none".to_string()
+            } else {
+                t.anomaly_flags.join(", ")
+            };
+            md.push_str(&format!(
+                "| {} | `{}` | {} ms | {} ms | {:.1}% | {} | `{}` | `{}` |\n",
+                idx + 1,
+                t.route,
+                t.elapsed_ms,
+                t.ttfa_ms,
+                t.kv_hit_pct,
+                t.llm_calls,
+                steps_str,
+                anom
+            ));
+        }
+    }
+
+    md.push_str("\n---\n");
+    md.push_str(
+        "_Verify no sensitive hostnames or personal paths remain before pasting into: https://github.com/kvmem/kvdive/issues/new?template=bug_report.yml_\n",
+    );
+    md
+}
+
+pub async fn run_bugreport(
+    opts: BugreportOptions,
+    cfg: &EngineConfig,
+    audio_dir: &Path,
+) -> Result<()> {
+    let report = collect_doctor_report(cfg, audio_dir).await;
+    let trace_path = resolve_trace_path().or_else(default_trace_path_ignoring_disable);
+    let recent_turns = if let Some(ref tp) = trace_path.filter(|p| opts.last > 0 && p.is_file()) {
+        match load_trace_records(tp) {
+            Ok((mut records, _skipped)) => {
+                let start = records.len().saturating_sub(opts.last);
+                records.drain(start..).collect::<Vec<_>>()
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let markdown = render_bugreport_markdown(&report, &recent_turns);
+    if let Some(ref out_path) = opts.out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out_path, markdown.as_bytes())?;
+        println!(
+            "[OK] Wrote PII-scrubbed diagnostic bundle ({} bytes) to {}",
+            markdown.len(),
+            out_path.display()
+        );
+        println!("     Open an issue: https://github.com/kvmem/kvdive/issues/new?template=bug_report.yml");
+    } else {
+        print!("{}", markdown);
     }
     Ok(())
 }
@@ -2566,5 +2742,36 @@ Categories=Utility;TextEditor;
 Exec=/usr/bin/gedit %U
 "#;
         assert_eq!(parse_desktop_browser_exec(non_browser_desktop, true), None);
+    }
+
+    #[test]
+    fn bugreport_markdown_scrubs_home_paths_and_api_keys() {
+        let cfg = EngineConfig {
+            kvmem_url: "https://api.deepseek.com".into(),
+            model: "deepseek-chat".into(),
+            ..Default::default()
+        };
+        let synthetic_tok = ["sk", "unitTestToken987654"].join("-");
+        let synthetic_home = ["/", "Users", "/alice"].concat();
+        let report = DoctorReport {
+            version: "0.3.2".into(),
+            ok: true,
+            checks: vec![DoctorCheck {
+                id: "permissions".into(),
+                status: "ok".into(),
+                summary: format!(
+                    "loaded {}/.config/kv-dive/settings.json with {}",
+                    synthetic_home, synthetic_tok
+                ),
+                fix: None,
+            }],
+            config: RuntimeConfigSnapshot::from_engine_config(&cfg),
+        };
+        let md = render_bugreport_markdown(&report, &[]);
+        assert!(md.contains("KV-Dive Diagnostic Bundle"));
+        assert!(!md.contains(&synthetic_tok));
+        assert!(md.contains("<SECRET>") || md.contains("<redacted-key>"));
+        assert!(!md.contains(&synthetic_home));
+        assert!(md.contains("issues/new?template=bug_report.yml"));
     }
 }

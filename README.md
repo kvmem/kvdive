@@ -7,10 +7,10 @@
 [![CI](https://github.com/kvmem/kvdive/actions/workflows/ci.yml/badge.svg)](https://github.com/kvmem/kvdive/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/kvmem/kvdive?color=10b981)](https://github.com/kvmem/kvdive/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11%20%7C%20macOS%20MVP-6366f1)](#quick-start)
-[![MCP](https://img.shields.io/badge/MCP-16%20Desktop%20Tools-a855f7)](#1-3-line-claude-code--codex-mcp-setup)
+[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11%20%7C%20macOS%20ARM64-6366f1)](#quick-start)
+[![MCP](https://img.shields.io/badge/MCP-18%20Desktop%20Tools-a855f7)](#1-3-line-claude-code--codex-mcp-setup)
 
-<h3>Control your Windows or Linux desktop by voice, chat, routines, or MCP —<br/>3.88× faster with KVMem, interruptible in 0 ms, and built to run locally or zero-GPU.</h3>
+<h3>Control your Windows, Linux, or macOS desktop by voice, chat, routines, or MCP —<br/>3.88× faster with KVMem, interruptible in 0 ms, and built to run locally or zero-GPU.</h3>
 
 <p>
   <strong>English</strong> &nbsp;·&nbsp;
@@ -68,18 +68,18 @@ Three hard desktop interaction tasks back-to-back in **20.1 seconds at 1× real 
 
 ## Quick Start
 
-No local GPU or voice pack required to start — pick a cloud API or local server and run on **Windows 10/11 (x64)** or **Linux X11 (x64)**.
+No local GPU or voice pack required to start — pick a cloud API or local server and run on **Windows 10/11 (x64)**, **Linux X11 (x64)**, or **macOS (Apple Silicon)**.
 
 ### 1. 3-Line Claude Code / Codex MCP Setup
 
 ```bash
-kv-dive init --preset anthropic --yes                  # 11 presets: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o
+kv-dive init --preset deepseek --yes                   # 11 presets: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o
 kv-dive mcp-config --client claude-code --install      # also: codex | cursor | windsurf (saves .bak backup; preview via --dry-run)
 kv-dive doctor
 ```
 
 <details>
-<summary>Manual MCP JSON snippet, all 16 exposed desktop tools &amp; wire protocols</summary>
+<summary>Manual MCP JSON snippet, all 18 exposed desktop tools &amp; wire protocols</summary>
 
 ```json
 {
@@ -90,7 +90,6 @@ kv-dive doctor
       "env": {
         "KVMEM_URL": "https://api.openai.com",
         "KVMEM_MODEL": "gpt-4o",
-        "KVMEM_API_KEY": "sk-...",
         "DIVE_CONFIRM_GATE": "1"
       }
     }
@@ -99,36 +98,44 @@ kv-dive doctor
 ```
 
 - **High-level**: `desktop_do` · **Perception**: `list_windows`, `inspect_window`, `act_control`, `screenshot`, `overlay_annotate`
-- **Input & windows**: `click_point`, `drag_point`, `send_keys`, `paste_text`, `scroll`, `window_action`, `launch_app`
+- **Input, canvas & files**: `click_point`, `drag_point`, `draw_path`, `send_keys`, `paste_text`, `scroll`, `window_action`, `launch_app`, `open_file`
 - **Session & safety**: `session_status`, `session_stop`, `session_resume`
-- **API modes (`DIVE_API_MODE`)**: `openai_compatible` (KVMem / `llama-server` / vLLM / Ollama / DeepSeek / DashScope / OpenRouter), `openai_responses` (OpenAI), `anthropic_messages` (Claude with auto `<=3` cache breakpoints).
+- **API modes (`DIVE_API_MODE`)**: `openai_compatible` (KVMem / `llama-server` / vLLM / Ollama / DeepSeek / Gemini / Zhipu / DashScope / OpenRouter), `openai_responses` (OpenAI), `anthropic_messages` (Claude with auto `<=3` cache breakpoints).
 
 </details>
 
-### 2. Install & Run on Windows or Linux
+### 2. Install & Run on Windows, Linux, or macOS
 
-**Windows 10 / 11 (x64)** — install via WinGet, Scoop, or the release zip from [GitHub Releases](https://github.com/kvmem/kvdive/releases):
+**Windows 10 / 11 (x64)** — install via WinGet, Scoop, or one-line updater from [GitHub Releases](https://github.com/kvmem/kvdive/releases):
 
 ```powershell
 winget install --id KVMem.KVDive -e                                                             # or: scoop install https://raw.githubusercontent.com/kvmem/kvdive/main/packaging/scoop/kv-dive.json
-# Or unpack the release zip: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Preset openai
-kv-dive init --preset openai --yes && kv-dive doctor && kv-dive --mic
+# Or one-line download & setup: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-win.ps1 -Preset deepseek
+kv-dive init --preset deepseek --yes && kv-dive doctor && kv-dive --mic
 ```
 
-**Linux (X11 x64)** — install `.deb`, portable `AppImage`, release tarball, or `cargo build --release` (zero C `-dev` headers):
+**Linux (X11 x64)** — install via one-line updater, `.deb`, `AppImage`, release tarball, or `cargo build --release` (zero C `-dev` headers):
 
 ```bash
-sudo apt install ./kv-dive_<ver>_amd64.deb              # or: chmod +x KV-Dive-<ver>-x86_64.AppImage
-kv-dive init --preset openai --yes && kv-dive doctor
-kv-dive --mic                                           # or: kv-dive --chat for non-blocking terminal chat
+bash scripts/install-linux.sh --preset deepseek         # downloads verified GitHub Release tarball into ~/.local/bin/kv-dive
+kv-dive doctor && kv-dive --mic                         # or: kv-dive --chat for non-blocking terminal chat
 ```
 
-### 3. Declarative Routines, File Rollback & Audit
+**macOS (Apple Silicon ARM64)** — prebuilt native CoreGraphics / AXUIElement / MCP binary via one-line installer or Homebrew formula:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-macos.sh | bash
+# Or with Homebrew: brew install --formula https://raw.githubusercontent.com/kvmem/kvdive/main/packaging/homebrew/kv-dive.rb
+kv-dive init --preset deepseek --yes && kv-dive mcp-config --client claude-code --install && kv-dive doctor
+```
+
+### 3. Declarative Routines, File Rollback, Audit & Bug Reports
 
 ```bash
 kv-dive routine list && kv-dive routine run morning-briefing   # built-in & custom parameterized workflows
 kv-dive undo --list && kv-dive undo --dry-run                  # safe pre-edit workspace snapshot rollback
 kv-dive audit --tail 20                                        # sanitized JSONL action audit trail
+kv-dive bugreport                                              # generate a PII-scrubbed diagnostic report for GitHub Issues
 ```
 
 | Shortcut | Action |

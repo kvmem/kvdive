@@ -7,10 +7,10 @@
 [![CI](https://github.com/kvmem/kvdive/actions/workflows/ci.yml/badge.svg)](https://github.com/kvmem/kvdive/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/kvmem/kvdive?color=10b981)](https://github.com/kvmem/kvdive/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11%20%7C%20macOS%20MVP-6366f1)](#30-秒快速上手)
-[![MCP](https://img.shields.io/badge/MCP-16%20个桌面工具-a855f7)](#1-三行安装给-claude-code--codex-装上桌面手脚mcp)
+[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11%20%7C%20macOS%20ARM64-6366f1)](#30-秒快速上手)
+[![MCP](https://img.shields.io/badge/MCP-18%20个桌面工具-a855f7)](#1-三行安装给-claude-code--codex-装上桌面手脚mcp)
 
-<h3>用语音、文字、工作流或 MCP 操控你的 Windows / Linux 电脑——<br/>配合 KVMem 快 3.88×、执行中随时 0 ms 改口打断、本地与零 GPU 云端皆可即用。</h3>
+<h3>用语音、文字、工作流或 MCP 操控你的 Windows / Linux / macOS 电脑——<br/>配合 KVMem 快 3.88×、执行中随时 0 ms 改口打断、本地与零 GPU 云端皆可即用。</h3>
 
 <p>
   <a href="README.md">English</a> &nbsp;·&nbsp;
@@ -68,18 +68,18 @@
 
 ## 30 秒快速上手
 
-**无需本地大显卡或语音包**，直接接云端 API 或本地服务即可在 **Windows 10/11 (x64)** 与 **Linux X11 (x64)** 上跑起来。
+**无需本地大显卡或语音包**，直接接云端 API 或本地服务即可在 **Windows 10/11 (x64)**、**Linux X11 (x64)** 与 **macOS (Apple Silicon)** 上跑起来。
 
 ### 1. 三行安装：给 Claude Code / Codex 装上桌面手脚（MCP）
 
 ```bash
-kv-dive init --preset dashscope --yes                  # 11 种预设：kvmem / deepseek / gemini / zhipu / dashscope / openai / anthropic / openrouter / ollama / llama-server / minicpm-o
+kv-dive init --preset deepseek --yes                   # 11 种预设：kvmem / deepseek / gemini / zhipu / dashscope / openai / anthropic / openrouter / ollama / llama-server / minicpm-o
 kv-dive mcp-config --client claude-code --install      # 也支持 codex / cursor / windsurf（自动留 .bak 备份，可先加 --dry-run 预览）
 kv-dive doctor
 ```
 
 <details>
-<summary>查看手动 MCP JSON 配置、全部 16 个桌面工具与支持的模型协议</summary>
+<summary>查看手动 MCP JSON 配置、全部 18 个桌面工具与支持的模型协议</summary>
 
 ```json
 {
@@ -88,9 +88,8 @@ kv-dive doctor
       "command": "/path/to/kv-dive",
       "args": ["--mcp"],
       "env": {
-        "KVMEM_URL": "https://dashscope.aliyuncs.com/compatible-mode",
-        "KVMEM_MODEL": "qwen-vl-max",
-        "KVMEM_API_KEY": "sk-你的密钥",
+        "KVMEM_URL": "https://api.deepseek.com",
+        "KVMEM_MODEL": "deepseek-chat",
         "DIVE_CONFIRM_GATE": "1"
       }
     }
@@ -99,36 +98,44 @@ kv-dive doctor
 ```
 
 - **高层任务**：`desktop_do` · **窗口与感知**：`list_windows`、`inspect_window`、`act_control`、`screenshot`、`overlay_annotate`
-- **键鼠与窗口**：`click_point`、`drag_point`、`send_keys`、`paste_text`、`scroll`、`window_action`、`launch_app`
+- **键鼠、画布与文件**：`click_point`、`drag_point`、`draw_path`、`send_keys`、`paste_text`、`scroll`、`window_action`、`launch_app`、`open_file`
 - **安全与会话**：`session_status`、`session_stop`、`session_resume`
-- **协议（`DIVE_API_MODE`）**：`openai_compatible`（KVMem / `llama-server` / vLLM / 百炼 / DeepSeek / OpenRouter）、`openai_responses`（OpenAI）、`anthropic_messages`（Claude，自动 `<=3` 缓存断点）。
+- **协议（`DIVE_API_MODE`）**：`openai_compatible`（KVMem / `llama-server` / vLLM / DeepSeek / Gemini / 智谱 / 百炼 / OpenRouter）、`openai_responses`（OpenAI）、`anthropic_messages`（Claude，自动 `<=3` 缓存断点）。
 
 </details>
 
-### 2. Windows / Linux 一行安装与启动
+### 2. Windows / Linux / macOS 一行安装与启动
 
-**Windows 10 / 11 (x64)** — 支持 WinGet、Scoop 或 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 便携包：
+**Windows 10 / 11 (x64)** — 支持 WinGet、Scoop 或 [GitHub Releases](https://github.com/kvmem/kvdive/releases) 一键安装：
 
 ```powershell
 winget install --id KVMem.KVDive -e                                                             # 或: scoop install https://raw.githubusercontent.com/kvmem/kvdive/main/packaging/scoop/kv-dive.json
-# 或解压发布包运行：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup-win.ps1 -Preset dashscope -UseMirror
-kv-dive init --preset dashscope --yes && kv-dive doctor && kv-dive --mic
+# 或一键下载并就地升级：powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-win.ps1 -Preset deepseek -UseMirror
+kv-dive init --preset deepseek --yes && kv-dive doctor && kv-dive --mic
 ```
 
-**Linux (X11 x64)** — 支持 `.deb`、便携 `AppImage`、压缩包或 `cargo build --release`（无需任何 C `-dev` 头文件）：
+**Linux (X11 x64)** — 支持一键脚本、`.deb`、`AppImage`、压缩包或 `cargo build --release`（无需任何 C `-dev` 头文件）：
 
 ```bash
-sudo apt install ./kv-dive_<ver>_amd64.deb              # 或: chmod +x KV-Dive-<ver>-x86_64.AppImage
-kv-dive init --preset dashscope --yes && kv-dive doctor
-kv-dive --mic                                           # 终端对话模式：kv-dive --chat
+bash scripts/install-linux.sh --preset deepseek --mirror
+kv-dive doctor && kv-dive --mic                         # 终端对话模式：kv-dive --chat
 ```
 
-### 3. 声明式工作流、文件撤销与审计
+**macOS (Apple Silicon ARM64)** — 预编译原生 CoreGraphics / AXUIElement / MCP 二进制，支持一行脚本或 Homebrew：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-macos.sh | bash
+# 或用 Homebrew：brew install --formula https://raw.githubusercontent.com/kvmem/kvdive/main/packaging/homebrew/kv-dive.rb
+kv-dive init --preset deepseek --yes && kv-dive mcp-config --client claude-code --install && kv-dive doctor
+```
+
+### 3. 声明式工作流、文件撤销、审计与一键脱敏诊断
 
 ```bash
 kv-dive routine list && kv-dive routine run morning-briefing   # 列出并运行内置/自定义参数化桌面流程
 kv-dive undo --list && kv-dive undo --dry-run                  # 安全预览并恢复编辑前工作区快照
 kv-dive audit --tail 20                                        # 查看最近 20 条脱敏操作审计记录
+kv-dive bugreport                                              # 生成可直接贴进 GitHub Issue 的脱敏诊断报告
 ```
 
 | 快捷键 | 作用 |

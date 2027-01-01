@@ -424,6 +424,31 @@ pub(crate) fn build_file_dialog_path_error_hint(
     ))
 }
 
+/// Detect when pasting or submitting a path containing directory separators directly into a
+/// Save/Open dialog leaves the dialog open (e.g. GTK Save As Name field silently rejects `/`).
+pub(crate) fn build_save_dialog_path_noop_hint(
+    dialog_title: &str,
+    text: &str,
+    active_window_changed: bool,
+) -> Option<String> {
+    if active_window_changed || !looks_like_file_dialog_title(dialog_title) {
+        return None;
+    }
+    let raw = text.trim();
+    if !looks_like_local_file_path_text(raw) {
+        return None;
+    }
+    let basename = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw);
+    Some(format!(
+        "The file dialog ('{}') is still open after entering full path '{}'. Many OS Save/Open dialogs (such as GTK Save As) reject directory separators ('/') inside the bare Name field: press Ctrl+L inside this dialog first to open the Location bar before entering the full path + Enter, OR navigate to the target directory and enter only the filename '{}' then click Save.",
+        dialog_title, raw, basename
+    ))
+}
+
 fn multiline_formula_rejection_receipt(window_id: &str) -> String {
     json!({
         "ok": false,
@@ -2736,6 +2761,15 @@ pub(super) async fn execute_agent_tool(
                     &after_title,
                 ) {
                     receipt["hint"] = json!(dlg_hint);
+                } else if bare_enter_only
+                    && !title_changed
+                    && !active_window_changed
+                    && shortcut_visual_changed != Some(true)
+                    && looks_like_file_dialog_title(&w.title)
+                {
+                    receipt["hint"] = json!(
+                        "Pressing Enter in this file dialog left the dialog open without closing it. If you typed a full path with '/' into a bare Name field, press Ctrl+L first to open the Location bar (or click the visible Save/Open button directly)."
+                    );
                 }
             }
             if receipt.get("hint").is_none() {
@@ -3109,8 +3143,12 @@ pub(super) async fn execute_agent_tool(
             if submit_dispatched && !title_changed && !active_window_changed {
                 let is_nav_url = looks_like_nav_url(text);
                 let effective_title = active_title.as_deref().unwrap_or(&baseline_title);
-                let hint_msg = if is_nav_url {
-                    "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Live webpages can take 1-2 seconds to load — inspect the window or take a screenshot before pressing Enter again or re-typing the URL."
+                let hint_msg = if let Some(dlg_hint) =
+                    build_save_dialog_path_noop_hint(effective_title, text, active_window_changed)
+                {
+                    dlg_hint
+                } else if is_nav_url {
+                    "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Live webpages can take 1-2 seconds to load — inspect the window or take a screenshot before pressing Enter again or re-typing the URL.".to_string()
                 } else {
                     build_search_submit_noop_hint(
                         effective_title,
@@ -3123,8 +3161,16 @@ pub(super) async fn execute_agent_tool(
                     .unwrap_or(
                         "Enter was already dispatched by paste_text(submit=true), though the window title has not changed yet. Check page or window state before pressing Enter again.",
                     )
+                    .to_string()
                 };
                 receipt["hint"] = json!(hint_msg);
+            } else if input_dispatched && !submit_dispatched && !active_window_changed {
+                let effective_title = active_title.as_deref().unwrap_or(&baseline_title);
+                if let Some(dlg_hint) =
+                    build_save_dialog_path_noop_hint(effective_title, text, active_window_changed)
+                {
+                    receipt["hint"] = json!(dlg_hint);
+                }
             }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
@@ -6334,6 +6380,18 @@ mod tests {
             "",
         )
         .is_none());
+
+        // GTK Save As dialog silently staying open after entering a full POSIX path emits Ctrl+L hint.
+        let save_hint = build_save_dialog_path_noop_hint("Save As", "/tmp/work/note.txt", false)
+            .expect("Save As dialog with full path must emit Ctrl+L / basename hint");
+        assert!(save_hint.contains("Ctrl+L"));
+        assert!(save_hint.contains("note.txt"));
+        assert!(build_save_dialog_path_noop_hint("Save As", "note.txt", false).is_none());
+        assert!(build_save_dialog_path_noop_hint("Save As", "/tmp/work/note.txt", true).is_none());
+        assert!(
+            build_save_dialog_path_noop_hint("Untitled - Editor", "/tmp/work/note.txt", false)
+                .is_none()
+        );
 
         // When focus is explicitly on the Name Box, bare cell ref without Enter warns to press Enter first!
         let nb_hint = build_uncommitted_grid_input_hint(

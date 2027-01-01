@@ -28,7 +28,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub chat: bool,
 
-    /// Start stdio JSON-RPC 2.0 MCP server (16 fast/full desktop tools)
+    /// Start stdio JSON-RPC 2.0 MCP server (18 fast/full desktop tools)
     #[arg(long)]
     pub mcp: bool,
 
@@ -101,7 +101,7 @@ pub enum CliCommand {
         /// Optional custom path for settings.json
         #[arg(long)]
         settings_path: Option<PathBuf>,
-        /// Built-in provider preset: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem
+        /// Built-in provider preset: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o
         #[arg(long)]
         preset: Option<String>,
         /// Override model endpoint base URL
@@ -190,6 +190,15 @@ pub enum CliCommand {
         /// Output machine-readable JSON diagnostics
         #[arg(long)]
         json: bool,
+    },
+    /// Generate a PII-scrubbed Markdown diagnostic bundle ready to paste into a GitHub Issue
+    Bugreport {
+        /// Number of recent anonymized turn trace summaries to include (default: 3)
+        #[arg(long, default_value_t = 3)]
+        last: usize,
+        /// Optional file path to write the Markdown report to (prints to stdout when omitted)
+        #[arg(long, value_name = "OUT_PATH")]
+        out: Option<PathBuf>,
     },
     /// Inspect recent per-turn traces, diagnose latency/KV anomalies, or export anonymized fixtures
     Replay {

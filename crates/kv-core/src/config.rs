@@ -297,7 +297,7 @@ mod tests {
         assert!(json["vad_silence_ms"].as_u64().unwrap() >= 250);
         assert_eq!(json["dual_model_tiering"], false);
         assert_eq!(json["tiered_thinking"], false);
-        assert_eq!(json["max_extended_steps"], 48);
+        assert_eq!(json["max_extended_steps"], 64);
 
         let mut tiered_cfg = cfg;
         tiered_cfg.model = "strong-35b".into();

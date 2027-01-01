@@ -17,8 +17,8 @@ use cli::modes::{
 use cli::replay::{run_replay, ReplayOptions};
 use cli::routine::run_routine_command;
 use cli::setup::{
-    run_browser_bridge, run_doctor, run_init, run_mcp_config, BrowserBridgeOptions, InitOptions,
-    McpConfigOptions,
+    run_browser_bridge, run_bugreport, run_doctor, run_init, run_mcp_config, BrowserBridgeOptions,
+    BugreportOptions, InitOptions, McpConfigOptions,
 };
 use cli::{CliArgs, CliCommand};
 use kv_audio::capture::list_inputs;
@@ -176,6 +176,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 .await
             }
             CliCommand::Doctor { json } => run_doctor(&cfg, &audio_dir, json).await,
+            CliCommand::Bugreport { last, out } => {
+                run_bugreport(BugreportOptions { last, out }, &cfg, &audio_dir).await
+            }
             CliCommand::Replay {
                 last,
                 file,

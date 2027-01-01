@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.2] - 2027-01-01
+
+Tri-platform prebuilt distribution (Windows x64 + Linux x64 + macOS Apple Silicon ARM64), one-command sanitized bug report diagnostics, and cross-app/file-dialog execution polish.
+
+### Added
+
+- **macOS Apple Silicon (ARM64) Prebuilt Release, One-Line Installer & Homebrew Formula**:
+  - Extended `.github/workflows/release.yml` and `scripts/package-release.sh` to automatically build and publish `kv-dive-v*-macos-arm64.tar.gz` alongside Windows and Linux archives in `SHA256SUMS.txt`.
+  - Added `scripts/install-macos.sh` (SHA-256 verified install/upgrade into `~/.local/bin/kv-dive`, automatic quarantine clearing, `--preset` support) and `packaging/homebrew/kv-dive.rb`.
+- **One-Command PII-Scrubbed Bug Report Diagnostics (`kv-dive bugreport`)**:
+  - Added `kv-dive bugreport [--last N] [--out FILE]` generating a ready-to-paste Markdown issue bundle with sanitized `doctor` checks (scrubbing `$HOME` / `$USERPROFILE`, usernames, and `sk-*` keys) and anonymized recent `turns.jsonl` latency/KV-cache trace tables.
+
+### Fixed
+
+- **File Dialog (`Save As` / `Open`) Full-Path Recovery**:
+  - Added `build_save_dialog_path_noop_hint` and Enter no-op recovery in `exec.rs` so dialogs that reject `/` inside a bare Name field (such as GTK `Save As`) immediately guide the agent to press `Ctrl+L` for the Location bar or enter the bare filename.
+- **Multi-App Cross-Office Step Budget**:
+  - Raised `DEFAULT_MAX_EXTENDED_STEPS` from `48` to `64` (bounded by `MAX_ALLOWED_EXTENDED_STEPS = 96` and `RecoveryAdvisor` stagnation guards) so progressing 3–4 application Office workflows complete saving/exporting without hitting premature step caps.
+- **Documentation & Tool Count Alignment**:
+  - Aligned `README.md`, `README.zh-CN.md`, `docs/index.html`, `CITATION.cff`, and CLI help text to reflect all 18 exposed MCP tools and tri-platform installation instructions.
+
 ## [0.3.1] - 2027-01-01
 
 First-minute zero-GPU onboarding & MCP reliability hotfix release verified end-to-end on clean Windows 11 and Linux X11 profiles (`edc2a56`).
