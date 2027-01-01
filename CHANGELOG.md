@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
+Tri-platform daily reliability milestone, Fine-Grained Security Policy Engine, 10 built-in declarative routines with HUD 2.0 Routine Studio & Audit Timeline, `kv-dive update --check`, reproducible Cross-Agent MCP Playbooks, and L2/L3/Phase 4 tri-platform acceptance suites.
+
+### Added
+
+- **Fine-Grained Runtime Security Policy Engine (`crates/kv-core/src/policy.rs`)**:
+  - Added `SecurityPolicy` enforcing `DIVE_READ_ONLY=1` (blocks `write_file`, `edit_file`, `move_file`, `run_command`, and `delegate_worker`), `DIVE_WRITABLE_ROOTS` (symlink/traversal-safe directory confinement across file tools, shell, and worker), and `DIVE_ALLOWED_DOMAINS` / `DIVE_BLOCKED_DOMAINS` (exact & dot-bounded subdomain rules on `fetch_url`).
+- **10 Built-In Routines, HUD 2.0 Routine Studio & Live Audit Timeline (`routine.rs`, `hud_hub.rs`, `index.html`)**:
+  - Expanded built-in declarative workflows from 7 to 10 (adding `meeting-notes-action-items`, `release-changelog-check`, and `invoice-expense-audit`).
+  - Wired `HudSignal::SaveLastRoutine` ("💾 Save Last Task as Routine") and live sanitized `HudAuditEntryView` (`audit_entries`) into HUD 2.0 across Windows, Linux, and macOS.
+- **Release Update Checker (`kv-dive update --check [--json]`)**:
+  - Added rate-limit-free GitHub `/releases/latest` redirect SemVer checker with platform-native upgrade commands.
+- **Cross-Agent MCP Playbooks & Automated Acceptance Harnesses**:
+  - Added 3 self-contained Cross-Agent MCP Playbooks (`examples/mcp-playbooks/01..03`) with deterministic `verify.py` scripts (live-verified `3/3` with Claude Code + `kv-dive --mcp`).
+  - Added `scripts/acceptance_first5min.py` (L3 First-5-Minute Stranger Onboarding: `8/8` 100% on macOS `7.77s`, Linux `6.72s`, Windows 11 `7.62s`), `benchmarks/endurance_20turn_bench.py` (L2 20-Turn Continuous Endurance: `60/60` 100% across all 3 OSes), and `scripts/verify_m4_gates.py` (`5/5` on Linux & Windows 11).
+
+### Fixed
+
+- **Spreadsheet, Office & Shortcut Reliability**:
+  - Added generic spreadsheet pre-write cell focus guard and consecutive identical `send_keys(text=...)` deduplication guard in `agent/mod.rs` (preventing blind header clobbering and double-entered values such as `63996399`).
+  - Added generic `extract_requested_min_lines` end-state contract in `final_verify.rs`, multi-modifier caret SendKeys shorthand (`^+n`, `+^t`, `^!d`) in `exec.rs`, and 2-chord omitted-modifier rejection in `guardrails.rs`.
+  - Fixed Windows open-document OOXML extraction (`FileShare::ReadWrite | Delete`), clipboard settle timing, and added Windows low-RAM GDI capture retry + cache release in `capture_win.rs`.
+
 ## [0.3.3] - 2027-01-01
 
 Everyday Hybrid safe file tools with automatic rollback, zero-local-asset cloud/Omni voice onboarding, unified 5-adapter slow-brain session persistence (including Antigravity `agy`), macOS HUD 2.0 + macOS CI gate, and Windows 11 live-web reliability fixes.

@@ -564,6 +564,44 @@ fn detect_ambiguous_chord_sequence(chords: &[(String, Vec<String>)]) -> Option<S
             "ambiguous send_keys chord sequence ({first} → bare 'a' → {third}): modifiers do NOT inherit across `chords` entries, so bare 'a' would type the literal letter 'a' instead of pressing Ctrl+A. No keys were dispatched. Either specify explicit modifiers on each item (e.g. {{\"key\":\"a\",\"mods\":[\"ctrl\"]}}) or omit the extra select/delete because {first} already selects the bar and `paste_text` / `send_keys(text=...)` overwrites the selection directly."
         ));
     }
+    // Catch 2-chord omitted-modifier sequences (e.g. `Ctrl+T` -> bare `l`, `Ctrl+L` -> bare `a`,
+    // `Ctrl+A` -> bare `c`/`x`/`v`/`s`) where a bare single letter immediately follows a modified
+    // shortcut inside `chords` — almost always a missing `"mods":["ctrl"]` that would otherwise
+    // inject stray characters into an address bar or overwrite a selected document.
+    for pair in chords.windows(2) {
+        let (k0, m0) = &pair[0];
+        let (k1, m1) = &pair[1];
+        if !m1.is_empty() || k1.len() != 1 || !k1.chars().all(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let k1_low = k1.to_ascii_lowercase();
+        let first_label = if k0.eq_ignore_ascii_case("t") && is_exact_single_mod(m0, "ctrl") && k1_low == "l" {
+            Some(("Ctrl+T", "l"))
+        } else if (k0.eq_ignore_ascii_case("l") && is_exact_single_mod(m0, "ctrl")
+            || k0.eq_ignore_ascii_case("d") && is_exact_single_mod(m0, "alt"))
+            && k1_low == "a"
+        {
+            Some((if k0.eq_ignore_ascii_case("l") { "Ctrl+L" } else { "Alt+D" }, "a"))
+        } else if k0.eq_ignore_ascii_case("a")
+            && is_exact_single_mod(m0, "ctrl")
+            && matches!(k1_low.as_str(), "c" | "x" | "v" | "s")
+        {
+            Some(("Ctrl+A", k1_low.as_str()))
+        } else if k0.eq_ignore_ascii_case("n")
+            && is_exact_single_mod(m0, "ctrl")
+            && matches!(k1_low.as_str(), "l" | "a" | "v")
+        {
+            Some(("Ctrl+N", k1_low.as_str()))
+        } else {
+            None
+        };
+        if let Some((first, bare_letter)) = first_label {
+            return Some(format!(
+                "ambiguous send_keys chord sequence ({first} → bare '{bare_letter}'): modifiers do NOT inherit across `chords` entries, so bare '{bare_letter}' would type a literal letter instead of Ctrl+{}. No keys were dispatched. Pass explicit modifiers (e.g. {{\"key\":\"{bare_letter}\",\"mods\":[\"ctrl\"]}}), or omit the redundant chord if {first} already focuses/selects the target.",
+                bare_letter.to_ascii_uppercase()
+            ));
+        }
+    }
     None
 }
 
@@ -2135,6 +2173,42 @@ mod tests {
         assert_eq!(
             merged_combo,
             vec![("t".into(), vec!["ctrl".into(), "shift".into()])]
+        );
+    }
+
+    #[test]
+    fn ambiguous_2chord_omitted_ctrl_mod_sequences_are_rejected_before_dispatch() {
+        let ctrl_t_bare_l = json!([
+            {"key": "t", "mods": ["ctrl"]},
+            {"key": "l"}
+        ]);
+        let err1 = parse_and_validate_send_keys_chords(Some(&ctrl_t_bare_l)).unwrap_err();
+        assert!(err1.contains("Ctrl+T") && err1.contains("bare 'l'"), "got: {err1}");
+
+        let ctrl_l_bare_a = json!([
+            {"key": "l", "mods": ["ctrl"]},
+            {"key": "a"}
+        ]);
+        let err2 = parse_and_validate_send_keys_chords(Some(&ctrl_l_bare_a)).unwrap_err();
+        assert!(err2.contains("Ctrl+L") && err2.contains("bare 'a'"), "got: {err2}");
+
+        let ctrl_a_bare_c = json!([
+            {"key": "a", "mods": ["ctrl"]},
+            {"key": "c"}
+        ]);
+        assert!(parse_and_validate_send_keys_chords(Some(&ctrl_a_bare_c)).is_err());
+
+        // Explicit modifiers on both chords must continue to pass cleanly.
+        let explicit = json!([
+            {"key": "t", "mods": ["ctrl"]},
+            {"key": "l", "mods": ["ctrl"]}
+        ]);
+        assert_eq!(
+            parse_and_validate_send_keys_chords(Some(&explicit)).unwrap(),
+            vec![
+                ("t".into(), vec!["ctrl".into()]),
+                ("l".into(), vec!["ctrl".into()]),
+            ]
         );
     }
 }

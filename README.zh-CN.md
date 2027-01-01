@@ -61,7 +61,7 @@
 - **快到适合日用**：原生抓屏（Windows `DXGI` / Linux `XDamage + MIT-SHM`）配合 [KVMem](https://github.com/kvmem/kvmem) 前缀复用实测提速 **3.88×**（KV 命中 `96–99%`）；同时零显卡直连 Claude（自动挂 `<=3` 个 Prompt Cache 断点）、OpenAI、百炼、DeepSeek、OpenRouter、Ollama、vLLM 与 `llama-server`。
 - **随时 `0 ms` 急停或改口**：干到一半随时喊停或改要求，保住已完成进度原地转向；手碰鼠标即刻接管，Linux 端即使拖拽中被 `SIGKILL` 强杀也能 `4.2 ms` 释放按键。
 - **HUD 2.0、多端点热切与鲁棒语音链路**：鼠标穿透悬浮窗内置 60 秒 3 步新手引导、用户自配常用端点一键热切（Win DPAPI / Unix `0600` 保护）、本机个人习惯、工作流与撤销面板、3 秒安全测麦与说错秒改、自适应停顿 VAD 与上下文 ASR 纠错，支持可插拔 ASR（`sensevoice` / `qwen3` / `openai-audio` / `omni-chat`）。
-- **声明式工作流、文件回滚、审计与优雅人工交接**：`kv-dive routine` 一键复跑参数化日常流程，`kv-dive undo` 回滚编辑前工作区快照，`kv-dive audit` 查看脱敏审计日志；遇到人机验证、2FA 登录或支付确认页时通过 `request_human_help` 礼貌交接给用户，绝不硬绕验证码。
+- **声明式工作流、文件回滚、精细安全策略与优雅人工交接**：内置 **10 个**开箱即用工作流并支持在 HUD 2.0 一键将上次任务存为可复用工作流（`kv-dive routine`）；每次覆盖写自动落 SHA-256 备份快照（`kv-dive undo`）并实时呈现脱敏审计时间轴（`kv-dive audit`）；支持只读模式、可写目录白名单与抓取域名黑白名单（`DIVE_READ_ONLY` / `DIVE_WRITABLE_ROOTS` / `DIVE_ALLOWED_DOMAINS` / `DIVE_BLOCKED_DOMAINS`）；`kv-dive update --check` 一键查新版本；遇验证码/2FA/支付确认通过 `request_human_help` 礼貌交接，绝不硬绕。
 - **单卡双脑并行 + 硬安全门禁**：可插拔后台慢脑（Claude Code / Codex / OpenCode / 通用 CLI）通过让路代理与前台共享单卡；高危操作弹出不可自批准的物理确认卡（`DIVE_CONFIRM_GATE=1`）。
 
 ---
@@ -74,9 +74,11 @@
 
 ```bash
 kv-dive init --preset deepseek --yes                   # 11 种预设：kvmem / deepseek / gemini / zhipu / dashscope / openai / anthropic / openrouter / ollama / llama-server / minicpm-o
-kv-dive mcp-config --client claude-code --install      # 也支持 codex / cursor / windsurf（自动留 .bak 备份，可先加 --dry-run 预览）
+kv-dive mcp-config --client claude-code --install      # 也支持 codex / antigravity / opencode / cursor / windsurf（自动留 .bak 备份，可先加 --dry-run 预览）
 kv-dive doctor
 ```
+
+仓库内置 3 套可复现的跨 Agent MCP 实战范例（[`examples/mcp-playbooks/`](examples/mcp-playbooks/README.md)：前端改代码+真浏览器点测、科研 CSV+SVG 图表视觉核验、跨网页与本地表格对账，均附确定性 `verify.py`）。
 
 <details>
 <summary>查看手动 MCP JSON 配置、全部 18 个桌面工具与支持的模型协议</summary>
@@ -129,12 +131,13 @@ curl -fsSL https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-m
 kv-dive init --preset deepseek --yes && kv-dive mcp-config --client claude-code --install && kv-dive doctor
 ```
 
-### 3. 声明式工作流、文件撤销、审计与一键脱敏诊断
+### 3. 声明式工作流、文件撤销、审计、版本检查与脱敏诊断
 
 ```bash
-kv-dive routine list && kv-dive routine run morning-briefing   # 列出并运行内置/自定义参数化桌面流程
+kv-dive routine list && kv-dive routine run morning-briefing   # 列出并运行 10 个内置及 HUD 保存的参数化流程
 kv-dive undo --list && kv-dive undo --dry-run                  # 安全预览并恢复编辑前工作区快照
 kv-dive audit --tail 20                                        # 查看最近 20 条脱敏操作审计记录
+kv-dive update --check                                         # 检查 GitHub 最新版并输出当前系统升级命令
 kv-dive bugreport                                              # 生成可直接贴进 GitHub Issue 的脱敏诊断报告
 ```
 
@@ -208,8 +211,8 @@ kv-dive bugreport                                              # 生成可直接
 
 ```mermaid
 flowchart LR
-  User["语音 / Spotlight / Routines / MCP"] --> Core["kv-core (Rust)<br/>规划器 · 分层路由 · 安全门禁 · 快照回滚审计 · 16 个 MCP 工具"]
-  Core --> OS["原生系统后端<br/>Win11 (DXGI · UIA · WebView2) · Linux (XDamage · AT-SPI2 · WebKit2)"]
+  User["语音 / Spotlight / Routines / MCP"] --> Core["kv-core (Rust)<br/>规划器 · 分层路由 · 安全策略 · 快照回滚审计 · 18 个 MCP 工具"]
+  Core --> OS["原生系统后端<br/>Win11 (DXGI · UIA · WebView2) · Linux (XDamage · AT-SPI2 · WebKit2) · macOS (CG · AX · HUD)"]
   Core --> LLM["任意多模态模型<br/>本地 KVMem (全双工协同) · llama-server · vLLM · 云端 API"]
 ```
 
@@ -223,6 +226,8 @@ flowchart LR
 | `KVMEM_URL` / `KVMEM_MODEL` | `http://127.0.0.1:18200` / `qwen4-35b-a3b` | 模型地址与模型 ID |
 | `DIVE_API_MODE` / `KVMEM_API_KEY` | `openai_compatible` / _(空)_ | 接口协议与密钥 |
 | `DIVE_CONFIRM_GATE` | `0` | 设为 `1` 开启高危点击物理确认弹窗 |
+| `DIVE_READ_ONLY` / `DIVE_WRITABLE_ROOTS` | `0` / _(空)_ | 开启只读沙箱（`1` 拦截写入/Shell/Worker）或限制仅允许写入指定目录 |
+| `DIVE_ALLOWED_DOMAINS` / `DIVE_BLOCKED_DOMAINS` | _(空)_ | 逗号分隔的 `fetch_url` 允许/拦截域名列表 |
 | `DIVE_TIERED_THINKING` / `DIVE_FAST_MODEL` | `0` / _(空)_ | 可选自适应思考预算（`LOW`/`HIGH`）或双端点快慢路由（#17） |
 | `DIVE_VAD_SILENCE_MS` / `DIVE_ASR_REPAIR` | `750` / `1` | 自适应停顿 VAD 阈值与上下文 ASR 纠错 |
 | `DIVE_ASR_BACKEND` | `sensevoice` | 可插拔 ASR（本地 `sensevoice`、`openai-audio` Whisper/Groq、`omni-chat`） |

@@ -6,6 +6,7 @@ pub mod grounding;
 pub mod hud_hub;
 pub mod mcp;
 pub mod planner;
+pub mod policy;
 pub mod prefs;
 pub mod routine;
 pub mod runtime;

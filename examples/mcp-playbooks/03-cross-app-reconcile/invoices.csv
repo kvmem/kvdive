@@ -1,0 +1,4 @@
+invoice_id,vendor,amount_usd,status
+INV-101,CloudGPU Inc,1240,Paid
+INV-102,StorageVault,680,Paid
+INV-103,NetSwitch Labs,950,Pending

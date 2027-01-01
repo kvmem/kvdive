@@ -1812,6 +1812,103 @@ pub async fn run_bugreport(
     Ok(())
 }
 
+pub struct UpdateCheckOptions {
+    pub json: bool,
+}
+
+/// Compare two dotted SemVer strings (`"0.3.3"` vs `"0.4.0"`), ignoring optional leading `v`
+/// and pre-release suffixes for major/minor/patch comparison.
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let parse = |s: &str| -> (u64, u64, u64, bool) {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        let (core, has_pre) = match trimmed.split_once('-') {
+            Some((c, _)) => (c, true),
+            None => (trimmed, false),
+        };
+        let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+        let maj = parts.next().unwrap_or(0);
+        let min = parts.next().unwrap_or(0);
+        let pat = parts.next().unwrap_or(0);
+        (maj, min, pat, has_pre)
+    };
+    let (cm, cn, cp, cpre) = parse(current);
+    let (lm, ln, lp, lpre) = parse(latest);
+    if (lm, ln, lp) != (cm, cn, cp) {
+        return (lm, ln, lp) > (cm, cn, cp);
+    }
+    cpre && !lpre
+}
+
+/// Resolve the latest GitHub release tag via rate-limit-free HTTP 302 redirect on `/releases/latest`.
+pub async fn run_update_check(opts: UpdateCheckOptions) -> Result<()> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent(format!("kv-dive/{current}"))
+        .build()?;
+
+    let resp = client
+        .head("https://github.com/kvmem/kvdive/releases/latest")
+        .send()
+        .await;
+
+    let latest_tag = match resp {
+        Ok(r) => r
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|loc| loc.rsplit('/').next())
+            .map(str::trim)
+            .filter(|s| s.starts_with('v') && s.len() >= 4)
+            .map(str::to_string),
+        Err(_) => None,
+    };
+
+    let upgrade_cmd = if cfg!(windows) {
+        "irm https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-win.ps1 | iex"
+    } else if cfg!(target_os = "macos") {
+        "curl -fsSL https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-macos.sh | bash"
+    } else {
+        "curl -fsSL https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-linux.sh | bash"
+    };
+
+    let update_available = latest_tag
+        .as_deref()
+        .is_some_and(|tag| is_newer_semver(current, tag));
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "current_version": current,
+                "latest_tag": latest_tag,
+                "update_available": update_available,
+                "upgrade_command": upgrade_cmd,
+                "releases_url": "https://github.com/kvmem/kvdive/releases/latest"
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("KV-Dive Update Check");
+    println!("  Installed : v{current}");
+    match latest_tag {
+        Some(ref tag) if update_available => {
+            println!("  Latest    : {tag} (update available)");
+            println!("  Upgrade   : {upgrade_cmd}");
+        }
+        Some(ref tag) => {
+            println!("  Latest    : {tag} (up to date)");
+        }
+        None => {
+            println!("  Latest    : unavailable (offline or GitHub unreachable)");
+            println!("  Manual    : https://github.com/kvmem/kvdive/releases/latest");
+        }
+    }
+    Ok(())
+}
+
 pub struct BrowserBridgeOptions {
     pub launch: bool,
     pub url: Option<String>,

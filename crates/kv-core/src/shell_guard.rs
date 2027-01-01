@@ -53,6 +53,7 @@ static BLOCKED_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(||
 });
 
 pub fn validate_shell_command(command: &str) -> Result<(), String> {
+    crate::policy::SecurityPolicy::from_env().check_shell_execution()?;
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err("command is empty".into());

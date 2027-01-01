@@ -6,7 +6,7 @@
   <title>KV-Dive — Native Rust Full-Duplex Desktop Agent</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080c14'/%3E%3Ccircle cx='16' cy='16' r='8' fill='%2310b981'/%3E%3C/svg%3E" />
   <link rel="canonical" href="https://kvmem.github.io/kvdive/" />
-  <meta name="description" content="Single native Rust binary for Windows 10/11 &amp; Linux X11. 3.88x faster with KVMem co-design, 96–99% KV reuse, 0ms barge-in steer, HUD 2.0 click-through, declarative routines, and 16-tool MCP server." />
+  <meta name="description" content="Single native Rust binary for Windows 10/11, Linux X11 &amp; macOS ARM64. 3.88x faster with KVMem co-design, 96–99% KV reuse, 0ms barge-in steer, HUD 2.0 click-through, 10 built-in routines, fine-grained security policy, and 18-tool MCP server." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://kvmem.github.io/kvdive/" />
   <meta property="og:title" content="KV-Dive — Native Rust Full-Duplex Desktop Agent" />
@@ -274,7 +274,7 @@
       <div class="pill">NATIVE RUST · WINDOWS 10/11 &amp; LINUX X11 · ZERO-GPU OR LOCAL KVMEM · MIT</div>
       <h1>Sub-Second, Full-Duplex Desktop Agent in One Rust Binary</h1>
       <p>
-        Control Windows 10/11 and Linux X11 by voice, chat, declarative routines, or MCP.
+        Control Windows 10/11, Linux X11, and macOS by voice, chat, declarative routines, or MCP.
         Start zero-GPU with Anthropic/OpenAI in 30 seconds — or unlock 3.88× local speedups with KVMem co-design.
       </p>
       <div class="hero-cta">
@@ -646,9 +646,10 @@ kv-dive mcp-config --client claude-code --install   # also: codex | cursor | win
       },
       routines: {
         title: "Declarative Routines, File Rollback & Audit Trail",
-        desc: "Run repeatable parameterized desktop routines, restore pre-edit workspace snapshots safely, and inspect sanitized JSONL logs.",
-        code: `kv-dive routine list                     # inspect built-in & custom routines
+        desc: "Run 10 built-in or HUD-saved parameterized desktop routines, restore pre-edit workspace snapshots safely, enforce read-only / writable-root security policies, check updates, and inspect sanitized JSONL logs.",
+        code: `kv-dive routine list                     # inspect 10 built-in & HUD-saved routines
 kv-dive routine run morning-briefing     # run a parameterized workflow end-to-end
+kv-dive update --check                   # check for newer GitHub releases
 kv-dive undo --list                      # list pre-edit workspace rollback snapshots
 kv-dive undo --dry-run                   # preview restore before touching disk
 kv-dive audit --tail 20                  # inspect sanitized JSONL audit trail`,

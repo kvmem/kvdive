@@ -617,6 +617,139 @@ pub fn builtin_routines() -> Vec<Routine> {
                 },
             ],
         },
+        Routine {
+            id: "meeting-notes-action-items".into(),
+            name: "Meeting Notes & Action Tracker".into(),
+            description: "Extract owners, deadlines, and concrete next steps from raw meeting transcripts into a verified Markdown action tracker.".into(),
+            version: "1.0.0".into(),
+            triggers: vec![
+                "meeting action items".into(),
+                "整理会议待办".into(),
+                "提取会议纪要行动项".into(),
+            ],
+            params: vec![
+                RoutineParam {
+                    name: "notes_path".into(),
+                    param_type: ParamType::Path,
+                    description: "Input meeting transcript or raw notes file (.txt or .md).".into(),
+                    default: Some("~/KV-Dive-Workspace/meeting_notes.md".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "tracker_path".into(),
+                    param_type: ParamType::Path,
+                    description: "Output Markdown action-item checklist path.".into(),
+                    default: Some("~/KV-Dive-Workspace/action_items.md".into()),
+                    required: false,
+                },
+            ],
+            confirm_before_run: false,
+            steps: vec![
+                RoutineStep::Snapshot {
+                    paths: vec!["{{tracker_path}}".into()],
+                },
+                RoutineStep::AgentStep {
+                    prompt: "Read {{notes_path}}, extract every concrete action item with its owner, due date, and priority, and write a clean Markdown checklist to {{tracker_path}} without altering {{notes_path}}.".into(),
+                    timeout_sec: 120,
+                },
+                RoutineStep::CheckFile {
+                    path: "{{tracker_path}}".into(),
+                    must_exist: true,
+                    non_empty: true,
+                },
+            ],
+        },
+        Routine {
+            id: "release-changelog-check".into(),
+            name: "Release Changelog & Readiness Draft".into(),
+            description: "Review recent notes or benchmark summaries in a project folder and draft a structured release changelog entry.".into(),
+            version: "1.0.0".into(),
+            triggers: vec![
+                "release changelog check".into(),
+                "整理发版变更日志".into(),
+                "生成版本发布清单".into(),
+            ],
+            params: vec![
+                RoutineParam {
+                    name: "project_dir".into(),
+                    param_type: ParamType::Path,
+                    description: "Directory containing release notes, benchmark summaries, or changelogs.".into(),
+                    default: Some("~/KV-Dive-Workspace".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "version_tag".into(),
+                    param_type: ParamType::String,
+                    description: "Target release version string (e.g. v1.0.0).".into(),
+                    default: Some("v1.0.0".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "output_path".into(),
+                    param_type: ParamType::Path,
+                    description: "Destination Markdown release notes draft.".into(),
+                    default: Some("~/KV-Dive-Workspace/release_draft.md".into()),
+                    required: false,
+                },
+            ],
+            confirm_before_run: false,
+            steps: vec![
+                RoutineStep::Snapshot {
+                    paths: vec!["{{output_path}}".into()],
+                },
+                RoutineStep::AgentStep {
+                    prompt: "Inspect {{project_dir}}, summarize verified highlights, fixes, and test metrics for {{version_tag}}, and write a clean release draft to {{output_path}}.".into(),
+                    timeout_sec: 120,
+                },
+                RoutineStep::CheckFile {
+                    path: "{{output_path}}".into(),
+                    must_exist: true,
+                    non_empty: true,
+                },
+            ],
+        },
+        Routine {
+            id: "invoice-expense-audit".into(),
+            name: "Invoice & Expense Audit Archive".into(),
+            description: "Read local expense CSVs and approval memos, verify subtotals and totals into a digest, and safely archive processed .txt receipts.".into(),
+            version: "1.0.0".into(),
+            triggers: vec![
+                "invoice expense audit".into(),
+                "报销对账归档".into(),
+                "汇总费用并归档单据".into(),
+            ],
+            params: vec![
+                RoutineParam {
+                    name: "work_dir".into(),
+                    param_type: ParamType::Path,
+                    description: "Folder containing expenses.csv, memo.md, and inbox_reports/.".into(),
+                    default: Some("~/KV-Dive-Workspace".into()),
+                    required: false,
+                },
+                RoutineParam {
+                    name: "digest_path".into(),
+                    param_type: ParamType::Path,
+                    description: "Output Markdown expense audit digest.".into(),
+                    default: Some("~/KV-Dive-Workspace/expense_audit.md".into()),
+                    required: false,
+                },
+            ],
+            confirm_before_run: false,
+            steps: vec![
+                RoutineStep::Snapshot {
+                    paths: vec!["{{digest_path}}".into()],
+                },
+                RoutineStep::AgentStep {
+                    prompt: "Read the expense CSV and memo inside {{work_dir}}, verify exact subtotals and adjusted totals, write the verified summary to {{digest_path}}, and safely move processed .txt receipts into an archived_txt subfolder without modifying policy files.".into(),
+                    timeout_sec: 150,
+                },
+                RoutineStep::CheckFile {
+                    path: "{{digest_path}}".into(),
+                    must_exist: true,
+                    non_empty: true,
+                },
+            ],
+        },
     ]
 }
 
@@ -1449,9 +1582,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_builtin_routines_pass_schema_validation() {
+    fn all_ten_builtin_routines_pass_schema_validation() {
         let builtins = builtin_routines();
-        assert_eq!(builtins.len(), 7);
+        assert_eq!(builtins.len(), 10);
         let ids: Vec<&str> = builtins.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1463,6 +1596,9 @@ mod tests {
                 "ui-smoke-verify",
                 "workspace-triage",
                 "cross-app-brief-sync",
+                "meeting-notes-action-items",
+                "release-changelog-check",
+                "invoice-expense-audit",
             ]
         );
         for r in &builtins {

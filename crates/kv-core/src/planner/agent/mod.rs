@@ -1585,6 +1585,18 @@ impl AgentSession {
             Vec::new()
         };
         let mut input_file_grounding_nudged = false;
+        let mut known_spreadsheet_windows: HashSet<String> = HashSet::new();
+        let mut spreadsheet_needs_cell_nav: HashSet<String> = HashSet::new();
+        let mut last_plain_typed_text: Option<(String, String)> = None;
+        if let Some(fw) = focused.filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window()) {
+            if fw
+                .doc_path
+                .as_deref()
+                .is_some_and(arg_looks_like_spreadsheet_path)
+            {
+                known_spreadsheet_windows.insert(fw.id.clone());
+            }
+        }
 
         if dirty_state_notice {
             task_parts.push(VISUAL_DIRTY_STATE_NOTICE.to_string());
@@ -3099,6 +3111,30 @@ impl AgentSession {
                                 let blocked_unread_file_typing = !unread_input_files.is_empty()
                                     && !input_file_grounding_nudged
                                     && is_non_url_gui_typing_call(&tc.name, &args);
+                                let spreadsheet_target_wid = args
+                                    .get("window_id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(last_active_win_id.as_str());
+                                let blocked_blind_spreadsheet_typing = tc.name == "send_keys"
+                                    && !spreadsheet_target_wid.is_empty()
+                                    && spreadsheet_needs_cell_nav.contains(spreadsheet_target_wid)
+                                    && !prompt_explicitly_mentions_a1(prompt)
+                                    && is_blind_spreadsheet_value_send_keys(&args);
+                                let current_plain_typed = if tc.name == "send_keys"
+                                    && is_blind_spreadsheet_value_send_keys(&args)
+                                {
+                                    args.get("text")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| (spreadsheet_target_wid.to_string(), s.to_string()))
+                                } else {
+                                    None
+                                };
+                                let blocked_consecutive_dup_typing = current_plain_typed
+                                    .as_ref()
+                                    .is_some_and(|cur| last_plain_typed_text.as_ref() == Some(cur));
                                 if blocked_unread_file_typing {
                                     input_file_grounding_nudged = true;
                                     let paths_preview = unread_input_files
@@ -3116,6 +3152,35 @@ impl AgentSession {
                                         format!(
                                             "error: BLOCKED premature GUI text entry before reading referenced local input file(s) [{}]. {} NEVER invent or guess form values from memory.",
                                             paths_preview, read_hint
+                                        ),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_consecutive_dup_typing {
+                                    let val_preview: String = current_plain_typed
+                                        .as_ref()
+                                        .map(|(_, t)| t.chars().take(32).collect())
+                                        .unwrap_or_default();
+                                    (
+                                        format!(
+                                            "error: BLOCKED consecutive duplicate send_keys(text='{}') on the same window (window_id={}) — you already typed that exact text on the immediately preceding step without pressing Enter/Tab or moving focus; repeating it would duplicate/concatenate the value (e.g. '{}{}' ). Press Enter/Tab to commit, take a screenshot to verify, or move focus first.",
+                                            val_preview, spreadsheet_target_wid, val_preview, val_preview
+                                        ),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_blind_spreadsheet_typing {
+                                    let val_preview: String = args
+                                        .get("text")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(32)
+                                        .collect();
+                                    (
+                                        format!(
+                                            "error: BLOCKED blind cell text entry '{}' immediately after opening/focusing spreadsheet window (window_id={}) — the active cell defaults to A1 (often a column header). Navigate to the destination cell FIRST (click/fill the Name Box + Enter, press Ctrl+G + Enter, or click the target cell) before typing values.",
+                                            val_preview, spreadsheet_target_wid
                                         ),
                                         None,
                                         true,
@@ -3380,6 +3445,82 @@ impl AgentSession {
                     } else if is_action_tool && tc.name != "screenshot" {
                         reload_key_attempts = 0;
                     }
+                    if !is_err {
+                        if tc.name == "window_action" {
+                            if let Ok(a) = serde_json::from_str::<Value>(&tc.arguments) {
+                                if a.get("action").and_then(|v| v.as_str()) == Some("focus") {
+                                    let resolved_fwid = a
+                                        .get("window_id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .or_else(|| {
+                                            serde_json::from_str::<Value>(&out_text)
+                                                .ok()
+                                                .and_then(|v| {
+                                                    v.get("active_window_id")
+                                                        .and_then(|x| x.as_str())
+                                                        .map(str::to_string)
+                                                })
+                                        });
+                                    if let Some(wid) = resolved_fwid {
+                                        if out_text.contains("Name Box")
+                                            || out_text.contains("名称框")
+                                            || out_text.contains("Formula Bar")
+                                            || out_text.contains("编辑栏")
+                                        {
+                                            known_spreadsheet_windows.insert(wid.clone());
+                                        }
+                                        if known_spreadsheet_windows.contains(&wid) {
+                                            spreadsheet_needs_cell_nav.insert(wid);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if matches!(
+                            tc.name.as_str(),
+                            "act_control" | "click_point" | "drag_point"
+                        ) {
+                            let nav_wid = serde_json::from_str::<Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|a| {
+                                    a.get("window_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                })
+                                .unwrap_or_else(|| last_active_win_id.clone());
+                            if !nav_wid.is_empty() {
+                                spreadsheet_needs_cell_nav.remove(&nav_wid);
+                            }
+                        } else if tc.name == "send_keys" {
+                            if let Ok(a) = serde_json::from_str::<Value>(&tc.arguments) {
+                                let nav_wid = a
+                                    .get("window_id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| last_active_win_id.clone());
+                                if !is_blind_spreadsheet_value_send_keys(&a) {
+                                    if !nav_wid.is_empty() {
+                                        spreadsheet_needs_cell_nav.remove(&nav_wid);
+                                    }
+                                    last_plain_typed_text = None;
+                                } else if let Some(t) = a
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    last_plain_typed_text = Some((nav_wid, t.to_string()));
+                                }
+                            } else {
+                                last_plain_typed_text = None;
+                            }
+                        }
+                    }
+                    if tc.name != "send_keys" {
+                        last_plain_typed_text = None;
+                    }
                     if !is_err
                         && matches!(
                             tc.name.as_str(),
@@ -3562,6 +3703,15 @@ impl AgentSession {
 
                             let prev_last_region = last_region.take();
                             if let Some(wid) = wid_opt {
+                                if args_for_spreadsheet_launch(&tc.arguments)
+                                    || launched_window_info
+                                        .as_ref()
+                                        .and_then(|w| w.doc_path.as_deref())
+                                        .is_some_and(arg_looks_like_spreadsheet_path)
+                                {
+                                    known_spreadsheet_windows.insert(wid.to_string());
+                                    spreadsheet_needs_cell_nav.insert(wid.to_string());
+                                }
                                 let identity_changed = window_identity_changed(
                                     last_active_win.as_ref(),
                                     &last_active_win_id,
@@ -9136,6 +9286,61 @@ fn is_non_url_gui_typing_call(tool_name: &str, args: &Value) -> bool {
     }
 }
 
+fn arg_looks_like_spreadsheet_path(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low.ends_with(".xlsx") || low.ends_with(".xls") || low.ends_with(".ods")
+}
+
+fn args_for_spreadsheet_launch(raw_args: &str) -> bool {
+    serde_json::from_str::<Value>(raw_args)
+        .ok()
+        .and_then(|v| {
+            v.get("name")
+                .or_else(|| v.get("path"))
+                .and_then(|x| x.as_str())
+                .map(arg_looks_like_spreadsheet_path)
+        })
+        .unwrap_or(false)
+}
+
+fn prompt_explicitly_mentions_a1(prompt: &str) -> bool {
+    let bytes = prompt.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if (bytes[i] == b'A' || bytes[i] == b'a') && bytes[i + 1] == b'1' {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 2 >= bytes.len() || !bytes[i + 2].is_ascii_alphanumeric();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when `send_keys` attempts to type a plain cell value or formula (`text="..."`)
+/// without any shortcut/navigation chords — the exact pattern that clobbers header `A1` if
+/// called immediately after opening or refocusing a spreadsheet window.
+fn is_blind_spreadsheet_value_send_keys(args: &Value) -> bool {
+    let has_chords = args
+        .get("chords")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if has_chords {
+        return false;
+    }
+    let Some(text) = args.get("text").and_then(|v| v.as_str()).map(str::trim) else {
+        return false;
+    };
+    if text.is_empty() {
+        return false;
+    }
+    // Shortcut strings (`^g`, `{F5}`) are navigation, not blind value entry.
+    if text.starts_with('^') || text.starts_with('{') {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::guardrails::is_transient_nav_title;
@@ -11696,5 +11901,21 @@ mod tests {
         );
         assert!(offline.starts_with("本地模型调用中断："));
         assert!(offline.contains("kv-dive doctor"));
+    }
+
+    #[test]
+    fn spreadsheet_pre_write_focus_guard_helpers_catch_blind_entry_without_false_positives() {
+        assert!(arg_looks_like_spreadsheet_path(r"C:\Temp\order_sheet.xlsx"));
+        assert!(arg_looks_like_spreadsheet_path("/tmp/budget.ods"));
+        assert!(!arg_looks_like_spreadsheet_path("/tmp/report.docx"));
+        assert!(args_for_spreadsheet_launch(r#"{"name":"C:\\Temp\\q4_sales.xlsx"}"#));
+        assert!(!args_for_spreadsheet_launch(r#"{"name":"Notepad"}"#));
+        assert!(prompt_explicitly_mentions_a1("把 A1 改成 Total"));
+        assert!(!prompt_explicitly_mentions_a1("把 B4 改成 6399，不要动表头"));
+        assert!(!prompt_explicitly_mentions_a1("check A10 and BA1"));
+        assert!(is_blind_spreadsheet_value_send_keys(&json!({"text": "6399"})));
+        assert!(is_blind_spreadsheet_value_send_keys(&json!({"text": "=SUM(B2:B4)"})));
+        assert!(!is_blind_spreadsheet_value_send_keys(&json!({"chords": [{"key": "g", "mods": ["ctrl"]}]})));
+        assert!(!is_blind_spreadsheet_value_send_keys(&json!({"text": "^g"})));
     }
 }

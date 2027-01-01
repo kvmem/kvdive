@@ -922,22 +922,53 @@ fn elevated_input_error(w: &WindowInfo) -> Option<String> {
     ))
 }
 
-/// Convert bare Windows SendKeys caret-Ctrl shorthand (e.g. `"^s"`, `"^a"`, `"^l"`) passed
-/// accidentally in `send_keys.text` into a real Ctrl chord so literal `"^s"` never corrupts
-/// user documents.
+/// Convert bare SendKeys caret-Ctrl shorthand (e.g. `"^s"`, `"^a"`, `"^+n"`, `"+^t"`, `"^!s"`)
+/// passed accidentally in `send_keys.text` into a real modifier chord so literal `"^s"` / `"^+n"`
+/// never corrupts user documents or file managers.
 fn parse_caret_ctrl_shorthand(text: &str) -> Option<Vec<(String, Vec<String>)>> {
     let t = text.trim();
     let bytes = t.as_bytes();
-    if bytes.len() == 2 && bytes[0] == b'^' && bytes[1].is_ascii_alphabetic() {
-        let key = (bytes[1] as char).to_ascii_lowercase();
-        if matches!(
-            key,
-            'a' | 'c' | 'f' | 'g' | 'h' | 'l' | 'n' | 'o' | 'p' | 'r' | 's' | 't' | 'v' | 'w' | 'x' | 'y' | 'z'
-        ) {
-            return Some(vec![(key.to_string(), vec!["ctrl".into()])]);
+    if bytes.len() < 2 || bytes.len() > 4 {
+        return None;
+    }
+    let last = *bytes.last()?;
+    if !last.is_ascii_alphabetic() {
+        return None;
+    }
+    let prefix = &bytes[..bytes.len() - 1];
+    // Require explicit `^` (Ctrl) so ordinary strings like "+5" or "!a" are never misinterpreted.
+    if !prefix.contains(&b'^') {
+        return None;
+    }
+    let mut has_ctrl = false;
+    let mut has_shift = false;
+    let mut has_alt = false;
+    for &b in prefix {
+        match b {
+            b'^' if !has_ctrl => has_ctrl = true,
+            b'+' if !has_shift => has_shift = true,
+            b'%' | b'!' if !has_alt => has_alt = true,
+            _ => return None,
         }
     }
-    None
+    let key = (last as char).to_ascii_lowercase();
+    if !matches!(
+        key,
+        'a' | 'c' | 'd' | 'f' | 'g' | 'h' | 'l' | 'n' | 'o' | 'p' | 'r' | 's' | 't' | 'v' | 'w' | 'x' | 'y' | 'z'
+    ) {
+        return None;
+    }
+    let mut mods = Vec::new();
+    if has_alt {
+        mods.push("alt".into());
+    }
+    if has_ctrl {
+        mods.push("ctrl".into());
+    }
+    if has_shift {
+        mods.push("shift".into());
+    }
+    Some(vec![(key.to_string(), mods)])
 }
 
 fn should_route_paste_via_literal_keys(
@@ -5403,6 +5434,9 @@ pub(super) async fn execute_agent_tool(
             }
         }
         "delegate_worker" => {
+            if let Err(err) = crate::policy::SecurityPolicy::from_env().check_worker_delegation() {
+                return (format!("error: {err}"), None, true);
+            }
             let Some(worker_cfg) = cfg.worker.as_ref() else {
                 return (
                     "error: no external slow-brain worker configured in settings.json".into(),
@@ -6025,13 +6059,26 @@ mod tests {
             &long_text
         ));
 
-        // SendKeys caret-Ctrl shorthand normalization
+        // SendKeys caret-Ctrl shorthand normalization (single & multi-modifier)
         assert_eq!(
             parse_caret_ctrl_shorthand("^s"),
             Some(vec![("s".into(), vec!["ctrl".into()])])
         );
+        assert_eq!(
+            parse_caret_ctrl_shorthand("^+n"),
+            Some(vec![("n".into(), vec!["ctrl".into(), "shift".into()])])
+        );
+        assert_eq!(
+            parse_caret_ctrl_shorthand("+^t"),
+            Some(vec![("t".into(), vec!["ctrl".into(), "shift".into()])])
+        );
+        assert_eq!(
+            parse_caret_ctrl_shorthand("^!d"),
+            Some(vec![("d".into(), vec!["alt".into(), "ctrl".into()])])
+        );
         assert_eq!(parse_caret_ctrl_shorthand("^2"), None);
         assert_eq!(parse_caret_ctrl_shorthand("x^2 + y"), None);
+        assert_eq!(parse_caret_ctrl_shorthand("+5"), None);
     }
 
     #[test]

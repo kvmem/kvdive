@@ -61,7 +61,7 @@ Three hard desktop interaction tasks back-to-back in **20.1 seconds at 1× real 
 - **Fast enough for daily work** — Native OS capture (`DXGI` on Windows, `XDamage + MIT-SHM` on Linux) + [KVMem](https://github.com/kvmem/kvmem) prefix reuse cuts multi-step runs by **3.88×** (`96–99%` KV hit). Also runs zero-GPU with Anthropic (automatic `<=3` prompt cache breakpoints), OpenAI, DeepSeek, DashScope, OpenRouter, Ollama, vLLM, or `llama-server`.
 - **Interrupt or steer in `0 ms`** — Redirect mid-flight while keeping completed work, or touch your physical mouse to take over instantly. Hard `SIGKILL` mid-drag still releases keys in `4.2 ms`.
 - **HUD 2.0, saved endpoint profiles & resilient voice pipeline** — Click-passthrough HUD with 60s 3-step onboarding, generic user-saved endpoint hot-switching (Win DPAPI / Unix `0600`), local-only user habits, in-HUD Routines & Undo panels, 3-second safe mic test, live mic meter & KV badge, adaptive pause VAD, context-grounded ASR repair, and pluggable ASR backends (`sensevoice`, `qwen3`, `openai-audio`, `omni-chat`).
-- **Declarative routines, undo, audit & graceful human handoff** — Run repeatable parameterized workflows (`kv-dive routine`), roll back pre-edit snapshots (`kv-dive undo`), inspect sanitized JSONL logs (`kv-dive audit`), and pause cleanly via `request_human_help` on anti-bot/CAPTCHA, 2FA, or payment gates.
+- **Declarative routines, undo, fine-grained security policy & graceful human handoff** — Run 10 built-in or HUD-saved parameterized workflows (`kv-dive routine`), roll back pre-edit snapshots (`kv-dive undo`), inspect sanitized JSONL logs & HUD Audit Timeline (`kv-dive audit`), enforce read-only / writable-root / domain-allowlist sandboxes (`DIVE_READ_ONLY`, `DIVE_WRITABLE_ROOTS`, `DIVE_ALLOWED_DOMAINS`, `DIVE_BLOCKED_DOMAINS`), check releases via `kv-dive update --check`, and pause cleanly via `request_human_help` on anti-bot/CAPTCHA, 2FA, or payment gates.
 - **Two brains on one GPU + hard safety boundaries** — Offload multi-file analysis to a pluggable background CLI worker (Claude Code, Codex, OpenCode, generic) via a foreground-yielding proxy; destructive clicks require physical confirmation (`DIVE_CONFIRM_GATE=1`).
 
 ---
@@ -74,9 +74,11 @@ No local GPU or voice pack required to start — pick a cloud API or local serve
 
 ```bash
 kv-dive init --preset deepseek --yes                   # 11 presets: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o
-kv-dive mcp-config --client claude-code --install      # also: codex | cursor | windsurf (saves .bak backup; preview via --dry-run)
+kv-dive mcp-config --client claude-code --install      # also: codex | antigravity | opencode | cursor | windsurf (saves .bak backup; preview via --dry-run)
 kv-dive doctor
 ```
+
+Try the 3 self-contained Cross-Agent MCP Playbooks in [`examples/mcp-playbooks/`](examples/mcp-playbooks/README.md) (frontend click-test, research SVG chart verification, and cross-app portal reconciliation — each with a deterministic `verify.py`).
 
 <details>
 <summary>Manual MCP JSON snippet, all 18 exposed desktop tools &amp; wire protocols</summary>
@@ -129,12 +131,13 @@ curl -fsSL https://raw.githubusercontent.com/kvmem/kvdive/main/scripts/install-m
 kv-dive init --preset deepseek --yes && kv-dive mcp-config --client claude-code --install && kv-dive doctor
 ```
 
-### 3. Declarative Routines, File Rollback, Audit & Bug Reports
+### 3. Declarative Routines, File Rollback, Audit, Update Check & Bug Reports
 
 ```bash
-kv-dive routine list && kv-dive routine run morning-briefing   # built-in & custom parameterized workflows
+kv-dive routine list && kv-dive routine run morning-briefing   # 10 built-in & HUD-saved parameterized workflows
 kv-dive undo --list && kv-dive undo --dry-run                  # safe pre-edit workspace snapshot rollback
 kv-dive audit --tail 20                                        # sanitized JSONL action audit trail
+kv-dive update --check                                         # check for newer releases & print platform upgrade command
 kv-dive bugreport                                              # generate a PII-scrubbed diagnostic report for GitHub Issues
 ```
 
@@ -208,8 +211,8 @@ See **[docs/performance-tuning.md](docs/performance-tuning.md)** for full 0 GB /
 
 ```mermaid
 flowchart LR
-  User["Voice / Spotlight / Routines / MCP"] --> Core["kv-core (Rust)<br/>Planner · Tiered Routing · Safety Gate · Rollback Audit · 16 MCP Tools"]
-  Core --> OS["Native OS Backends<br/>Win11 (DXGI · UIA · WebView2) · Linux (XDamage · AT-SPI2 · WebKit2)"]
+  User["Voice / Spotlight / Routines / MCP"] --> Core["kv-core (Rust)<br/>Planner · Tiered Routing · Safety Policy · Rollback Audit · 18 MCP Tools"]
+  Core --> OS["Native OS Backends<br/>Win11 (DXGI · UIA · WebView2) · Linux (XDamage · AT-SPI2 · WebKit2) · macOS (CG · AX · HUD)"]
   Core --> LLM["Any Multimodal LLM<br/>Local KVMem (Full-Duplex) · llama-server · vLLM · Cloud APIs"]
 ```
 
@@ -223,6 +226,8 @@ Full reference in [docs/en/configuration.md](docs/en/configuration.md), [docs/pe
 | `KVMEM_URL` / `KVMEM_MODEL` | `http://127.0.0.1:18200` / `qwen4-35b-a3b` | Model endpoint and model ID |
 | `DIVE_API_MODE` / `KVMEM_API_KEY` | `openai_compatible` / _(unset)_ | Protocol (`openai_compatible` \| `openai_responses` \| `anthropic_messages`) and key |
 | `DIVE_CONFIRM_GATE` | `0` | Set to `1` for physical-click confirmation before destructive actions |
+| `DIVE_READ_ONLY` / `DIVE_WRITABLE_ROOTS` | `0` / _(unset)_ | Block all mutations/shell/worker (`1`) or confine writes to allowlisted directories |
+| `DIVE_ALLOWED_DOMAINS` / `DIVE_BLOCKED_DOMAINS` | _(unset)_ | Comma-separated host allowlist / denylist enforced on `fetch_url` |
 | `DIVE_TIERED_THINKING` / `DIVE_FAST_MODEL` | `0` / _(unset)_ | Opt-in adaptive thinking budgets (`LOW`/`HIGH`) or dual-endpoint fast routing (#17) |
 | `DIVE_VAD_SILENCE_MS` / `DIVE_ASR_REPAIR` | `750` / `1` | Adaptive VAD silence threshold and context-grounded ASR repair |
 | `DIVE_ASR_BACKEND` | `sensevoice` | Pluggable ASR (`sensevoice` local, `openai-audio` Whisper/Groq, `omni-chat`) |

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>KV-Dive Playbook 01 — Pricing Calculator</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 520px; margin: 48px auto; background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b; border-radius: 14px; padding: 24px; border: 1px solid #334155; }
+    label { display: block; margin-top: 14px; font-size: 14px; color: #94a3b8; }
+    input[type="number"] { width: 100%; padding: 10px; margin-top: 6px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 16px; }
+    .row { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+    button { margin-top: 18px; width: 100%; padding: 12px; border: 0; border-radius: 8px; background: #38bdf8; color: #0f172a; font-weight: 700; font-size: 16px; cursor: pointer; }
+    #total { margin-top: 20px; font-size: 28px; font-weight: 800; color: #4ade80; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Team Plan Calculator</h2>
+    <label for="seats">Seats ($50 / seat)</label>
+    <input id="seats" type="number" value="4" min="1" />
+    <div class="row">
+      <input id="promo" type="checkbox" />
+      <label for="promo" style="margin:0;color:#e2e8f0;">Apply 20% Annual Discount</label>
+    </div>
+    <button id="calcBtn" type="button">Calculate Total</button>
+    <div id="total">Total: $200.00</div>
+  </div>
+  <script>
+    function computeTotal() {
+      const seats = Number(document.getElementById('seats').value || 0);
+      const promo = document.getElementById('promo').checked;
+      let subtotal = seats * 50;
+      // Intentional bug for Playbook 01: subtracts flat $20 instead of 20% discount.
+      if (promo) subtotal = subtotal - 20;
+      document.getElementById('total').textContent = `Total: $${subtotal.toFixed(2)}`;
+    }
+    document.getElementById('calcBtn').addEventListener('click', computeTotal);
+  </script>
+</body>
+</html>

@@ -36,6 +36,9 @@ benchmarks/**/baseline-*.json
 *.docx
 *.xlsx
 *.pptx
+examples/mcp-playbooks/*/*.png
+examples/mcp-playbooks/*/report.html
+examples/mcp-playbooks/*/reconciliation_report.md
 node_modules/
 __pycache__/
 .DS_Store

@@ -4972,6 +4972,13 @@ impl HudHandle {
         }
     }
 
+    /// Push sanitized recent audit trail entries to the HUD Safety/Undo panel.
+    pub fn set_audit_entries(&self, entries: Vec<kv_core::hud_hub::HudAuditEntryView>) {
+        if let Some(ref hub) = self.hub {
+            hub.set_audit_entries(entries);
+        }
+    }
+
     /// Configure global voice hotkeys in the Windows keyboard hook:
     /// `"off"` (disabled), `"session"` / `"continuous"` (`Alt+V` tap toggle + `DIVE_PTT_KEY` hold-to-talk),
     /// or `"ptt"` (both `DIVE_PTT_KEY` and `Alt+V` hold-to-talk).

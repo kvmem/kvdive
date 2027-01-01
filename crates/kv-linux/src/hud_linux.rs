@@ -2168,6 +2168,12 @@ Gtk.main()
             }
         }
 
+        pub fn set_audit_entries(&self, entries: Vec<kv_core::hud_hub::HudAuditEntryView>) {
+            if let Some(ref hub) = self.hub {
+                hub.set_audit_entries(entries);
+            }
+        }
+
         pub fn set_voice_hotkey_mode(&self, mode: &str) {
             let code = match mode.trim().to_ascii_lowercase().as_str() {
                 "ptt" => 2,
@@ -2350,6 +2356,7 @@ mod stub_hud {
         pub fn set_routines(&self, _routines: Vec<kv_core::hud_hub::HudRoutineView>) {}
         pub fn set_undo_snapshots(&self, _snapshots: Vec<kv_core::hud_hub::HudUndoSnapshotView>) {}
         pub fn set_undo_feedback(&self, _feedback: Option<kv_core::hud_hub::HudUndoFeedback>) {}
+        pub fn set_audit_entries(&self, _entries: Vec<kv_core::hud_hub::HudAuditEntryView>) {}
         pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
         pub fn set_ptt_mode(&self, _enabled: bool) {}
         pub fn ptt_shortcut_label(&self) -> Option<String> {

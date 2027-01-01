@@ -82,8 +82,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.IO.Compression
-$fs = [System.IO.File]::Open($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-$z = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
+$fs = New-Object System.IO.FileStream($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+$z = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
 try {
     $shared = New-Object System.Collections.Generic.List[string]
     $ssEntry = $z.GetEntry('xl/sharedStrings.xml')
@@ -150,8 +150,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.IO.Compression
-$fs = [System.IO.File]::Open($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-$z = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
+$fs = New-Object System.IO.FileStream($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+$z = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
 try {
     $entry = $z.GetEntry('word/document.xml')
     if ($null -eq $entry) { throw 'word/document.xml not found' }
@@ -193,8 +193,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.IO.Compression
-$fs = [System.IO.File]::Open($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-$z = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
+$fs = New-Object System.IO.FileStream($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+$z = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
 try {
     $slides = $z.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]([regex]::Match($_.FullName, '\d+').Value) }
     $total = @($slides).Count
@@ -1097,6 +1097,9 @@ pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let path = resolve_user_path(raw, default_cwd);
+    if let Err(err) = crate::policy::SecurityPolicy::from_env().check_file_mutation(&path, "edit_file") {
+        return (format!("error: {err}"), true);
+    }
     if is_protected_write_path(&path) {
         return (
             format!("error: refused to edit protected path: {}", path.display()),
@@ -1694,6 +1697,9 @@ pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let path = resolve_user_path(raw, default_cwd);
+    if let Err(err) = crate::policy::SecurityPolicy::from_env().check_file_mutation(&path, "write_file") {
+        return (format!("error: {err}"), true);
+    }
     if is_protected_write_path(&path) {
         return (
             format!("error: refused to write protected path: {}", path.display()),
@@ -1789,6 +1795,10 @@ pub(crate) fn tool_move_file(args: &Value, default_cwd: Option<&str>) -> (String
         .unwrap_or(false);
 
     let src = resolve_user_path(raw_src, default_cwd);
+    let policy = crate::policy::SecurityPolicy::from_env();
+    if let Err(err) = policy.check_file_mutation(&src, "move_file") {
+        return (format!("error: {err}"), true);
+    }
     if is_protected_write_path(&src) {
         return (
             format!("error: refused to move protected path: {}", src.display()),
@@ -1855,6 +1865,9 @@ pub(crate) fn tool_move_file(args: &Value, default_cwd: Option<&str>) -> (String
         dst_base
     };
 
+    if let Err(err) = policy.check_file_mutation(&dest_path, "move_file") {
+        return (format!("error: {err}"), true);
+    }
     if is_protected_write_path(&dest_path) {
         return (
             format!(
@@ -2184,6 +2197,11 @@ async fn fetch_url_inner(
             format!("error: refused to fetch local/private host '{}'", host),
             true,
         );
+    }
+    if !allow_local_for_test {
+        if let Err(err) = crate::policy::SecurityPolicy::from_env().check_fetch_host(host) {
+            return (format!("error: {err}"), true);
+        }
     }
     let extract_text = args
         .get("extract_text")

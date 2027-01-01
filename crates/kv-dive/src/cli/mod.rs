@@ -197,6 +197,15 @@ pub enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Check whether a newer KV-Dive release is available and print the platform upgrade command
+    Update {
+        /// Check only without modifying installed binaries (default behavior)
+        #[arg(long, default_value_t = true)]
+        check: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate a PII-scrubbed Markdown diagnostic bundle ready to paste into a GitHub Issue
     Bugreport {
         /// Number of recent anonymized turn trace summaries to include (default: 3)

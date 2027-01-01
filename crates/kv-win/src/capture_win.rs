@@ -54,7 +54,15 @@ fn scaled_dimensions(sw: i32, sh: i32, max_edge: u32) -> (i32, i32) {
     }
 }
 
-fn capture_region_bgra_scaled(
+fn clear_cached_region() {
+    if let Some(lock) = LAST_CAPTURED_REGION.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn capture_region_bgra_gdi_once(
     sx: i32,
     sy: i32,
     sw: i32,
@@ -62,34 +70,7 @@ fn capture_region_bgra_scaled(
     dst_w: i32,
     dst_h: i32,
 ) -> Result<Vec<u8>> {
-    if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
-        return Err(anyhow!(
-            "Invalid capture size {}x{} -> {}x{}",
-            sw,
-            sh,
-            dst_w,
-            dst_h
-        ));
-    }
-    let hud_exclude = crate::hud_win::begin_capture_exclusion_for_rect(Some([
-        sx,
-        sy,
-        sx + sw,
-        sy + sh,
-    ]));
-    if let Some(bgra) = crate::dxgi_win::capture_region_bgra_scaled(
-        sx,
-        sy,
-        sw,
-        sh,
-        dst_w,
-        dst_h,
-        hud_exclude.is_engaged(),
-    ) {
-        return Ok(bgra);
-    }
     unsafe {
-        let _hud_exclude = hud_exclude;
         let prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let res = (|| -> Result<Vec<u8>> {
             let scr = GetDC(HWND::default());
@@ -97,7 +78,20 @@ fn capture_region_bgra_scaled(
                 return Err(anyhow!("GetDC failed"));
             }
             let mem = CreateCompatibleDC(scr);
+            if mem.is_invalid() {
+                ReleaseDC(HWND::default(), scr);
+                return Err(anyhow!("CreateCompatibleDC failed (low GDI/RAM)"));
+            }
             let bmp = CreateCompatibleBitmap(scr, dst_w, dst_h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem);
+                ReleaseDC(HWND::default(), scr);
+                return Err(anyhow!(
+                    "CreateCompatibleBitmap({}x{}) failed (low GDI/RAM)",
+                    dst_w,
+                    dst_h
+                ));
+            }
             let old = SelectObject(mem, bmp);
             let ok = if dst_w == sw && dst_h == sh {
                 BitBlt(mem, 0, 0, dst_w, dst_h, scr, sx, sy, SRCCOPY).is_ok()
@@ -106,9 +100,11 @@ fn capture_region_bgra_scaled(
                 let _ = SetBrushOrgEx(mem, 0, 0, None);
                 StretchBlt(mem, 0, 0, dst_w, dst_h, scr, sx, sy, sw, sh, SRCCOPY).as_bool()
             };
-            let mut buf = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let mut buf = Vec::new();
+            let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
             let mut got = 0;
-            if ok {
+            if ok && buf.try_reserve_exact(byte_len).is_ok() {
+                buf.resize(byte_len, 0u8);
                 let mut bi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -144,6 +140,56 @@ fn capture_region_bgra_scaled(
             let _ = SetThreadDpiAwarenessContext(prev);
         }
         res
+    }
+}
+
+fn capture_region_bgra_scaled(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Result<Vec<u8>> {
+    if sw <= 0 || sh <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return Err(anyhow!(
+            "Invalid capture size {}x{} -> {}x{}",
+            sw,
+            sh,
+            dst_w,
+            dst_h
+        ));
+    }
+    let hud_exclude = crate::hud_win::begin_capture_exclusion_for_rect(Some([
+        sx,
+        sy,
+        sx + sw,
+        sy + sh,
+    ]));
+    if let Some(bgra) = crate::dxgi_win::capture_region_bgra_scaled(
+        sx,
+        sy,
+        sw,
+        sh,
+        dst_w,
+        dst_h,
+        hud_exclude.is_engaged(),
+    ) {
+        return Ok(bgra);
+    }
+    let _hud_exclude = hud_exclude;
+    match capture_region_bgra_gdi_once(sx, sy, sw, sh, dst_w, dst_h) {
+        Ok(buf) => Ok(buf),
+        Err(first_err) => {
+            // Release cached full-res region bitmap and retry once under transient low-RAM / GDI pressure.
+            clear_cached_region();
+            std::thread::sleep(Duration::from_millis(60));
+            capture_region_bgra_gdi_once(sx, sy, sw, sh, dst_w, dst_h).map_err(|second_err| {
+                anyhow!(
+                    "{first_err}; retry after clearing capture cache failed: {second_err}"
+                )
+            })
+        }
     }
 }
 

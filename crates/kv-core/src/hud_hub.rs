@@ -330,6 +330,10 @@ pub enum HudSignal {
         id: String,
         params: BTreeMap<String, String>,
     },
+    SaveLastRoutine {
+        id: String,
+        name: Option<String>,
+    },
     UndoSnapshot(Option<String>),
     RefreshPanels,
     ProbeHealth,
@@ -396,6 +400,19 @@ pub struct HudRoutineView {
     pub params: Vec<HudRoutineParamView>,
     #[serde(default)]
     pub step_count: usize,
+}
+
+/// Sanitized audit trail entry surfaced in the HUD Undo & Safety timeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudAuditEntryView {
+    pub ts_utc: String,
+    pub action: String,
+    pub outcome: String,
+    pub summary: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub snapshot_id: String,
 }
 
 /// Summary of one pre-edit file rollback snapshot surfaced in the HUD Undo panel.
@@ -483,6 +500,8 @@ pub struct HudSnapshot {
     pub undo_snapshots: Vec<HudUndoSnapshotView>,
     #[serde(default)]
     pub undo_feedback: Option<HudUndoFeedback>,
+    #[serde(default)]
+    pub audit_entries: Vec<HudAuditEntryView>,
     pub settings: HudSettingsState,
 }
 
@@ -539,6 +558,11 @@ pub enum HudUiAction {
         #[serde(default)]
         params: BTreeMap<String, String>,
     },
+    SaveLastRoutine {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
     UndoSnapshot {
         #[serde(default)]
         id: Option<String>,
@@ -583,6 +607,7 @@ struct HudHubInner {
     routines: Vec<HudRoutineView>,
     undo_snapshots: Vec<HudUndoSnapshotView>,
     undo_feedback: Option<HudUndoFeedback>,
+    audit_entries: Vec<HudAuditEntryView>,
     settings: HudSettingsState,
 }
 
@@ -617,6 +642,7 @@ impl Default for HudHubInner {
             routines: Vec::new(),
             undo_snapshots: Vec::new(),
             undo_feedback: None,
+            audit_entries: Vec::new(),
             settings: HudSettingsState::default(),
         }
     }
@@ -1140,6 +1166,14 @@ impl HudHub {
         }
     }
 
+    pub fn set_audit_entries(&self, entries: Vec<HudAuditEntryView>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.audit_entries != entries {
+            g.audit_entries = entries;
+            self.bump(&mut g);
+        }
+    }
+
     pub fn is_drawer_open(&self) -> bool {
         self.inner
             .lock()
@@ -1219,6 +1253,7 @@ fn snapshot_from_inner(g: &HudHubInner) -> HudSnapshot {
         routines: g.routines.clone(),
         undo_snapshots: g.undo_snapshots.clone(),
         undo_feedback: g.undo_feedback.clone(),
+        audit_entries: g.audit_entries.clone(),
         settings: g.settings.clone(),
     }
 }
@@ -1481,6 +1516,20 @@ async fn handle_http_conn(
                             let _ = signal_tx.send(HudSignal::RunRoutine {
                                 id: trimmed.to_string(),
                                 params,
+                            });
+                        }
+                    }
+                    HudUiAction::SaveLastRoutine { id, name } => {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            let cleaned_name = name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let _ = signal_tx.send(HudSignal::SaveLastRoutine {
+                                id: trimmed.to_string(),
+                                name: cleaned_name,
                             });
                         }
                     }

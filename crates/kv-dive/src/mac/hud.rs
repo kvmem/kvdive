@@ -124,6 +124,12 @@ impl HudHandle {
         }
     }
 
+    pub fn set_audit_entries(&self, entries: Vec<kv_core::hud_hub::HudAuditEntryView>) {
+        if let Some(ref h) = self.hub {
+            h.set_audit_entries(entries);
+        }
+    }
+
     pub fn set_voice_hotkey_mode(&self, _mode: &str) {}
 
     pub fn ptt_shortcut_label(&self) -> Option<String> {

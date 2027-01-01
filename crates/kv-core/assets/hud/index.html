@@ -1664,7 +1664,7 @@
     steps: [], artifacts: [], history: [], worker: null, confirm: null,
     drawer_open: false, spotlight_open: false, spotlight_shortcut: "Alt+Space", sound_enabled: true,
     hud_paused: false, voice_test: null,
-    routines: [], undo_snapshots: [], undo_feedback: null,
+    routines: [], undo_snapshots: [], undo_feedback: null, audit_entries: [],
     settings: {
       kvmem_url: "http://127.0.0.1:18200", api_mode: "openai_compatible", model: "qwen4-35b-a3b", has_api_key: false,
       endpoint_ok: false, endpoint_detail: "检测中…",
@@ -3013,10 +3013,14 @@
           '<div class="panel-head">' +
             '<div><div class="panel-title">⚡ 快捷工作流（' + list.length + '）</div><div class="panel-sub">一键执行高频办公/科研套路，支持自定义 JSON</div></div>' +
             '<div style="display:inline-flex;gap:5px;">' +
+              '<button type="button" class="pill-btn" data-save-last-routine="1" title="将最近一次完成的任务自动沉淀为可复用工作流模板">💾 存为工作流</button>' +
               '<button type="button" class="pill-btn" data-act="refresh-panels">' + ICONS.refresh + '刷新</button>' +
               '<button type="button" class="pill-btn" data-act="tab-feed">返回</button>' +
             '</div>' +
           '</div>';
+        if (snap.undo_feedback && snap.undo_feedback.message && snap.undo_feedback.message.indexOf("工作流") >= 0) {
+          body += '<div class="undo-banner ' + (snap.undo_feedback.ok ? 'ok' : 'err') + '">' + escHtml(snap.undo_feedback.message) + '</div>';
+        }
         if (!list.length) {
           return body + '<div class="panel-empty">暂未发现工作流，可点「刷新」或运行 <code>kv-dive routine list</code> 查看。</div>';
         }
@@ -3084,8 +3088,8 @@
           body += '<div class="undo-banner ' + (fb.ok ? 'ok' : 'err') + '">' + escHtml(fb.message) + '</div>';
         }
         if (!snaps.length) {
-          return body + '<div class="panel-empty">暂无可回滚的文件快照。<br>执行带快照保护的工作流或文件修改前会自动生成备份，出错时可在此一键还原。</div>';
-        }
+          body += '<div class="panel-empty">暂无可回滚的文件快照。<br>执行带快照保护的工作流或文件修改前会自动生成备份，出错时可在此一键还原。</div>';
+        } else {
         body += snaps.map((s) => {
           const armed = pendingUndoConfirmId === s.id;
           const files = Array.isArray(s.files) ? s.files : [];
@@ -3110,6 +3114,23 @@
             '</div>'
           );
         }).join("");
+        }
+        const audits = Array.isArray(snap.audit_entries) ? snap.audit_entries : [];
+        if (audits.length) {
+          body +=
+            '<div class="panel-head" style="margin-top:10px;">' +
+              '<div><div class="panel-title">🛡️ 最近安全审计（' + audits.length + '）</div><div class="panel-sub">所有文件变更、快照恢复与高危操作均脱敏留痕</div></div>' +
+            '</div>' +
+            audits.map((a) => (
+              '<div class="undo-card" style="padding:7px 10px;">' +
+                '<div class="rc-title-row">' +
+                  '<span class="rc-tag' + (a.outcome === 'ok' ? ' user' : '') + '">' + escHtml(a.action || '') + ' · ' + escHtml(a.outcome || '') + '</span>' +
+                  '<span class="vt-meta">' + escHtml(a.ts_utc || '') + '</span>' +
+                '</div>' +
+                '<div class="rc-desc" style="margin-top:3px;">' + escHtml(a.summary || '') + '</div>' +
+              '</div>'
+            )).join("");
+        }
         return body;
       }
 
@@ -3830,6 +3851,14 @@
           }
         });
       }
+      return;
+    }
+    const saveLastBtn = e.target.closest("[data-save-last-routine]");
+    if (saveLastBtn) {
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      const slug = "saved-" + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + "-" + pad(now.getHours()) + pad(now.getMinutes());
+      sendAction({ type: "save_last_routine", id: slug, name: "Saved Workflow " + pad(now.getHours()) + ":" + pad(now.getMinutes()) });
       return;
     }
     const quickRunBtn = e.target.closest("[data-run-routine-quick]");

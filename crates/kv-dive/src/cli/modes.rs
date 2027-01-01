@@ -11,9 +11,9 @@ use kv_audio::{
 use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::audit::{AuditActionKind, AuditLogger, AuditOutcome, SnapshotStore};
 use kv_core::hud_hub::{
-    HudDetectedWorkerView, HudEndpointProfileView, HudRoutineParamView, HudRoutineView,
-    HudSettingsPatch, HudSettingsState, HudUndoFeedback, HudUndoSnapshotView, HudVoiceTestState,
-    HudWorkerSessionView,
+    HudAuditEntryView, HudDetectedWorkerView, HudEndpointProfileView, HudRoutineParamView,
+    HudRoutineView, HudSettingsPatch, HudSettingsState, HudUndoFeedback, HudUndoSnapshotView,
+    HudVoiceTestState, HudWorkerSessionView,
 };
 use kv_core::mcp::McpServer;
 use kv_core::planner::worker_adapter::{
@@ -1957,9 +1957,73 @@ fn load_hud_undo_snapshots() -> Vec<HudUndoSnapshotView> {
         .collect()
 }
 
+fn load_hud_audit_entries() -> Vec<HudAuditEntryView> {
+    let logger = AuditLogger::default_logger();
+    logger
+        .read_recent(10)
+        .map(|(entries, _)| {
+            entries
+                .into_iter()
+                .rev()
+                .map(|e| HudAuditEntryView {
+                    ts_utc: e.ts_utc,
+                    action: e.action.as_str().to_string(),
+                    outcome: e.outcome.as_str().to_string(),
+                    summary: e.summary,
+                    target: e.target.unwrap_or_default(),
+                    snapshot_id: e.snapshot_id.unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn sync_hud_panels(hud: &HudHandle) {
     hud.set_routines(load_hud_routines());
     hud.set_undo_snapshots(load_hud_undo_snapshots());
+    hud.set_audit_entries(load_hud_audit_entries());
+}
+
+fn handle_hud_save_last_routine(hud: &HudHandle, id: String, name: Option<String>) {
+    let res: anyhow::Result<std::path::PathBuf> = (|| {
+        let rec = kv_core::routine::load_last_run()?;
+        let routine = kv_core::routine::distill_routine_from_run(
+            &id,
+            name.as_deref(),
+            None,
+            &rec,
+        )?;
+        kv_core::routine::validate_routine(&routine).map_err(|errs| {
+            anyhow::anyhow!("invalid routine: {}", errs.join("; "))
+        })?;
+        let dir = kv_core::routine::default_routines_dir();
+        std::fs::create_dir_all(&dir)?;
+        let out_path = dir.join(format!("{}.json", routine.id));
+        let json = serde_json::to_string_pretty(&routine)?;
+        std::fs::write(&out_path, json)?;
+        Ok(out_path)
+    })();
+    match res {
+        Ok(path) => {
+            println!("[HUD 工作流] 已保存自定义工作流 {} -> {}", id, path.display());
+            hud.set_routines(load_hud_routines());
+            hud.set_undo_feedback(Some(HudUndoFeedback {
+                ok: true,
+                message: format!("已将上次任务存为工作流「{}」", id),
+                snapshot_id: String::new(),
+                restored_count: 0,
+            }));
+        }
+        Err(e) => {
+            eprintln!("[HUD 工作流] 保存失败：{}", e);
+            hud.set_undo_feedback(Some(HudUndoFeedback {
+                ok: false,
+                message: format!("保存工作流失败：{}", e),
+                snapshot_id: String::new(),
+                restored_count: 0,
+            }));
+        }
+    }
 }
 
 fn handle_hud_undo(hud: &HudHandle, id: Option<String>) {
@@ -1987,6 +2051,7 @@ fn handle_hud_undo(hud: &HudHandle, id: Option<String>) {
             );
             kv_audio::play_chime_async(kv_audio::ChimeKind::Done);
             hud.set_undo_snapshots(load_hud_undo_snapshots());
+            hud.set_audit_entries(load_hud_audit_entries());
             hud.set_undo_feedback(Some(HudUndoFeedback {
                 ok: true,
                 message: format!("已恢复 {} 个文件（{}）", count, report.snapshot_id),
@@ -2085,6 +2150,7 @@ fn spawn_hud_routine_task(
                                 sid
                             ));
                             hud.set_undo_snapshots(load_hud_undo_snapshots());
+            hud.set_audit_entries(load_hud_audit_entries());
                         }
                         Err(_) => {
                             hud.push_activity(&ActivityEvent {
@@ -2346,6 +2412,7 @@ pub async fn run_chat_mode(
             Some(()) = done_rx.recv() => {
                 settings_ctx.sync_to_hud(&engine, &hud, None);
                 hud.set_undo_snapshots(load_hud_undo_snapshots());
+            hud.set_audit_entries(load_hud_audit_entries());
                 if active_task.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
                     active_task = None;
                 }
@@ -2508,6 +2575,9 @@ pub async fn run_chat_mode(
                     }
                     HudSignal::UndoSnapshot(id) => {
                         handle_hud_undo(&hud, id);
+                    }
+                    HudSignal::SaveLastRoutine { id, name } => {
+                        handle_hud_save_last_routine(&hud, id, name);
                     }
                     HudSignal::RunRoutine { id, params } => {
                         if let Some(h) = active_task.take() {
@@ -2929,12 +2999,14 @@ pub async fn run_mic_mode(
             Some(()) = panel_refresh_rx.recv() => {
                 settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                 hud.set_undo_snapshots(load_hud_undo_snapshots());
+            hud.set_audit_entries(load_hud_audit_entries());
             }
             _ = idle_tick.tick() => {
                 if active_task.as_ref().is_some_and(|h| h.is_finished()) {
                     active_task = None;
                     settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     hud.set_undo_snapshots(load_hud_undo_snapshots());
+            hud.set_audit_entries(load_hud_audit_entries());
                 }
                 if voice_test_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
                     voice_test_started = None;
@@ -3283,6 +3355,9 @@ pub async fn run_mic_mode(
                     }
                     HudSignal::UndoSnapshot(id) => {
                         handle_hud_undo(&hud, id);
+                    }
+                    HudSignal::SaveLastRoutine { id, name } => {
+                        handle_hud_save_last_routine(&hud, id, name);
                     }
                     HudSignal::RunRoutine { id, params } => {
                         if let Some(h) = active_task.take() {
@@ -4084,6 +4159,7 @@ pub async fn run_mcp_mode(
                 | HudSignal::StartVoiceTest
                 | HudSignal::CancelVoiceTest
                 | HudSignal::RunRoutine { .. }
+                | HudSignal::SaveLastRoutine { .. }
                 | HudSignal::UndoSnapshot(_)
                 | HudSignal::RefreshPanels
                 | HudSignal::ProbeHealth

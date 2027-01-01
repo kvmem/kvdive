@@ -781,6 +781,44 @@ fn resolve_candidate_file_path(
     None
 }
 
+static PROMPT_MIN_LINES_ZH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:至少|不少于|最少|分|分成|写|保留)\s*(?P<n>[2-9]|1[0-9]|20|两|二|三|四|五)\s*(?:个)?(?:非空)?行").unwrap()
+});
+
+static PROMPT_MIN_LINES_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:at\s+least|>=|minimum(?:\s+of)?)\s*(?P<n>[2-9]|1[0-9]|20)\s+(?:non-?empty\s+)?lines?\b").unwrap()
+});
+
+/// Extract an explicit minimum non-empty line requirement from the user prompt (`2..=20`).
+pub fn extract_requested_min_lines(prompt: &str) -> Option<usize> {
+    let parse_num = |raw: &str| -> Option<usize> {
+        match raw.trim() {
+            "两" | "二" => Some(2),
+            "三" => Some(3),
+            "四" => Some(4),
+            "五" => Some(5),
+            other => other.parse::<usize>().ok().filter(|&n| (2..=20).contains(&n)),
+        }
+    };
+    if let Some(c) = PROMPT_MIN_LINES_ZH_RE.captures(prompt) {
+        if let Some(n) = c.name("n").and_then(|m| parse_num(m.as_str())) {
+            return Some(n);
+        }
+    }
+    if let Some(c) = PROMPT_MIN_LINES_EN_RE.captures(prompt) {
+        if let Some(n) = c.name("n").and_then(|m| parse_num(m.as_str())) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn is_plain_text_line_checked_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "csv" | "tsv"))
+}
+
 /// Check whether explicitly requested output files exist, are non-empty, and were modified during this turn.
 pub fn check_requested_file_artifacts(
     prompt: &str,
@@ -801,8 +839,10 @@ pub fn check_requested_file_artifacts(
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(turn_started_sys);
 
+    let min_lines_req = extract_requested_min_lines(prompt);
     let mut problems = Vec::new();
     let mut has_missing_or_empty = false;
+    let mut has_format_issue = false;
     for tok in targets {
         let Some(path) = resolve_candidate_file_path(&tok, default_cwd, open_doc_paths) else {
             continue;
@@ -825,6 +865,21 @@ pub fn check_requested_file_artifacts(
                             "\"{}\" was NOT modified during this turn (disk mtime is older than turn start)",
                             path.display()
                         ));
+                    } else if let Some(min_lines) = min_lines_req {
+                        if is_plain_text_line_checked_ext(&path) {
+                            if let Ok(content) = std::fs::read_to_string(&path) {
+                                let got = content.lines().filter(|l| !l.trim().is_empty()).count();
+                                if got < min_lines {
+                                    has_format_issue = true;
+                                    problems.push(format!(
+                                        "\"{}\" currently has only {} non-empty line(s), but the user requested at least {} newline-separated lines",
+                                        path.display(),
+                                        got,
+                                        min_lines
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -836,6 +891,11 @@ pub fn check_requested_file_artifacts(
     if has_missing_or_empty {
         Some(format!(
             "SYSTEM VERIFY: Deliverable file check failed before finishing: {}. Write the requested non-empty content directly to the exact target path using write_file or delegate_worker (do NOT launch a GUI text editor Save-As dialog when file/worker tools are available; save from the editor only if already editing in a GUI window) and verify it exists on disk before replying.",
+            problems.join("; ")
+        ))
+    } else if has_format_issue {
+        Some(format!(
+            "SYSTEM VERIFY: Deliverable format check failed before finishing: {}. Split the content into explicit newline-separated lines (`\\n`) meeting the requested line count, re-save the file, and verify before replying.",
             problems.join("; ")
         ))
     } else {
@@ -2123,5 +2183,28 @@ mod tests {
             ..saved_doc
         };
         assert!(evaluate_final_verification(&canvas_win).is_some());
+    }
+
+    #[test]
+    fn requested_min_lines_catches_single_paragraph_note_and_accepts_multiline() {
+        assert_eq!(extract_requested_min_lines("写一段至少两行英文简介保存到 note.txt"), Some(2));
+        assert_eq!(extract_requested_min_lines("write at least 3 lines to summary.md"), Some(3));
+        assert_eq!(extract_requested_min_lines("保存到 output.txt"), None);
+
+        let dir = std::env::temp_dir().join(format!("kv_minlines_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("summary.txt");
+        let start = SystemTime::now();
+        std::fs::write(&f, "Single paragraph without newline.").unwrap();
+        let prompt = format!("写至少两行英文简介，另存为 {}", f.display());
+        let nudge = check_requested_file_artifacts(&prompt, "已完成保存。", None, &[], start);
+        assert!(
+            nudge.as_deref().is_some_and(|s| s.contains("only 1 non-empty line")),
+            "expected line-count nudge, got: {nudge:?}"
+        );
+        std::fs::write(&f, "Line one summary.\nLine two details.\n").unwrap();
+        assert!(check_requested_file_artifacts(&prompt, "已完成保存。", None, &[], start).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

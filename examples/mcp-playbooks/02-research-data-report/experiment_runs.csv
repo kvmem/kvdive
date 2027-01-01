@@ -1,0 +1,5 @@
+run_id,model,track,pass_rate_pct,median_wall_s,kv_reuse_pct
+R01,qwen4-35b-a3b,pure_gui,68.4,74.2,96.1
+R02,qwen4-35b-a3b,hybrid_daily,89.5,14.8,98.6
+R03,deepseek-chat,hybrid_daily,86.0,19.3,88.4
+R04,glimmer-30b,pure_gui,71.2,88.5,94.7
