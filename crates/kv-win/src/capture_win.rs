@@ -181,16 +181,36 @@ fn capture_region_bgra_scaled(
     match capture_region_bgra_gdi_once(sx, sy, sw, sh, dst_w, dst_h) {
         Ok(buf) => Ok(buf),
         Err(first_err) => {
-            // Release cached full-res region bitmap and retry once under transient low-RAM / GDI pressure.
+            // Release cached full-res region bitmap AND idle DXGI staging/shadow buffers,
+            // then retry once under transient low-RAM / GDI pressure (`Os 1450`).
             clear_cached_region();
+            crate::dxgi_win::release_all_duplicators();
             std::thread::sleep(Duration::from_millis(60));
             capture_region_bgra_gdi_once(sx, sy, sw, sh, dst_w, dst_h).map_err(|second_err| {
                 anyhow!(
-                    "{first_err}; retry after clearing capture cache failed: {second_err}"
+                    "{first_err}; retry after clearing capture caches failed: {second_err}"
                 )
             })
         }
     }
+}
+
+/// Compact a 4-byte-per-pixel BGRA buffer directly into 3-byte-per-pixel RGB in-place,
+/// avoiding a second multi-megabyte heap allocation under tight physical RAM.
+fn bgra_to_rgb_in_place(mut bgra: Vec<u8>) -> Vec<u8> {
+    let pixels = bgra.len() / 4;
+    for i in 0..pixels {
+        let src = i * 4;
+        let dst = i * 3;
+        let b = bgra[src];
+        let g = bgra[src + 1];
+        let r = bgra[src + 2];
+        bgra[dst] = r;
+        bgra[dst + 1] = g;
+        bgra[dst + 2] = b;
+    }
+    bgra.truncate(pixels * 3);
+    bgra
 }
 
 fn bgra_to_bt601_luma(bgra: &[u8]) -> Vec<u8> {
@@ -212,13 +232,7 @@ fn capture_region_rgb_scaled(
     dst_h: i32,
 ) -> Result<RgbImage> {
     let bgra = capture_region_bgra_scaled(sx, sy, sw, sh, dst_w, dst_h)?;
-    let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
-    #[allow(clippy::chunks_exact_to_as_chunks)]
-    for px in bgra.chunks_exact(4) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
-    }
+    let rgb = bgra_to_rgb_in_place(bgra);
     RgbImage::from_raw(dst_w as u32, dst_h as u32, rgb)
         .ok_or_else(|| anyhow!("Failed to construct RgbImage"))
 }
@@ -513,10 +527,19 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
         .ok_or_else(|| anyhow!("Window outside virtual desktop bounds"))?;
     let w = right - left;
     let h = bottom - top;
-    let (dst_w, dst_h) = scaled_dimensions(w, h, max_edge);
+    let low_ram = crate::win_system::is_low_memory_pressure();
+    let eff_edge = if low_ram && max_edge > 960 {
+        960
+    } else {
+        max_edge
+    };
+    let (dst_w, dst_h) = scaled_dimensions(w, h, eff_edge);
     let img = capture_region_rgb_scaled(left, top, w, h, dst_w, dst_h)?;
-    let data_url = encode_jpeg_data_url(&img, 0, 85)?;
-    if dst_w == w && dst_h == h {
+    let quality = if low_ram { 74 } else { 85 };
+    let data_url = encode_jpeg_data_url(&img, 0, quality)?;
+    if low_ram {
+        clear_cached_region();
+    } else if dst_w == w && dst_h == h {
         store_cached_region(left, top, w, h, img);
     }
     Ok(data_url)
@@ -620,11 +643,18 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
     if vw < 64 || vh < 64 {
         return Err(anyhow!("Screen metrics unavailable"));
     }
-    let eff_edge = multi_monitor_screen_max_edge(vw, vh, max_edge);
+    let low_ram = crate::win_system::is_low_memory_pressure();
+    let mut eff_edge = multi_monitor_screen_max_edge(vw, vh, max_edge);
+    if low_ram && eff_edge > 960 {
+        eff_edge = 960;
+    }
     let (dst_w, dst_h) = scaled_dimensions(vw, vh, eff_edge);
     let img = capture_region_rgb_scaled(vx, vy, vw, vh, dst_w, dst_h)?;
-    let image_data_url = encode_jpeg_data_url(&img, 0, 85)?;
-    if dst_w == vw && dst_h == vh {
+    let quality = if low_ram { 74 } else { 85 };
+    let image_data_url = encode_jpeg_data_url(&img, 0, quality)?;
+    if low_ram {
+        clear_cached_region();
+    } else if dst_w == vw && dst_h == vh {
         store_cached_region(vx, vy, vw, vh, img);
     }
     let protected = protected_rects();
@@ -683,7 +713,20 @@ pub fn crop_screen_sync(x: i32, y: i32, size: u32) -> Result<CropCapture> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bgra_to_bt601_luma, scaled_dimensions};
+    use super::{bgra_to_bt601_luma, bgra_to_rgb_in_place, scaled_dimensions};
+
+    #[test]
+    fn bgra_to_rgb_in_place_converts_without_corrupting_pixels() {
+        let bgra = vec![
+            10, 20, 30, 255, // px0: B=10, G=20, R=30
+            40, 50, 60, 128, // px1: B=40, G=50, R=60
+            70, 80, 90, 0,   // px2: B=70, G=80, R=90
+        ];
+        assert_eq!(
+            bgra_to_rgb_in_place(bgra),
+            vec![30, 20, 10, 60, 50, 40, 90, 80, 70]
+        );
+    }
 
     #[test]
     fn scaled_dimensions_preserves_aspect_and_bounds() {

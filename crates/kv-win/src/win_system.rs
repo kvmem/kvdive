@@ -6,7 +6,8 @@
 
 use anyhow::{anyhow, Result};
 use base64::Engine;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
@@ -282,6 +283,95 @@ pub fn is_pid_elevated(pid: u32) -> bool {
     }
 }
 
+/// Snapshot of Windows physical memory pressure queried via `GlobalMemoryStatusEx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsMemoryStatus {
+    pub avail_phys_mb: u64,
+    pub total_phys_mb: u64,
+    pub memory_load_pct: u32,
+}
+
+#[repr(C)]
+struct MemoryStatusExRaw {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusExRaw) -> i32;
+}
+
+/// Query Windows physical memory availability (cached for 2 seconds for `<1us` hot-path checks).
+pub fn system_memory_status() -> Option<WindowsMemoryStatus> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, WindowsMemoryStatus)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((at, status)) = *guard {
+            if at.elapsed() < Duration::from_secs(2) {
+                return Some(status);
+            }
+        }
+    }
+    let mut raw = MemoryStatusExRaw {
+        dw_length: std::mem::size_of::<MemoryStatusExRaw>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut raw as *mut MemoryStatusExRaw) != 0 };
+    if !ok || raw.ull_total_phys == 0 {
+        return None;
+    }
+    let status = WindowsMemoryStatus {
+        avail_phys_mb: raw.ull_avail_phys / (1024 * 1024),
+        total_phys_mb: raw.ull_total_phys / (1024 * 1024),
+        memory_load_pct: raw.dw_memory_load.min(100),
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), status));
+    }
+    Some(status)
+}
+
+pub fn low_memory_threshold_mb() -> u64 {
+    std::env::var("DIVE_LOW_RAM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(256, 8192))
+        .unwrap_or(1024)
+}
+
+/// Returns true when Windows free physical memory is tight (`< 1024 MB` or `>= 88%` memory load),
+/// allowing capture/cache subsystems to shed temporary framebuffers and use leaner JPEG settings.
+pub fn is_low_memory_pressure() -> bool {
+    if let Ok(v) = std::env::var("DIVE_LOW_MEMORY_MODE") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    let Some(st) = system_memory_status() else {
+        return false;
+    };
+    st.avail_phys_mb < low_memory_threshold_mb() || st.memory_load_pct >= 88
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +414,13 @@ mod tests {
         // Under cargo test (shared terminal or redirected non-console CI runner),
         // `force_hide = false` must never panic and must not claim standalone ownership.
         let _ = hide_console_if_standalone(false);
+    }
+
+    #[test]
+    fn system_memory_status_reports_sane_physical_memory_bounds() {
+        let st = system_memory_status().expect("GlobalMemoryStatusEx must succeed on Windows");
+        assert!(st.total_phys_mb > 0);
+        assert!(st.avail_phys_mb <= st.total_phys_mb);
+        assert!(st.memory_load_pct <= 100);
     }
 }

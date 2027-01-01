@@ -1062,9 +1062,17 @@ fn read_tree_sync(
     let walker: IUIAutomationTreeWalker = unsafe { auto.ControlViewWalker()? };
 
     let hwnd_raw = hwnd.0 as isize;
-    if *cache_hwnd != hwnd_raw || max_elements > 360 || cache.len() > 2400 {
+    let cache_cap = if crate::win_system::is_low_memory_pressure() {
+        256
+    } else {
+        2400
+    };
+    if *cache_hwnd != hwnd_raw || max_elements > 360 || cache.len() > cache_cap {
         *cache_hwnd = hwnd_raw;
         cache.clear();
+        if cache.capacity() > cache_cap * 2 {
+            cache.shrink_to(cache_cap);
+        }
     }
 
     let mut source = UiaComTreeSource {

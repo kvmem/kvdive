@@ -280,6 +280,13 @@
   }
 
   /* Drawer Quick Mic Bar */
+  .quick-finish-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 7px;
+  }
   .quick-mic-bar {
     display: flex;
     align-items: center;
@@ -2963,8 +2970,22 @@
         : ('<span class="pager-label">' + escHtml(snap.spotlight_shortcut || "Alt+Space") + ' 快捷呼出</span>');
 
       const copyText = buildCopyText(view);
+      const undoCountQuick = Array.isArray(snap.undo_snapshots) ? snap.undo_snapshots.length : 0;
+      const quickFinishActions = (!view.isLiveActive && view.reply && view.reply.trim())
+        ? ('<div class="quick-finish-bar">' +
+            (undoCountQuick > 0
+              ? '<button type="button" class="pill-btn" data-act="tab-undo" title="查看并一键撤销刚才的文件修改">↩ 撤销修改 (' + undoCountQuick + ')</button>'
+              : '') +
+            (view.steps.length >= 2
+              ? '<button type="button" class="pill-btn" data-save-last-routine="1" title="把刚才的多步操作存为可复用工作流模板">💾 存为工作流</button>'
+              : '') +
+            (view.prompt && view.prompt.trim()
+              ? '<button type="button" class="pill-btn" data-rerun-prompt="' + encodeURIComponent(view.prompt.trim()) + '" title="按原指令重新执行一遍">↻ 再跑一次</button>'
+              : '') +
+           '</div>')
+        : '';
       const replyBlock = view.reply && view.reply.trim()
-        ? ('<div class="reply-card">' + renderMarkdown(view.reply) + '</div>' + renderArtifacts(view.artifacts))
+        ? ('<div class="reply-card">' + renderMarkdown(view.reply) + '</div>' + renderArtifacts(view.artifacts) + quickFinishActions)
         : '';
 
       // Collapsible execution steps: open automatically ONLY if active with no reply yet, otherwise collapsed cleanly!
@@ -3859,6 +3880,17 @@
       const pad = (n) => String(n).padStart(2, "0");
       const slug = "saved-" + now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + "-" + pad(now.getHours()) + pad(now.getMinutes());
       sendAction({ type: "save_last_routine", id: slug, name: "Saved Workflow " + pad(now.getHours()) + ":" + pad(now.getMinutes()) });
+      return;
+    }
+    const rerunBtn = e.target.closest("[data-rerun-prompt]");
+    if (rerunBtn) {
+      const txt = decodeURIComponent(rerunBtn.dataset.rerunPrompt || "").trim();
+      if (txt && !snap.turn_active) {
+        selectedHistIdx = null;
+        drawerTab = "feed";
+        sendAction({ type: "submit_prompt", text: txt });
+        render();
+      }
       return;
     }
     const quickRunBtn = e.target.closest("[data-run-routine-quick]");

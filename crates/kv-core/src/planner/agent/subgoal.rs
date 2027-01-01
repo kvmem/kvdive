@@ -755,10 +755,10 @@ impl RecoveryAdvisor {
                     self.any_zero_change_notified = true;
                     intervention = Some(RecoveryIntervention {
                         kind: RecoveryKind::ZeroChangeStrategySwitch,
-                        cue: "[RECOVERY — BLIND ZERO-CHANGE STREAK]: Three consecutive input actions produced zero visual or accessibility change. STOP guessing blind keyboard shortcuts or clicks — call `screenshot(full_screen=false)` or `inspect_window` now to verify what actually has focus, press `Escape` once if a stray menu/dropdown is trapping focus, and then click or act on the verified control.".to_string(),
+                        cue: "[RECOVERY — BLIND ZERO-CHANGE STREAK]: Three consecutive input actions produced zero visual or accessibility change. STOP guessing blind keyboard shortcuts or clicks — call `screenshot(full_screen=false)` or `inspect_window` now to verify what actually has focus, press `Escape` once if a stray menu or stuck Open/Save file dialog is trapping focus (to open an existing local file, close the Open dialog and call `launch_app(name=\"<exact_path>\")` or `open_file(path=\"<exact_path>\")` directly), and then act on the verified control.".to_string(),
                         escalate_tier: true,
                     });
-                } else if self.zero_change_streak >= 4
+                } else if self.zero_change_streak >= 6
                     && self.zero_change_notified
                     && !self.handoff_escalated
                     && intervention.is_none()
@@ -1480,7 +1480,7 @@ mod tests {
             .is_none());
 
         // On the same key, 3rd consecutive zero-change fires the blind streak cue once,
-        // and the 4th consecutive zero-change escalates to HumanHandoffNeeded.
+        // 4th-5th remain silent while the model switches strategy, and the 6th escalates to HumanHandoffNeeded.
         let blind3 = adv
             .observe_step(&RecoveryStepObservation {
                 tool_name: "send_keys",
@@ -1491,7 +1491,18 @@ mod tests {
             .expect("3rd zero-change must fire blind zero-change recovery before handoff");
         assert_eq!(blind3.kind, RecoveryKind::ZeroChangeStrategySwitch);
 
-        // A 4th consecutive zero-change escalates to HumanHandoffNeeded once.
+        for _ in 0..2 {
+            assert!(adv
+                .observe_step(&RecoveryStepObservation {
+                    tool_name: "send_keys",
+                    action_key: Some("ctrl+s"),
+                    active_window_id: "w1",
+                    ..Default::default()
+                })
+                .is_none());
+        }
+
+        // A 6th consecutive zero-change escalates to HumanHandoffNeeded once.
         let handoff = adv
             .observe_step(&RecoveryStepObservation {
                 tool_name: "send_keys",
@@ -1499,7 +1510,7 @@ mod tests {
                 active_window_id: "w1",
                 ..Default::default()
             })
-            .expect("4th zero-change must escalate to human handoff");
+            .expect("6th zero-change must escalate to human handoff");
         assert_eq!(handoff.kind, RecoveryKind::HumanHandoffNeeded);
         assert!(handoff.cue.contains("request_human_help"));
 

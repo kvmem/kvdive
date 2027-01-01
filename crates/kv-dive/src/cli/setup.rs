@@ -1601,6 +1601,32 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
     // 9. Browser DOM Bridge (MV3 extension on 127.0.0.1:18203 or local CDP ports)
     checks.push(probe_browser_dom_bridge_check().await);
 
+    // 10. Windows physical memory headroom & adaptive low-RAM capture status
+    #[cfg(windows)]
+    if let Some(mem) = kv_win::system_memory_status() {
+        let low = kv_win::is_low_memory_pressure();
+        checks.push(DoctorCheck {
+            id: "system_memory".into(),
+            status: if low { "warn".into() } else { "ok".into() },
+            summary: format!(
+                "{} MB free / {} MB total ({}% used){}",
+                mem.avail_phys_mb,
+                mem.total_phys_mb,
+                mem.memory_load_pct,
+                if low {
+                    " — low-RAM capture optimization active"
+                } else {
+                    ""
+                }
+            ),
+            fix: if low {
+                Some("Close unused memory-heavy apps to keep >=2 GB RAM free for multi-app Office/browser tasks".into())
+            } else {
+                None
+            },
+        });
+    }
+
     let overall_ok = checks.iter().all(|c| c.status != "fail");
     DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),

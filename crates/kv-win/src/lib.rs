@@ -43,7 +43,8 @@ pub use input_win::{get_clipboard_unicode, set_clipboard_unicode};
 #[cfg(windows)]
 pub use win_system::{
     hide_console_if_standalone, is_autostart_enabled, is_current_process_elevated,
-    protect_secret_dpapi, set_autostart_enabled, unprotect_secret_dpapi, InstanceLock,
+    is_low_memory_pressure, protect_secret_dpapi, set_autostart_enabled, system_memory_status,
+    unprotect_secret_dpapi, InstanceLock, WindowsMemoryStatus,
 };
 
 #[cfg(not(windows))]
@@ -210,6 +211,24 @@ pub fn unprotect_secret_dpapi(stored: &str) -> Option<String> {
 }
 #[cfg(not(windows))]
 pub fn is_current_process_elevated() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsMemoryStatus {
+    pub avail_phys_mb: u64,
+    pub total_phys_mb: u64,
+    pub memory_load_pct: u32,
+}
+
+#[cfg(not(windows))]
+pub fn system_memory_status() -> Option<WindowsMemoryStatus> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn is_low_memory_pressure() -> bool {
     false
 }
 

@@ -411,8 +411,15 @@ fn looks_like_file_dialog_title(title: &str) -> bool {
     ) || low.starts_with("open ")
         || low.starts_with("save ")
         || low.starts_with("export ")
+        || low.starts_with("publish as")
         || low.contains("打开文件")
         || low.contains("另存为")
+        || low.contains("发布为")
+}
+
+fn is_open_file_dialog_title(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    low == "open" || low == "打开" || low.starts_with("open ") || low.contains("打开文件")
 }
 
 /// Detect when typing a raw local file path directly into an OS Open/Save dialog immediately
@@ -465,8 +472,14 @@ pub(crate) fn build_save_dialog_path_noop_hint(
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(raw);
+    if is_open_file_dialog_title(dialog_title) {
+        return Some(format!(
+            "The Open file dialog ('{}') is still open after entering full path '{}'. Do NOT keep retrying this Open dialog — press Escape (`send_keys(chords=[\"escape\"])`) to dismiss it and call `launch_app(name=\"{}\")` (or `open_file(path=\"{}\")` when available) directly to open the local file immediately.",
+            dialog_title, raw, raw, raw
+        ));
+    }
     Some(format!(
-        "The file dialog ('{}') is still open after entering full path '{}'. Many OS Save/Open dialogs (such as GTK Save As) reject directory separators ('/') inside the bare Name field: press Ctrl+L inside this dialog first to open the Location bar before entering the full path + Enter, OR navigate to the target directory and enter only the filename '{}' then click Save.",
+        "The file dialog ('{}') is still open after entering full path '{}'. Many OS Save/Export dialogs reject directory separators inside the bare Name field: press Ctrl+L inside this dialog first to focus the address/location bar before entering the full path + Enter, OR navigate to the target directory and enter only the filename '{}' then click Save/Publish.",
         dialog_title, raw, basename
     ))
 }
@@ -6917,11 +6930,21 @@ mod tests {
         )
         .is_none());
 
-        // GTK Save As dialog silently staying open after entering a full POSIX path emits Ctrl+L hint.
+        // GTK / Windows Save As & Publish as PDF dialogs staying open after entering a full path emit Ctrl+L / basename hint.
         let save_hint = build_save_dialog_path_noop_hint("Save As", "/tmp/work/note.txt", false)
             .expect("Save As dialog with full path must emit Ctrl+L / basename hint");
         assert!(save_hint.contains("Ctrl+L"));
         assert!(save_hint.contains("note.txt"));
+        let publish_hint =
+            build_save_dialog_path_noop_hint("发布为 PDF 或 XPS", r"C:\work\plan_v1.pdf", false)
+                .expect("Publish as PDF dialog must be recognized as file dialog");
+        assert!(publish_hint.contains("plan_v1.pdf"));
+        // Open dialog staying open after entering a full local path directs Escape + launch_app/open_file.
+        let open_hint =
+            build_save_dialog_path_noop_hint("打开", r"C:\work\dispatch_note.docx", false)
+                .expect("Open dialog with full path must direct Escape + launch_app/open_file");
+        assert!(open_hint.contains("Escape"));
+        assert!(open_hint.contains("launch_app"));
         assert!(build_save_dialog_path_noop_hint("Save As", "note.txt", false).is_none());
         assert!(build_save_dialog_path_noop_hint("Save As", "/tmp/work/note.txt", true).is_none());
         assert!(

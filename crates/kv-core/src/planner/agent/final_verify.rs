@@ -92,6 +92,16 @@ static READ_BEFORE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// Strict read-only verbs before a filename: unlike "打开/open" (which often introduces an
+// existing document that will be edited and saved in the same sentence), these verbs refer
+// exclusively to source/reference inputs.
+static STRICT_READ_BEFORE_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:读取|阅读|查看|浏览|分析|检查|核对|对照|参照|参考|根据|按|按照|基于|从|选中|提取|解析|\bread\b|\bfrom\b|\busing\b|\bagainst\b|\binspect\b|\bcheck\b|\bparse\b|\bload\b|\bcompare\b|\bwith\b)[^\n，,。；;！!？?]{0,22}$"#,
+    )
+    .unwrap()
+});
+
 static NEGATED_FILE_BEFORE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)(?:不要|别|勿|切勿|严禁|禁止|不可|不得|保留|\bdo\s+not\b|\bdon'?t\b|\bnever\b|\bwithout\b|\bleave\b)[^\n，,。；;！!？?]{0,20}$"#,
@@ -110,8 +120,30 @@ static READ_AFTER_FILE_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static WRITE_AFTER_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:追加|写入|写进|写到|里写|中写|修改|编辑|更新|保存|另存|导出|\bappend\b|\bwrite\b|\bedit\b|\bupdate\b|\bmodify\b|\bsave\b|\bexport\b|ctrl\+s)")
+    Regex::new(r"(?i)(?:追加|写入|写进|写到|里写|中写|修改|编辑|更新|替换|填入|填进|改为|改成|保存|另存|导出|\bappend\b|\bwrite\b|\bedit\b|\bupdate\b|\bmodify\b|\breplace\b|\bfill\b|\bsave\b|\bexport\b|ctrl\+s)")
         .unwrap()
+});
+
+static MOVE_FILE_ZH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:把|将)\s*[「『《【\x22'`]?([A-Za-z0-9_\-\.\u4e00-\u9fff]+\.(?:txt|md|csv|tsv|json|yaml|yml|toml|xml|xlsx|ods|docx|odt|pptx|odp|pdf|html|htm|py|sh|rs|js|ts|sql|log|png|jpg|jpeg|svg|webp))[」』》】\x22'`]?\s*(?:移动|移|放|归档|搬)(?:到|至|入|进)\s*[「『《【\x22'`]?([A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_\-\./\\\u4e00-\u9fff]*?)/?[」』》】\x22'`]?(?:\s*(?:文件夹|目录|子目录|子文件夹))?(?:$|[\s，,。；;！!？?）\)])"#,
+    )
+    .unwrap()
+});
+
+static MOVE_FILE_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:move|archive)\s+[`'\x22]?([A-Za-z0-9_\-\.\u4e00-\u9fff]+\.(?:txt|md|csv|tsv|json|yaml|yml|toml|xml|xlsx|ods|docx|odt|pptx|odp|pdf|html|htm|py|sh|rs|js|ts|sql|log|png|jpg|jpeg|svg|webp))[`'\x22]?\s+(?:to|into)\s+(?:the\s+)?[`'\x22]?([A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_\-\./\\\u4e00-\u9fff]*?)/?[`'\x22]?(?:\s+(?:folder|directory|dir))?(?:$|[\s,.;!?\)\n])"#,
+    )
+    .unwrap()
+});
+
+static PROMPT_REPLACE_PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:替换|填入|填成|改为|改成|\breplace\b|\bfill\b|\bsubstitute\b)").unwrap()
+});
+
+static BRACKET_PLACEHOLDER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\[[A-Z][A-Z0-9_]{2,31}\]|\{\{[A-Za-z][A-Za-z0-9_]{1,31}\}\})").unwrap()
 });
 
 static DIFFERENT_UI_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -619,9 +651,10 @@ pub fn extract_requested_output_files(prompt: &str) -> Vec<String> {
             outputs.push(token.clone());
             continue;
         }
-        // Pass 2: natural speech often names the target tab/file first and states the write/append/save
-        // verb right after in the same clause (e.g. "switch to 'release_summary.txt' tab, append ... and save").
-        if !READ_BEFORE_FILE_RE.is_match(before) {
+        // Pass 2: natural speech often names the target tab/file first (or says "open foo.docx,
+        // replace ... and save") and states the write/edit/replace/save verb right after in the
+        // same sentence.
+        if !STRICT_READ_BEFORE_FILE_RE.is_match(before) {
             let next_hit_start = all_hits.get(hit_idx + 1).map(|(ns, _, _)| *ns);
             let mut after_end = (*end + 140)
                 .min(next_hit_start.unwrap_or(prompt.len()))
@@ -819,6 +852,153 @@ fn is_plain_text_line_checked_ext(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "csv" | "tsv"))
 }
 
+fn is_plain_text_placeholder_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "txt" | "md" | "csv" | "tsv" | "html" | "htm" | "json" | "yaml" | "yml" | "toml" | "xml"
+            )
+        })
+}
+
+fn is_binary_export_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp"))
+}
+
+/// Extract explicit bracketed template placeholders (e.g. `[ORDER_ID]`, `{{DATE}}`) that the
+/// prompt asks to replace/fill.
+pub fn extract_requested_placeholders(prompt: &str) -> Vec<String> {
+    if !PROMPT_REPLACE_PLACEHOLDER_RE.is_match(prompt) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for m in BRACKET_PLACEHOLDER_RE.find_iter(prompt) {
+        let tok = m.as_str().to_string();
+        if !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+/// Extract explicit `(filename, destination_folder)` pairs requested for moving/archiving
+/// (e.g. `"把 dispatch_note.docx 移入 ready_to_send 文件夹"` / `"move report.pdf into archive/"`).
+pub fn extract_requested_file_moves(prompt: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut push_pair = |file: &str, dir: &str| {
+        let f = file.trim();
+        let d = dir.trim().trim_end_matches(['/', '\\']);
+        if f.is_empty() || d.is_empty() || d.contains('.') {
+            return;
+        }
+        // Skip negated move instructions ("不要移动...")
+        if !out
+            .iter()
+            .any(|(ef, ed): &(String, String)| ef.eq_ignore_ascii_case(f) && ed.eq_ignore_ascii_case(d))
+        {
+            out.push((f.to_string(), d.to_string()));
+        }
+    };
+    for re in [&*MOVE_FILE_ZH_RE, &*MOVE_FILE_EN_RE] {
+        for c in re.captures_iter(prompt) {
+            let Some(m0) = c.get(0) else {
+                continue;
+            };
+            let before = clause_before(prompt, m0.start(), 32);
+            if NEGATED_FILE_BEFORE_RE.is_match(before) {
+                continue;
+            }
+            if let (Some(f), Some(d)) = (c.get(1), c.get(2)) {
+                push_pair(f.as_str(), d.as_str());
+            }
+        }
+    }
+    out
+}
+
+/// Verify that files explicitly requested to be moved into a target directory actually exist
+/// inside that destination directory before finishing.
+pub fn check_requested_file_moves(
+    prompt: &str,
+    candidate_reply: &str,
+    default_cwd: Option<&str>,
+    open_doc_paths: &[String],
+) -> Option<String> {
+    if FAILURE_OR_REFUSAL_RE.is_match(candidate_reply) {
+        return None;
+    }
+    let moves = extract_requested_file_moves(prompt);
+    if moves.is_empty() {
+        return None;
+    }
+    let mut missing_moves = Vec::new();
+    for (file_tok, dir_tok) in moves {
+        let basename = Path::new(&file_tok)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(file_tok.as_str());
+        let mut candidate_roots: Vec<PathBuf> = Vec::new();
+        if let Some(cwd) = default_cwd {
+            let p = PathBuf::from(cwd);
+            if p.is_dir() {
+                candidate_roots.push(p);
+            }
+        }
+        for dp in open_doc_paths {
+            if let Some(parent) = Path::new(dp).parent() {
+                if parent.is_dir() && !candidate_roots.iter().any(|r| r == parent) {
+                    candidate_roots.push(parent.to_path_buf());
+                }
+            }
+        }
+        let dest_rel = Path::new(&dir_tok);
+        let mut checked_any = false;
+        let mut moved_ok = false;
+        let mut expected_display = None;
+        for root in &candidate_roots {
+            let dest_dir = if dest_rel.is_absolute() {
+                dest_rel.to_path_buf()
+            } else {
+                root.join(dest_rel)
+            };
+            let dest_file = dest_dir.join(basename);
+            let src_file = root.join(basename);
+            if dest_file.is_file() {
+                moved_ok = true;
+                break;
+            }
+            if src_file.is_file() || dest_dir.is_dir() {
+                checked_any = true;
+                if expected_display.is_none() {
+                    expected_display = Some((src_file, dest_file));
+                }
+            }
+        }
+        if checked_any && !moved_ok {
+            if let Some((src, dst)) = expected_display {
+                missing_moves.push(format!(
+                    "\"{}\" is not in \"{}\" yet (expected moved path: \"{}\")",
+                    basename,
+                    dir_tok,
+                    dst.display()
+                ));
+                let _ = src;
+            }
+        }
+    }
+    if missing_moves.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "SYSTEM VERIFY: Requested file move check failed before finishing: {}. Complete the move now (use `move_file` when local file tools are enabled, or move the file in the file manager after closing any app locking it) and verify the destination path exists before replying.",
+        missing_moves.join("; ")
+    ))
+}
+
 /// Check whether explicitly requested output files exist, are non-empty, and were modified during this turn.
 pub fn check_requested_file_artifacts(
     prompt: &str,
@@ -840,8 +1020,10 @@ pub fn check_requested_file_artifacts(
         .unwrap_or(turn_started_sys);
 
     let min_lines_req = extract_requested_min_lines(prompt);
+    let placeholders_req = extract_requested_placeholders(prompt);
     let mut problems = Vec::new();
     let mut has_missing_or_empty = false;
+    let mut has_missing_binary_export = false;
     let mut has_format_issue = false;
     for tok in targets {
         let Some(path) = resolve_candidate_file_path(&tok, default_cwd, open_doc_paths) else {
@@ -850,11 +1032,17 @@ pub fn check_requested_file_artifacts(
         match std::fs::metadata(&path) {
             Err(_) => {
                 has_missing_or_empty = true;
+                if is_binary_export_ext(&path) {
+                    has_missing_binary_export = true;
+                }
                 problems.push(format!("\"{}\" does not exist on disk yet", path.display()));
             }
             Ok(meta) => {
                 if meta.len() == 0 {
                     has_missing_or_empty = true;
+                    if is_binary_export_ext(&path) {
+                        has_missing_binary_export = true;
+                    }
                     problems.push(format!(
                         "\"{}\" exists on disk but is empty (0 bytes)",
                         path.display()
@@ -865,17 +1053,35 @@ pub fn check_requested_file_artifacts(
                             "\"{}\" was NOT modified during this turn (disk mtime is older than turn start)",
                             path.display()
                         ));
-                    } else if let Some(min_lines) = min_lines_req {
-                        if is_plain_text_line_checked_ext(&path) {
-                            if let Ok(content) = std::fs::read_to_string(&path) {
-                                let got = content.lines().filter(|l| !l.trim().is_empty()).count();
-                                if got < min_lines {
+                    } else if is_plain_text_placeholder_ext(&path) {
+                        if let Ok(content) = std::fs::read_to_string(&path) {
+                            if let Some(min_lines) = min_lines_req {
+                                if is_plain_text_line_checked_ext(&path) {
+                                    let got =
+                                        content.lines().filter(|l| !l.trim().is_empty()).count();
+                                    if got < min_lines {
+                                        has_format_issue = true;
+                                        problems.push(format!(
+                                            "\"{}\" currently has only {} non-empty line(s), but the user requested at least {} newline-separated lines",
+                                            path.display(),
+                                            got,
+                                            min_lines
+                                        ));
+                                    }
+                                }
+                            }
+                            if !placeholders_req.is_empty() {
+                                let leftover: Vec<&str> = placeholders_req
+                                    .iter()
+                                    .filter(|ph| content.contains(ph.as_str()))
+                                    .map(String::as_str)
+                                    .collect();
+                                if !leftover.is_empty() {
                                     has_format_issue = true;
                                     problems.push(format!(
-                                        "\"{}\" currently has only {} non-empty line(s), but the user requested at least {} newline-separated lines",
+                                        "\"{}\" still contains unreplaced placeholder(s): {}",
                                         path.display(),
-                                        got,
-                                        min_lines
+                                        leftover.join(", ")
                                     ));
                                 }
                             }
@@ -888,14 +1094,19 @@ pub fn check_requested_file_artifacts(
     if problems.is_empty() {
         return None;
     }
-    if has_missing_or_empty {
+    if has_missing_binary_export {
+        Some(format!(
+            "SYSTEM VERIFY: Deliverable export check failed before finishing: {}. Complete the missing document/PDF export through the application's Export / Save As flow (do NOT write raw text into a binary `.pdf`/`.docx`/`.xlsx` via write_file) and confirm the non-empty file exists on disk before replying.",
+            problems.join("; ")
+        ))
+    } else if has_missing_or_empty {
         Some(format!(
             "SYSTEM VERIFY: Deliverable file check failed before finishing: {}. Write the requested non-empty content directly to the exact target path using write_file or delegate_worker (do NOT launch a GUI text editor Save-As dialog when file/worker tools are available; save from the editor only if already editing in a GUI window) and verify it exists on disk before replying.",
             problems.join("; ")
         ))
     } else if has_format_issue {
         Some(format!(
-            "SYSTEM VERIFY: Deliverable format check failed before finishing: {}. Split the content into explicit newline-separated lines (`\\n`) meeting the requested line count, re-save the file, and verify before replying.",
+            "SYSTEM VERIFY: Deliverable format/content check failed before finishing: {}. Fix the line formatting or unreplaced placeholders, re-save the file, and verify before replying.",
             problems.join("; ")
         ))
     } else {
@@ -1300,6 +1511,17 @@ pub(crate) fn evaluate_final_verification(input: &FinalVerifyInput<'_>) -> Optio
         return Some(nudge);
     }
 
+    // 2b. Explicitly requested file moves into a target directory must actually land in the
+    //     destination directory before concluding.
+    if let Some(nudge) = check_requested_file_moves(
+        input.prompt,
+        input.candidate_reply,
+        input.default_cwd,
+        input.open_doc_paths,
+    ) {
+        return Some(nudge);
+    }
+
     if input.steps_count == 0 {
         return None;
     }
@@ -1446,6 +1668,58 @@ mod tests {
             extract_requested_output_files(p3),
             vec!["summary.md".to_string(), "report.pdf".to_string()]
         );
+
+        // Open-then-edit prompts must include the opened editable deliverable, while read-only
+        // "打开 ... 查看" stays excluded.
+        let p4 = "打开 plan_v1.docx，将草稿替换为正式版并保存，再导出为 plan_v1.pdf。";
+        assert_eq!(
+            extract_requested_output_files(p4),
+            vec!["plan_v1.docx".to_string(), "plan_v1.pdf".to_string()]
+        );
+        let p5 = "打开 report.md 查看第二段内容。";
+        assert!(extract_requested_output_files(p5).is_empty());
+
+        // Requested move destination check catches forgotten final moves
+        let dir = std::env::temp_dir().join(format!("kvdive_fv_move_{}", std::process::id()));
+        let dest = dir.join("ready_to_send");
+        let _ = std::fs::create_dir_all(&dest);
+        let src = dir.join("dispatch_note.docx");
+        let _ = std::fs::write(&src, b"doc");
+        let move_prompt = "保存后把 dispatch_note.docx 移入 ready_to_send 文件夹。";
+        assert_eq!(
+            extract_requested_file_moves(move_prompt),
+            vec![("dispatch_note.docx".to_string(), "ready_to_send".to_string())]
+        );
+        assert!(check_requested_file_moves(
+            move_prompt,
+            "已完成所有修改。",
+            dir.to_str(),
+            &[],
+        )
+        .is_some());
+        let _ = std::fs::rename(&src, dest.join("dispatch_note.docx"));
+        assert!(check_requested_file_moves(
+            move_prompt,
+            "已完成所有修改并移入目录。",
+            dir.to_str(),
+            &[],
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Unreplaced bracketed placeholder check on plain-text deliverables
+        let ph_dir = std::env::temp_dir().join(format!("kvdive_fv_ph_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ph_dir);
+        let note = ph_dir.join("summary.md");
+        let started = SystemTime::now();
+        let _ = std::fs::write(&note, "Order: [ORDER_ID]\nTotal: 6399\n");
+        let ph_prompt = format!("打开 {}，将 [ORDER_ID] 替换为 ORD-100 并保存。", note.display());
+        let ph_nudge = check_requested_file_artifacts(&ph_prompt, "已完成保存。", None, &[], started)
+            .expect("must catch leftover [ORDER_ID] placeholder");
+        assert!(ph_nudge.contains("[ORDER_ID]"));
+        let _ = std::fs::write(&note, "Order: ORD-100\nTotal: 6399\n");
+        assert!(check_requested_file_artifacts(&ph_prompt, "已完成保存。", None, &[], started).is_none());
+        let _ = std::fs::remove_dir_all(&ph_dir);
     }
 
     #[test]

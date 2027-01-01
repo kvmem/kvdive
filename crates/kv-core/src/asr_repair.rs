@@ -1193,6 +1193,22 @@ fn ground_tokens_and_build_hints(
             if tok.lower.len() < 4 {
                 continue;
             }
+            // Fast check for spoken voiceless `-ed` past-tense reduction (e.g. `"Shipped"`
+            // pronounced `/shipt/` misheard as `"shift"`/`"shipt"`, `"Checked"` -> `"checkt"`):
+            // strictly requires the target word in live screen vocab, length >= 5, identical
+            // >=3-char prefix + final `t`/`d`, and edit distance <= 1 against the reduced form.
+            if span.lower.len() >= 5 {
+                if let Some(approx) = spoken_past_tense_approx(&tok.lower) {
+                    let approx_dist = damerau_levenshtein(&span.lower, &approx);
+                    if approx_dist <= 1
+                        && common_ascii_prefix_len(&span.lower, &approx) >= 3
+                        && span_last == approx.chars().last()
+                    {
+                        candidates.push((approx_dist.max(1), true, tok));
+                        continue;
+                    }
+                }
+            }
             if tok.lower.len().abs_diff(span.lower.len()) > max_dist {
                 continue;
             }
@@ -1276,6 +1292,40 @@ fn ground_tokens_and_build_hints(
 
 fn is_cjk(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+/// Approximate spoken voiceless past-tense pronunciation for regular `-ed` English words
+/// (e.g. `"shipped"` -> `"shipt"`, `"dropped"` -> `"dropt"`, `"checked"` -> `"checkt"`).
+fn spoken_past_tense_approx(word_lower: &str) -> Option<String> {
+    if word_lower.len() < 6 || !word_lower.ends_with("ed") {
+        return None;
+    }
+    let stem = &word_lower[..word_lower.len() - 2];
+    let bytes = stem.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let collapsed = if bytes.len() >= 4
+        && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+        && matches!(bytes[bytes.len() - 1], b'p' | b'b' | b'k' | b'f' | b's')
+    {
+        &stem[..stem.len() - 1]
+    } else if matches!(
+        bytes[bytes.len() - 1],
+        b'p' | b'k' | b'f' | b's' | b'h' | b'x'
+    ) {
+        stem
+    } else {
+        return None;
+    };
+    Some(format!("{collapsed}t"))
+}
+
+fn common_ascii_prefix_len(a: &str, b: &str) -> usize {
+    a.bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 fn is_ordered_subseq(needle: &str, haystack: &str) -> bool {
@@ -1778,5 +1828,20 @@ mod tests {
             &vocab,
         );
         assert!(out.context_hints.len() <= 4);
+    }
+
+    #[test]
+    fn repairs_voiceless_past_tense_ed_against_live_screen_vocab_without_false_positives() {
+        let vocab = ScreenVocab::from_terms(["3. Pending", "Shipped", "Checked"]);
+        let out = repair_transcript("把 pending 改成 shift", &vocab);
+        assert_eq!(out.repaired, "把 Pending 改成 Shipped");
+
+        let out2 = repair_transcript("mark item as checkt", &vocab);
+        assert_eq!(out2.repaired, "mark item as Checked");
+
+        // Without "Shipped" in screen vocab, normal "shift" must stay untouched
+        let empty = ScreenVocab::from_terms(["Settings", "Layout"]);
+        let safe = repair_transcript("按住 shift 键点击", &empty);
+        assert_eq!(safe.repaired, "按住 shift 键点击");
     }
 }

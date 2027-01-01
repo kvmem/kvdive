@@ -305,7 +305,7 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         {
             if let Some(h) = id_to_hwnd(&existing.id) {
                 let _ = bring_to_front(h);
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(70));
             }
             return Ok(Some(existing.clone()));
         }
@@ -331,7 +331,7 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
         let deadline = Instant::now() + Duration::from_secs(18);
         let mut fallback_new: Option<WindowInfo> = None;
         while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(220));
+            std::thread::sleep(Duration::from_millis(120));
             let now = list_windows_sync(false, false, None);
             // Prefer a window whose title/folder explicitly matches the opened file/folder
             // (skipping transient empty/loading splash windows while the real document opens).
@@ -343,7 +343,7 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
             }) {
                 if let Some(h) = id_to_hwnd(&w.id) {
                     let _ = bring_to_front(h);
-                    std::thread::sleep(Duration::from_millis(120));
+                    std::thread::sleep(Duration::from_millis(70));
                 }
                 return Ok(Some(w.clone()));
             }
@@ -400,7 +400,7 @@ pub fn launch_app_sync(query: &str, alt: Option<&str>) -> Result<Option<WindowIn
     if let Some((_, win)) = best_run {
         if let Some(h) = id_to_hwnd(&win.id) {
             let _ = bring_to_front(h);
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(70));
         }
         return Ok(Some(win));
     }

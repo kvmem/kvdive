@@ -79,6 +79,7 @@ struct OutputDuplicator {
     staging: ID3D11Texture2D,
     shadow_bgra: Vec<u8>,
     shadow_valid: bool,
+    last_used: Instant,
     move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty_buf: Vec<RECT>,
 }
@@ -273,6 +274,7 @@ impl DxgiManager {
                         staging,
                         shadow_bgra: vec![0u8; byte_len],
                         shadow_valid: false,
+                        last_used: Instant::now(),
                         move_buf: Vec::with_capacity(64),
                         dirty_buf: Vec::with_capacity(128),
                     });
@@ -564,6 +566,28 @@ impl OutputDuplicator {
     }
 }
 
+/// Drop all cached DXGI staging textures and full-screen CPU shadow buffers immediately
+/// (e.g. under low physical RAM pressure or GDI fallback) to free 8-33 MiB per monitor.
+pub fn release_all_duplicators() {
+    if let Some(cell) = DXGI_MANAGER.get() {
+        if let Ok(mut mgr) = cell.lock() {
+            mgr.outputs.clear();
+            mgr.watches.clear();
+        }
+    }
+}
+
+fn evict_idle_duplicators_locked(mgr: &mut DxgiManager, active_key: Option<[i32; 4]>) {
+    let max_idle = if crate::win_system::is_low_memory_pressure() {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(45)
+    };
+    mgr.outputs.retain(|k, dup| {
+        active_key.is_some_and(|ak| ak == *k) || dup.last_used.elapsed() < max_idle
+    });
+}
+
 fn ensure_synced_and_run<T>(
     rect: [i32; 4],
     wait_after_hud_toggle: bool,
@@ -577,8 +601,10 @@ fn ensure_synced_and_run<T>(
 
     for attempt in 0..2 {
         let key = mgr.ensure_duplicator_for_rect(rect)?;
+        evict_idle_duplicators_locked(&mut mgr, Some(key));
         let access_lost = {
             let dup = mgr.outputs.get_mut(&key)?;
+            dup.last_used = Instant::now();
             let initial_timeout = if !dup.shadow_valid {
                 80
             } else if wait_after_hud_toggle {
