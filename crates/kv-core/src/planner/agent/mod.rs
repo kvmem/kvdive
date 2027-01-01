@@ -1036,6 +1036,10 @@ impl AgentSession {
                     .into(),
             );
             lines.push(
+                "- Persistent long-horizon slow-brain memory: `delegate_worker` automatically persists and resumes its native session per workspace across turns and restarts (and receives a compact snapshot of live desktop context automatically). Delegate multi-turn follow-ups, cross-project background context, and iterative document/code refinement directly to `delegate_worker` instead of asking the user to repeat prior background. Keep `new_session=false` by default; pass `new_session=true` ONLY when the user explicitly asks to start a fresh slow-brain conversation or reset long-term context."
+                    .into(),
+            );
+            lines.push(
                 "- Cross-app hybrid tasks: when a request references local input file(s) (e.g. `.md`, `.txt`, `.csv`, `.json`) AND also asks to fill forms or click buttons on a live browser/GUI window, call `delegate_worker` FIRST to read/extract the exact data (and write any requested local output file(s) that do not depend on post-submit UI responses) — NEVER invent or hallucinate form entries from memory before reading the local file! Once `delegate_worker` returns `accepted: true` (background started/queued), or `ok: true` when NO remaining live browser/GUI steps or post-submit output files were requested, reply concisely right away — NEVER call `launch_app`, `list_windows`, `screenshot`, or `click_point` just to inspect or re-open generated files. Conversely, if live browser/GUI form entries or button clicks are still needed after `delegate_worker` returns the extracted data, complete those live GUI steps immediately (and if a local output file must record a post-submit confirmation code or final reply, call `delegate_worker` once more to write that file cleanly) before replying. Whenever the user corrects, clarifies, or supersedes a running/queued background job (e.g. fixing a misheard name or topic), ALWAYS pass `replace_job_id=\"bg-X\"` in `delegate_worker` so the obsolete job is cancelled immediately instead of wasting GPU. Use `worker_jobs(action=\"status\"|\"cancel\")` at most ONCE per turn when asked — NEVER poll `worker_jobs(status)` in a loop. On stalled/unloading webpages, NEVER spam `F5`/`Ctrl+Shift+R` more than once or twice; stop and report/diagnose proxy or network connectivity instead. When closing all desktop windows across multiple apps, use `window_action(window_id=\"all\", action=\"close\")` in ONE call instead of closing them one by one."
                     .into(),
             );
@@ -1527,7 +1531,7 @@ impl AgentSession {
         }
 
         let mut task_parts = Vec::new();
-        if let Some(bg_line) = workers.context_summary().await {
+        if let Some(bg_line) = workers.context_summary_for(cfg.worker.as_ref()).await {
             task_parts.push(bg_line);
         }
         let bg_jobs = workers.list_jobs().await;

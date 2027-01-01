@@ -452,8 +452,10 @@ impl DesktopEngine {
         let user_habits = std::sync::RwLock::new(cfg.user_habits.clone());
         let fast_route_mode = AtomicU8::new(cfg.effective_fast_route_mode().as_u8());
         let foreground_gate = Arc::new(ForegroundGate::new());
+        let memory = Arc::new(Mutex::new(SessionMemory::new()));
         let workers = Arc::new(BackgroundWorkerManager::new());
         workers.set_foreground_gate(Arc::clone(&foreground_gate));
+        workers.set_session_memory(Arc::clone(&memory));
         Self {
             backend,
             kv,
@@ -465,7 +467,7 @@ impl DesktopEngine {
             user_habits,
             fast_route_mode,
             tracker: Mutex::new(TurnTracker::new(30_000)),
-            memory: Arc::new(Mutex::new(SessionMemory::new())),
+            memory,
             agent: Arc::new(Mutex::new(AgentSession::new())),
             workers,
             foreground_gate,
@@ -701,6 +703,14 @@ impl DesktopEngine {
 
     pub async fn cancel_workers(&self, job_id: Option<&str>) -> Vec<String> {
         self.workers.cancel_job(job_id, &self.kv).await
+    }
+
+    pub fn worker_sessions(&self) -> Vec<crate::planner::worker::PersistedWorkerSession> {
+        self.workers.list_persisted_sessions()
+    }
+
+    pub fn reset_worker_sessions(&self, workdir_filter: Option<&str>) -> usize {
+        self.workers.reset_persisted_sessions(workdir_filter)
     }
 
     /// Record a completed/stalled/failed background worker outcome into shared session memory

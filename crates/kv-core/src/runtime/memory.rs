@@ -567,6 +567,97 @@ impl SessionMemory {
             Some(lines.join("\n"))
         }
     }
+
+    /// Compact, privacy-safe live desktop context handed off from KV-Dive's short-term
+    /// memory to an external persistent slow-brain worker (DSH / Claude Code / Codex / OpenCode).
+    ///
+    /// Strictly bounded (~700 chars) so the external brain receives exact active window/file
+    /// locators and recent non-worker desktop actions without bloating its long-horizon context.
+    pub fn render_for_worker_handoff(&self, resumed_session: bool) -> Option<String> {
+        let mut lines = Vec::new();
+        // 1. Currently active foreground desktop object (file/folder/url/window)
+        let active_obj = self
+            .entities
+            .iter()
+            .filter(|e| e.status == EntityStatus::Active)
+            .max_by_key(|e| (e.locator.is_some(), e.last_turn));
+        if let Some(e) = active_obj {
+            let mut seg = format!("Active desktop: {} ({})", e.label, e.kind.as_str());
+            if let Some(ref loc) = e.locator {
+                seg.push_str(&format!(" path={:?}", loc));
+            }
+            if let Some(ref app) = e.app {
+                seg.push_str(&format!(" app={}", app));
+            }
+            lines.push(seg);
+        }
+
+        // 2. Up to 5 concrete desktop objects with real paths/URLs (excluding duplicate active)
+        let mut concrete = Vec::new();
+        for e in self.ranked_objects(8) {
+            let Some(ref loc) = e.locator else {
+                continue;
+            };
+            if active_obj.is_some_and(|a| a.locator.as_deref() == Some(loc.as_str())) {
+                continue;
+            }
+            concrete.push(format!(
+                "- [{} {}] {} ({})",
+                e.status.as_str(),
+                e.kind.as_str(),
+                e.label,
+                loc
+            ));
+            if concrete.len() >= 4 {
+                break;
+            }
+        }
+        if !concrete.is_empty() {
+            lines.push("Recent desktop files/URLs:".into());
+            lines.extend(concrete);
+        }
+
+        // 3. Up to 3 recent non-worker desktop turns (avoid echoing the worker's own turns back)
+        let desktop_turns: Vec<String> = self
+            .episodes
+            .iter()
+            .rev()
+            .filter(|ep| ep.route != "worker")
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|ep| {
+                let focus_note =
+                    format_focus_delta(ep.before_focus.as_deref(), ep.after_focus.as_deref());
+                let detail = if !focus_note.is_empty() {
+                    focus_note
+                } else {
+                    clip_clean(&ep.reply, 64)
+                };
+                format!("- #{} \"{}\" -> {}", ep.turn_id, ep.spoken, detail)
+            })
+            .collect();
+        if !desktop_turns.is_empty() {
+            lines.push("Recent desktop turns:".into());
+            lines.extend(desktop_turns);
+        }
+
+        if lines.is_empty() {
+            return None;
+        }
+        let header = if resumed_session {
+            "[KV-Dive live desktop context (resumed slow-brain session)]"
+        } else {
+            "[KV-Dive live desktop context]"
+        };
+        let mut body = format!("{}\n{}", header, lines.join("\n"));
+        if body.chars().count() > 750 {
+            body = body.chars().take(749).collect();
+            body.push('…');
+        }
+        Some(body)
+    }
 }
 
 fn non_empty(s: &str) -> Option<&str> {
@@ -685,5 +776,54 @@ mod tests {
                 .any(|e| e.locator.as_deref() == Some("/tmp/paper.pdf") && e.status == EntityStatus::Closed),
             "closed file with real path should outlive noisy unlocated windows"
         );
+    }
+
+    #[test]
+    fn worker_handoff_is_compact_bounded_and_excludes_worker_echo() {
+        let mut mem = SessionMemory::new();
+        assert!(mem.render_for_worker_handoff(false).is_none());
+
+        let t1 = mem.next_turn_id();
+        mem.observe_windows(
+            &[mk_win(
+                "w1",
+                "soffice.bin",
+                "budget.xlsx - LibreOffice Calc",
+                true,
+                Some("/home/user/docs/budget.xlsx"),
+            )],
+            t1,
+        );
+        mem.record_episode(
+            t1,
+            "打开预算表",
+            "fast",
+            None,
+            Some("budget.xlsx - LibreOffice Calc".into()),
+            vec!["launch_app".into()],
+            "已打开",
+        );
+        let t2 = mem.next_turn_id();
+        mem.record_episode(
+            t2,
+            "生成季度报告",
+            "worker",
+            None,
+            None,
+            vec!["worker bg-1 completed".into()],
+            "已生成 report.md",
+        );
+
+        let handoff = mem
+            .render_for_worker_handoff(true)
+            .expect("handoff should be populated");
+        assert!(handoff.contains("[KV-Dive live desktop context (resumed slow-brain session)]"));
+        assert!(handoff.contains("/home/user/docs/budget.xlsx"));
+        assert!(handoff.contains("打开预算表"));
+        assert!(
+            !handoff.contains("生成季度报告"),
+            "worker handoff should not echo prior worker turns back into the worker"
+        );
+        assert!(handoff.chars().count() <= 750);
     }
 }

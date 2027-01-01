@@ -1696,6 +1696,8 @@ mod tests {
             summary: "ok".into(),
             live_stage: "done".into(),
             recent_steps: vec![],
+            session_id: None,
+            resumed_session: false,
         }];
         let manifest = build_async_worker_jobs_manifest(&jobs, 16).expect("async manifest");
         assert!(manifest.contains("bg-1"));

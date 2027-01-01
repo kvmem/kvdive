@@ -2,22 +2,26 @@
 //! workspace artifact diffing, and automatic browser preview for generated HTML/reports.
 
 use crate::planner::worker_adapter::{
-    adapter_for_kind, resolve_adapter, TempMcpConfigGuard, WorkerEvent,
+    adapter_for_kind, is_stale_session_error, resolve_adapter, resolve_adapter_kind,
+    TempMcpConfigGuard, WorkerEvent,
 };
+use crate::runtime::memory::{EntityKind, EntityStatus, SessionMemory};
 use crate::types::{WorkerAdapterKind, WorkerConfig};
 use kv_client::KvMemClient;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+const MAX_PERSISTED_WORKER_SESSIONS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerOutcome {
@@ -36,6 +40,268 @@ pub struct WorkerOutcome {
     pub opened_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub resumed_session: bool,
+    #[serde(default)]
+    pub stale_session_reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedWorkerSession {
+    pub scope_key: String,
+    pub session_id: String,
+    pub adapter: String,
+    pub cmd: String,
+    pub workdir: String,
+    pub updated_at_epoch_sec: u64,
+    pub turns: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedWorkerSessionFile {
+    version: u32,
+    #[serde(default)]
+    sessions: HashMap<String, PersistedWorkerSession>,
+}
+
+/// Canonical per-user persistent worker session store path, co-located with `settings.json`
+/// (automatically isolated when `KVDIVE_SETTINGS` or `KVDIVE_WORKER_SESSIONS_FILE` is set).
+pub fn default_worker_sessions_path() -> PathBuf {
+    if let Some(explicit) =
+        std::env::var_os("KVDIVE_WORKER_SESSIONS_FILE").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(explicit);
+    }
+    let settings = crate::prefs::default_user_settings_path();
+    match settings.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("worker-sessions.json"),
+        _ => PathBuf::from("worker-sessions.json"),
+    }
+}
+
+fn normalized_cmd_stem(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    let basename = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    basename
+        .strip_suffix(".exe")
+        .or_else(|| basename.strip_suffix(".cmd"))
+        .or_else(|| basename.strip_suffix(".bat"))
+        .or_else(|| basename.strip_suffix(".sh"))
+        .unwrap_or(&basename)
+        .to_string()
+}
+
+fn canonical_workdir_key(workdir: &Path) -> String {
+    std::fs::canonicalize(workdir)
+        .unwrap_or_else(|_| workdir.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Scope key partitioning persisted slow-brain sessions by `(adapter, cmd, canonical_workdir)`
+/// so session IDs never collide across different CLIs or different working directories.
+pub fn worker_session_scope_key(cfg: &WorkerConfig, workdir: &Path) -> String {
+    let adapter = resolve_adapter_kind(cfg);
+    format!(
+        "{}::{}::{}",
+        adapter.as_str(),
+        normalized_cmd_stem(&cfg.cmd),
+        canonical_workdir_key(workdir)
+    )
+}
+
+fn now_epoch_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct WorkerSessionStore {
+    path: Option<PathBuf>,
+    sessions: HashMap<String, PersistedWorkerSession>,
+}
+
+impl WorkerSessionStore {
+    fn open(path: Option<PathBuf>) -> Self {
+        let mut sessions = HashMap::new();
+        if let Some(ref p) = path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                let clean = raw.trim_start_matches('\u{feff}');
+                if let Ok(parsed) = serde_json::from_str::<PersistedWorkerSessionFile>(clean) {
+                    sessions = parsed.sessions;
+                }
+            }
+        }
+        Self { path, sessions }
+    }
+
+    fn get(&self, scope_key: &str) -> Option<PersistedWorkerSession> {
+        self.sessions.get(scope_key).cloned()
+    }
+
+    fn upsert(
+        &mut self,
+        scope_key: String,
+        session_id: String,
+        cfg: &WorkerConfig,
+        workdir: &Path,
+        summary: &str,
+    ) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let prev_turns = self
+            .sessions
+            .get(&scope_key)
+            .filter(|e| e.session_id == sid)
+            .map(|e| e.turns)
+            .unwrap_or(0);
+        let entry = PersistedWorkerSession {
+            scope_key: scope_key.clone(),
+            session_id: sid.to_string(),
+            adapter: resolve_adapter_kind(cfg).as_str().to_string(),
+            cmd: normalized_cmd_stem(&cfg.cmd),
+            workdir: canonical_workdir_key(workdir),
+            updated_at_epoch_sec: now_epoch_sec(),
+            turns: prev_turns.saturating_add(1),
+            last_summary: clip_str(summary.trim(), 160),
+        };
+        self.sessions.insert(scope_key, entry);
+        self.prune_lru();
+        self.flush();
+    }
+
+    fn remove(&mut self, scope_key: &str) -> bool {
+        let removed = self.sessions.remove(scope_key).is_some();
+        if removed {
+            self.flush();
+        }
+        removed
+    }
+
+    fn reset(&mut self, workdir_filter: Option<&str>) -> usize {
+        let before = self.sessions.len();
+        match workdir_filter.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) {
+            Some(dir_raw) => {
+                let target = canonical_workdir_key(&expand_path(dir_raw));
+                self.sessions.retain(|_, v| v.workdir != target);
+            }
+            None => self.sessions.clear(),
+        }
+        let removed = before.saturating_sub(self.sessions.len());
+        if removed > 0 {
+            self.flush();
+        }
+        removed
+    }
+
+    fn list(&self) -> Vec<PersistedWorkerSession> {
+        let mut out: Vec<PersistedWorkerSession> = self.sessions.values().cloned().collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.updated_at_epoch_sec));
+        out
+    }
+
+    fn prune_lru(&mut self) {
+        if self.sessions.len() <= MAX_PERSISTED_WORKER_SESSIONS {
+            return;
+        }
+        let mut keys: Vec<(String, u64)> = self
+            .sessions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.updated_at_epoch_sec))
+            .collect();
+        keys.sort_by_key(|(_, ts)| *ts);
+        let drop_n = self.sessions.len() - MAX_PERSISTED_WORKER_SESSIONS;
+        for (k, _) in keys.into_iter().take(drop_n) {
+            self.sessions.remove(&k);
+        }
+    }
+
+    fn flush(&self) {
+        let Some(ref path) = self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let payload = PersistedWorkerSessionFile {
+            version: 1,
+            sessions: self.sessions.clone(),
+        };
+        let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+            return;
+        };
+        static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), nonce));
+        #[cfg(unix)]
+        let write_ok = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(&bytes))
+                .is_ok()
+        };
+        #[cfg(not(unix))]
+        let write_ok = std::fs::write(&tmp, &bytes).is_ok();
+        if write_ok {
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::rename(&tmp, path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// RAII lease preventing two concurrent KV-Dive worker invocations from adopting the
+/// exact same persisted session scope simultaneously (avoids external `session.lock` fights).
+struct SessionScopeLease {
+    in_flight: Arc<std::sync::Mutex<HashSet<String>>>,
+    scope_key: Option<String>,
+}
+
+impl SessionScopeLease {
+    fn try_acquire(in_flight: &Arc<std::sync::Mutex<HashSet<String>>>, scope_key: &str) -> Self {
+        let acquired = in_flight
+            .lock()
+            .map(|mut set| set.insert(scope_key.to_string()))
+            .unwrap_or(false);
+        Self {
+            in_flight: Arc::clone(in_flight),
+            scope_key: acquired.then(|| scope_key.to_string()),
+        }
+    }
+
+    fn owns_scope(&self) -> bool {
+        self.scope_key.is_some()
+    }
+}
+
+impl Drop for SessionScopeLease {
+    fn drop(&mut self) {
+        if let Some(ref k) = self.scope_key {
+            if let Ok(mut set) = self.in_flight.lock() {
+                set.remove(k);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +318,10 @@ pub struct BackgroundJobInfo {
     pub live_stage: String,
     #[serde(default)]
     pub recent_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub resumed_session: bool,
 }
 
 /// Runtime watchdog thresholds for early-stopping stuck, looping, or silent workers.
@@ -356,6 +626,9 @@ pub struct BackgroundWorkerManager {
     proxy_base_url: Mutex<Option<String>>,
     mcp_bridge: Mutex<Option<(String, String)>>,
     foreground_gate: std::sync::Mutex<Option<Arc<crate::planner::worker_proxy::ForegroundGate>>>,
+    session_store: Arc<std::sync::Mutex<WorkerSessionStore>>,
+    in_flight_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+    session_memory: std::sync::Mutex<Option<Arc<Mutex<SessionMemory>>>>,
 }
 
 impl Default for BackgroundWorkerManager {
@@ -371,10 +644,14 @@ impl BackgroundWorkerManager {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(1)
             .clamp(1, 4);
-        Self::with_concurrency(concurrency)
+        Self::with_session_store_path(concurrency, Some(default_worker_sessions_path()))
     }
 
     pub fn with_concurrency(max_concurrent: usize) -> Self {
+        Self::with_session_store_path(max_concurrent, None)
+    }
+
+    pub fn with_session_store_path(max_concurrent: usize, path: Option<PathBuf>) -> Self {
         Self {
             next_id: AtomicU64::new(1),
             exec_gate: Arc::new(Semaphore::new(max_concurrent.clamp(1, 4))),
@@ -384,7 +661,147 @@ impl BackgroundWorkerManager {
             proxy_base_url: Mutex::new(None),
             mcp_bridge: Mutex::new(None),
             foreground_gate: std::sync::Mutex::new(None),
+            session_store: Arc::new(std::sync::Mutex::new(WorkerSessionStore::open(path))),
+            in_flight_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            session_memory: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn set_session_memory(&self, memory: Arc<Mutex<SessionMemory>>) {
+        if let Ok(mut g) = self.session_memory.lock() {
+            *g = Some(memory);
+        }
+    }
+
+    pub fn list_persisted_sessions(&self) -> Vec<PersistedWorkerSession> {
+        self.session_store
+            .lock()
+            .map(|s| s.list())
+            .unwrap_or_default()
+    }
+
+    pub fn reset_persisted_sessions(&self, workdir_filter: Option<&str>) -> usize {
+        self.session_store
+            .lock()
+            .map(|mut s| s.reset(workdir_filter))
+            .unwrap_or(0)
+    }
+
+    fn lookup_persisted_session_id(&self, scope_key: &str) -> Option<String> {
+        self.session_store
+            .lock()
+            .ok()
+            .and_then(|s| s.get(scope_key))
+            .map(|e| e.session_id)
+    }
+
+    fn save_persisted_session(
+        &self,
+        scope_key: String,
+        session_id: String,
+        cfg: &WorkerConfig,
+        workdir: &Path,
+        summary: &str,
+    ) {
+        if let Ok(mut s) = self.session_store.lock() {
+            s.upsert(scope_key, session_id, cfg, workdir, summary);
+        }
+    }
+
+    fn invalidate_persisted_session(&self, scope_key: &str) {
+        if let Ok(mut s) = self.session_store.lock() {
+            s.remove(scope_key);
+        }
+    }
+
+    async fn enrich_task_with_handoff(&self, task: &str, resumed_session: bool) -> String {
+        if task.contains("[KV-Dive live desktop context") {
+            return task.to_string();
+        }
+        let mem_arc = self.session_memory.lock().ok().and_then(|g| g.clone());
+        let Some(mem_arc) = mem_arc else {
+            return task.to_string();
+        };
+        let handoff = mem_arc
+            .lock()
+            .await
+            .render_for_worker_handoff(resumed_session);
+        match handoff {
+            Some(ctx) => format!("{}\n\n[User task]\n{}", ctx, task),
+            None => task.to_string(),
+        }
+    }
+
+    async fn record_sync_outcome_in_memory(&self, task: &str, outcome: &WorkerOutcome) {
+        let mem_arc = self.session_memory.lock().ok().and_then(|g| g.clone());
+        let Some(mem_arc) = mem_arc else {
+            return;
+        };
+        let mut mem = mem_arc.lock().await;
+        let turn_id = mem.next_turn_id();
+        for p in &outcome.created_files {
+            mem.observe_path(
+                p,
+                EntityKind::WorkerOutput,
+                None,
+                EntityStatus::Produced,
+                turn_id,
+            );
+        }
+        if let Some(ref opened) = outcome.opened_file {
+            mem.observe_path(
+                opened,
+                EntityKind::WorkerOutput,
+                None,
+                EntityStatus::Open,
+                turn_id,
+            );
+        }
+        let preview: String = task
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        let status = if outcome.cancelled {
+            "cancelled"
+        } else if outcome.stalled {
+            "stalled"
+        } else if outcome.timed_out {
+            "timed_out"
+        } else if outcome.ok {
+            "completed"
+        } else {
+            "failed"
+        };
+        let note = format!(
+            "worker sync {} ({:.1}s{}): {}",
+            status,
+            outcome.elapsed_ms as f64 / 1000.0,
+            if outcome.resumed_session {
+                ", resumed"
+            } else {
+                ""
+            },
+            clip_str(
+                outcome
+                    .stall_reason
+                    .as_deref()
+                    .unwrap_or(outcome.summary.trim()),
+                160
+            )
+        );
+        mem.record_episode(
+            turn_id,
+            &preview,
+            "worker",
+            None,
+            None,
+            vec![note],
+            &outcome.summary,
+        );
     }
 
     pub fn set_foreground_gate(&self, gate: Arc<crate::planner::worker_proxy::ForegroundGate>) {
@@ -449,9 +866,24 @@ impl BackgroundWorkerManager {
         open_output: bool,
         kv: KvMemClient,
     ) -> Result<BackgroundJobInfo, String> {
+        self.spawn_job_with_options(cfg, task, workdir_override, open_output, false, kv)
+            .await
+    }
+
+    pub async fn spawn_job_with_options(
+        self: &Arc<Self>,
+        cfg: WorkerConfig,
+        task: String,
+        workdir_override: Option<String>,
+        open_output: bool,
+        new_session: bool,
+        kv: KvMemClient,
+    ) -> Result<BackgroundJobInfo, String> {
         let (_program, validated_workdir) =
             validate_worker_launch(&cfg, workdir_override.as_deref())?;
         let resolved_dir = validated_workdir.to_string_lossy().into_owned();
+        let scope_key = worker_session_scope_key(&cfg, &validated_workdir);
+        let persist_enabled = cfg.persist_session_enabled();
         let proxy_url_bg = self.proxy_base_url.lock().await.clone();
         let mcp_bridge_bg = self.mcp_bridge.lock().await.clone();
 
@@ -459,18 +891,34 @@ impl BackgroundWorkerManager {
         // returning `Ok(BackgroundJobInfo)` so launch errors (e.g. EACCES/ENOENT/bad workdir)
         // surface immediately to the caller instead of being swallowed behind an async "running" reply.
         let immediate_launch = if let Ok(permit) = Arc::clone(&self.exec_gate).try_acquire_owned() {
+            let lease = SessionScopeLease::try_acquire(&self.in_flight_sessions, &scope_key);
+            let resume_sid = if persist_enabled && !new_session && lease.owns_scope() {
+                self.lookup_persisted_session_id(&scope_key)
+            } else {
+                None
+            };
+            let enriched_task = self
+                .enrich_task_with_handoff(&task, resume_sid.is_some())
+                .await;
             let spawned = spawn_worker_child(
                 &cfg,
-                &task,
+                &enriched_task,
                 &validated_workdir,
                 proxy_url_bg.as_deref(),
                 mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                resume_sid.as_deref(),
             )?;
-            Some((permit, spawned))
+            Some((permit, lease, resume_sid, enriched_task, spawned))
         } else {
             None
         };
         let will_queue = immediate_launch.is_none();
+        let initial_resumed = immediate_launch
+            .as_ref()
+            .is_some_and(|(_, _, sid, _, _)| sid.is_some());
+        let initial_sid = immediate_launch
+            .as_ref()
+            .and_then(|(_, _, sid, _, _)| sid.clone());
 
         let id_num = self.next_id.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("bg-{}", id_num);
@@ -489,6 +937,8 @@ impl BackgroundWorkerManager {
         let progress = Arc::new(WorkerLiveProgress::new());
         if will_queue {
             progress.set_stage("排队等待前一个后台任务完成（单卡串行防抢占）…".into());
+        } else if initial_resumed {
+            progress.set_stage("已续接上次后台大脑会话，正在执行…".into());
         } else {
             progress.set_stage("已启动，正在初始化…".into());
         }
@@ -503,6 +953,8 @@ impl BackgroundWorkerManager {
         let job_id_bg = job_id.clone();
         let preview_bg = preview.clone();
         let dir_bg = resolved_dir.clone();
+        let validated_workdir_bg = validated_workdir.clone();
+        let scope_key_bg = scope_key.clone();
 
         {
             let mut map = self.running.lock().await;
@@ -522,21 +974,69 @@ impl BackgroundWorkerManager {
         }
 
         let handle = tokio::spawn(async move {
-            let outcome = if let Some((_permit, pre_spawned)) = immediate_launch {
+            let outcome = if let Some((_permit, _lease, resume_sid, enriched_task, pre_spawned)) =
+                immediate_launch
+            {
                 queued_run.store(false, Ordering::Relaxed);
-                run_worker_from_spawned(
+                let (mut out, startup_steps, stderr_lines) = run_worker_from_spawned_with_meta(
                     &cfg,
-                    &task,
+                    &enriched_task,
                     pre_spawned,
                     open_output,
                     &kv,
-                    cancel_run,
+                    cancel_run.clone(),
                     None,
                     Some(progress_run.clone()),
                     Some(job_id_bg.as_str()),
                     fg_gate_bg.clone(),
+                    resume_sid.is_some(),
                 )
-                .await
+                .await;
+                if should_retry_stale_session(
+                    resume_sid.as_deref(),
+                    &out,
+                    startup_steps,
+                    &stderr_lines,
+                ) {
+                    tracing::warn!(
+                        "background worker {} stale session {:?} in {}; resetting and retrying fresh",
+                        job_id_bg,
+                        resume_sid,
+                        validated_workdir_bg.display()
+                    );
+                    mgr.invalidate_persisted_session(&scope_key_bg);
+                    progress_run.set_stage("旧会话已失效，正在自动新开后台大脑会话…".into());
+                    let fresh_task = mgr.enrich_task_with_handoff(&task, false).await;
+                    out = run_worker_detailed(
+                        &cfg,
+                        &fresh_task,
+                        workdir_override.as_deref(),
+                        open_output,
+                        &kv,
+                        cancel_run,
+                        None,
+                        Some(progress_run.clone()),
+                        Some(job_id_bg.as_str()),
+                        proxy_url_bg.as_deref(),
+                        mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                        fg_gate_bg.clone(),
+                        None,
+                    )
+                    .await;
+                    out.stale_session_reset = true;
+                }
+                if persist_enabled && out.ok && _lease.owns_scope() {
+                    if let Some(ref sid) = out.session_id {
+                        mgr.save_persisted_session(
+                            scope_key_bg.clone(),
+                            sid.clone(),
+                            &cfg,
+                            &validated_workdir_bg,
+                            &out.summary,
+                        );
+                    }
+                }
+                out
             } else {
                 queued_run.store(true, Ordering::Relaxed);
                 progress_run
@@ -555,21 +1055,76 @@ impl BackgroundWorkerManager {
                     }
                 };
                 if let Some(_permit) = permit_opt {
-                    run_worker_detailed(
+                    let lease = SessionScopeLease::try_acquire(&mgr.in_flight_sessions, &scope_key_bg);
+                    let resume_sid = if persist_enabled && !new_session && lease.owns_scope() {
+                        mgr.lookup_persisted_session_id(&scope_key_bg)
+                    } else {
+                        None
+                    };
+                    let enriched_task = mgr
+                        .enrich_task_with_handoff(&task, resume_sid.is_some())
+                        .await;
+                    let (mut out, startup_steps, stderr_lines) = run_worker_detailed_with_meta(
                         &cfg,
-                        &task,
+                        &enriched_task,
                         workdir_override.as_deref(),
                         open_output,
                         &kv,
-                        cancel_run,
+                        cancel_run.clone(),
                         None,
                         Some(progress_run.clone()),
                         Some(job_id_bg.as_str()),
                         proxy_url_bg.as_deref(),
                         mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
                         fg_gate_bg.clone(),
+                        resume_sid.as_deref(),
                     )
-                    .await
+                    .await;
+                    if should_retry_stale_session(
+                        resume_sid.as_deref(),
+                        &out,
+                        startup_steps,
+                        &stderr_lines,
+                    ) {
+                        tracing::warn!(
+                            "queued worker {} stale session {:?} in {}; resetting and retrying fresh",
+                            job_id_bg,
+                            resume_sid,
+                            validated_workdir_bg.display()
+                        );
+                        mgr.invalidate_persisted_session(&scope_key_bg);
+                        progress_run.set_stage("旧会话已失效，正在自动新开后台大脑会话…".into());
+                        let fresh_task = mgr.enrich_task_with_handoff(&task, false).await;
+                        out = run_worker_detailed(
+                            &cfg,
+                            &fresh_task,
+                            workdir_override.as_deref(),
+                            open_output,
+                            &kv,
+                            cancel_run,
+                            None,
+                            Some(progress_run.clone()),
+                            Some(job_id_bg.as_str()),
+                            proxy_url_bg.as_deref(),
+                            mcp_bridge_bg.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                            fg_gate_bg.clone(),
+                            None,
+                        )
+                        .await;
+                        out.stale_session_reset = true;
+                    }
+                    if persist_enabled && out.ok && lease.owns_scope() {
+                        if let Some(ref sid) = out.session_id {
+                            mgr.save_persisted_session(
+                                scope_key_bg.clone(),
+                                sid.clone(),
+                                &cfg,
+                                &validated_workdir_bg,
+                                &out.summary,
+                            );
+                        }
+                    }
+                    out
                 } else {
                     WorkerOutcome {
                         ok: false,
@@ -584,6 +1139,8 @@ impl BackgroundWorkerManager {
                         created_files: vec![],
                         opened_file: None,
                         session_id: None,
+                        resumed_session: false,
+                        stale_session_reset: false,
                     }
                 }
             };
@@ -615,6 +1172,8 @@ impl BackgroundWorkerManager {
                 summary: outcome.summary.chars().take(600).collect(),
                 live_stage,
                 recent_steps,
+                session_id: outcome.session_id.clone(),
+                resumed_session: outcome.resumed_session,
             };
             {
                 let mut map = mgr.running.lock().await;
@@ -658,12 +1217,160 @@ impl BackgroundWorkerManager {
             summary: String::new(),
             live_stage: if will_queue {
                 "排队等待前一个后台任务完成（单卡串行防抢占）…"
+            } else if initial_resumed {
+                "已续接上次后台大脑会话，正在执行…"
             } else {
                 "已启动，正在初始化…"
             }
             .into(),
             recent_steps: vec![],
+            session_id: initial_sid,
+            resumed_session: initial_resumed,
         })
+    }
+
+    /// Execute a synchronous slow-brain delegation through the same persistent session store,
+    /// stale-session recovery, and short↔long `SessionMemory` handoff pipeline as async jobs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_sync_job(
+        &self,
+        cfg: &WorkerConfig,
+        task: &str,
+        workdir_override: Option<&str>,
+        open_output: bool,
+        new_session: bool,
+        kv: &KvMemClient,
+        cancel: CancellationToken,
+        on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    ) -> WorkerOutcome {
+        let (_program, validated_workdir) = match validate_worker_launch(cfg, workdir_override) {
+            Ok(v) => v,
+            Err(summary) => {
+                let dir_str = workdir_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(expand_path)
+                    .unwrap_or_else(|| resolve_workdir(cfg))
+                    .to_string_lossy()
+                    .into_owned();
+                return WorkerOutcome {
+                    ok: false,
+                    exit_code: None,
+                    cancelled: false,
+                    timed_out: false,
+                    stalled: false,
+                    stall_reason: None,
+                    elapsed_ms: 0,
+                    workdir: dir_str,
+                    summary,
+                    created_files: vec![],
+                    opened_file: None,
+                    session_id: None,
+                    resumed_session: false,
+                    stale_session_reset: false,
+                };
+            }
+        };
+
+        let _permit = match tokio::select! {
+            _ = cancel.cancelled() => None,
+            p = Arc::clone(&self.exec_gate).acquire_owned() => p.ok(),
+        } {
+            Some(p) => p,
+            None => {
+                return WorkerOutcome {
+                    ok: false,
+                    exit_code: None,
+                    cancelled: true,
+                    timed_out: false,
+                    stalled: false,
+                    stall_reason: None,
+                    elapsed_ms: 0,
+                    workdir: validated_workdir.to_string_lossy().into_owned(),
+                    summary: "已中断后台任务。".into(),
+                    created_files: vec![],
+                    opened_file: None,
+                    session_id: None,
+                    resumed_session: false,
+                    stale_session_reset: false,
+                };
+            }
+        };
+
+        let proxy_url = self.proxy_base_url().await;
+        let mcp_bridge = self.mcp_bridge().await;
+        let _fg_suspend = self.suspend_foreground();
+        let scope_key = worker_session_scope_key(cfg, &validated_workdir);
+        let persist_enabled = cfg.persist_session_enabled();
+        let lease = SessionScopeLease::try_acquire(&self.in_flight_sessions, &scope_key);
+        let resume_sid = if persist_enabled && !new_session && lease.owns_scope() {
+            self.lookup_persisted_session_id(&scope_key)
+        } else {
+            None
+        };
+        let enriched_task = self
+            .enrich_task_with_handoff(task, resume_sid.is_some())
+            .await;
+        let (mut outcome, startup_steps, stderr_lines) = run_worker_detailed_with_meta(
+            cfg,
+            &enriched_task,
+            workdir_override,
+            open_output,
+            kv,
+            cancel.clone(),
+            on_progress,
+            None,
+            None,
+            proxy_url.as_deref(),
+            mcp_bridge.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+            None,
+            resume_sid.as_deref(),
+        )
+        .await;
+        if should_retry_stale_session(
+            resume_sid.as_deref(),
+            &outcome,
+            startup_steps,
+            &stderr_lines,
+        ) {
+            tracing::warn!(
+                "sync worker stale session {:?} in {}; resetting and retrying fresh",
+                resume_sid,
+                validated_workdir.display()
+            );
+            self.invalidate_persisted_session(&scope_key);
+            let fresh_task = self.enrich_task_with_handoff(task, false).await;
+            outcome = run_worker_detailed(
+                cfg,
+                &fresh_task,
+                workdir_override,
+                open_output,
+                kv,
+                cancel,
+                on_progress,
+                None,
+                None,
+                proxy_url.as_deref(),
+                mcp_bridge.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
+                None,
+                None,
+            )
+            .await;
+            outcome.stale_session_reset = true;
+        }
+        if persist_enabled && outcome.ok && lease.owns_scope() {
+            if let Some(ref sid) = outcome.session_id {
+                self.save_persisted_session(
+                    scope_key,
+                    sid.clone(),
+                    cfg,
+                    &validated_workdir,
+                    &outcome.summary,
+                );
+            }
+        }
+        self.record_sync_outcome_in_memory(task, &outcome).await;
+        outcome
     }
 
     pub async fn list_jobs(&self) -> Vec<BackgroundJobInfo> {
@@ -690,6 +1397,8 @@ impl BackgroundWorkerManager {
                     summary: String::new(),
                     live_stage,
                     recent_steps,
+                    session_id: None,
+                    resumed_session: false,
                 });
             }
         }
@@ -702,9 +1411,14 @@ impl BackgroundWorkerManager {
         out
     }
 
-    /// Concise 1-line summary injected into `[Desktop context]` so the fast brain knows
-    /// about active or recently completed background jobs without polling tools.
+    /// Concise summary injected into `[Desktop context]` so the fast brain knows
+    /// about active/recent background jobs and any persisted slow-brain sessions for `worker_cfg`.
     pub async fn context_summary(&self) -> Option<String> {
+        self.context_summary_for(None).await
+    }
+
+    pub async fn context_summary_for(&self, worker_cfg: Option<&WorkerConfig>) -> Option<String> {
+        let mut lines = Vec::new();
         let mut parts = Vec::new();
         {
             let map = self.running.lock().await;
@@ -763,10 +1477,41 @@ impl BackgroundWorkerManager {
                 }
             }
         }
-        if parts.is_empty() {
+        if !parts.is_empty() {
+            lines.push(format!("Background worker jobs: {}", parts.join(" | ")));
+        }
+        if let Some(cfg) = worker_cfg.filter(|c| c.persist_session_enabled()) {
+            let adapter_str = resolve_adapter_kind(cfg).as_str();
+            let cmd_stem = normalized_cmd_stem(&cfg.cmd);
+            let matched: Vec<String> = self
+                .list_persisted_sessions()
+                .into_iter()
+                .filter(|s| s.adapter == adapter_str && s.cmd == cmd_stem)
+                .take(2)
+                .map(|s| {
+                    let short_sid = clip_str(&s.session_id, 20);
+                    let tail = if s.last_summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" last=\"{}\"", clip_str(&s.last_summary, 72))
+                    };
+                    format!(
+                        "[{} {} in {} ({} turns){}]",
+                        s.adapter, short_sid, s.workdir, s.turns, tail
+                    )
+                })
+                .collect();
+            if !matched.is_empty() {
+                lines.push(format!(
+                    "Persistent slow-brain sessions (auto-resumed on delegate_worker): {}",
+                    matched.join(" | ")
+                ));
+            }
+        }
+        if lines.is_empty() {
             None
         } else {
-            Some(format!("Background worker jobs: {}", parts.join(" | ")))
+            Some(lines.join("\n"))
         }
     }
 
@@ -1619,6 +2364,7 @@ pub async fn run_worker_with_options(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1729,17 +2475,41 @@ struct PreSpawnedWorker {
     _temp_mcp_guard: Option<TempMcpConfigGuard>,
 }
 
+fn should_retry_stale_session(
+    resume_sid: Option<&str>,
+    outcome: &WorkerOutcome,
+    startup_steps: u64,
+    stderr_lines: &[String],
+) -> bool {
+    resume_sid.is_some()
+        && !outcome.ok
+        && !outcome.cancelled
+        && !outcome.timed_out
+        && !outcome.stalled
+        && outcome.created_files.is_empty()
+        && startup_steps == 0
+        && is_stale_session_error(&outcome.summary, stderr_lines)
+}
+
 fn spawn_worker_child(
     cfg: &WorkerConfig,
     task: &str,
     workdir: &Path,
     proxy_base_url: Option<&str>,
     mcp_bridge: Option<(&str, &str)>,
+    resume_session_id: Option<&str>,
 ) -> Result<PreSpawnedWorker, String> {
     let before = snapshot_files(workdir, 3);
     let workdir_str = workdir.to_string_lossy().into_owned();
     let adapter = resolve_adapter(cfg);
-    let prepared = adapter.prepare_launch(cfg, task, workdir, proxy_base_url, mcp_bridge, None)?;
+    let prepared = adapter.prepare_launch(
+        cfg,
+        task,
+        workdir,
+        proxy_base_url,
+        mcp_bridge,
+        resume_session_id,
+    )?;
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut resolved_args = prepared.args;
 
@@ -1860,6 +2630,7 @@ pub async fn run_worker_with_proxy_and_mcp(
         proxy_base_url,
         mcp_bridge,
         None,
+        None,
     )
     .await
 }
@@ -1878,7 +2649,43 @@ async fn run_worker_detailed(
     proxy_base_url: Option<&str>,
     mcp_bridge: Option<(&str, &str)>,
     fg_gate: Option<Arc<crate::planner::worker_proxy::ForegroundGate>>,
+    resume_session_id: Option<&str>,
 ) -> WorkerOutcome {
+    run_worker_detailed_with_meta(
+        cfg,
+        task,
+        workdir_override,
+        open_output,
+        kv,
+        cancel,
+        on_progress,
+        live_progress,
+        job_label,
+        proxy_base_url,
+        mcp_bridge,
+        fg_gate,
+        resume_session_id,
+    )
+    .await
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_detailed_with_meta(
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir_override: Option<&str>,
+    open_output: bool,
+    kv: &KvMemClient,
+    cancel: CancellationToken,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    live_progress: Option<Arc<WorkerLiveProgress>>,
+    job_label: Option<&str>,
+    proxy_base_url: Option<&str>,
+    mcp_bridge: Option<(&str, &str)>,
+    fg_gate: Option<Arc<crate::planner::worker_proxy::ForegroundGate>>,
+    resume_session_id: Option<&str>,
+) -> (WorkerOutcome, u64, Vec<String>) {
     let t0 = Instant::now();
     let (_program, workdir) = match validate_worker_launch(cfg, workdir_override) {
         Ok(v) => v,
@@ -1890,42 +2697,61 @@ async fn run_worker_detailed(
                 .unwrap_or_else(|| resolve_workdir(cfg))
                 .to_string_lossy()
                 .into_owned();
-            return WorkerOutcome {
-                ok: false,
-                exit_code: None,
-                cancelled: false,
-                timed_out: false,
-                stalled: false,
-                stall_reason: None,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                workdir: dir_str,
-                summary,
-                created_files: vec![],
-                opened_file: None,
-                session_id: None,
-            };
+            return (
+                WorkerOutcome {
+                    ok: false,
+                    exit_code: None,
+                    cancelled: false,
+                    timed_out: false,
+                    stalled: false,
+                    stall_reason: None,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    workdir: dir_str,
+                    summary,
+                    created_files: vec![],
+                    opened_file: None,
+                    session_id: None,
+                    resumed_session: false,
+                    stale_session_reset: false,
+                },
+                0,
+                vec![],
+            );
         }
     };
-    let spawned = match spawn_worker_child(cfg, task, &workdir, proxy_base_url, mcp_bridge) {
+    let spawned = match spawn_worker_child(
+        cfg,
+        task,
+        &workdir,
+        proxy_base_url,
+        mcp_bridge,
+        resume_session_id,
+    ) {
         Ok(s) => s,
         Err(summary) => {
-            return WorkerOutcome {
-                ok: false,
-                exit_code: None,
-                cancelled: false,
-                timed_out: false,
-                stalled: false,
-                stall_reason: None,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                workdir: workdir.to_string_lossy().into_owned(),
-                summary,
-                created_files: vec![],
-                opened_file: None,
-                session_id: None,
-            };
+            return (
+                WorkerOutcome {
+                    ok: false,
+                    exit_code: None,
+                    cancelled: false,
+                    timed_out: false,
+                    stalled: false,
+                    stall_reason: None,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    workdir: workdir.to_string_lossy().into_owned(),
+                    summary,
+                    created_files: vec![],
+                    opened_file: None,
+                    session_id: None,
+                    resumed_session: false,
+                    stale_session_reset: false,
+                },
+                0,
+                vec![],
+            );
         }
     };
-    run_worker_from_spawned(
+    run_worker_from_spawned_with_meta(
         cfg,
         task,
         spawned,
@@ -1936,12 +2762,13 @@ async fn run_worker_detailed(
         live_progress,
         job_label,
         fg_gate,
+        resume_session_id.is_some(),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_worker_from_spawned(
+async fn run_worker_from_spawned_with_meta(
     cfg: &WorkerConfig,
     task: &str,
     spawned: PreSpawnedWorker,
@@ -1952,7 +2779,8 @@ async fn run_worker_from_spawned(
     live_progress: Option<Arc<WorkerLiveProgress>>,
     job_label: Option<&str>,
     fg_gate: Option<Arc<crate::planner::worker_proxy::ForegroundGate>>,
-) -> WorkerOutcome {
+    resumed_session: bool,
+) -> (WorkerOutcome, u64, Vec<String>) {
     let t0 = Instant::now();
     let PreSpawnedWorker {
         mut child,
@@ -2175,6 +3003,9 @@ async fn run_worker_from_spawned(
         .ok()
         .and_then(|g| g.clone());
 
+    let step_count = progress_shared
+        .watchdog_snapshot(0)
+        .step_count;
     let outcome = WorkerOutcome {
         ok,
         exit_code,
@@ -2188,12 +3019,14 @@ async fn run_worker_from_spawned(
         created_files,
         opened_file,
         session_id,
+        resumed_session,
+        stale_session_reset: false,
     };
     let _ = _temp_mcp_guard;
     if let Some(ref vw) = viewer {
         vw.finish(&outcome);
     }
-    outcome
+    (outcome, step_count, stderr_lines)
 }
 
 #[cfg(test)]
@@ -2994,5 +3827,160 @@ mod tests {
             evaluate_worker_stall(policy, 130, &stale_snap, false).is_some(),
             "true silence without foreground activity must still trip stall watchdog"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_worker_session_resumes_across_turns_restarts_and_recovers_stale_id() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("kv-persist-sess-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("proj_a");
+        let dir_b = root.join("proj_b");
+        let store_path = root.join("worker-sessions.json");
+        let script = root.join("dsh-mock");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // Mock DSH-compatible CLI that:
+        // - stores each session's history in `$PWD/.mock_<sid>.log`
+        // - rejects unknown `--session-id` with exact DSH adoption error
+        // - emits `{"type":"session","sessionId":"..."}` and `{"type":"final",...}`
+        let mock_sh = r#"#!/usr/bin/env sh
+set -eu
+SID=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --json) shift ;;
+    --session-id) SID="$2"; shift 2 ;;
+    *) PROMPT="$1"; shift ;;
+  esac
+done
+if [ -n "$SID" ]; then
+  if [ ! -f ".mock_${SID}.log" ]; then
+    echo "dsh: session \"${SID}\" not found in \"$(pwd)\"" >&2
+    printf '{"type":"error","message":"session \"%s\" not found"}\n' "$SID"
+    exit 1
+  fi
+else
+  SID="session-$(date +%s)-$$"
+  : > ".mock_${SID}.log"
+fi
+printf '%s\n' "$PROMPT" >> ".mock_${SID}.log"
+LINES=$(wc -l < ".mock_${SID}.log" | tr -d ' ')
+printf '{"type":"session","sessionId":"%s","cwd":"%s"}\n' "$SID" "$(pwd)"
+printf '{"type":"final","sessionId":"%s","reason":"stop","text":"sid=%s lines=%s"}\n' "$SID" "$SID" "$LINES"
+"#;
+        std::fs::write(&script, mock_sh).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let cfg = WorkerConfig {
+            cmd: script.to_string_lossy().into_owned(),
+            args: vec!["{prompt}".into()],
+            workdir: Some(dir_a.to_string_lossy().into_owned()),
+            timeout_sec: 15,
+            adapter: WorkerAdapterKind::Dsh,
+            ..Default::default()
+        };
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+
+        // Attach SessionMemory to verify short->long handoff and sync outcome writeback
+        let mem = Arc::new(Mutex::new(SessionMemory::new()));
+        {
+            let mut m = mem.lock().await;
+            let t = m.next_turn_id();
+            m.observe_path(
+                "/tmp/brief.md",
+                EntityKind::File,
+                Some("Editor"),
+                EntityStatus::Active,
+                t,
+            );
+        }
+
+        // Turn 1: fresh session created & persisted
+        let mgr1 = Arc::new(BackgroundWorkerManager::with_session_store_path(
+            1,
+            Some(store_path.clone()),
+        ));
+        mgr1.set_session_memory(Arc::clone(&mem));
+        let out1 = mgr1
+            .run_sync_job(&cfg, "remember code ALPHA-7", None, false, false, &kv, CancellationToken::new(), None)
+            .await;
+        assert!(out1.ok, "turn 1 failed: {:?}", out1);
+        assert!(!out1.resumed_session);
+        let sid1 = out1.session_id.clone().expect("turn 1 should emit session_id");
+        assert!(store_path.is_file(), "session store file should be persisted");
+
+        // Verify outbound desktop handoff landed inside the worker's prompt log
+        let log1 = std::fs::read_to_string(dir_a.join(format!(".mock_{}.log", sid1))).unwrap();
+        assert!(
+            log1.contains("/tmp/brief.md"),
+            "short-term desktop context should be handed off to worker: {}",
+            log1
+        );
+
+        // Turn 2 on a brand-new manager (simulating KV-Dive process restart): resumes sid1!
+        let mgr2 = Arc::new(BackgroundWorkerManager::with_session_store_path(
+            1,
+            Some(store_path.clone()),
+        ));
+        let out2 = mgr2
+            .run_sync_job(&cfg, "follow up question", None, false, false, &kv, CancellationToken::new(), None)
+            .await;
+        assert!(out2.ok, "turn 2 failed: {:?}", out2);
+        assert!(out2.resumed_session, "turn 2 must resume persisted session after restart");
+        assert_eq!(out2.session_id.as_deref(), Some(sid1.as_str()));
+        assert!(!out2.stale_session_reset);
+        let ctx_line = mgr2.context_summary_for(Some(&cfg)).await.unwrap_or_default();
+        assert!(
+            ctx_line.contains("Persistent slow-brain sessions"),
+            "context_summary_for should advertise persisted session: {}",
+            ctx_line
+        );
+
+        // Workdir B must NOT reuse Workdir A's session ID
+        let out_b = mgr2
+            .run_sync_job(
+                &cfg,
+                "other project",
+                Some(dir_b.to_string_lossy().as_ref()),
+                false,
+                false,
+                &kv,
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+        assert!(out_b.ok, "workdir B failed: {:?}", out_b);
+        assert!(!out_b.resumed_session);
+        assert_ne!(out_b.session_id.as_deref(), Some(sid1.as_str()));
+
+        // Delete sid1's backing log to simulate stale/deleted session -> automatic fallback & reset!
+        std::fs::remove_file(dir_a.join(format!(".mock_{}.log", sid1))).unwrap();
+        let out3 = mgr2
+            .run_sync_job(&cfg, "after deleted session", None, false, false, &kv, CancellationToken::new(), None)
+            .await;
+        assert!(out3.ok, "stale session fallback failed: {:?}", out3);
+        assert!(out3.stale_session_reset, "must flag stale_session_reset on recovery");
+        assert!(!out3.resumed_session);
+        let sid3 = out3.session_id.clone().expect("fresh session_id after reset");
+        assert_ne!(sid3, sid1);
+
+        // Explicit new_session=true starts fresh and replaces persisted ID
+        let out4 = mgr2
+            .run_sync_job(&cfg, "brand new topic", None, false, true, &kv, CancellationToken::new(), None)
+            .await;
+        assert!(out4.ok, "new_session=true failed: {:?}", out4);
+        assert!(!out4.resumed_session);
+        assert_ne!(out4.session_id.as_deref(), Some(sid3.as_str()));
+
+        // Reset API clears persisted sessions cleanly
+        assert!(mgr2.reset_persisted_sessions(None) >= 2);
+        assert!(mgr2.list_persisted_sessions().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -247,7 +247,92 @@ pub fn worker_preset_config(kind: WorkerAdapterKind, cmd_override: Option<&str>)
         use_kvmem_proxy: WorkerProxyPolicy::Auto,
         prompt_transport: WorkerPromptTransport::Auto,
         enable_mcp_bridge: Some(true),
+        persist_session: Some(true),
     }
+}
+
+fn clean_resume_session_id(raw: Option<&str>) -> Option<&str> {
+    let sid = raw?.trim();
+    if sid.is_empty() || sid.len() > 256 || sid.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(sid)
+}
+
+/// Splice `[flag, sid]` into an adapter argv template before `{prompt}` (or trailing `-`),
+/// skipping if `{session_id}` placeholder or any equivalent flag is already present.
+fn inject_flag_before_prompt(
+    template: &mut Vec<String>,
+    flag: &str,
+    sid: &str,
+    existing_flags: &[&str],
+) {
+    if template.iter().any(|a| a.contains("{session_id}")) {
+        return;
+    }
+    let already_has_flag = template.iter().any(|a| {
+        existing_flags
+            .iter()
+            .any(|f| a == f || a.starts_with(&format!("{}=", f)))
+    });
+    if already_has_flag {
+        return;
+    }
+    let insert_pos = template
+        .iter()
+        .position(|a| a.contains("{prompt}"))
+        .or_else(|| {
+            (template.last().map(String::as_str) == Some("-")).then(|| template.len() - 1)
+        })
+        .unwrap_or(template.len());
+    template.splice(
+        insert_pos..insert_pos,
+        [flag.to_string(), sid.to_string()],
+    );
+}
+
+/// Pure detector for slow-brain startup failures caused by a stale, deleted, locked,
+/// or wrong-directory persisted session ID (DSH / Claude Code / Codex / OpenCode).
+pub fn is_stale_session_error(summary: &str, stderr_lines: &[String]) -> bool {
+    let mut combined = String::with_capacity(summary.len() + 256);
+    combined.push_str(summary);
+    for line in stderr_lines.iter().take(40) {
+        combined.push('\n');
+        combined.push_str(line);
+    }
+    let low = combined.to_ascii_lowercase();
+    let mentions_session = low.contains("session")
+        || low.contains("thread")
+        || low.contains("conversation")
+        || low.contains("--resume")
+        || low.contains("--session-id");
+    if !mentions_session {
+        return false;
+    }
+    [
+        "not found",
+        "no such",
+        "does not exist",
+        "unknown session",
+        "unknown id",
+        "invalid session",
+        "cannot be adopted",
+        "was recorded in",
+        "recorded no working directory",
+        "subagent session",
+        "runs under agent preset",
+        "live in this process",
+        "session.lock",
+        "already locked",
+        "active writer",
+        "no conversation found",
+        "failed to resume",
+        "could not resume",
+        "unable to resume",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
 }
 
 fn should_inject_proxy(
@@ -289,9 +374,11 @@ fn expand_template_args(
     task: &str,
     workdir: &Path,
     proxy_base_url: Option<&str>,
+    resume_session_id: Option<&str>,
     use_stdin: bool,
 ) -> Vec<String> {
     let workdir_str = workdir.to_string_lossy().into_owned();
+    let sid_str = clean_resume_session_id(resume_session_id).unwrap_or("");
     let mut had_prompt = false;
     let mut out = Vec::with_capacity(template_args.len() + 1);
     for arg in template_args {
@@ -300,7 +387,8 @@ fn expand_template_args(
         }
         let mut expanded = arg
             .replace("{prompt}", task)
-            .replace("{workdir}", &workdir_str);
+            .replace("{workdir}", &workdir_str)
+            .replace("{session_id}", sid_str);
         if let Some(proxy_url) = proxy_base_url {
             expanded = expanded.replace("{kvmem_proxy_url}", proxy_url);
         }
@@ -317,6 +405,7 @@ fn build_common_env(
     auto_proxy: bool,
     proxy_base_url: Option<&str>,
     mcp_bridge: Option<(&str, &str)>,
+    resume_session_id: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
     if let Some(proxy_url) = proxy_base_url {
@@ -331,6 +420,9 @@ fn build_common_env(
             env.push(("KVDIVE_MCP_URL".into(), mcp_url.to_string()));
             env.push(("KVDIVE_MCP_TOKEN".into(), mcp_tok.to_string()));
         }
+    }
+    if let Some(sid) = clean_resume_session_id(resume_session_id) {
+        env.push(("KVDIVE_WORKER_SESSION_ID".into(), sid.to_string()));
     }
     let local_caps = probe_local_capabilities();
     if !local_caps.tools.is_empty() && !cfg.env.contains_key("KVDIVE_LOCAL_TOOLS") {
@@ -425,8 +517,14 @@ impl WorkerAdapter for DshAdapter {
         WorkerAdapterKind::Dsh
     }
 
-    fn default_args(&self, _resume_session_id: Option<&str>) -> Vec<String> {
-        vec!["--json".into(), "{prompt}".into()]
+    fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
+        let mut args = vec!["--json".into()];
+        if let Some(sid) = clean_resume_session_id(resume_session_id) {
+            args.push("--session-id".into());
+            args.push(sid.to_string());
+        }
+        args.push("{prompt}".into());
+        args
     }
 
     fn uses_stdin_by_default(&self) -> bool {
@@ -446,15 +544,37 @@ impl WorkerAdapter for DshAdapter {
         mcp_bridge: Option<(&str, &str)>,
         resume_session_id: Option<&str>,
     ) -> Result<PreparedWorkerLaunch, String> {
+        let clean_sid = clean_resume_session_id(resume_session_id);
         let template = if cfg.args.is_empty() {
-            self.default_args(resume_session_id)
+            self.default_args(clean_sid)
         } else {
-            cfg.args.clone()
+            let mut custom = cfg.args.clone();
+            if let Some(sid) = clean_sid {
+                inject_flag_before_prompt(
+                    &mut custom,
+                    "--session-id",
+                    sid,
+                    &["--session-id", "--resume"],
+                );
+            }
+            custom
         };
         let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-        let args = expand_template_args(&template, task, workdir, proxy_base_url, use_stdin);
-        let env_overrides =
-            build_common_env(cfg, self.auto_injects_kvmem_proxy(), proxy_base_url, mcp_bridge);
+        let args = expand_template_args(
+            &template,
+            task,
+            workdir,
+            proxy_base_url,
+            clean_sid,
+            use_stdin,
+        );
+        let env_overrides = build_common_env(
+            cfg,
+            self.auto_injects_kvmem_proxy(),
+            proxy_base_url,
+            mcp_bridge,
+            clean_sid,
+        );
         Ok(PreparedWorkerLaunch {
             adapter_kind: self.kind(),
             args,
@@ -677,10 +797,20 @@ impl WorkerAdapter for ClaudeCodeAdapter {
         mcp_bridge: Option<(&str, &str)>,
         resume_session_id: Option<&str>,
     ) -> Result<PreparedWorkerLaunch, String> {
+        let clean_sid = clean_resume_session_id(resume_session_id);
         let mut template = if cfg.args.is_empty() {
-            self.default_args(resume_session_id)
+            self.default_args(clean_sid)
         } else {
-            cfg.args.clone()
+            let mut custom = cfg.args.clone();
+            if let Some(sid) = clean_sid {
+                inject_flag_before_prompt(
+                    &mut custom,
+                    "--resume",
+                    sid,
+                    &["--resume", "-r", "--continue", "-c"],
+                );
+            }
+            custom
         };
         let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
 
@@ -707,9 +837,21 @@ impl WorkerAdapter for ClaudeCodeAdapter {
             }
         }
 
-        let args = expand_template_args(&template, task, workdir, proxy_base_url, use_stdin);
-        let env_overrides =
-            build_common_env(cfg, self.auto_injects_kvmem_proxy(), proxy_base_url, mcp_bridge);
+        let args = expand_template_args(
+            &template,
+            task,
+            workdir,
+            proxy_base_url,
+            clean_sid,
+            use_stdin,
+        );
+        let env_overrides = build_common_env(
+            cfg,
+            self.auto_injects_kvmem_proxy(),
+            proxy_base_url,
+            mcp_bridge,
+            clean_sid,
+        );
         Ok(PreparedWorkerLaunch {
             adapter_kind: self.kind(),
             args,
@@ -933,10 +1075,20 @@ impl WorkerAdapter for CodexAdapter {
         mcp_bridge: Option<(&str, &str)>,
         resume_session_id: Option<&str>,
     ) -> Result<PreparedWorkerLaunch, String> {
+        let clean_sid = clean_resume_session_id(resume_session_id);
         let mut template = if cfg.args.is_empty() {
-            self.default_args(resume_session_id)
+            self.default_args(clean_sid)
         } else {
-            cfg.args.clone()
+            let mut custom = cfg.args.clone();
+            if let Some(sid) = clean_sid {
+                if !custom.iter().any(|a| a.contains("{session_id}"))
+                    && custom.first().map(String::as_str) == Some("exec")
+                    && !custom.iter().any(|a| a == "resume")
+                {
+                    custom.splice(1..1, ["resume".to_string(), sid.to_string()]);
+                }
+            }
+            custom
         };
         let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
 
@@ -960,9 +1112,21 @@ impl WorkerAdapter for CodexAdapter {
             }
         }
 
-        let args = expand_template_args(&template, task, workdir, proxy_base_url, use_stdin);
-        let env_overrides =
-            build_common_env(cfg, self.auto_injects_kvmem_proxy(), proxy_base_url, mcp_bridge);
+        let args = expand_template_args(
+            &template,
+            task,
+            workdir,
+            proxy_base_url,
+            clean_sid,
+            use_stdin,
+        );
+        let env_overrides = build_common_env(
+            cfg,
+            self.auto_injects_kvmem_proxy(),
+            proxy_base_url,
+            mcp_bridge,
+            clean_sid,
+        );
         Ok(PreparedWorkerLaunch {
             adapter_kind: self.kind(),
             args,
@@ -1196,7 +1360,7 @@ impl WorkerAdapter for OpenCodeAdapter {
 
     fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
         let mut args = vec!["run".into(), "--format".into(), "json".into()];
-        if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sid) = clean_resume_session_id(resume_session_id) {
             args.push("--session".into());
             args.push(sid.to_string());
         }
@@ -1221,15 +1385,37 @@ impl WorkerAdapter for OpenCodeAdapter {
         mcp_bridge: Option<(&str, &str)>,
         resume_session_id: Option<&str>,
     ) -> Result<PreparedWorkerLaunch, String> {
+        let clean_sid = clean_resume_session_id(resume_session_id);
         let template = if cfg.args.is_empty() {
-            self.default_args(resume_session_id)
+            self.default_args(clean_sid)
         } else {
-            cfg.args.clone()
+            let mut custom = cfg.args.clone();
+            if let Some(sid) = clean_sid {
+                inject_flag_before_prompt(
+                    &mut custom,
+                    "--session",
+                    sid,
+                    &["--session", "-s", "--continue", "-c"],
+                );
+            }
+            custom
         };
         let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-        let args = expand_template_args(&template, task, workdir, proxy_base_url, use_stdin);
-        let env_overrides =
-            build_common_env(cfg, self.auto_injects_kvmem_proxy(), proxy_base_url, mcp_bridge);
+        let args = expand_template_args(
+            &template,
+            task,
+            workdir,
+            proxy_base_url,
+            clean_sid,
+            use_stdin,
+        );
+        let env_overrides = build_common_env(
+            cfg,
+            self.auto_injects_kvmem_proxy(),
+            proxy_base_url,
+            mcp_bridge,
+            clean_sid,
+        );
         Ok(PreparedWorkerLaunch {
             adapter_kind: self.kind(),
             args,
@@ -1394,15 +1580,28 @@ impl WorkerAdapter for GenericAdapter {
         mcp_bridge: Option<(&str, &str)>,
         resume_session_id: Option<&str>,
     ) -> Result<PreparedWorkerLaunch, String> {
+        let clean_sid = clean_resume_session_id(resume_session_id);
         let template = if cfg.args.is_empty() {
-            self.default_args(resume_session_id)
+            self.default_args(clean_sid)
         } else {
             cfg.args.clone()
         };
         let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-        let args = expand_template_args(&template, task, workdir, proxy_base_url, use_stdin);
-        let env_overrides =
-            build_common_env(cfg, self.auto_injects_kvmem_proxy(), proxy_base_url, mcp_bridge);
+        let args = expand_template_args(
+            &template,
+            task,
+            workdir,
+            proxy_base_url,
+            clean_sid,
+            use_stdin,
+        );
+        let env_overrides = build_common_env(
+            cfg,
+            self.auto_injects_kvmem_proxy(),
+            proxy_base_url,
+            mcp_bridge,
+            clean_sid,
+        );
         Ok(PreparedWorkerLaunch {
             adapter_kind: self.kind(),
             args,
@@ -1771,5 +1970,149 @@ mod tests {
         assert_eq!(b.use_kvmem_proxy, WorkerProxyPolicy::Always);
         let c: WorkerConfig = serde_json::from_str(r#"{"cmd":"codex","useKvmemProxy":"auto"}"#).unwrap();
         assert_eq!(c.use_kvmem_proxy, WorkerProxyPolicy::Auto);
+    }
+
+    #[test]
+    fn dsh_adapter_injects_session_id_for_default_and_wrapper_args() {
+        let dir = std::env::temp_dir();
+        // 1. Default preset (`args: ["--json", "{prompt}"]`)
+        let preset_cfg = worker_preset_config(WorkerAdapterKind::Dsh, None);
+        let launch_fresh = DshAdapter
+            .prepare_launch(&preset_cfg, "first turn", &dir, None, None, None)
+            .unwrap();
+        assert_eq!(launch_fresh.args, vec!["--json", "first turn"]);
+
+        let launch_resumed = DshAdapter
+            .prepare_launch(
+                &preset_cfg,
+                "follow up",
+                &dir,
+                None,
+                None,
+                Some("session-abc-123"),
+            )
+            .unwrap();
+        assert_eq!(
+            launch_resumed.args,
+            vec!["--json", "--session-id", "session-abc-123", "follow up"]
+        );
+        assert!(launch_resumed
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "KVDIVE_WORKER_SESSION_ID" && v == "session-abc-123"));
+
+        // 2. Wrapper script (`args: ["{prompt}"]`, e.g. `dsh-kvmem`)
+        let wrapper_cfg = WorkerConfig {
+            cmd: "~/bin/dsh-kvmem".into(),
+            args: vec!["{prompt}".into()],
+            ..Default::default()
+        };
+        let launch_wrap = DshAdapter
+            .prepare_launch(
+                &wrapper_cfg,
+                "continue report",
+                &dir,
+                None,
+                None,
+                Some("session-wrap-7"),
+            )
+            .unwrap();
+        assert_eq!(
+            launch_wrap.args,
+            vec!["--session-id", "session-wrap-7", "continue report"]
+        );
+
+        // 3. Explicit `--session-id` in user args must not be duplicated
+        let explicit_cfg = WorkerConfig {
+            cmd: "dsh".into(),
+            args: vec![
+                "--json".into(),
+                "--session-id".into(),
+                "manual-id".into(),
+                "{prompt}".into(),
+            ],
+            ..Default::default()
+        };
+        let launch_explicit = DshAdapter
+            .prepare_launch(
+                &explicit_cfg,
+                "hello",
+                &dir,
+                None,
+                None,
+                Some("session-ignored"),
+            )
+            .unwrap();
+        assert_eq!(
+            launch_explicit.args,
+            vec!["--json", "--session-id", "manual-id", "hello"]
+        );
+    }
+
+    #[test]
+    fn custom_args_inject_resume_for_claude_codex_and_opencode() {
+        let dir = std::env::temp_dir();
+
+        let cc_cfg = WorkerConfig {
+            cmd: "claude".into(),
+            args: vec!["-p".into(), "--output-format".into(), "stream-json".into()],
+            ..Default::default()
+        };
+        let cc = ClaudeCodeAdapter
+            .prepare_launch(&cc_cfg, "next", &dir, None, None, Some("cc-1"))
+            .unwrap();
+        assert_eq!(
+            cc.args,
+            vec!["-p", "--output-format", "stream-json", "--resume", "cc-1"]
+        );
+
+        let cx_cfg = WorkerConfig {
+            cmd: "codex".into(),
+            args: vec!["exec".into(), "--json".into(), "-".into()],
+            ..Default::default()
+        };
+        let cx = CodexAdapter
+            .prepare_launch(&cx_cfg, "next", &dir, None, None, Some("thr-9"))
+            .unwrap();
+        assert_eq!(cx.args, vec!["exec", "resume", "thr-9", "--json", "-"]);
+
+        let oc_cfg = WorkerConfig {
+            cmd: "opencode".into(),
+            args: vec!["run".into(), "--format".into(), "json".into(), "{prompt}".into()],
+            ..Default::default()
+        };
+        let oc = OpenCodeAdapter
+            .prepare_launch(&oc_cfg, "next", &dir, None, None, Some("oc-5"))
+            .unwrap();
+        assert_eq!(
+            oc.args,
+            vec!["run", "--format", "json", "--session", "oc-5", "next"]
+        );
+    }
+
+    #[test]
+    fn stale_session_error_detector_matches_adopt_and_lock_failures_only() {
+        assert!(is_stale_session_error(
+            r#"dsh: session "session-123" was recorded in "/a", not "/b""#,
+            &[]
+        ));
+        assert!(is_stale_session_error(
+            "",
+            &["Error: session \"session-99\" not found".into()]
+        ));
+        assert!(is_stale_session_error(
+            "No conversation found with session ID: abc",
+            &[]
+        ));
+        assert!(is_stale_session_error(
+            "thread not found: thr-123",
+            &[]
+        ));
+        assert!(is_stale_session_error(
+            "session \"s1\" is live in this process",
+            &[]
+        ));
+        assert!(!is_stale_session_error("Connection refused to 127.0.0.1:18201", &[]));
+        assert!(!is_stale_session_error("SyntaxError: invalid python code", &[]));
     }
 }

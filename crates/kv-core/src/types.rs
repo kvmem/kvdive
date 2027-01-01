@@ -461,6 +461,24 @@ pub struct WorkerConfig {
     pub prompt_transport: WorkerPromptTransport,
     #[serde(default, rename = "enableMcpBridge", alias = "enable_mcp_bridge")]
     pub enable_mcp_bridge: Option<bool>,
+    /// Persist and resume the slow-brain CLI's native session ID per `(adapter, cmd, workdir)`
+    /// across turns and restarts (default `true`; override via `DIVE_WORKER_PERSIST_SESSION`).
+    #[serde(default, rename = "persistSession", alias = "persist_session")]
+    pub persist_session: Option<bool>,
+}
+
+impl WorkerConfig {
+    /// Whether persistent slow-brain session continuity is enabled (defaults to `true`).
+    pub fn persist_session_enabled(&self) -> bool {
+        if let Ok(raw) = std::env::var("DIVE_WORKER_PERSIST_SESSION") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => return false,
+                "1" | "true" | "on" | "yes" => return true,
+                _ => {}
+            }
+        }
+        self.persist_session.unwrap_or(true)
+    }
 }
 
 pub const DEFAULT_THINKING_BUDGET: u32 = 256;
@@ -992,6 +1010,7 @@ impl EngineConfig {
                     use_kvmem_proxy,
                     prompt_transport: WorkerPromptTransport::Auto,
                     enable_mcp_bridge: None,
+                    persist_session: None,
                 }
             });
         let fast_route_mode = FastRouteMode::from_env();

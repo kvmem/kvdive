@@ -22,9 +22,7 @@ use crate::grounding::overlay::{
     WINDOW_REFINE_POLICY,
 };
 use crate::planner::verify::{assess_change, Verdict};
-use crate::planner::worker::{
-    run_worker_with_proxy_and_mcp, validate_worker_launch, BackgroundWorkerManager,
-};
+use crate::planner::worker::{validate_worker_launch, BackgroundWorkerManager};
 use crate::runtime::engine::TurnTelemetry;
 use crate::shell_guard::validate_shell_command;
 use crate::types::{
@@ -5125,6 +5123,10 @@ pub(super) async fn execute_agent_tool(
                 .get("open_output")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let new_session = args
+                .get("new_session")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let workdir_override = args
                 .get("workdir")
                 .and_then(|v| v.as_str())
@@ -5144,11 +5146,12 @@ pub(super) async fn execute_agent_tool(
             };
             if async_worker_enabled {
                 let job = match workers
-                    .spawn_job(
+                    .spawn_job_with_options(
                         worker_cfg.clone(),
                         task.to_string(),
                         workdir_override.map(|s| s.to_string()),
                         open_output,
+                        new_session,
                         kv.clone(),
                     )
                     .await
@@ -5173,6 +5176,8 @@ pub(super) async fn execute_agent_tool(
                     "async": true,
                     "job_id": job.job_id,
                     "status": job.status,
+                    "resumed_session": job.resumed_session,
+                    "session_id": job.session_id,
                     "replaced_jobs": replaced_jobs,
                     "workdir": job.workdir,
                     "open_output": open_output,
@@ -5184,21 +5189,18 @@ pub(super) async fn execute_agent_tool(
             let progress_cb = |elapsed_ms: u64| {
                 telemetry.thinking(format!("后台慢脑执行中 ({}s)…", elapsed_ms / 1000));
             };
-            let proxy_url = workers.proxy_base_url().await;
-            let mcp_bridge = workers.mcp_bridge().await;
-            let _fg_suspend = workers.suspend_foreground();
-            let outcome = run_worker_with_proxy_and_mcp(
-                worker_cfg,
-                task,
-                workdir_override,
-                open_output,
-                kv,
-                cancel,
-                Some(&progress_cb),
-                proxy_url.as_deref(),
-                mcp_bridge.as_ref().map(|(u, t)| (u.as_str(), t.as_str())),
-            )
-            .await;
+            let outcome = workers
+                .run_sync_job(
+                    worker_cfg,
+                    task,
+                    workdir_override,
+                    open_output,
+                    new_session,
+                    kv,
+                    cancel,
+                    Some(&progress_cb),
+                )
+                .await;
             let is_err = !outcome.ok;
             let mut obj = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
             if let Some(map) = obj.as_object_mut() {
@@ -5226,13 +5228,27 @@ pub(super) async fn execute_agent_tool(
             match action {
                 "status" | "list" => {
                     let jobs = workers.list_jobs().await;
-                    (json!({"ok": true, "jobs": jobs}).to_string(), None, false)
+                    let sessions = workers.list_persisted_sessions();
+                    (
+                        json!({"ok": true, "jobs": jobs, "sessions": sessions}).to_string(),
+                        None,
+                        false,
+                    )
                 }
                 "cancel" | "stop" => {
                     let job_id = args.get("job_id").and_then(|v| v.as_str());
                     let cancelled = workers.cancel_job(job_id, kv).await;
                     (
                         json!({"ok": true, "cancelled": cancelled}).to_string(),
+                        None,
+                        false,
+                    )
+                }
+                "reset_session" => {
+                    let workdir = args.get("workdir").and_then(|v| v.as_str());
+                    let reset_count = workers.reset_persisted_sessions(workdir);
+                    (
+                        json!({"ok": true, "reset_sessions": reset_count}).to_string(),
                         None,
                         false,
                     )
