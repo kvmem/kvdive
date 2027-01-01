@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.3] - 2027-01-01
+
+Everyday Hybrid safe file tools with automatic rollback, zero-local-asset cloud/Omni voice onboarding, unified 5-adapter slow-brain session persistence (including Antigravity `agy`), macOS HUD 2.0 + macOS CI gate, and Windows 11 live-web reliability fixes.
+
+### Added
+
+- **Everyday Hybrid Safe File Tools & Automatic Undo (`094cd72`)**:
+  - Kept safe non-destructive local file tools (`list_dir`, `search_files`, `read_file`, `edit_file`, `write_file`, `move_file`, `open_file`, `fetch_url`) active in Hybrid mode (`DIVE_FILES=1, DIVE_SHELL=0`) even when an external slow-brain worker is configured, while keeping arbitrary `run_command` strictly separated.
+  - Added safe `move_file` (refuses symlinks/protected paths/GUI write-locked files, auto-creates destination subdirectories including extensionless folder names without trailing slashes, never deletes) and wired automatic SHA-256 `SnapshotStore` snapshots + `AuditLogger` entries into `edit_file`, `write_file` (overwrite), and `move_file` (overwrite).
+- **Zero-Local-Asset Cloud/Omni Voice Onboarding & Bilingual ASR Harness (`094cd72`)**:
+  - Added pure-Rust `EnergyVadBackend` fallback so cloud/Omni ASR (`openai-audio` / `omni-chat`) runs with zero local ONNX/VAD downloads, live zero-restart `VoicePipeline` hot-start from HUD Settings, DashScope Qwen-Omni + cloud ASR presets in HUD onboarding & `kv-dive init --asr-preset`, cloud-ASR `kv-dive doctor` verification, and reproducible `benchmarks/voice_asr_bench.py`.
+- **Unified Multi-Slow-Brain Persistence & Antigravity CLI Adapter (`3cde004`, `95d5bc0`)**:
+  - Added `WorkerSessionStore` (`worker-sessions.json`, `0600` atomic writes, 64-entry LRU, stale-session auto-recovery) and structured `ContextHandoff` across `DSH`, `Claude Code`, `Codex`, `Antigravity` (`agy`), `OpenCode`, and `Generic` adapters, plus `delegate_worker(new_session=true)` and `worker_jobs(action="reset_session")`.
+- **macOS HUD 2.0 & Tri-Platform CI Gate**:
+  - Wired `crates/kv-dive/src/mac/hud.rs` to the pure-Rust `kv_core::hud_hub::HudHub` localhost SSE panel (60-second onboarding, routines, undo, settings, confirmation gate) and added `macos-latest` (`arm64`) to `.github/workflows/ci.yml`.
+
+### Fixed
+
+- **Remote ASR Preview-Reuse & Bilingual Repair (`094cd72`)**:
+  - Bypassed local rolling-preview reuse when a remote ASR backend (`openai-audio` / `omni-chat`) is configured so cloud transcription is always invoked, and strengthened split-compound, stuttered-acronym, and phonetic-subsequence repair in `asr_repair.rs`.
+- **Windows 11 Live-Web & Spreadsheet Input (`094cd72`, `95d5bc0`)**:
+  - Excluded URLs, local paths, non-ASCII text, and browser shells (`about:blank` / `New Tab`) from `literal_keys` fallback in `paste_text`, parsed bare caret Ctrl shorthand (`^s`..`^z`), suppressed false uncommitted-formula hints when `send_keys` text ends with `\n`/`\t`, and fixed `CodexAdapter` resume `--skip-git-repo-check`.
+
 ## [0.3.2] - 2027-01-01
 
 Tri-platform prebuilt distribution (Windows x64 + Linux x64 + macOS Apple Silicon ARM64), one-command sanitized bug report diagnostics, and cross-app/file-dialog execution polish.
