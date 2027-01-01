@@ -409,6 +409,33 @@ pub struct AgentRunResult {
     pub calls: usize,
     pub steps: Vec<String>,
     pub metrics: AgentComplexMetrics,
+    pub error: Option<String>,
+}
+
+fn format_llm_call_error(url: &str, err_text: &str) -> String {
+    let label = if kv_client::is_loopback_url(url) {
+        "本地模型"
+    } else {
+        "云端模型"
+    };
+    let low = err_text.to_ascii_lowercase();
+    let hint = if low.contains("401")
+        || low.contains("403")
+        || low.contains("unauthorized")
+        || low.contains("api key")
+        || low.contains("invalid_api_key")
+    {
+        "（API Key 无效或无权限，请检查密钥或运行 `kv-dive init` 重新配置）"
+    } else if low.contains("connection refused")
+        || low.contains("tcp connect")
+        || low.contains("10061")
+        || low.contains("unreachable")
+    {
+        "（端点未启动或不可达，请运行 `kv-dive doctor` 检查，或用 `kv-dive init --preset deepseek` 切换云端 API）"
+    } else {
+        ""
+    };
+    format!("{}调用中断：{}{}", label, err_text, hint)
 }
 
 fn snapshot_complex_metrics(
@@ -920,6 +947,7 @@ impl AgentSession {
             calls,
             steps,
             metrics,
+            error: None,
         }
     }
     /// Repair conversation history after a mid-turn interrupt / steer so all completed
@@ -2082,8 +2110,9 @@ impl AgentSession {
                         continue;
                     }
                     self.reset();
+                    let err_str = e.to_string();
                     return AgentRunResult {
-                        reply: format!("本地模型调用中断：{}", e),
+                        reply: format_llm_call_error(&cfg.kvmem_url, &err_str),
                         calls,
                         steps,
                         metrics: snapshot_complex_metrics(
@@ -2091,6 +2120,7 @@ impl AgentSession {
                             &recovery_advisor,
                             &subgoal_tracker,
                         ),
+                        error: Some(err_str),
                     };
                 }
             };
@@ -2803,6 +2833,7 @@ impl AgentSession {
                             &recovery_advisor,
                             &subgoal_tracker,
                         ),
+                        error: None,
                     };
                 }
                 if consecutive_errors >= 5 {
@@ -2816,6 +2847,7 @@ impl AgentSession {
                             &recovery_advisor,
                             &subgoal_tracker,
                         ),
+                        error: None,
                     };
                 }
             } else {
@@ -5806,6 +5838,7 @@ impl AgentSession {
                                 &recovery_advisor,
                                 &subgoal_tracker,
                             ),
+                            error: None,
                         };
                     }
                     if consecutive_errors >= 5 {
@@ -5819,6 +5852,7 @@ impl AgentSession {
                                 &recovery_advisor,
                                 &subgoal_tracker,
                             ),
+                            error: None,
                         };
                     }
                     // Abort remaining calls in a sequential batch after any tool error,
@@ -6447,6 +6481,7 @@ impl AgentSession {
                     &recovery_advisor,
                     &subgoal_tracker,
                 ),
+                error: None,
             };
         }
 
@@ -6474,6 +6509,7 @@ impl AgentSession {
             calls,
             steps,
             metrics: snapshot_complex_metrics(&tiered_router, &recovery_advisor, &subgoal_tracker),
+            error: None,
         }
     }
 }
@@ -11617,5 +11653,19 @@ mod tests {
             "你中午吃啥",
             "（环境对话，已忽略，未执行操作。）"
         ));
+    }
+
+    #[test]
+    fn format_llm_call_error_distinguishes_cloud_local_auth_and_offline() {
+        let auth = format_llm_call_error("https://api.deepseek.com", "HTTP 401 Unauthorized");
+        assert!(auth.starts_with("云端模型调用中断："));
+        assert!(auth.contains("API Key"));
+
+        let offline = format_llm_call_error(
+            "http://127.0.0.1:18200",
+            "tcp connect error: Connection refused (os error 111)",
+        );
+        assert!(offline.starts_with("本地模型调用中断："));
+        assert!(offline.contains("kv-dive doctor"));
     }
 }

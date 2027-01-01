@@ -1688,9 +1688,12 @@
   function renderQuickSetupCardHtml(st, isMuted) {
     const epOk = !!st.endpoint_ok;
     const voiceOk = !!st.voice_available;
+    const hasHardwareMic = Array.isArray(st.available_mics) && st.available_mics.length > 0;
     const micLabel = voiceOk
       ? (st.active_mic_name || st.input_device || "系统默认麦克风")
-      : "未检测到麦克风（文字模式立即可用）";
+      : (hasHardwareMic
+          ? "未安装语音模型（文字模式立即可用）"
+          : "未检测到麦克风（文字模式立即可用）");
     const quickProviders = [
       { id: "kvmem", label: "KVMem 本地旗舰" },
       { id: "deepseek", label: "DeepSeek" },
@@ -2161,18 +2164,24 @@
           '</div>' +
           '<div class="pill-actions">' +
             (voiceOkPill ? renderMicMeterHtml(pillMuted, false) : '') +
-            '<button class="icon-btn' + (muted ? ' active-muted' : '') + '" data-act="mute" title="' + escHtml(micBtnTitle) + '">' + (muted ? ICONS.micOff : ICONS.mic) + '</button>' +
+            '<button class="icon-btn' + ((muted || !voiceOkPill) ? ' active-muted' : '') + '" data-act="mute" title="' + escHtml(micBtnTitle) + '">' + ((muted || !voiceOkPill) ? ICONS.micOff : ICONS.mic) + '</button>' +
             '<button class="icon-btn" data-act="open-drawer" title="展开详情">' + ICONS.chevDown + '</button>' +
           '</div>' +
         '</div>' +
         (snap.worker ? renderWorkerDock() : '');
     } else if (mode === "listen") {
-      const sub = snap.prompt || (snap.state === "transcribing" ? "整理指令中…" : (snap.detail || "请说出指令…"));
+      const isStarting = snap.state === "transcribing" && String(snap.label || "").includes("启动");
+      const listenBadgeCls = isStarting ? "ph-standby" : "ph-listen";
+      const listenBadgeTxt = isStarting ? "启动" : "监听";
+      const listenTitle = isStarting ? (snap.label || "KV-Dive 启动中") : calmTitle(snap.state, snap.label);
+      const sub = isStarting
+        ? (snap.detail || "正在连接端点…")
+        : (snap.prompt || (snap.state === "transcribing" ? "整理指令中…" : (snap.detail || "请说出指令…")));
       html =
         '<div class="listen-bar" data-drag="1">' +
-          renderMicMeterHtml(false, true) +
+          renderMicMeterHtml(isStarting, !isStarting) +
           '<div class="listen-copy" data-act="open-drawer">' +
-            '<div class="listen-label"><span class="state-chip ph-listen" style="margin-right:6px;">监听</span>' + escHtml(calmTitle(snap.state, snap.label)) + '</div>' +
+            '<div class="listen-label"><span class="state-chip ' + listenBadgeCls + '" style="margin-right:6px;">' + listenBadgeTxt + '</span>' + escHtml(listenTitle) + '</div>' +
             '<div class="listen-preview">' + escHtml(sub) + '</div>' +
           '</div>' +
           '<button class="icon-btn" data-act="open-drawer" title="展开详情">' + ICONS.chevDown + '</button>' +
@@ -3882,6 +3891,8 @@
     updateLiveElapsedBadges();
   }, 60);
 
+  let autoOpenedOnboarding = false;
+
   function connectSse() {
     const es = new EventSource("/api/events?token=" + encodeURIComponent(TOKEN));
     es.onopen = () => {
@@ -3895,6 +3906,24 @@
         const wasActive = snap.turn_active;
         snap = next;
         applyDockCornerFromSettings();
+        // Auto-open the 60s 3-step onboarding card once on first launch when no endpoint is ready,
+        // so zero-GPU strangers immediately see 1-click cloud presets instead of a hidden error pill.
+        if (
+          !autoOpenedOnboarding &&
+          snap.settings &&
+          !snap.settings.onboarding_done &&
+          snap.settings.endpoint_ok === false &&
+          snap.settings.endpoint_detail &&
+          snap.settings.endpoint_detail !== "检测中…" &&
+          !snap.drawer_open &&
+          !snap.turn_active &&
+          !snap.confirm &&
+          !snap.spotlight_open
+        ) {
+          autoOpenedOnboarding = true;
+          snap.drawer_open = true;
+          sendAction({ type: "drawer_changed", open: true });
+        }
         if (snap.turn_active && typeof snap.elapsed_ms === "number") {
           turnStartWallMs = Date.now() - snap.elapsed_ms;
         } else if (!snap.turn_active) {

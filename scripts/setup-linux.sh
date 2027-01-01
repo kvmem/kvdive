@@ -35,7 +35,7 @@ Usage: bash scripts/setup-linux.sh [OPTIONS]
 Options:
   --mirror                Prefer China-friendly mirror (hf-mirror.com) for VAD/ASR models
   --skip-voice            Skip downloading voice assets (~252 MB); Alt+Space text mode still works
-  --preset NAME           Provider preset: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem
+  --preset NAME           Provider preset: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o
   --endpoint-url URL      Multimodal LLM base URL (default: http://127.0.0.1:18200)
   --api-mode MODE         Wire protocol: openai_compatible (default), openai_responses, or anthropic_messages
   --model NAME            Model ID sent to the endpoint (default: qwen4-35b-a3b)
@@ -93,7 +93,19 @@ if [[ -n "$PRESET" ]]; then
       : "${MODEL:=openai/gpt-4o}"
       : "${API_KEY:=${OPENROUTER_API_KEY:-}}"
       ;;
-    deepseek)
+    gemini|google|aistudio)
+      : "${ENDPOINT_URL:=https://generativelanguage.googleapis.com/v1beta/openai}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=gemini-2.5-flash}"
+      : "${API_KEY:=${GEMINI_API_KEY:-}}"
+      ;;
+    zhipu|glm|bigmodel)
+      : "${ENDPOINT_URL:=https://open.bigmodel.cn/api/paas/v4}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=glm-4v-flash}"
+      : "${API_KEY:=${ZHIPU_API_KEY:-}}"
+      ;;
+    deepseek|ds)
       : "${ENDPOINT_URL:=https://api.deepseek.com}"
       : "${API_MODE:=openai_compatible}"
       : "${MODEL:=deepseek-chat}"
@@ -109,13 +121,18 @@ if [[ -n "$PRESET" ]]; then
       : "${API_MODE:=openai_compatible}"
       : "${MODEL:=local-vlm}"
       ;;
+    minicpm-o|minicpm)
+      : "${ENDPOINT_URL:=http://127.0.0.1:18088}"
+      : "${API_MODE:=openai_compatible}"
+      : "${MODEL:=minicpm-o-5.5}"
+      ;;
     kvmem|local)
       : "${ENDPOINT_URL:=http://127.0.0.1:18200}"
       : "${API_MODE:=openai_compatible}"
       : "${MODEL:=qwen4-35b-a3b}"
       ;;
     *)
-      echo "Unknown --preset '$PRESET'. Expected: openai, anthropic, dashscope, openrouter, deepseek, ollama, llama-server, kvmem" >&2
+      echo "Unknown --preset '$PRESET'. Expected: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o" >&2
       exit 2
       ;;
   esac

@@ -922,7 +922,11 @@ impl EngineConfig {
         let api_mode = LlmApiMode::from_env();
         let api_key = kv_client::api_key_env_vars_for_endpoint(&kvmem_url, api_mode)
             .into_iter()
-            .find_map(|key| std::env::var(key).ok().filter(|s| !s.trim().is_empty()));
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty() && !kv_client::is_unexpanded_env_placeholder(s))
+            });
         let visual_max_edge = std::env::var("DIVE_VISUAL_MAX_EDGE")
             .ok()
             .and_then(|v| v.parse().ok())

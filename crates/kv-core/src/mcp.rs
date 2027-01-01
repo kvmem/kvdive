@@ -466,20 +466,22 @@ impl McpServer {
                 } else {
                     0.0
                 };
-                mcp_tool_json(
-                    json!({
-                        "ok": !out.cancelled,
-                        "reply": out.reply,
-                        "route": out.route,
-                        "elapsed_ms": out.elapsed_ms,
-                        "ttfa_ms": out.ttfa_ms,
-                        "kv_hit_pct": kv_hit_pct,
-                        "steps": out.steps,
-                        "verify": out.verify,
-                        "cancelled": out.cancelled,
-                    }),
-                    false,
-                )
+                let failed = out.cancelled || out.error.is_some();
+                let mut payload = json!({
+                    "ok": !failed,
+                    "reply": out.reply,
+                    "route": out.route,
+                    "elapsed_ms": out.elapsed_ms,
+                    "ttfa_ms": out.ttfa_ms,
+                    "kv_hit_pct": kv_hit_pct,
+                    "steps": out.steps,
+                    "verify": out.verify,
+                    "cancelled": out.cancelled,
+                });
+                if let Some(ref err) = out.error {
+                    payload["error"] = json!(err);
+                }
+                mcp_tool_json(payload, out.error.is_some())
             }
             "list_windows" => {
                 let fg_only = args
@@ -494,6 +496,7 @@ impl McpServer {
                             .map(|w| {
                                 json!({
                                     "id": w.id,
+                                    "window_id": w.id,
                                     "pid": w.pid,
                                     "app": w.uwp.as_deref().unwrap_or(&w.name),
                                     "title": w.title,

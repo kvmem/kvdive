@@ -518,7 +518,20 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
     let audio_dir = find_audio_dir();
     let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
         .with_api_key(cfg.api_key.clone());
-    let kv_ok = kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false);
+    let probe_res = kv.probe_health(Duration::from_secs(3)).await;
+    let kv_ok = matches!(probe_res, Ok(true));
+    let kv_status_label = match &probe_res {
+        Ok(true) => "OK".to_string(),
+        Ok(false) => "UNREACHABLE".to_string(),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("401") || msg.contains("403") {
+                format!("AUTH FAILED ({})", msg)
+            } else {
+                "UNREACHABLE".to_string()
+            }
+        }
+    };
     let caps = if kv_ok {
         kv.probe_capabilities().await
     } else {
@@ -569,7 +582,7 @@ pub async fn run_check(cfg: &EngineConfig) -> Result<()> {
         "  LLM Endpoint ({} · {}): {}",
         cfg.kvmem_url,
         cfg.api_mode.display_label(),
-        if kv_ok { "OK" } else { "UNREACHABLE" }
+        kv_status_label
     );
     println!(
         "  KVMem Co-Design: {}",
@@ -804,10 +817,11 @@ pub fn apply_prefs_to_config(mut cfg: EngineConfig, prefs: &Preferences) -> Engi
     // Re-evaluate endpoint/mode-scoped API key env vars in case `kvmemUrl` or `apiMode`
     // came from settings.json, falling back to persisted `prefs.api_key` only when unset.
     let mode_key_vars = kv_client::api_key_env_vars_for_endpoint(&cfg.kvmem_url, cfg.api_mode);
-    if let Some(env_key) = mode_key_vars
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-    {
+    if let Some(env_key) = mode_key_vars.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.trim().is_empty() && !kv_client::is_unexpanded_env_placeholder(v))
+    }) {
         cfg.api_key = Some(env_key);
     } else if let Some(ref raw_key) = prefs.api_key {
         if let Some(plain) = platform_unprotect_secret(raw_key) {
@@ -2027,22 +2041,31 @@ pub async fn run_chat_mode(
     let warm_ms = engine.warm().await;
     let ep_ok = settings_ctx.probe_endpoint(&engine).await;
     settings_ctx.sync_to_hud(&engine, &hud, None);
-    let caps = engine.capabilities().await;
+    let caps = if ep_ok {
+        engine.capabilities().await
+    } else {
+        Default::default()
+    };
     let proxy_info = engine
         .worker_proxy_url()
         .await
         .map(|u| format!("，慢脑让路代理={}", u))
         .unwrap_or_default();
-    println!(
-        "KV-Dive 全双工终端模式就绪（预热 {}ms，KVMem 协同={}{}）",
-        warm_ms,
-        if caps.has_codesign() { "ON" } else { "STOCK" },
-        proxy_info
-    );
-    println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；输入 /quit、exit 或空行退出。");
     if ep_ok {
+        println!(
+            "KV-Dive 全双工终端模式就绪（预热 {}ms，KVMem 协同={}{}）",
+            warm_ms,
+            if caps.has_codesign() { "ON" } else { "STOCK" },
+            proxy_info
+        );
+        println!("直接输入指令回车执行；执行中输入「停」立即打断或输入新指令中途改口；输入 :prewarm 预填当前屏幕；输入 /quit、exit 或空行退出。");
         hud_state(&hud, "ready", "KV-Dive 就绪", "等待指令…");
     } else {
+        println!(
+            "[警告] 模型端点未连接（{} · {}）。请先运行 `kv-dive init --preset deepseek`（或 gemini/zhipu/openai/ollama），或在右上角 HUD 引导卡/设置页配置端点；输入 /quit 退出。",
+            engine.current_kvmem_url(),
+            settings_ctx.endpoint_detail
+        );
         hud_state(&hud, "error", "模型端点未连接", &settings_ctx.endpoint_detail);
     }
 
@@ -2566,51 +2589,60 @@ pub async fn run_mic_mode(
 
     let ep_ok = settings_ctx.probe_endpoint(&engine).await;
     settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
-    let caps = engine.capabilities().await;
+    let caps = if ep_ok {
+        engine.capabilities().await
+    } else {
+        Default::default()
+    };
     let proxy_info = engine
         .worker_proxy_url()
         .await
         .map(|u| format!("，慢脑让路代理={}", u))
         .unwrap_or_default();
-    if let Some(ref v) = voice {
-        let mode_hint = match settings_ctx.voice_mode.as_str() {
-            "session" => match settings_ctx.ptt_key_label.as_deref() {
-                Some(k) => format!(
-                    "当前待命：按住 {} 即说即发，或轻按 Alt+V（/点胶囊麦克风）开启连续语音，说完说「结束语音/休眠」退出",
-                    k
-                ),
-                None => "当前已待命，轻按 Alt+V（或点胶囊麦克风）开启连续语音，说完可语音说「结束语音/休眠」退出".into(),
-            },
-            "ptt" => format!("按住 {} 说话，松开执行", settings_ctx.ptt_release_hint()),
-            _ => "直接说话即可控制电脑".into(),
-        };
-        let echo_label = if settings_ctx.echo_bypass_headphones {
-            format!("{}(耳机自动旁路)", settings_ctx.echo_suppress)
-        } else {
-            settings_ctx.echo_suppress.clone()
-        };
-        println!(
-            "就绪（预热 {}ms，ASR={}，模式={}，回声抑制={}，KVMem 协同={}{}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+S 紧急停止；直接按回车退出。",
-            warm_ms,
-            v.backend_name(),
-            settings_ctx.voice_mode,
-            echo_label,
-            if caps.has_codesign() { "ON" } else { "STOCK" },
-            proxy_info,
-            if omni_direct_audio { "，Qwen-Omni 直接音频" } else { "" },
-            mode_hint
-        );
-    } else {
-        println!(
-            "就绪（预热 {}ms，仅文字模式，KVMem 协同={}{}）！按 Alt+Space 呼出快捷指令栏或直接在此输入指令；Alt+Shift+S 紧急停止；直接按回车退出。",
-            warm_ms,
-            if caps.has_codesign() { "ON" } else { "STOCK" },
-            proxy_info
-        );
-    }
     if ep_ok {
+        if let Some(ref v) = voice {
+            let mode_hint = match settings_ctx.voice_mode.as_str() {
+                "session" => match settings_ctx.ptt_key_label.as_deref() {
+                    Some(k) => format!(
+                        "当前待命：按住 {} 即说即发，或轻按 Alt+V（/点胶囊麦克风）开启连续语音，说完说「结束语音/休眠」退出",
+                        k
+                    ),
+                    None => "当前已待命，轻按 Alt+V（或点胶囊麦克风）开启连续语音，说完可语音说「结束语音/休眠」退出".into(),
+                },
+                "ptt" => format!("按住 {} 说话，松开执行", settings_ctx.ptt_release_hint()),
+                _ => "直接说话即可控制电脑".into(),
+            };
+            let echo_label = if settings_ctx.echo_bypass_headphones {
+                format!("{}(耳机自动旁路)", settings_ctx.echo_suppress)
+            } else {
+                settings_ctx.echo_suppress.clone()
+            };
+            println!(
+                "就绪（预热 {}ms，ASR={}，模式={}，回声抑制={}，KVMem 协同={}{}{}）！{}；Alt+Space 快捷指令栏；Alt+Shift+S 紧急停止；直接按回车退出。",
+                warm_ms,
+                v.backend_name(),
+                settings_ctx.voice_mode,
+                echo_label,
+                if caps.has_codesign() { "ON" } else { "STOCK" },
+                proxy_info,
+                if omni_direct_audio { "，Qwen-Omni 直接音频" } else { "" },
+                mode_hint
+            );
+        } else {
+            println!(
+                "就绪（预热 {}ms，仅文字模式，KVMem 协同={}{}）！按 Alt+Space 呼出快捷指令栏或直接在此输入指令；Alt+Shift+S 紧急停止；直接按回车退出。",
+                warm_ms,
+                if caps.has_codesign() { "ON" } else { "STOCK" },
+                proxy_info
+            );
+        }
         settings_ctx.sync_idle_hud(&hud, voice.as_ref());
     } else {
+        println!(
+            "[警告] 模型端点未连接（{} · {}）。请先在右上角 60 秒引导卡中选云端预设（DeepSeek / Gemini / 智谱 / OpenAI）或运行 `kv-dive init --preset deepseek`；直接按回车退出。",
+            engine.current_kvmem_url(),
+            settings_ctx.endpoint_detail
+        );
         hud_state(
             &hud,
             "error",

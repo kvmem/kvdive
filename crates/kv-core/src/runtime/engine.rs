@@ -358,6 +358,8 @@ pub struct TurnOutcome {
     pub codesign_active: bool,
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default)]
     pub turn_mode: String,
     #[serde(default)]
@@ -967,7 +969,13 @@ impl DesktopEngine {
         let cfg = self.effective_cfg();
         let mode_snapshot = cfg.effective_fast_route_mode();
         let _ = self.ensure_worker_proxy().await;
-        let _ = self.kv.probe_capabilities().await;
+        let (_caps, loopback_refused) = self.kv.probe_capabilities_checked().await;
+        // When a local loopback port explicitly refuses TCP connection (e.g. zero-GPU user
+        // launching KV-Dive before starting local KVMem or configuring a cloud preset), skip
+        // redundant lane prewarms instead of burning 25-40s of Windows TCP SYN retries.
+        if loopback_refused {
+            return t0.elapsed().as_millis() as u64;
+        }
         let fast_cancel = CancellationToken::new();
         {
             let mut slot = self.fast_warm_cancel.lock().await;
@@ -1747,6 +1755,7 @@ impl DesktopEngine {
                             elapsed_ms: t0.elapsed().as_millis() as u64,
                             prewarm_hit,
                             cancelled: cancel.is_cancelled(),
+                            error: ares.error,
                             turn_mode: classified.mode.as_str().into(),
                             tier_fast_calls: ares.metrics.tier_fast_calls,
                             tier_strong_calls: ares.metrics.tier_strong_calls,
@@ -1812,6 +1821,7 @@ impl DesktopEngine {
                     elapsed_ms: t0.elapsed().as_millis() as u64,
                     prewarm_hit,
                     cancelled: cancel.is_cancelled(),
+                    error: ares.error,
                     turn_mode: classified.mode.as_str().into(),
                     tier_fast_calls: ares.metrics.tier_fast_calls,
                     tier_strong_calls: ares.metrics.tier_strong_calls,

@@ -107,6 +107,40 @@ fn extract_url_host(url: &str) -> &str {
     }
 }
 
+/// Returns true when `raw` looks like an unexpanded environment variable placeholder
+/// (such as `${OPENAI_API_KEY}`, `$DEEPSEEK_API_KEY`, or `%OPENAI_API_KEY%`) rather
+/// than a real credential value.
+///
+/// MCP hosts that do not interpolate `${...}` inside static env maps pass these literal
+/// strings to child processes; filtering them out prevents overriding a valid encrypted
+/// API key already persisted in `settings.json`.
+pub fn is_unexpanded_env_placeholder(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if let Some(inner) = t.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    if let Some(inner) = t.strip_prefix('%').and_then(|s| s.strip_suffix('%')) {
+        return !inner.is_empty()
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    }
+    if let Some(rest) = t.strip_prefix('$') {
+        return !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && rest.chars().any(|c| c.is_ascii_uppercase());
+    }
+    false
+}
+
 /// Returns true when `url` targets a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`).
 /// Loopback calls bypass system HTTP proxies so local KVMem/llama-server never gets
 /// hijacked by Clash/corporate proxies, while remote cloud APIs honor `HTTPS_PROXY`.
@@ -349,6 +383,18 @@ mod tests {
         let cut = truncate_utf8(&zh, 500);
         assert!(cut.len() <= 500);
         assert!(zh.starts_with(cut));
+    }
+
+    #[test]
+    fn detects_unexpanded_env_placeholders() {
+        assert!(is_unexpanded_env_placeholder("${DEEPSEEK_API_KEY}"));
+        assert!(is_unexpanded_env_placeholder("  ${OPENAI_API_KEY}  "));
+        assert!(is_unexpanded_env_placeholder("$ANTHROPIC_API_KEY"));
+        assert!(is_unexpanded_env_placeholder("%KVMEM_API_KEY%"));
+        assert!(!is_unexpanded_env_placeholder(""));
+        assert!(!is_unexpanded_env_placeholder("sk-live-1234567890"));
+        assert!(!is_unexpanded_env_placeholder("$not_all_caps"));
+        assert!(!is_unexpanded_env_placeholder("${bad-name}"));
     }
 
     #[test]

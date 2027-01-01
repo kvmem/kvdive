@@ -219,7 +219,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
             let _ = engine.warm().await;
         }
         let outcome = engine.run(&spoken).await;
-        if !outcome.cancelled && !outcome.steps.is_empty() {
+        if outcome.error.is_none() && !outcome.cancelled && !outcome.steps.is_empty() {
             let rec = kv_core::routine::LastRunRecord {
                 spoken: spoken.clone(),
                 reply: outcome.reply.clone(),
@@ -231,6 +231,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
             let _ = kv_core::routine::save_last_run(&rec);
         }
         println!("{}", serde_json::to_string_pretty(&outcome)?);
+        if outcome.error.is_some() {
+            std::process::exit(1);
+        }
         return Ok(());
     }
 

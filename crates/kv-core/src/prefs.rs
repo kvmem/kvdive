@@ -754,18 +754,24 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
 
 pub fn load_preferences(base_dir: Option<&Path>) -> Preferences {
     let mut candidates = Vec::new();
-    if let Some(explicit) = std::env::var_os("KVDIVE_SETTINGS").filter(|v| !v.is_empty()) {
-        if base_dir.is_none() {
-            candidates.push(PathBuf::from(explicit));
-        }
-    }
-    let dirs = match base_dir {
-        Some(d) => vec![PathBuf::from(d)],
-        None => default_settings_dirs(),
+    let explicit_override = if base_dir.is_none() {
+        std::env::var_os("KVDIVE_SETTINGS").filter(|v| !v.is_empty())
+    } else {
+        None
     };
-    for dir in dirs {
-        candidates.push(dir.join("KV-Dive.settings.json"));
-        candidates.push(dir.join("settings.json"));
+    if let Some(explicit) = explicit_override {
+        // When `KVDIVE_SETTINGS` is explicitly configured, treat it as the sole settings
+        // target rather than silently falling back to the default user profile if missing.
+        candidates.push(PathBuf::from(explicit));
+    } else {
+        let dirs = match base_dir {
+            Some(d) => vec![PathBuf::from(d)],
+            None => default_settings_dirs(),
+        };
+        for dir in dirs {
+            candidates.push(dir.join("KV-Dive.settings.json"));
+            candidates.push(dir.join("settings.json"));
+        }
     }
     let mut first_parse_error: Option<(PathBuf, String)> = None;
     for path in candidates {

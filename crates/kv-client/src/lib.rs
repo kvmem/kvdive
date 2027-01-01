@@ -23,5 +23,6 @@ pub use presets::{
     PROVIDER_PRESETS,
 };
 pub use protocol::{
-    is_direct_local_or_private_url, is_loopback_url, join_endpoint_url, truncate_utf8, LlmApiMode,
+    is_direct_local_or_private_url, is_loopback_url, is_unexpanded_env_placeholder,
+    join_endpoint_url, truncate_utf8, LlmApiMode,
 };

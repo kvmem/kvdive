@@ -2,8 +2,8 @@ use crate::anthropic;
 use crate::omni::{self, AudioChunk};
 use crate::openai_responses;
 use crate::protocol::{
-    extract_error_message, is_direct_local_or_private_url, join_endpoint_url, truncate_utf8,
-    LlmApiMode,
+    extract_error_message, is_direct_local_or_private_url, is_loopback_url, join_endpoint_url,
+    truncate_utf8, LlmApiMode,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -751,6 +751,7 @@ impl KvMemClient {
     pub async fn probe_health(&self, timeout: Duration) -> Result<bool> {
         let mode = self.api_mode();
         let http = self.http_client();
+        let loopback = is_loopback_url(&self.base_url());
         match mode {
             LlmApiMode::AnthropicMessages => {
                 let resp = self
@@ -771,19 +772,25 @@ impl KvMemClient {
                 return Ok(false);
             }
             LlmApiMode::OpenAiResponses => {
-                if let Ok(resp) = self
+                match self
                     .apply_auth(mode, http.get(self.endpoint_url("/v1/models")))
                     .timeout(timeout)
                     .send()
                     .await
                 {
-                    let st = resp.status();
-                    if st.is_success() {
-                        return Ok(true);
+                    Ok(resp) => {
+                        let st = resp.status();
+                        if st.is_success() {
+                            return Ok(true);
+                        }
+                        if st.as_u16() == 401 || st.as_u16() == 403 {
+                            return Err(anyhow!("API key rejected (HTTP {})", st.as_u16()));
+                        }
                     }
-                    if st.as_u16() == 401 || st.as_u16() == 403 {
-                        return Err(anyhow!("API key rejected (HTTP {})", st.as_u16()));
+                    Err(e) if loopback && e.is_connect() => {
+                        return Err(anyhow!("Local endpoint {} unreachable: {}", self.base_url(), e));
                     }
+                    Err(_) => {}
                 }
                 let resp = self
                     .apply_auth(mode, http.get(self.endpoint_url("/health")))
@@ -796,15 +803,22 @@ impl KvMemClient {
             LlmApiMode::OpenAiCompatible => {}
         }
 
-        if let Ok(resp) = self
+        match self
             .apply_auth(mode, http.get(self.endpoint_url("/health")))
             .timeout(timeout)
             .send()
             .await
         {
-            if resp.status().is_success() {
-                return Ok(true);
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    return Ok(true);
+                }
             }
+            Err(e) if loopback && e.is_connect() => {
+                // Fast-fail on dead local port so Windows (~2s/SYN) never repeats 3× sequential probes.
+                return Err(anyhow!("Local endpoint {} unreachable: {}", self.base_url(), e));
+            }
+            Err(_) => {}
         }
         if let Ok(resp) = self
             .apply_auth(mode, http.get(self.endpoint_url("/v1/models")))
@@ -848,45 +862,59 @@ impl KvMemClient {
     /// Probe `/v1/kv/capabilities` once to auto-detect KVMem full-duplex co-design
     /// support (`kv_priority`, `prefill_only`, `/v1/kv/interrupt`, pin registry).
     /// Stock KVMem and standard OpenAI endpoints return 404 and degrade cleanly.
-    pub async fn probe_capabilities(&self) -> ServerCapabilities {
+    /// Probe `/v1/kv/capabilities` once and also report whether a loopback TCP connect
+    /// was explicitly refused (`connect_refused == true`), allowing startup warmup to skip
+    /// redundant dead-port lane prewarms without issuing any extra TCP/HTTP requests.
+    pub async fn probe_capabilities_checked(&self) -> (ServerCapabilities, bool) {
         if !self.enabled || !self.api_mode().supports_kvmem_extensions() {
-            return ServerCapabilities {
-                probed: true,
-                ..Default::default()
-            };
+            return (
+                ServerCapabilities {
+                    probed: true,
+                    ..Default::default()
+                },
+                false,
+            );
         }
         {
             let st = self.state.lock().await;
             if st.caps.probed {
-                return st.caps.clone();
+                return (st.caps.clone(), false);
             }
         }
         let mut caps = ServerCapabilities::default();
         let http = self.http_client();
+        let loopback = is_loopback_url(&self.base_url());
         let mut caps_answered = false;
         for (attempt, timeout_ms) in [(0usize, 2500u64), (1usize, 4000u64)] {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            if let Ok(resp) = http
+            match http
                 .get(self.endpoint_url("/v1/kv/capabilities"))
                 .header("authorization", self.auth_header())
                 .timeout(Duration::from_millis(timeout_ms))
                 .send()
                 .await
             {
-                let status = resp.status();
-                if status.is_server_error() {
-                    continue;
-                }
-                caps_answered = true;
-                caps.probed = true;
-                if status.is_success() {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        apply_capabilities_json(&v, &mut caps);
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_server_error() {
+                        continue;
                     }
+                    caps_answered = true;
+                    caps.probed = true;
+                    if status.is_success() {
+                        if let Ok(v) = resp.json::<Value>().await {
+                            apply_capabilities_json(&v, &mut caps);
+                        }
+                    }
+                    break;
                 }
-                break;
+                Err(e) if loopback && e.is_connect() => {
+                    // Nothing is listening on this local port; skip retries, `/metrics`, and `/health`.
+                    return (caps, true);
+                }
+                Err(_) => {}
             }
         }
         // Probe `/metrics` for KVMem deployments that expose engine telemetry
@@ -933,7 +961,11 @@ impl KvMemClient {
             let mut st = self.state.lock().await;
             st.caps = caps.clone();
         }
-        caps
+        (caps, false)
+    }
+
+    pub async fn probe_capabilities(&self) -> ServerCapabilities {
+        self.probe_capabilities_checked().await.0
     }
 
     pub async fn capabilities(&self) -> ServerCapabilities {

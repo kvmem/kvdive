@@ -336,27 +336,39 @@ pub async fn run_init(
     let probe_key = resolved.api_key.clone().or_else(|| cfg.api_key.clone());
     let kv = KvMemClient::new_with_api_mode(probe_url, true, false, probe_mode)
         .with_api_key(probe_key);
-    if kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false) {
-        let caps = kv.probe_capabilities().await;
-        if caps.has_codesign() {
+    match kv.probe_health(Duration::from_secs(3)).await {
+        Ok(true) => {
+            let caps = kv.probe_capabilities().await;
+            if caps.has_codesign() {
+                println!(
+                    "  [OK] LLM endpoint ({}) reachable — KVMem Full-Duplex Co-Design v{} active!",
+                    probe_url, caps.codesign_version
+                );
+            } else {
+                println!(
+                    "  [OK] LLM endpoint ({}) reachable ({} mode).",
+                    probe_url,
+                    probe_mode.display_label()
+                );
+            }
+        }
+        Err(e) if e.to_string().contains("401") || e.to_string().contains("403") => {
             println!(
-                "  [OK] LLM endpoint ({}) reachable — KVMem Full-Duplex Co-Design v{} active!",
-                probe_url, caps.codesign_version
+                "  [WARN] LLM endpoint ({} · {}) rejected API key: {}",
+                probe_url,
+                probe_mode.display_label(),
+                e
             );
-        } else {
+            println!("         Tip: double-check your API key and re-run `kv-dive init --preset <provider> --api-key <KEY> --force`.");
+        }
+        _ => {
             println!(
-                "  [OK] LLM endpoint ({}) reachable ({} mode).",
+                "  [WARN] LLM endpoint ({} · {}) is not reachable yet.",
                 probe_url,
                 probe_mode.display_label()
             );
+            println!("         Tip: run `kv-dive init --preset deepseek` / `gemini` / `zhipu` / `openai` / `ollama` for zero-GPU cloud or local setup.");
         }
-    } else {
-        println!(
-            "  [WARN] LLM endpoint ({} · {}) is not reachable yet.",
-            probe_url,
-            probe_mode.display_label()
-        );
-        println!("         Tip: run `kv-dive init --preset gemini` / `zhipu` / `deepseek` / `openai` / `ollama` for free-tier cloud or local setup.");
     }
 
     // Check optional local voice assets
@@ -507,7 +519,7 @@ fn mcp_next_steps(client: McpClientKind, target: &Path) -> Vec<String> {
         ],
         McpClientKind::Cursor => vec![
             format!("Verify `kv-dive` in {}", target.display()),
-            "Restart Cursor (or reload MCP servers in Settings -> MCP) and verify the 16 kv-dive tools appear".into(),
+            "Restart Cursor (or reload MCP servers in Settings -> MCP) and verify the 18 kv-dive tools appear".into(),
             "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
         ],
         McpClientKind::Windsurf => vec![
@@ -564,22 +576,27 @@ pub(crate) fn render_codex_mcp_toml_block(exe_path: &str, cfg: &EngineConfig) ->
         "[mcp_servers.kv-dive]".to_string(),
         format!("command = {}", toml_quote(exe_path)),
         r#"args = ["--mcp"]"#.to_string(),
-        String::new(),
-        "[mcp_servers.kv-dive.env]".to_string(),
-        format!("KVMEM_URL = {}", toml_quote(&cfg.kvmem_url)),
-        format!("KVMEM_MODEL = {}", toml_quote(&cfg.model)),
     ];
-    if cfg.api_mode != LlmApiMode::OpenAiCompatible {
-        lines.push(format!("DIVE_API_MODE = {}", toml_quote(cfg.api_mode.as_str())));
-    }
     if !is_loopback_endpoint_url(&cfg.kvmem_url) {
         let key_var = infer_provider_preset(&cfg.kvmem_url, cfg.api_mode)
             .and_then(|p| p.api_key_env)
             .unwrap_or("KVMEM_API_KEY");
-        lines.push(format!(
-            "KVMEM_API_KEY = {}",
-            toml_quote(&format!("${{{}}}", key_var))
-        ));
+        // Codex forwards host environment variables via `env_vars = [...]` and does NOT
+        // interpolate `${VAR}` inside `[mcp_servers.*.env]`. Forwarding avoids passing a
+        // literal placeholder that would override a DPAPI/0600 key stored in settings.json.
+        let mut forwarded = vec!["KVMEM_API_KEY"];
+        if key_var != "KVMEM_API_KEY" {
+            forwarded.push(key_var);
+        }
+        let quoted: Vec<String> = forwarded.into_iter().map(toml_quote).collect();
+        lines.push(format!("env_vars = [{}]", quoted.join(", ")));
+    }
+    lines.push(String::new());
+    lines.push("[mcp_servers.kv-dive.env]".to_string());
+    lines.push(format!("KVMEM_URL = {}", toml_quote(&cfg.kvmem_url)));
+    lines.push(format!("KVMEM_MODEL = {}", toml_quote(&cfg.model)));
+    if cfg.api_mode != LlmApiMode::OpenAiCompatible {
+        lines.push(format!("DIVE_API_MODE = {}", toml_quote(cfg.api_mode.as_str())));
     }
     lines.push(r#"DIVE_CONFIRM_GATE = "1""#.to_string());
     lines.join("\n")
@@ -1066,43 +1083,67 @@ pub async fn run_doctor(cfg: &EngineConfig, audio_dir: &Path, json_out: bool) ->
         .unwrap_or("custom");
     let kv = KvMemClient::new_with_api_mode(&cfg.kvmem_url, true, false, cfg.api_mode)
         .with_api_key(cfg.api_key.clone());
-    if kv.probe_health(Duration::from_secs(3)).await.unwrap_or(false) {
-        let caps = kv.probe_capabilities().await;
-        let vis_ok = caps.vision_supported();
-        checks.push(DoctorCheck {
-            id: "llm_endpoint".into(),
-            status: if vis_ok { "ok".into() } else { "warn".into() },
-            summary: format!(
-                "{} reachable (provider={}, api_mode={}, model={}, codesign=v{}, prefill_only={}, interrupt={}, vision_preencode={}, vision={})",
-                cfg.kvmem_url,
-                provider_lbl,
-                cfg.api_mode.as_str(),
-                cfg.model,
-                caps.codesign_version,
-                caps.prefill_only,
-                caps.server_interrupt,
-                caps.vision_preencode,
-                vis_ok
-            ),
-            fix: if vis_ok {
-                None
-            } else {
-                Some("Enable multimodal vision (--vision-worker + --mmproj) or switch to a cloud vision preset via `kv-dive init --preset openai`".into())
-            },
-        });
-    } else {
-        checks.push(DoctorCheck {
-            id: "llm_endpoint".into(),
-            status: "fail".into(),
-            summary: format!(
-                "LLM endpoint {} unreachable (provider={}, api_mode={}, model={})",
-                cfg.kvmem_url,
-                provider_lbl,
-                cfg.api_mode.as_str(),
-                cfg.model
-            ),
-            fix: Some("Run `kv-dive init --preset openai` (or `anthropic` / `dashscope` / `ollama`) for zero-GPU cloud setup, or start local KVMem on 127.0.0.1:18200".into()),
-        });
+    match kv.probe_health(Duration::from_secs(3)).await {
+        Ok(true) => {
+            let caps = kv.probe_capabilities().await;
+            let vis_ok = caps.vision_supported();
+            checks.push(DoctorCheck {
+                id: "llm_endpoint".into(),
+                status: if vis_ok { "ok".into() } else { "warn".into() },
+                summary: format!(
+                    "{} reachable (provider={}, api_mode={}, model={}, codesign=v{}, prefill_only={}, interrupt={}, vision_preencode={}, vision={})",
+                    cfg.kvmem_url,
+                    provider_lbl,
+                    cfg.api_mode.as_str(),
+                    cfg.model,
+                    caps.codesign_version,
+                    caps.prefill_only,
+                    caps.server_interrupt,
+                    caps.vision_preencode,
+                    vis_ok
+                ),
+                fix: if vis_ok {
+                    None
+                } else {
+                    Some("Enable multimodal vision (--vision-worker + --mmproj) or switch to a cloud vision preset via `kv-dive init --preset deepseek`".into())
+                },
+            });
+        }
+        Err(e) if e.to_string().contains("401") || e.to_string().contains("403") => {
+            let key_env = infer_provider_preset(&cfg.kvmem_url, cfg.api_mode)
+                .and_then(|p| p.api_key_env)
+                .unwrap_or("KVMEM_API_KEY");
+            checks.push(DoctorCheck {
+                id: "llm_endpoint".into(),
+                status: "fail".into(),
+                summary: format!(
+                    "LLM endpoint {} rejected API key ({}) (provider={}, api_mode={}, model={})",
+                    cfg.kvmem_url,
+                    e,
+                    provider_lbl,
+                    cfg.api_mode.as_str(),
+                    cfg.model
+                ),
+                fix: Some(format!(
+                    "Verify your API key (`{}` / `KVMEM_API_KEY`) or re-run `kv-dive init --preset {} --api-key <YOUR_KEY> --force`",
+                    key_env, provider_lbl
+                )),
+            });
+        }
+        _ => {
+            checks.push(DoctorCheck {
+                id: "llm_endpoint".into(),
+                status: "fail".into(),
+                summary: format!(
+                    "LLM endpoint {} unreachable (provider={}, api_mode={}, model={})",
+                    cfg.kvmem_url,
+                    provider_lbl,
+                    cfg.api_mode.as_str(),
+                    cfg.model
+                ),
+                fix: Some("Run `kv-dive init --preset deepseek` (or `gemini` / `zhipu` / `openai` / `anthropic` / `dashscope` / `ollama`) for zero-GPU cloud setup, or start local KVMem on 127.0.0.1:18200".into()),
+            });
+        }
     }
 
     // 3b. Optional dual-model fast-tier endpoint probe (Issue #17)
@@ -2401,7 +2442,10 @@ mod tests {
         assert!(!target.exists());
         assert!(dry.merged_content.contains("[mcp_servers.kv-dive]"));
         assert!(dry.merged_content.contains("DIVE_API_MODE = \"openai_responses\""));
-        assert!(dry.merged_content.contains("KVMEM_API_KEY = \"${OPENAI_API_KEY}\""));
+        assert!(dry
+            .merged_content
+            .contains("env_vars = [\"KVMEM_API_KEY\", \"OPENAI_API_KEY\"]"));
+        assert!(!dry.merged_content.contains("${OPENAI_API_KEY}"));
 
         // 2. Fresh write
         let created = install_mcp_config_to_path(
