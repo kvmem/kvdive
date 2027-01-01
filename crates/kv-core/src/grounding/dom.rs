@@ -910,7 +910,7 @@ mod tests {
                         mock_ws_accept_header()
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
-                    let mut ws_in = [0u8; 8192];
+                    let mut ws_in = [0u8; 32768];
                     let _ = sock.read(&mut ws_in).await;
                     let payload = json!({
                         "id": 1,
@@ -937,6 +937,13 @@ mod tests {
                     let _ = sock
                         .write_all(&encode_ws_server_text(payload.as_bytes()))
                         .await;
+                    // Drain client close frame before dropping socket so Windows TCP does not
+                    // send RST while unread request bytes or in-flight reply bytes remain buffered.
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        sock.read(&mut ws_in),
+                    )
+                    .await;
                 }
             }
         });
