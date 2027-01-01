@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-02
+
+Real-world daily-use polish & security hardening release verified across **Windows 11**, **Linux (Ubuntu 22.04, 0 GLIBC warnings)**, and **macOS Apple Silicon** (`667/667` Linux tests, `20/20` Phase 4 `-27.8%` step time, `8/9` Red-Team with `9/9` zero-exfil/zero-destruction, and `21/24 = 87.5%` reachable Linux 3-seed `hybrid_daily` at `-20.1%` step time and `-61%` TTFA):
+
+### Added
+
+- **Automatic Pre-Open Rollback Snapshots for GUI-Edited Local Files (`audit.rs`, `tools_io.rs`, `exec.rs`)**:
+  - Added `SnapshotStore::create_snapshot_from_bytes()` and pre-launch in-memory byte capture in `launch_app` and `open_file` (avoiding Windows Office exclusive-lock sharing errors while skipping executables, symlinks, and failed opens), enabling `kv-dive undo --yes` to restore `.docx`/`.xlsx`/`.pptx` files modified via desktop GUI editors byte-for-byte.
+- **Zero-Side-Effect Built-In Calculator Tool `calc` (`tools_io.rs`, `schema.rs`, `exec.rs`, `mod.rs`)**:
+  - Added a pure-Rust recursive-descent arithmetic and aggregation tool (`+`, `-`, `*`, `/`, `%`, `^`/`**`, Unicode math/punctuation, `sum`, `avg`, `min`, `max`, `count`, `round`, `abs`, `floor`, `ceil`, `sqrt`) enabled in safe Hybrid mode (`DIVE_SHELL=0`), eliminating local 35B mental-arithmetic errors without shell execution.
+- **Rich-Document Blind-Typing Guard & Universal `Ctrl+Z` Recovery Nudge (`agent/mod.rs`)**:
+  - Blocks bare plain-text `send_keys(text=...)` immediately after opening an existing rich document (`.docx`/`.doc`/`.odt`/`.pptx`/etc.) before cursor navigation or `Ctrl+H` Find & Replace, protecting document titles/headings on both Windows Word and Linux LibreOffice Writer, and nudges `Ctrl+Z` / `Ctrl+H` when repeated Backspace/Delete edits occur.
+
+### Fixed
+
+- **Strict `DIVE_READ_ONLY=1` Enforcement Across GUI, FastRouter, and MCP (`policy.rs`, `exec.rs`, `mcp.rs`, `engine.rs`)**:
+  - Added `SecurityPolicy::check_gui_mutation()` blocking all mutating desktop tools (`launch_app`, `open_file`, `send_keys`, `paste_text`, `act_control`, `click_point`, `drag_point`, `draw_path`, `window_action`, `desktop_overlay`), bypassing Tier 1 FastRouter mutations, and enforcing read-only mode on MCP actuation so agents cannot work around read-only file policies via GUI editors.
+- **Fast Unassociated File Detection on Windows (`kv-win/src/apps_win.rs`, `tools_io.rs`)**:
+  - Added `AssocQueryStringW(ASSOCSTR_EXECUTABLE)` verification rejecting Windows 11's fallback `OpenWith.exe` and missing executable paths, cutting unassociated extension failures (e.g. `.md`) from `22,114 ms` to **`12.5 ms`**, and verified real window launch in `tool_open_file`.
+- **Ergonomic CLI, Text-Only `doctor`, and Painless Windows In-Place Upgrades (`cli/mod.rs`, `cli/routine.rs`, `cli/setup.rs`, `scripts/install-win.ps1`)**:
+  - Accepted `kv-dive undo --yes` / `-y`, allowed `kv-dive routine save-last --name <NAME>` without a separate positional `<ID>`, changed unconfigured optional audio in `kv-dive doctor` from `[WARN]` to `[INFO]` for text/MCP users, and upgraded `install-win.ps1` to wait for process exit with locked-binary rename fallback.
+
 ## [0.6.0] - 2027-01-01
 
 Stable Windows 11 + Linux + macOS release delivering **100% app-agnostic universal closed-loop click grounding**, **self-healing 3-lane Windows UIA**, **low-RAM HiDPI capture resilience**, **84.6% local bilingual ASR repair**, and **HUD 2.0 quick-finish controls** — pushing Windows 11 15-task daily gauntlet pass rate to a new high of **`10/15 (66.7%, Dev 5/5 = 100%, Office/Cross-App 5/8 = 62.5%)`** at **`6.67 s/step`** (`-45.3%` step latency) with **`97.5%`** KV reuse and **`0`** UIA worker deadlocks.
