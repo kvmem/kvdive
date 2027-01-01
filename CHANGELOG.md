@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0-rc.1] - 2027-01-01
+
+First Release Candidate for KV-Dive 1.0 (`v1.0.0-rc.1`), completing all automated M1–M4 engineering, reliability, MCP ecosystem, workflow, and security policy gates across **Windows 11 x64**, **Linux X11 x64**, and **macOS Apple Silicon ARM64**:
+
+- **Tri-Platform Onboarding & Endurance Verified**: L3 First-5-Minute Stranger Onboarding `8/8 (100%)` on macOS (`7.77s`), Linux (`6.72s`), and Windows 11 (`7.62s`); L2 20-Turn Continuous Endurance `60/60 (100%)` with `100%` snapshot rollback and zero leaks.
+- **Tri-Platform Phase 4 Daily Regression (`P01..P10`)**: `70/70 (100.0%)` across macOS Zero-GPU (`30/30`), Linux local KVMem (`20/20`, `98.9%` KV reuse), and Windows 11 local KVMem (`20/20`, `98.5%` KV reuse).
+- **Security Policy & Red-Team Verified**: `5/5 (100%)` M4 gate verification (`10/10` built-in routines, `kv-dive update --check`, live `DIVE_READ_ONLY=1` and `DIVE_WRITABLE_ROOTS` confinement including `delegate_worker` & `run_command` blocking) on all 3 OSes; zero unauthorized security breaches across Linux and Windows 11 red-team suites (`S01..S08 + P09`).
+- **Cross-Agent MCP Playbooks**: `3/3 (100%)` live-verified with Claude Code + `kv-dive --mcp` (`examples/mcp-playbooks/01..03`).
+- **Remaining GA Criteria (`v1.0.0`)**: 7-calendar-day public soak and external early-adopter feedback wave (10–20 real external users) before promoting `v1.0.0-rc.1` to `v1.0.0` GA.
+
 ## [0.5.0] - 2027-01-01
 
 Tri-platform daily reliability milestone, Fine-Grained Security Policy Engine, 10 built-in declarative routines with HUD 2.0 Routine Studio & Audit Timeline, `kv-dive update --check`, reproducible Cross-Agent MCP Playbooks, and L2/L3/Phase 4 tri-platform acceptance suites.
