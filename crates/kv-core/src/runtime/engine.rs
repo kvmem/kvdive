@@ -1614,7 +1614,9 @@ impl DesktopEngine {
             && matches!(classified.mode, TurnMode::Steer | TurnMode::Followup)
             && raw.chars().count() > 28
             && self.agent.lock().await.has_history();
-        let fast_res = if !fast_mode.uses_fast_router() || active_agent_followup {
+        let read_only_policy = crate::policy::SecurityPolicy::from_env().read_only_mode;
+        let fast_res =
+            if !fast_mode.uses_fast_router() || active_agent_followup || read_only_policy {
             let rows = match cached_rows {
                 Some(r) => r,
                 None => self

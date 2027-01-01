@@ -292,6 +292,12 @@ impl McpServer {
                 | "open_file"
         );
         if is_mutating {
+            if name != "desktop_do" && name != "scroll" {
+                if let Err(err) = crate::policy::SecurityPolicy::from_env().check_gui_mutation(name)
+                {
+                    return mcp_tool_json(json!({"ok": false, "error": err}), true);
+                }
+            }
             if let Some(ref gate) = self.foreground_gate {
                 if gate.is_active() {
                     let _ = gate.wait_until_idle(Duration::from_secs(20)).await;

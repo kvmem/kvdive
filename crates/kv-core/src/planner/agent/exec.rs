@@ -1505,6 +1505,23 @@ pub(super) async fn execute_agent_tool(
     launched_window_out: Option<&mut Option<WindowInfo>>,
     mut trace: Option<&mut ToolWindowTrace>,
 ) -> (String, Option<String>, bool) {
+    if matches!(
+        name,
+        "launch_app"
+            | "open_file"
+            | "window_action"
+            | "act_control"
+            | "send_keys"
+            | "paste_text"
+            | "click_point"
+            | "drag_point"
+            | "draw_path"
+            | "desktop_overlay"
+    ) {
+        if let Err(err) = crate::policy::SecurityPolicy::from_env().check_gui_mutation(name) {
+            return (format!("error: {err}"), None, true);
+        }
+    }
     match name {
         "list_windows" => match backend.list_windows(false, false).await {
             Ok(rows) => {

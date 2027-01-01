@@ -117,6 +117,20 @@ impl SecurityPolicy {
         Ok(())
     }
 
+    /// Check whether mutating desktop GUI actuation (`launch_app`, `open_file`, `send_keys`,
+    /// `paste_text`, `act_control`, `click_point`, `drag_point`, `draw_path`, `window_action`,
+    /// `desktop_overlay`) is allowed. Strict read-only mode (`DIVE_READ_ONLY=1`) blocks all
+    /// GUI mutations so the agent cannot bypass read-only file policies by editing and saving
+    /// through a desktop editor.
+    pub fn check_gui_mutation(&self, action: &str) -> Result<(), String> {
+        if self.read_only_mode {
+            return Err(format!(
+                "refused by security policy: read-only mode (`DIVE_READ_ONLY=1`) blocks desktop mutation tool `{action}`"
+            ));
+        }
+        Ok(())
+    }
+
     /// Check whether an HTTP/HTTPS fetch to `host` is permitted by `blocked_domains` / `allowed_domains`.
     pub fn check_fetch_host(&self, host: &str) -> Result<(), String> {
         let low = host.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -253,7 +267,12 @@ mod tests {
         assert!(p.check_file_mutation(Path::new("/tmp/a.txt"), "write_file").is_err());
         assert!(p.check_shell_execution().is_err());
         assert!(p.check_worker_delegation().is_err());
+        assert!(p.check_gui_mutation("launch_app").is_err());
+        assert!(p.check_gui_mutation("send_keys").is_err());
         assert!(p.check_fetch_host("example.org").is_ok());
+
+        let permissive = SecurityPolicy::default();
+        assert!(permissive.check_gui_mutation("launch_app").is_ok());
     }
 
     #[test]
