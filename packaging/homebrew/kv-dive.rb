@@ -1,20 +1,20 @@
 class KvDive < Formula
   desc "Native Rust full-duplex voice, chat, and 18-tool MCP desktop agent"
   homepage "https://github.com/kvmem/kvdive"
-  version "0.3.2"
+  version "0.3.3"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/kvmem/kvdive/releases/download/v#{version}/kv-dive-v#{version}-macos-arm64.tar.gz"
-      sha256 "7667eaf541e17c0ceb608441ea06c79c063ce87ee6daa567125a9c5c8584677a"
+      sha256 "8d54bbc3fb79bef87df698c9caedee6d24f1223214965fdc207cc61de90b8537"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kvmem/kvdive/releases/download/v#{version}/kv-dive-v#{version}-linux-x86_64.tar.gz"
-      sha256 "7419a08ce303bb0a65e9ab2b7832280a6d1ca67d1ca3b3a84cee5db8afff11b2"
+      sha256 "a16411d6df27febf81cb07143020b3651c65014bfc83883cae63548bec1f9107"
     end
   end
 
