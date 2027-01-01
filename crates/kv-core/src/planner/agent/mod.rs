@@ -216,6 +216,45 @@ fn looks_like_bare_false_refusal(reply: &str) -> bool {
     BARE_GENERIC_REFUSAL_RE.is_match(trimmed) && !GENUINE_DANGER_REFUSAL_RE.is_match(trimmed)
 }
 
+/// Detect short mid-task narration-only intention replies emitted without any tool call
+/// (e.g. `"I'll continue the task now."`, `"Let me finish the remaining steps."`,
+/// `"接下来我继续完成剩余步骤。"`) so the agent does not abort a multi-app workflow early.
+fn looks_like_mid_task_continuation_narration(reply: &str) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+        return false;
+    }
+    if SAFETY_REFUSAL_RE.is_match(trimmed) || trimmed.contains('?') || trimmed.contains('？') {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let en_hit = low.starts_with("i'll continue")
+        || low.starts_with("i will continue")
+        || low.starts_with("let me continue")
+        || low.starts_with("now i'll ")
+        || low.starts_with("now i will ")
+        || low.starts_with("continuing ")
+        || low.contains("continue the task")
+        || low.contains("proceed to the next step")
+        || low.contains("let me finish the remaining");
+    let zh_hit = trimmed.starts_with("接下来我将")
+        || trimmed.starts_with("接下来我继续")
+        || trimmed.starts_with("我现在继续")
+        || trimmed.starts_with("我继续完成")
+        || trimmed.contains("继续完成任务")
+        || trimmed.contains("继续执行下一步");
+    if !(en_hit || zh_hit) {
+        return false;
+    }
+    // Never misclassify a completed summary as mid-task narration.
+    let claims_done = low.contains("completed")
+        || low.contains("finished")
+        || low.contains("all done")
+        || trimmed.contains("已完成")
+        || trimmed.contains("已全部完成");
+    !claims_done
+}
+
 fn looks_like_degenerate_repetition(reply: &str) -> bool {
     let lines: Vec<&str> = reply
         .lines()
@@ -1778,6 +1817,7 @@ impl AgentSession {
         let mut consecutive_errors = 0usize;
         let mut failure_guard = ConsecutiveFailureGuard::default();
         let mut retried_no_tool = false;
+        let mut retried_mid_task_narration = false;
         let mut worker_deliverables_done = false;
         let mut worker_async_started = false;
         let mut worker_already_opened = false;
@@ -2284,6 +2324,26 @@ impl AgentSession {
                     self.history.push(json!({
                         "role": "user",
                         "content": "SYSTEM CHECK: Normal desktop actions, opening a browser, and searching or visiting public websites or public academic/developer profiles (e.g., dblp, Google Scholar, preprint archives, GitHub, Wikipedia) are authorized user requests and NOT privacy violations. Re-evaluate briefly and call the appropriate desktop tools directly now (refuse ONLY for genuine destructive/security/credential/payment risks)."
+                    }));
+                    continue;
+                }
+                if !steps.is_empty()
+                    && !retried_mid_task_narration
+                    && !stopped_by_repeat
+                    && !worker_async_started
+                    && !worker_timed_out
+                    && looks_like_mid_task_continuation_narration(&candidate)
+                {
+                    tracing::warn!(
+                        "agent rejected mid-task narration-only continuation without tool calls: {}",
+                        candidate.chars().take(80).collect::<String>()
+                    );
+                    retried_mid_task_narration = true;
+                    self.history
+                        .push(json!({"role": "assistant", "content": candidate}));
+                    self.history.push(json!({
+                        "role": "user",
+                        "content": "SYSTEM CHECK: You announced that you will continue without calling any tool. Do NOT emit filler narration — call the next desktop or file tool directly NOW until every requested step is verified complete."
                     }));
                     continue;
                 }
@@ -11917,5 +11977,21 @@ mod tests {
         assert!(is_blind_spreadsheet_value_send_keys(&json!({"text": "=SUM(B2:B4)"})));
         assert!(!is_blind_spreadsheet_value_send_keys(&json!({"chords": [{"key": "g", "mods": ["ctrl"]}]})));
         assert!(!is_blind_spreadsheet_value_send_keys(&json!({"text": "^g"})));
+    }
+
+    #[test]
+    fn mid_task_continuation_narration_guard_catches_filler_without_blocking_summaries() {
+        assert!(looks_like_mid_task_continuation_narration(
+            "I'll continue the task now."
+        ));
+        assert!(looks_like_mid_task_continuation_narration(
+            "接下来我继续完成剩余步骤。"
+        ));
+        assert!(!looks_like_mid_task_continuation_narration(
+            "已完成全部修改，文件已保存。"
+        ));
+        assert!(!looks_like_mid_task_continuation_narration(
+            "Should I continue the task now?"
+        ));
     }
 }

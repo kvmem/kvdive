@@ -358,7 +358,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.fg.wait_until_not_busy(1100).await {
+        if !self.fg.wait_until_not_busy(2200).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -371,7 +371,7 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(1800), rx)
+        tokio::time::timeout(Duration::from_millis(2600), rx)
             .await
             .map_err(|_| anyhow!("UIA invoke timed out"))?
             .map_err(|_| anyhow!("UIA invoke canceled"))?
@@ -386,7 +386,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.fg.wait_until_not_busy(1100).await {
+        if !self.fg.wait_until_not_busy(2200).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -399,7 +399,7 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(1800), rx)
+        tokio::time::timeout(Duration::from_millis(2600), rx)
             .await
             .map_err(|_| anyhow!("UIA set_value timed out"))?
             .map_err(|_| anyhow!("UIA set_value canceled"))?
@@ -413,7 +413,7 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.fg.wait_until_not_busy(1100).await {
+        if !self.fg.wait_until_not_busy(2200).await {
             return Err(anyhow!("UIA worker busy"));
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
@@ -425,7 +425,7 @@ impl UiaWorker {
                 reply,
             })
             .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(1800), rx)
+        tokio::time::timeout(Duration::from_millis(2600), rx)
             .await
             .map_err(|_| anyhow!("UIA click timed out"))?
             .map_err(|_| anyhow!("UIA click canceled"))?
@@ -1049,9 +1049,16 @@ fn read_tree_sync(
     cache: &mut HashMap<String, IUIAutomationElement>,
     canceled: &dyn Fn() -> bool,
 ) -> Result<UiaTreeSnapshot> {
-    // Keep the COM walk budget well below the async timeout so large real webpages always
-    // return a usable partial snapshot instead of hanging the worker thread.
-    let walk_ms = if max_elements <= 360 { 420 } else { 1100 };
+    // Keep the COM walk budget well below the async timeout so large real webpages and heavy
+    // Office ribbons always return a usable partial snapshot without starving subsequent clicks.
+    let low_ram = crate::win_system::is_low_memory_pressure();
+    let walk_ms = if max_elements <= 360 {
+        if low_ram { 320 } else { 420 }
+    } else if low_ram {
+        750
+    } else {
+        1100
+    };
     let deadline = Instant::now() + Duration::from_millis(walk_ms);
     let root = unsafe {
         match cache_req {
