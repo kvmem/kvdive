@@ -1,13 +1,13 @@
 {
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Native Rust local voice and 18-tool MCP desktop agent for Windows, Linux, and macOS",
   "homepage": "https://github.com/kvmem/kvdive",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/kvmem/kvdive/releases/download/v0.6.0/kv-dive-v0.6.0-windows-x86_64.zip",
-      "hash": "06cf235042dd7127ad6523421eb3dc70592ea1a7705a4b809f8432e509fa00b2",
-      "extract_dir": "kv-dive-v0.6.0-windows-x86_64"
+      "url": "https://github.com/kvmem/kvdive/releases/download/v0.6.1/kv-dive-v0.6.1-windows-x86_64.zip",
+      "hash": "7dabf3599562221b3c56b7326ea3fee941bf565389f2d776259672fcaed62ad2",
+      "extract_dir": "kv-dive-v0.6.1-windows-x86_64"
     }
   },
   "bin": [
