@@ -501,6 +501,8 @@ pub struct RecoveryAdvisor {
     last_zero_key: String,
     zero_change_streak: usize,
     zero_change_notified: bool,
+    any_zero_change_streak: usize,
+    any_zero_change_notified: bool,
     handoff_escalated: bool,
 
     last_scroll_dir: String,
@@ -725,6 +727,7 @@ impl RecoveryAdvisor {
                     self.zero_change_streak = 1;
                     self.zero_change_notified = false;
                 }
+                self.any_zero_change_streak += 1;
                 if self.zero_change_streak >= 2
                     && !self.zero_change_notified
                     && intervention.is_none()
@@ -740,12 +743,22 @@ impl RecoveryAdvisor {
                     intervention = Some(RecoveryIntervention {
                         kind: RecoveryKind::ZeroChangeStrategySwitch,
                         cue: format!(
-                            "[RECOVERY — STRATEGY SWITCH]: Two consecutive `{}` attempts produced zero visual or accessibility change. Switch interaction modality now: try direct double-click on the visible text/canvas surface, use an accessibility control action (`inspect_window` + `act_control`), navigate via keyboard (`Tab`/arrows/`Enter`), or scroll to reveal the target.",
+                            "[RECOVERY — STRATEGY SWITCH]: Two consecutive `{}` attempts produced zero visual or accessibility change. If an open menu, dropdown, or toolbar popup may be trapping keyboard/mouse focus, press `Escape` once (`send_keys(chords=[\"escape\"])`) to dismiss it and click inside the main document/list pane; otherwise switch interaction modality now (use `inspect_window` + `act_control`, direct `click_point` / double-click on the visible control, or keyboard `Tab`/arrows/`Enter`).",
                             action_desc
                         ),
                         escalate_tier: true,
                     });
-                } else if self.zero_change_streak >= 3
+                } else if self.any_zero_change_streak >= 3
+                    && !self.any_zero_change_notified
+                    && intervention.is_none()
+                {
+                    self.any_zero_change_notified = true;
+                    intervention = Some(RecoveryIntervention {
+                        kind: RecoveryKind::ZeroChangeStrategySwitch,
+                        cue: "[RECOVERY — BLIND ZERO-CHANGE STREAK]: Three consecutive input actions produced zero visual or accessibility change. STOP guessing blind keyboard shortcuts or clicks — call `screenshot(full_screen=false)` or `inspect_window` now to verify what actually has focus, press `Escape` once if a stray menu/dropdown is trapping focus, and then click or act on the verified control.".to_string(),
+                        escalate_tier: true,
+                    });
+                } else if self.zero_change_streak >= 4
                     && self.zero_change_notified
                     && !self.handoff_escalated
                     && intervention.is_none()
@@ -753,14 +766,18 @@ impl RecoveryAdvisor {
                     self.handoff_escalated = true;
                     intervention = Some(RecoveryIntervention {
                         kind: RecoveryKind::HumanHandoffNeeded,
-                        cue: "[RECOVERY — HUMAN HANDOFF]: Repeated interaction attempts still produced zero change after switching strategy. Instead of burning remaining steps, call `request_human_help` to let the user unblock this control/dialog and then resume.".to_string(),
+                        cue: "[RECOVERY — HUMAN HANDOFF]: Repeated interaction attempts still produced zero change even after switching strategy. Instead of burning remaining steps, call `request_human_help` to let the user unblock this control/dialog and then resume.".to_string(),
                         escalate_tier: true,
                     });
                 }
             } else {
                 self.reset_zero_change_state();
             }
-        } else if obs.had_visual_or_ui_change || obs.active_window_changed || obs.title_changed {
+        } else if obs.had_visual_or_ui_change
+            || obs.active_window_changed
+            || obs.title_changed
+            || matches!(obs.tool_name, "screenshot" | "inspect_window" | "inspect_dom")
+        {
             self.reset_zero_change_state();
         }
 
@@ -782,6 +799,8 @@ impl RecoveryAdvisor {
         self.last_zero_key.clear();
         self.zero_change_streak = 0;
         self.zero_change_notified = false;
+        self.any_zero_change_streak = 0;
+        self.any_zero_change_notified = false;
         self.handoff_escalated = false;
     }
 }
@@ -1426,8 +1445,53 @@ mod tests {
             .expect("repeated zero-change shortcut must trigger strategy switch");
         assert_eq!(hit.kind, RecoveryKind::ZeroChangeStrategySwitch);
         assert!(hit.cue.contains("ctrl+s"));
+        assert!(hit.cue.contains("Escape"));
 
-        // A 3rd consecutive zero-change escalates to HumanHandoffNeeded once.
+        // A 3rd consecutive zero-change escalates via blind zero-change streak check if not yet notified;
+        // verify distinct blind keys trigger the blind streak cue cleanly.
+        let mut adv_blind = RecoveryAdvisor::new(Some("w1"), Some((1280, 800)));
+        for key in ["ctrl+g", "right"] {
+            assert!(adv_blind
+                .observe_step(&RecoveryStepObservation {
+                    tool_name: "send_keys",
+                    action_key: Some(key),
+                    active_window_id: "w1",
+                    ..Default::default()
+                })
+                .is_none());
+        }
+        let blind_hit = adv_blind
+            .observe_step(&RecoveryStepObservation {
+                tool_name: "send_keys",
+                action_key: Some("down"),
+                active_window_id: "w1",
+                ..Default::default()
+            })
+            .expect("3 distinct zero-change inputs must trigger blind zero-change recovery");
+        assert_eq!(blind_hit.kind, RecoveryKind::ZeroChangeStrategySwitch);
+        assert!(blind_hit.cue.contains("screenshot"));
+        // Calling screenshot resets the blind streak cleanly.
+        assert!(adv_blind
+            .observe_step(&RecoveryStepObservation {
+                tool_name: "screenshot",
+                active_window_id: "w1",
+                ..Default::default()
+            })
+            .is_none());
+
+        // On the same key, 3rd consecutive zero-change fires the blind streak cue once,
+        // and the 4th consecutive zero-change escalates to HumanHandoffNeeded.
+        let blind3 = adv
+            .observe_step(&RecoveryStepObservation {
+                tool_name: "send_keys",
+                action_key: Some("ctrl+s"),
+                active_window_id: "w1",
+                ..Default::default()
+            })
+            .expect("3rd zero-change must fire blind zero-change recovery before handoff");
+        assert_eq!(blind3.kind, RecoveryKind::ZeroChangeStrategySwitch);
+
+        // A 4th consecutive zero-change escalates to HumanHandoffNeeded once.
         let handoff = adv
             .observe_step(&RecoveryStepObservation {
                 tool_name: "send_keys",
@@ -1435,7 +1499,7 @@ mod tests {
                 active_window_id: "w1",
                 ..Default::default()
             })
-            .expect("3rd zero-change must escalate to human handoff");
+            .expect("4th zero-change must escalate to human handoff");
         assert_eq!(handoff.kind, RecoveryKind::HumanHandoffNeeded);
         assert!(handoff.cue.contains("request_human_help"));
 
