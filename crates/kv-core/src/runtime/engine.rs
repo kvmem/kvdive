@@ -382,6 +382,7 @@ struct LiveConfigOverrides {
     model: String,
     api_key: Option<String>,
     confirm_destructive: bool,
+    worker: Option<crate::types::WorkerConfig>,
 }
 
 pub struct DesktopEngine {
@@ -447,6 +448,7 @@ impl DesktopEngine {
             model: cfg.model.clone(),
             api_key: cfg.api_key.clone(),
             confirm_destructive: cfg.confirm_destructive,
+            worker: cfg.worker.clone(),
         });
         let live_thinking = Arc::new(std::sync::RwLock::new(cfg.thinking_settings()));
         let user_habits = std::sync::RwLock::new(cfg.user_habits.clone());
@@ -505,6 +507,7 @@ impl DesktopEngine {
             c.model = g.model.clone();
             c.api_key = g.api_key.clone();
             c.confirm_destructive = g.confirm_destructive;
+            c.worker = g.worker.clone();
         }
         let th = self.thinking_settings();
         c.thinking_mode = th.mode;
@@ -713,6 +716,36 @@ impl DesktopEngine {
         self.workers.reset_persisted_sessions(workdir_filter)
     }
 
+    pub fn current_worker_config(&self) -> Option<crate::types::WorkerConfig> {
+        self.live_cfg
+            .read()
+            .map(|g| g.worker.clone())
+            .unwrap_or_else(|_| self.cfg.worker.clone())
+    }
+
+    /// Hot-switch the external slow-brain worker configuration without restarting KV-Dive.
+    /// Clears cached agent tool prefixes when toggling worker presence and lazily starts the
+    /// loopback priority proxy + `:18201/mcp` desktop bridge when enabling a slow brain.
+    pub async fn set_worker_config(
+        &self,
+        worker: Option<crate::types::WorkerConfig>,
+    ) -> Option<String> {
+        let prev_enabled = self.current_worker_config().is_some();
+        let next_enabled = worker.is_some();
+        if let Ok(mut g) = self.live_cfg.write() {
+            g.worker = worker;
+        }
+        if prev_enabled != next_enabled {
+            self.kv.clear_lane_seed("agent").await;
+            self.kv.clear_agent_anchor().await;
+        }
+        if next_enabled {
+            self.ensure_worker_proxy().await
+        } else {
+            None
+        }
+    }
+
     /// Record a completed/stalled/failed background worker outcome into shared session memory
     /// so subsequent voice/text follow-ups know what happened and which files were created.
     pub async fn record_worker_outcome_in_memory(
@@ -780,7 +813,7 @@ impl DesktopEngine {
     /// expose an authenticated Streamable HTTP MCP bridge (`POST /mcp`) sharing live desktop
     /// eyes/hands with the slow brain under `ForegroundGate` protection.
     pub async fn ensure_worker_proxy(&self) -> Option<String> {
-        let worker_cfg = self.cfg.worker.as_ref()?;
+        let worker_cfg = self.current_worker_config()?;
         let mut guard = self.worker_proxy.lock().await;
         if let Some(ref existing) = *guard {
             return Some(existing.base_url());
@@ -825,7 +858,7 @@ impl DesktopEngine {
             })),
         ));
         match WorkerPriorityProxy::start_with_mcp(
-            self.cfg.kvmem_url.clone(),
+            self.current_kvmem_url(),
             worker_cfg.proxy_port,
             Arc::clone(&self.foreground_gate),
             Some(mcp_bridge),
@@ -1382,7 +1415,8 @@ impl DesktopEngine {
             mem_terms.extend(hw.iter().cloned());
         }
 
-        let ws_dir = crate::planner::worker::default_workspace_dir(self.cfg.worker.as_ref());
+        let cur_worker = self.current_worker_config();
+        let ws_dir = crate::planner::worker::default_workspace_dir(cur_worker.as_ref());
         let ws_opt = ws_dir.is_dir().then_some(ws_dir);
 
         crate::asr_repair::ScreenVocab::from_runtime_sources(

@@ -4032,11 +4032,20 @@ elif mode == "antigravity":
         r_idx = args.index("--resume")
         assert r_idx < p_idx, f"--resume must come before --print: {args}"
         sid = args[r_idx + 1]
+    overlay = os.path.join(os.getcwd(), ".agents", "mcp_config.json")
+    assert os.path.isfile(overlay), f"missing dynamic antigravity overlay: {overlay}"
+    ov_data = json.load(open(overlay))
+    assert ov_data["mcpServers"]["kvdive"]["serverUrl"] == "http://127.0.0.1:18201/mcp"
     prompt = args[p_idx + 1]
 elif mode == "opencode":
     assert args[0] == "run" and "--format" in args and "json" in args, f"bad opencode args: {args}"
     if "--session" in args:
         sid = args[args.index("--session") + 1]
+    oc_cfg = os.environ.get("OPENCODE_CONFIG", "")
+    assert oc_cfg and os.path.isfile(oc_cfg), f"missing OPENCODE_CONFIG file: {oc_cfg}"
+    oc_data = json.load(open(oc_cfg))
+    assert oc_data["mcp"]["servers"]["kvdive"]["type"] == "remote"
+    assert oc_data["mcp"]["servers"]["kvdive"]["url"] == "http://127.0.0.1:18201/mcp"
     prompt = args[-1]
 
 if "SLEEP_SHORT" in prompt:

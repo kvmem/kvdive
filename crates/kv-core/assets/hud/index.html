@@ -438,6 +438,110 @@
     gap: 6px;
     align-items: center;
   }
+  /* Slow-Brain Bar & Switcher */
+  .brain-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--surface-footer);
+    font-size: 11.2px;
+    color: var(--text-secondary);
+  }
+  .brain-bar-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .brain-bar-title {
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+  .brain-bar-meta {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.85;
+  }
+  .brain-bar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+  }
+  .brain-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .brain-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-card);
+    color: var(--text-secondary);
+    font-size: 11.4px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .brain-chip:hover { color: var(--text-primary); border-color: var(--border-strong); }
+  .brain-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .brain-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-tertiary);
+    opacity: 0.5;
+  }
+  .brain-dot.ok { background: var(--apple-green); opacity: 1; }
+  .brain-sess-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 150px;
+    overflow-y: auto;
+  }
+  .brain-sess-item {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-card);
+    font-size: 11.2px;
+  }
+  .brain-sess-info { flex: 1 1 auto; min-width: 0; }
+  .brain-sess-head {
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brain-sess-sub {
+    color: var(--text-secondary);
+    font-size: 10.6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
   .mac-textarea {
     width: 100%;
     min-height: 66px;
@@ -1574,6 +1678,9 @@
       confirm_destructive: true, fast_route_mode: "slim", sound_enabled: true, dock_corner: "top-right",
       autostart_supported: false, autostart_enabled: false,
       saved_endpoints: [], user_habits: "", onboarding_done: false,
+      worker_enabled: false, worker_adapter: "off", worker_display_name: "未启用",
+      worker_cmd: "", worker_workdir: "~/KV-Dive-Workspace", worker_persist_session: true,
+      worker_mcp_mode: "", worker_session_scope: "", detected_workers: [], worker_sessions: [],
     },
   };
   const DOCK_CORNERS = ["top-right", "top-left", "bottom-left", "bottom-right"];
@@ -1592,6 +1699,23 @@
   let endpointOpen = false;
   let asrOpen = false;
   let habitsOpen = false;
+  let workerOpen = false;
+  const WORKER_DEFAULT_CMDS = {
+    off: "",
+    dsh: "dsh",
+    "claude-code": "claude",
+    codex: "codex",
+    antigravity: "agy",
+    opencode: "opencode",
+    generic: ""
+  };
+  const WORKER_MCP_LABELS = {
+    env: "环境变量桥",
+    temp_mcp_json: "临时 0600 --mcp-config",
+    codex_flags: "Codex -c 覆盖",
+    workspace_agents_overlay: ".agents/mcp_config 热挂",
+    opencode_config_env: "OPENCODE_CONFIG 热挂"
+  };
   const PROVIDER_PRESETS = {
     kvmem: { url: "http://127.0.0.1:18200", apiMode: "openai_compatible", model: "qwen4-35b-a3b" },
     deepseek: { url: "https://api.deepseek.com", apiMode: "openai_compatible", model: "deepseek-chat" },
@@ -1615,6 +1739,9 @@
   let endpointDraft = { url: "", apiMode: "openai_compatible", model: "", apiKey: "", profileName: "", dirty: false };
   let asrDraft = { backend: "auto", lang: "auto", url: "", model: "", apiKey: "", hotwords: "", dirty: false };
   let habitsDraft = { text: "", dirty: false };
+  let workerDraft = { adapter: "off", cmd: "", workdir: "~/KV-Dive-Workspace", persistSession: true, dirty: false };
+  let workerSavedMsg = "";
+  let workerSavedTimer = null;
   let habitsSavedMsg = "";
   let habitsSavedTimer = null;
   let thinkingBudgetDraft = null;
@@ -2604,6 +2731,100 @@
           '</div>' +
 
           '<div>' +
+            (() => {
+              const curWAdapter = workerDraft.dirty ? workerDraft.adapter : (st.worker_enabled ? (st.worker_adapter || "generic") : "off");
+              const curWCmd = workerDraft.dirty ? workerDraft.cmd : (st.worker_cmd || "");
+              const curWDir = workerDraft.dirty ? workerDraft.workdir : (st.worker_workdir || "~/KV-Dive-Workspace");
+              const curWPersist = workerDraft.dirty ? !!workerDraft.persistSession : (st.worker_persist_session !== false);
+              const detectedList = Array.isArray(st.detected_workers) ? st.detected_workers : [];
+              const availMap = {};
+              detectedList.forEach(d => { availMap[d.adapter] = d; });
+              const wSessions = Array.isArray(st.worker_sessions) ? st.worker_sessions : [];
+              const chipSpecs = [
+                { id: "off", label: "关闭" },
+                { id: "dsh", label: "DSH" },
+                { id: "claude-code", label: "Claude Code" },
+                { id: "codex", label: "Codex" },
+                { id: "antigravity", label: "Antigravity" },
+                { id: "opencode", label: "OpenCode" },
+                { id: "generic", label: "自定义 CLI" },
+              ];
+              const summaryTag = st.worker_enabled
+                ? (escHtml(st.worker_display_name || st.worker_adapter) + (wSessions.length ? (" · " + wSessions.length + " 会话") : ""))
+                : "未启用";
+              const mcpLabel = WORKER_MCP_LABELS[st.worker_mcp_mode] || st.worker_mcp_mode || "自动";
+              const scopeLabel = st.worker_session_scope === "global_id" ? "全局 ID（按目录隔离）" : "按目录绑定";
+              return (
+                '<button type="button" class="disclosure-btn' + (workerOpen ? ' open' : '') + '" data-act="toggle-worker-panel">' +
+                  '<span class="disclosure-left">' + ICONS.chevRight + '<span>后台慢脑与长会话（' + summaryTag + '）</span></span>' +
+                  '<span>' + (workerOpen ? '收起' : '切换') + '</span>' +
+                '</button>' +
+                (workerOpen ? (
+                  '<form id="worker-form" class="set-group" style="margin-top:6px;">' +
+                    '<div class="set-row-col">' +
+                      '<div class="set-field-lbl">选择慢脑引擎（绿点表示已在 PATH 检测到可执行程序；支持免重启热切）</div>' +
+                      '<div class="brain-chips">' +
+                        chipSpecs.map(c => {
+                          const det = availMap[c.id];
+                          const dot = (c.id !== "off" && c.id !== "generic")
+                            ? ('<span class="brain-dot' + (det && det.available ? ' ok' : '') + '" title="' + (det && det.available ? '已检测到本机 CLI' : '未在 PATH 检测到，可手动填路径') + '"></span>')
+                            : '';
+                          return '<button type="button" class="brain-chip' + (curWAdapter === c.id ? ' active' : '') + '" data-pick-worker="' + c.id + '">' + dot + escHtml(c.label) + '</button>';
+                        }).join("") +
+                      '</div>' +
+                      (curWAdapter !== "off" ? (
+                        '<div>' +
+                          '<div class="set-field-lbl">命令或包装脚本路径（例如 dsh / claude / codex / agy / opencode）</div>' +
+                          '<input id="set-worker-cmd" class="mac-input" type="text" autocomplete="off" placeholder="' + escHtml(WORKER_DEFAULT_CMDS[curWAdapter] || "输入 CLI 路径") + '" value="' + escHtml(curWCmd) + '" />' +
+                        '</div>' +
+                        '<div>' +
+                          '<div class="set-field-lbl">默认工作目录</div>' +
+                          '<input id="set-worker-workdir" class="mac-input" type="text" autocomplete="off" placeholder="~/KV-Dive-Workspace" value="' + escHtml(curWDir) + '" />' +
+                        '</div>' +
+                        '<div class="set-row" style="padding:2px 0;">' +
+                          '<div class="set-label-wrap">' +
+                            '<div class="set-label" style="font-size:12px;">跨轮 / 跨重启自动续聊</div>' +
+                            '<div class="set-sub">由慢脑原生会话持久化长上下文，失效自动清旧重开</div>' +
+                          '</div>' +
+                          '<button type="button" class="mac-switch' + (curWPersist ? ' on' : '') + '" data-act="toggle-worker-persist" aria-label="跨重启自动续聊"></button>' +
+                        '</div>' +
+                        (st.worker_enabled ? (
+                          '<div class="set-sub">当前能力：MCP 桥 ' + escHtml(mcpLabel) + ' · 会话作用域 ' + escHtml(scopeLabel) + '</div>'
+                        ) : '')
+                      ) : (
+                        '<div class="set-sub">关闭后仅使用 KV-Dive 快脑与内置安全文件工具（零外部进程）。</div>'
+                      )) +
+                      '<div class="set-form-actions">' +
+                        '<span id="set-worker-saved-msg" class="set-saved-msg">' + escHtml(workerSavedMsg) + '</span>' +
+                        '<button type="submit" class="mac-btn primary" style="height:26px;padding:0 11px;font-size:11.8px;">保存并热切换</button>' +
+                      '</div>' +
+                      '<div style="padding-top:6px;border-top:1px solid var(--border-subtle);">' +
+                        '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:5px;">' +
+                          '<span class="set-field-lbl" style="margin:0;">已持久化的慢脑长会话（' + wSessions.length + '）</span>' +
+                          (wSessions.length ? '<button type="button" class="pill-btn danger" data-act="reset-all-worker-sessions">全部新开</button>' : '') +
+                        '</div>' +
+                        (wSessions.length ? (
+                          '<div class="brain-sess-list">' +
+                            wSessions.map(s =>
+                              '<div class="brain-sess-item">' +
+                                '<div class="brain-sess-info">' +
+                                  '<div class="brain-sess-head">' + escHtml(s.adapter) + ' · ' + s.turns + ' 轮 · ' + escHtml(s.workdir) + '</div>' +
+                                  '<div class="brain-sess-sub">' + escHtml((s.session_id || "").slice(0, 18)) + (s.last_summary ? (' · ' + escHtml(s.last_summary)) : '') + '</div>' +
+                                '</div>' +
+                                '<button type="button" class="pill-btn" data-reset-worker-dir="' + escHtml(s.workdir) + '">重置</button>' +
+                              '</div>'
+                            ).join("") +
+                          '</div>'
+                        ) : '<div class="set-sub">暂无历史慢脑会话，下次委派重任务时将自动创建。</div>') +
+                      '</div>' +
+                    '</div>' +
+                  '</form>'
+                ) : '')
+              );
+            })() +
+          '</div>' +
+
+          '<div>' +
             '<button type="button" class="disclosure-btn' + (habitsOpen ? ' open' : '') + '" data-act="toggle-habits-panel">' +
               '<span class="disclosure-left">' + ICONS.chevRight + '<span>个人习惯与偏好（仅保存在本机）</span></span>' +
               '<span>' + (habitsOpen ? '收起' : '配置') + '</span>' +
@@ -2705,6 +2926,26 @@
               '<option value=""' + (curDrMic === "" ? ' selected' : '') + '>' + escHtml(activeDrMicLabel ? ("默认 · " + activeDrMicLabel) : "系统默认麦克风") + '</option>' +
               drMics.map(m => '<option value="' + escHtml(m) + '"' + (curDrMic === m ? ' selected' : '') + '>' + escHtml(m) + '</option>').join("") +
             '</select>' +
+           '</div>')
+        : '';
+      const drSt = snap.settings || {};
+      const drWSessions = Array.isArray(drSt.worker_sessions) ? drSt.worker_sessions : [];
+      const curAdapterSess = drWSessions.filter(s => s.adapter === drSt.worker_adapter);
+      const latestSess = curAdapterSess[0] || drWSessions[0] || null;
+      const brainBar = (drSt.worker_enabled || drWSessions.length > 0)
+        ? ('<div class="brain-bar">' +
+            '<div class="brain-bar-left">' +
+              '<span class="brain-bar-title">慢脑 · ' + escHtml(drSt.worker_enabled ? (drSt.worker_display_name || drSt.worker_adapter || "CLI") : "已关闭") + '</span>' +
+              '<span class="brain-bar-meta">' +
+                (latestSess
+                  ? ('续聊 ' + latestSess.turns + ' 轮' + (curAdapterSess.length > 1 ? (' (' + curAdapterSess.length + ' 目录)') : ''))
+                  : (drSt.worker_persist_session !== false ? '待建长会话' : '无状态模式')) +
+              '</span>' +
+            '</div>' +
+            '<div class="brain-bar-actions">' +
+              (drWSessions.length ? '<button type="button" class="pill-btn" data-act="reset-all-worker-sessions" title="清空持久化慢脑会话，下轮重新开始">新开大脑</button>' : '') +
+              '<button type="button" class="pill-btn" data-act="open-worker-settings" title="切换 DSH / Claude / Codex / Antigravity / OpenCode">切换</button>' +
+            '</div>' +
            '</div>')
         : '';
       const canPrev = view.histIdx !== null ? (view.histIdx + 1 < view.histTotal) : (view.histTotal > 0 && snap.turn_active);
@@ -2919,6 +3160,7 @@
           '</div>' +
         '</div>' +
         quickMicBar +
+        brainBar +
         '<div class="body">' +
           drawerBodyContent +
         '</div>' +
@@ -3258,6 +3500,58 @@
           asrSavedTimer = setTimeout(() => {
             asrSavedMsg = "";
             const msgEl = document.getElementById("set-asr-saved-msg");
+            if (msgEl) msgEl.textContent = "";
+          }, 2200);
+        });
+      }
+
+      const workerForm = document.getElementById("worker-form");
+      if (workerForm) {
+        const wCmdEl = document.getElementById("set-worker-cmd");
+        const wDirEl = document.getElementById("set-worker-workdir");
+        const syncWorkerDraftFromDom = () => {
+          const stCur = snap.settings || {};
+          workerDraft = {
+            adapter: workerDraft.dirty ? workerDraft.adapter : (stCur.worker_enabled ? (stCur.worker_adapter || "generic") : "off"),
+            cmd: wCmdEl ? wCmdEl.value : workerDraft.cmd,
+            workdir: wDirEl ? wDirEl.value : workerDraft.workdir,
+            persistSession: workerDraft.dirty ? !!workerDraft.persistSession : (stCur.worker_persist_session !== false),
+            dirty: true,
+          };
+        };
+        [wCmdEl, wDirEl].forEach(el => {
+          if (!el) return;
+          el.addEventListener("pointerdown", () => { ensureHostFocusableForControl(); });
+          el.addEventListener("input", syncWorkerDraftFromDom);
+        });
+        workerForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const stCur = snap.settings || {};
+          const adapter = (workerDraft.dirty ? workerDraft.adapter : (stCur.worker_enabled ? (stCur.worker_adapter || "generic") : "off")).trim();
+          const enabled = adapter !== "off";
+          const cmd = (wCmdEl ? wCmdEl.value : (workerDraft.dirty ? workerDraft.cmd : (stCur.worker_cmd || ""))).trim();
+          const workdir = (wDirEl ? wDirEl.value : (workerDraft.dirty ? workerDraft.workdir : (stCur.worker_workdir || "~/KV-Dive-Workspace"))).trim();
+          const persist = workerDraft.dirty ? !!workerDraft.persistSession : (stCur.worker_persist_session !== false);
+          if (enabled && !cmd) {
+            workerSavedMsg = "请填写慢脑 CLI 命令或脚本路径";
+            render();
+            return;
+          }
+          workerDraft.dirty = false;
+          sendAction({
+            type: "update_worker",
+            enabled,
+            adapter,
+            cmd,
+            workdir,
+            persist_session: persist,
+          });
+          workerSavedMsg = enabled ? ("已热切换为 " + adapter) : "已关闭外部慢脑";
+          clearTimeout(workerSavedTimer);
+          render();
+          workerSavedTimer = setTimeout(() => {
+            workerSavedMsg = "";
+            const msgEl = document.getElementById("set-worker-saved-msg");
             if (msgEl) msgEl.textContent = "";
           }, 2200);
         });
@@ -3673,6 +3967,40 @@
       }
       return;
     }
+    const pickWorkerEl = e.target.closest("[data-pick-worker]");
+    if (pickWorkerEl) {
+      const nextAdapter = pickWorkerEl.dataset.pickWorker || "off";
+      const stCur = snap.settings || {};
+      const curDir = workerDraft.dirty ? workerDraft.workdir : (stCur.worker_workdir || "~/KV-Dive-Workspace");
+      const curPersist = workerDraft.dirty ? !!workerDraft.persistSession : (stCur.worker_persist_session !== false);
+      const keepExistingCmd = stCur.worker_enabled && stCur.worker_adapter === nextAdapter && stCur.worker_cmd;
+      const nextCmd = keepExistingCmd ? stCur.worker_cmd : (WORKER_DEFAULT_CMDS[nextAdapter] || "");
+      workerDraft = {
+        adapter: nextAdapter,
+        cmd: nextCmd,
+        workdir: curDir,
+        persistSession: curPersist,
+        dirty: true,
+      };
+      render();
+      return;
+    }
+    const resetWDirEl = e.target.closest("[data-reset-worker-dir]");
+    if (resetWDirEl) {
+      const targetDir = resetWDirEl.dataset.resetWorkerDir || "";
+      if (targetDir) {
+        sendAction({ type: "reset_worker_sessions", workdir: targetDir });
+        workerSavedMsg = "已重置该目录长会话";
+        clearTimeout(workerSavedTimer);
+        render();
+        workerSavedTimer = setTimeout(() => {
+          workerSavedMsg = "";
+          const msgEl = document.getElementById("set-worker-saved-msg");
+          if (msgEl) msgEl.textContent = "";
+        }, 2000);
+      }
+      return;
+    }
     const actEl = e.target.closest("[data-act]");
     if (!actEl) return;
     const act = actEl.dataset.act;
@@ -3693,6 +4021,7 @@
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
       habitsDraft.dirty = false;
+      workerDraft.dirty = false;
       thinkingBudgetDraft = null;
       selectedHistIdx = null;
       stepsExpanded = false;
@@ -3728,9 +4057,19 @@
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
       habitsDraft.dirty = false;
+      workerDraft.dirty = false;
       thinkingBudgetDraft = null;
       composerFocused = false;
       if (snap.settings && snap.settings.endpoint_ok === false) endpointOpen = true;
+      sendAction({ type: "refresh_panels" });
+      syncHudInteractiveState();
+      render();
+    } else if (act === "open-worker-settings") {
+      settingsOpen = true;
+      workerOpen = true;
+      snap.drawer_open = true;
+      workerDraft.dirty = false;
+      sendAction({ type: "refresh_panels" });
       syncHudInteractiveState();
       render();
     } else if (act === "close-settings") {
@@ -3741,6 +4080,7 @@
       endpointDraft.dirty = false;
       asrDraft.dirty = false;
       habitsDraft.dirty = false;
+      workerDraft.dirty = false;
       thinkingBudgetDraft = null;
       composerFocused = false;
       syncHudInteractiveState();
@@ -3749,6 +4089,34 @@
     } else if (act === "toggle-asr-panel") {
       asrOpen = !asrOpen;
       render();
+    } else if (act === "toggle-worker-panel") {
+      workerOpen = !workerOpen;
+      if (workerOpen) sendAction({ type: "refresh_panels" });
+      render();
+    } else if (act === "toggle-worker-persist") {
+      const stCur = snap.settings || {};
+      const curAdapter = workerDraft.dirty ? workerDraft.adapter : (stCur.worker_enabled ? (stCur.worker_adapter || "generic") : "off");
+      const curCmd = workerDraft.dirty ? workerDraft.cmd : (stCur.worker_cmd || "");
+      const curDir = workerDraft.dirty ? workerDraft.workdir : (stCur.worker_workdir || "~/KV-Dive-Workspace");
+      const curPersist = workerDraft.dirty ? !!workerDraft.persistSession : (stCur.worker_persist_session !== false);
+      workerDraft = {
+        adapter: curAdapter,
+        cmd: curCmd,
+        workdir: curDir,
+        persistSession: !curPersist,
+        dirty: true,
+      };
+      render();
+    } else if (act === "reset-all-worker-sessions") {
+      sendAction({ type: "reset_worker_sessions" });
+      workerSavedMsg = "已清空全部慢脑长会话";
+      clearTimeout(workerSavedTimer);
+      render();
+      workerSavedTimer = setTimeout(() => {
+        workerSavedMsg = "";
+        const msgEl = document.getElementById("set-worker-saved-msg");
+        if (msgEl) msgEl.textContent = "";
+      }, 2000);
     } else if (act === "toggle-habits-panel") {
       habitsOpen = !habitsOpen;
       render();

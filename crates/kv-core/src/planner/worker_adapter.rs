@@ -61,16 +61,19 @@ pub enum WorkerEvent {
     },
 }
 
-/// RAII temporary MCP configuration file (e.g. Claude Code `--mcp-config`) written with
-/// owner-only permissions (`0600` on Unix) and automatically removed when the worker exits
-/// or is cancelled/dropped.
+/// RAII MCP configuration guard supporting both ephemeral `0600` temp files (Claude Code
+/// `--mcp-config`, OpenCode `OPENCODE_CONFIG`) and safe workspace overlays (Antigravity
+/// `<workdir>/.agents/mcp_config.json` preserving & restoring any existing user config on drop).
 #[derive(Debug)]
 pub struct TempMcpConfigGuard {
     path: PathBuf,
+    original_bytes: Option<Vec<u8>>,
+    created_dir: Option<PathBuf>,
 }
 
 impl TempMcpConfigGuard {
     pub fn write_mcp_json(payload: &Value) -> Result<Self, String> {
+        use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -86,14 +89,134 @@ impl TempMcpConfigGuard {
         ));
         let text = serde_json::to_string_pretty(payload)
             .map_err(|e| format!("serialize temp mcp config failed: {e}"))?;
-        std::fs::write(&path, text.as_bytes())
-            .map_err(|e| format!("write temp mcp config '{}' failed: {e}", path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut f| f.write_all(text.as_bytes()))
+                .map_err(|e| format!("write temp mcp config '{}' failed: {e}", path.display()))?;
         }
-        Ok(Self { path })
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, text.as_bytes())
+                .map_err(|e| format!("write temp mcp config '{}' failed: {e}", path.display()))?;
+        }
+        Ok(Self {
+            path,
+            original_bytes: None,
+            created_dir: None,
+        })
+    }
+
+    /// Overlay `mcpServers.<server_key>` into `<workdir>/.agents/mcp_config.json` with
+    /// owner-only permissions (`0600` on Unix) and restore exact original bytes (or delete
+    /// the ephemeral file & empty `.agents/` dir) automatically when dropped.
+    pub fn write_workspace_agents_overlay(
+        workdir: &Path,
+        server_key: &str,
+        server_entry: Value,
+    ) -> Result<Self, String> {
+        use std::io::Write;
+        let agents_dir = workdir.join(".agents");
+        let created_dir = if !agents_dir.exists() {
+            std::fs::create_dir_all(&agents_dir).map_err(|e| {
+                format!(
+                    "create workspace .agents dir '{}' failed: {e}",
+                    agents_dir.display()
+                )
+            })?;
+            Some(agents_dir.clone())
+        } else {
+            None
+        };
+        let path = agents_dir.join("mcp_config.json");
+        let original_bytes = if path.exists() {
+            Some(std::fs::read(&path).map_err(|e| {
+                format!(
+                    "read existing workspace mcp_config '{}' failed: {e}",
+                    path.display()
+                )
+            })?)
+        } else {
+            None
+        };
+
+        let mut root: Value = match original_bytes.as_deref() {
+            Some(raw) => {
+                let s = String::from_utf8_lossy(raw);
+                let trimmed = s.trim_start_matches('\u{feff}').trim();
+                if trimmed.is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(trimmed).map_err(|e| {
+                        format!(
+                            "parse existing '{}' as JSON failed (leaving untouched): {e}",
+                            path.display()
+                        )
+                    })?
+                }
+            }
+            None => json!({}),
+        };
+        let Some(root_obj) = root.as_object_mut() else {
+            return Err(format!(
+                "existing '{}' is not a JSON object (leaving untouched)",
+                path.display()
+            ));
+        };
+        let servers = root_obj
+            .entry("mcpServers".to_string())
+            .or_insert_with(|| json!({}));
+        let Some(servers_obj) = servers.as_object_mut() else {
+            return Err(format!(
+                "existing '{}'.mcpServers is not a JSON object (leaving untouched)",
+                path.display()
+            ));
+        };
+        servers_obj.insert(server_key.to_string(), server_entry);
+
+        let text = serde_json::to_string_pretty(&root)
+            .map_err(|e| format!("serialize workspace mcp_config failed: {e}"))?;
+        let tmp = agents_dir.join(format!(
+            ".mcp_config.kvdive.{}.tmp",
+            std::process::id()
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(text.as_bytes()))
+                .map_err(|e| format!("write temp overlay '{}' failed: {e}", tmp.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp, text.as_bytes())
+                .map_err(|e| format!("write temp overlay '{}' failed: {e}", tmp.display()))?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(ref d) = created_dir {
+                let _ = std::fs::remove_dir(d);
+            }
+            return Err(format!(
+                "install workspace mcp_config '{}' failed: {e}",
+                path.display()
+            ));
+        }
+        Ok(Self {
+            path,
+            original_bytes,
+            created_dir,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -103,7 +226,14 @@ impl TempMcpConfigGuard {
 
 impl Drop for TempMcpConfigGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(ref orig) = self.original_bytes {
+            let _ = std::fs::write(&self.path, orig);
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+            if let Some(ref dir) = self.created_dir {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
     }
 }
 
@@ -147,6 +277,10 @@ pub enum McpBridgeMode {
     TempMcpJsonFlag,
     /// Splice `-c mcp_servers.kvdive.url=...` + `-c mcp_servers.kvdive.bearer_token_env_var="KVDIVE_MCP_TOKEN"` (Codex).
     CodexConfigFlags,
+    /// Safely overlay `mcpServers.kvdive` into `<workdir>/.agents/mcp_config.json` with RAII restore (Antigravity `agy`).
+    WorkspaceAgentsJsonOverlay,
+    /// Write an ephemeral `0600` OpenCode config JSON and export `OPENCODE_CONFIG` (OpenCode).
+    TempOpenCodeConfigEnv,
 }
 
 impl McpBridgeMode {
@@ -155,6 +289,8 @@ impl McpBridgeMode {
             Self::EnvOnly => "env",
             Self::TempMcpJsonFlag => "temp_mcp_json",
             Self::CodexConfigFlags => "codex_flags",
+            Self::WorkspaceAgentsJsonOverlay => "workspace_agents_overlay",
+            Self::TempOpenCodeConfigEnv => "opencode_config_env",
         }
     }
 }
@@ -277,6 +413,7 @@ fn build_standard_launch<A: WorkerAdapter + ?Sized>(
     let use_stdin = should_use_stdin(cfg, caps.default_stdin, &template);
 
     let mut temp_mcp_guard = None;
+    let mut extra_env: Vec<(String, String)> = Vec::new();
     let mcp_enabled = cfg.enable_mcp_bridge.unwrap_or(true);
     if mcp_enabled {
         if let Some((mcp_url, mcp_tok)) = mcp_bridge {
@@ -331,6 +468,54 @@ fn build_standard_launch<A: WorkerAdapter + ?Sized>(
                         );
                     }
                 }
+                McpBridgeMode::WorkspaceAgentsJsonOverlay => {
+                    let entry = json!({
+                        "serverUrl": mcp_url,
+                        "headers": {
+                            "Authorization": format!("Bearer {}", mcp_tok)
+                        }
+                    });
+                    match TempMcpConfigGuard::write_workspace_agents_overlay(
+                        workdir, "kvdive", entry,
+                    ) {
+                        Ok(guard) => temp_mcp_guard = Some(guard),
+                        Err(e) => {
+                            tracing::warn!(
+                                "antigravity workspace MCP overlay skipped ({}); falling back to env vars",
+                                e
+                            );
+                        }
+                    }
+                }
+                McpBridgeMode::TempOpenCodeConfigEnv => {
+                    let user_has_opencode_cfg = cfg.env.contains_key("OPENCODE_CONFIG")
+                        || cfg.env.contains_key("OPENCODE_CONFIG_CONTENT");
+                    if !user_has_opencode_cfg {
+                        // Keep bearer secret strictly in `KVDIVE_MCP_TOKEN` env var via OpenCode's
+                        // `{env:VAR}` substitution; clean up temp file automatically on drop.
+                        let payload = json!({
+                            "$schema": "https://opencode.ai/config.json",
+                            "mcp": {
+                                "servers": {
+                                    "kvdive": {
+                                        "type": "remote",
+                                        "url": mcp_url,
+                                        "oauth": false,
+                                        "headers": {
+                                            "Authorization": "Bearer {env:KVDIVE_MCP_TOKEN}"
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let guard = TempMcpConfigGuard::write_mcp_json(&payload)?;
+                        extra_env.push((
+                            "OPENCODE_CONFIG".into(),
+                            guard.path().to_string_lossy().into_owned(),
+                        ));
+                        temp_mcp_guard = Some(guard);
+                    }
+                }
             }
         }
     }
@@ -343,13 +528,14 @@ fn build_standard_launch<A: WorkerAdapter + ?Sized>(
         clean_sid,
         use_stdin,
     );
-    let env_overrides = build_common_env(
+    let mut env_overrides = build_common_env(
         cfg,
         caps.default_kvmem_proxy,
         proxy_base_url,
         mcp_bridge,
         clean_sid,
     );
+    env_overrides.extend(extra_env);
     Ok(PreparedWorkerLaunch {
         adapter_kind: caps.kind,
         args,
@@ -1464,7 +1650,7 @@ impl WorkerAdapter for AntigravityAdapter {
             default_binary: "agy",
             supports_resume: true,
             session_scope: SessionScopeMode::GlobalId,
-            mcp_bridge_mode: McpBridgeMode::EnvOnly,
+            mcp_bridge_mode: McpBridgeMode::WorkspaceAgentsJsonOverlay,
             default_stdin: false,
             default_kvmem_proxy: false,
             streaming_events: true,
@@ -1722,7 +1908,7 @@ impl WorkerAdapter for OpenCodeAdapter {
             default_binary: "opencode",
             supports_resume: true,
             session_scope: SessionScopeMode::PerWorkdir,
-            mcp_bridge_mode: McpBridgeMode::EnvOnly,
+            mcp_bridge_mode: McpBridgeMode::TempOpenCodeConfigEnv,
             default_stdin: false,
             default_kvmem_proxy: false,
             streaming_events: true,
@@ -2522,6 +2708,120 @@ mod tests {
             }
         )));
         assert_eq!(AntigravityAdapter.extract_summary(&lines, &[]), "ZEBRA-9");
+    }
+
+    #[test]
+    fn antigravity_workspace_mcp_overlay_preserves_existing_and_restores_on_drop() {
+        let workdir = std::env::temp_dir().join(format!("kv-agy-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&workdir);
+        std::fs::create_dir_all(&workdir).unwrap();
+
+        let cfg = worker_preset_config(WorkerAdapterKind::Antigravity, None);
+        // Case 1: brand-new `.agents/mcp_config.json` created & fully removed on drop
+        let launch = AntigravityAdapter
+            .prepare_launch(
+                &cfg,
+                "Check desktop",
+                &workdir,
+                None,
+                Some(("http://127.0.0.1:18201/mcp", "tok-overlay-1")),
+                None,
+            )
+            .unwrap();
+        let guard = launch
+            .temp_mcp_guard
+            .expect("antigravity must attach workspace MCP overlay guard");
+        let cfg_file = workdir.join(".agents").join("mcp_config.json");
+        assert!(cfg_file.is_file());
+        let parsed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["kvdive"]["serverUrl"],
+            "http://127.0.0.1:18201/mcp"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["kvdive"]["headers"]["Authorization"],
+            "Bearer tok-overlay-1"
+        );
+        drop(guard);
+        assert!(!cfg_file.exists(), "ephemeral mcp_config.json must be removed");
+        assert!(
+            !workdir.join(".agents").exists(),
+            "empty .agents dir created by guard must be removed"
+        );
+
+        // Case 2: existing user `.agents/mcp_config.json` is preserved & restored byte-for-byte
+        std::fs::create_dir_all(workdir.join(".agents")).unwrap();
+        let orig = r#"{"mcpServers":{"user_db":{"command":"sqlite-mcp"}}}"#;
+        std::fs::write(&cfg_file, orig).unwrap();
+        let launch2 = AntigravityAdapter
+            .prepare_launch(
+                &cfg,
+                "Check desktop",
+                &workdir,
+                None,
+                Some(("http://127.0.0.1:18201/mcp", "tok-overlay-2")),
+                None,
+            )
+            .unwrap();
+        let guard2 = launch2.temp_mcp_guard.unwrap();
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_file).unwrap()).unwrap();
+        assert_eq!(merged["mcpServers"]["user_db"]["command"], "sqlite-mcp");
+        assert_eq!(
+            merged["mcpServers"]["kvdive"]["serverUrl"],
+            "http://127.0.0.1:18201/mcp"
+        );
+        drop(guard2);
+        assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), orig);
+
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[test]
+    fn opencode_dynamic_mcp_bridge_uses_0600_temp_config_and_env_token() {
+        let cfg = worker_preset_config(WorkerAdapterKind::OpenCode, None);
+        let dir = std::env::temp_dir();
+        let launch = OpenCodeAdapter
+            .prepare_launch(
+                &cfg,
+                "Inspect window",
+                &dir,
+                None,
+                Some(("http://127.0.0.1:18201/mcp", "tok-oc-secret")),
+                Some("oc-sess-7"),
+            )
+            .unwrap();
+        let guard = launch
+            .temp_mcp_guard
+            .expect("opencode must attach OPENCODE_CONFIG temp guard");
+        let cfg_path = guard.path().to_path_buf();
+        assert!(launch
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "OPENCODE_CONFIG" && v == cfg_path.to_string_lossy().as_ref()));
+        assert!(launch
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "KVDIVE_MCP_TOKEN" && v == "tok-oc-secret"));
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !raw.contains("tok-oc-secret"),
+            "OpenCode temp config must reference {{env:KVDIVE_MCP_TOKEN}} instead of plaintext secret"
+        );
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["mcp"]["servers"]["kvdive"]["type"], "remote");
+        assert_eq!(
+            parsed["mcp"]["servers"]["kvdive"]["url"],
+            "http://127.0.0.1:18201/mcp"
+        );
+        assert_eq!(parsed["mcp"]["servers"]["kvdive"]["oauth"], false);
+        assert_eq!(
+            parsed["mcp"]["servers"]["kvdive"]["headers"]["Authorization"],
+            "Bearer {env:KVDIVE_MCP_TOKEN}"
+        );
+        drop(guard);
+        assert!(!cfg_path.exists(), "temp OPENCODE_CONFIG file must be cleaned on drop");
     }
 
     #[test]

@@ -239,7 +239,7 @@ pub struct PreferencesPatch {
     pub saved_endpoints: Option<Vec<SavedEndpointProfile>>,
     pub user_habits: Option<Vec<String>>,
     pub onboarding_done: Option<bool>,
-    pub worker: Option<WorkerConfig>,
+    pub worker: Option<Option<WorkerConfig>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -693,9 +693,16 @@ pub fn save_preferences_patch(target_path: &Path, patch: &PreferencesPatch) -> R
         obj.remove("onboarding_done");
         obj.insert("onboardingDone".into(), serde_json::Value::Bool(done));
     }
-    if let Some(ref worker) = patch.worker {
-        if let Ok(val) = serde_json::to_value(worker) {
-            obj.insert("worker".into(), val);
+    if let Some(ref worker_opt) = patch.worker {
+        match worker_opt {
+            Some(worker) => {
+                if let Ok(val) = serde_json::to_value(worker) {
+                    obj.insert("worker".into(), val);
+                }
+            }
+            None => {
+                obj.remove("worker");
+            }
         }
     }
 

@@ -338,8 +338,8 @@ pub enum WorkerAdapterKind {
     /// Google Antigravity CLI (`agy --output-format stream-json --resume <id> --print <prompt>`).
     #[serde(alias = "agy", alias = "antigravity_cli", alias = "antigravity-cli")]
     Antigravity,
-    /// OpenCode CLI (`run --format json`, env MCP bridge).
-    #[serde(alias = "open_code", alias = "open-code")]
+    /// OpenCode CLI (`run --format json`, `0600` temp `OPENCODE_CONFIG` MCP bridge).
+    #[serde(rename = "opencode", alias = "open_code", alias = "open-code")]
     OpenCode,
     /// Arbitrary external CLI agent (plain text or generic JSONL + env-var MCP bridge).
     Generic,
@@ -2051,5 +2051,37 @@ mod visual_settle_tests {
             points_bounding_box(&[(300, 400), (-50, 900), (1520, 120)]),
             Some([-50, 120, 1520, 900])
         );
+    }
+
+    #[test]
+    fn worker_adapter_kind_serde_matches_as_str_and_accepts_aliases() {
+        for kind in [
+            WorkerAdapterKind::Auto,
+            WorkerAdapterKind::Dsh,
+            WorkerAdapterKind::ClaudeCode,
+            WorkerAdapterKind::Codex,
+            WorkerAdapterKind::Antigravity,
+            WorkerAdapterKind::OpenCode,
+            WorkerAdapterKind::Generic,
+        ] {
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{}\"", kind.as_str()));
+            let roundtrip: WorkerAdapterKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, kind);
+        }
+        for (raw, expected) in [
+            ("\"opencode\"", WorkerAdapterKind::OpenCode),
+            ("\"open-code\"", WorkerAdapterKind::OpenCode),
+            ("\"open_code\"", WorkerAdapterKind::OpenCode),
+            ("\"agy\"", WorkerAdapterKind::Antigravity),
+            ("\"antigravity\"", WorkerAdapterKind::Antigravity),
+            ("\"claude\"", WorkerAdapterKind::ClaudeCode),
+            ("\"claude-code\"", WorkerAdapterKind::ClaudeCode),
+            ("\"codex\"", WorkerAdapterKind::Codex),
+            ("\"dsh\"", WorkerAdapterKind::Dsh),
+        ] {
+            let parsed: WorkerAdapterKind = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected, "raw={}", raw);
+        }
     }
 }

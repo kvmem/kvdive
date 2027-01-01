@@ -280,7 +280,7 @@ pub(crate) fn apply_init_to_settings_file(
             api_mode: Some(resolved.api_mode.as_str().to_string()),
             model: Some(resolved.model.clone()),
             api_key: protected_key,
-            worker: worker_cfg,
+            worker: worker_cfg.map(Some),
             asr_backend,
             asr_url,
             asr_model,
@@ -534,6 +534,7 @@ pub enum McpClientKind {
     ClaudeCode,
     Codex,
     Antigravity,
+    OpenCode,
     Cursor,
     Windsurf,
     Generic,
@@ -545,11 +546,12 @@ impl McpClientKind {
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
             "antigravity" | "agy" => Ok(Self::Antigravity),
+            "opencode" | "open-code" | "open_code" => Ok(Self::OpenCode),
             "cursor" => Ok(Self::Cursor),
             "windsurf" => Ok(Self::Windsurf),
             "generic" | "" => Ok(Self::Generic),
             other => Err(anyhow!(
-                "Unknown --client '{}'. Supported clients: claude-code, codex, antigravity, cursor, windsurf, generic",
+                "Unknown --client '{}'. Supported clients: claude-code, codex, antigravity, opencode, cursor, windsurf, generic",
                 other
             )),
         }
@@ -560,6 +562,7 @@ impl McpClientKind {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
             Self::Cursor => "cursor",
             Self::Windsurf => "windsurf",
             Self::Generic => "generic",
@@ -628,13 +631,17 @@ pub(crate) fn default_mcp_client_config_path(client: McpClientKind) -> Result<Pa
             .join(".gemini")
             .join("antigravity")
             .join("mcp_config.json")),
+        McpClientKind::OpenCode => Ok(user_home_dir()?
+            .join(".config")
+            .join("opencode")
+            .join("opencode.json")),
         McpClientKind::Cursor => Ok(user_home_dir()?.join(".cursor").join("mcp.json")),
         McpClientKind::Windsurf => Ok(user_home_dir()?
             .join(".codeium")
             .join("windsurf")
             .join("mcp_config.json")),
         McpClientKind::Generic => Err(anyhow!(
-            "--install with --client generic requires --config-path <FILE> (or choose --client claude-code|codex|antigravity|cursor|windsurf)"
+            "--install with --client generic requires --config-path <FILE> (or choose --client claude-code|codex|antigravity|opencode|cursor|windsurf)"
         )),
     }
 }
@@ -654,6 +661,11 @@ fn mcp_next_steps(client: McpClientKind, target: &Path) -> Vec<String> {
         McpClientKind::Antigravity => vec![
             format!("Verify `kv-dive` in {}", target.display()),
             "Run `agy mcp list` (or `agy mcp add kv-dive -- kv-dive --mcp`) to confirm `kv-dive` is registered".into(),
+            "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
+        ],
+        McpClientKind::OpenCode => vec![
+            format!("Verify `mcp.servers.kv-dive` in {}", target.display()),
+            "Run `opencode mcp list` to confirm `kv-dive` is registered".into(),
             "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
         ],
         McpClientKind::Cursor => vec![
@@ -704,6 +716,76 @@ pub(crate) fn build_mcp_config_value(exe_path: &str, cfg: &EngineConfig) -> serd
             }
         }
     })
+}
+
+/// Build an OpenCode v2 `opencode.json` local stdio MCP entry (`mcp.servers.kv-dive`).
+pub(crate) fn build_opencode_mcp_config_value(exe_path: &str, cfg: &EngineConfig) -> serde_json::Value {
+    let mut env = serde_json::Map::new();
+    env.insert("KVMEM_URL".into(), serde_json::json!(cfg.kvmem_url));
+    env.insert("KVMEM_MODEL".into(), serde_json::json!(cfg.model));
+    if cfg.api_mode != LlmApiMode::OpenAiCompatible {
+        env.insert(
+            "DIVE_API_MODE".into(),
+            serde_json::json!(cfg.api_mode.as_str()),
+        );
+    }
+    if !is_loopback_endpoint_url(&cfg.kvmem_url) {
+        let key_var = infer_provider_preset(&cfg.kvmem_url, cfg.api_mode)
+            .and_then(|p| p.api_key_env)
+            .unwrap_or("KVMEM_API_KEY");
+        env.insert(
+            "KVMEM_API_KEY".into(),
+            serde_json::json!(format!("{{env:{}}}", key_var)),
+        );
+    }
+    env.insert("DIVE_CONFIRM_GATE".into(), serde_json::json!("1"));
+
+    serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "mcp": {
+            "servers": {
+                "kv-dive": {
+                    "type": "local",
+                    "command": [exe_path, "--mcp"],
+                    "environment": env
+                }
+            }
+        }
+    })
+}
+
+pub(crate) fn merge_opencode_json_mcp_config(
+    existing: Option<&str>,
+    exe_path: &str,
+    cfg: &EngineConfig,
+) -> Result<String> {
+    let mut root = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => serde_json::from_str::<serde_json::Value>(raw)
+            .map_err(|e| anyhow!("Existing OpenCode MCP config is not valid JSON: {}", e))?,
+        None => serde_json::json!({ "$schema": "https://opencode.ai/config.json" }),
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Existing OpenCode MCP config root must be a JSON object"))?;
+    let desired = build_opencode_mcp_config_value(exe_path, cfg);
+    let entry = desired
+        .pointer("/mcp/servers/kv-dive")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mcp = root_obj
+        .entry("mcp".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let mcp_obj = mcp
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Existing config field `mcp` is not a JSON object"))?;
+    let servers = mcp_obj
+        .entry("servers".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    let servers_obj = servers
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Existing config field `mcp.servers` is not a JSON object"))?;
+    servers_obj.insert("kv-dive".to_string(), entry);
+    Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
 }
 
 fn toml_quote(s: &str) -> String {
@@ -954,6 +1036,8 @@ pub(crate) fn install_mcp_config_to_path(
 
     let merged = if client.is_toml() {
         merge_codex_toml_config(existing_content.as_deref(), exe_path, cfg)?
+    } else if client == McpClientKind::OpenCode {
+        merge_opencode_json_mcp_config(existing_content.as_deref(), exe_path, cfg)?
     } else {
         merge_json_mcp_config(existing_content.as_deref(), exe_path, cfg)?
     };
@@ -1082,6 +1166,13 @@ pub fn run_mcp_config(opts: McpConfigOptions, cfg: &EngineConfig) -> Result<()> 
             );
             println!("\n# 3. Or add to ~/.gemini/antigravity/mcp_config.json:");
             println!("{}", serde_json::to_string_pretty(&json_cfg)?);
+        }
+        McpClientKind::OpenCode => {
+            let oc_cfg = build_opencode_mcp_config_value(&exe, cfg);
+            println!("# 1. Auto-install into ~/.config/opencode/opencode.json (with .bak backup):");
+            println!("kv-dive mcp-config --client opencode --install");
+            println!("\n# 2. Or add to ~/.config/opencode/opencode.json:");
+            println!("{}", serde_json::to_string_pretty(&oc_cfg)?);
         }
         McpClientKind::Cursor => {
             println!("# 1. Auto-install into ~/.cursor/mcp.json (with .bak backup):");

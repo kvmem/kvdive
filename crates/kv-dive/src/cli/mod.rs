@@ -126,9 +126,9 @@ pub enum CliCommand {
         #[arg(long)]
         asr_api_key: Option<String>,
     },
-    /// Print or safely auto-install MCP client configuration for Claude Code, Codex CLI, Cursor, Windsurf, or generic stdio MCP
+    /// Print or safely auto-install MCP client configuration for Claude Code, Codex CLI, Antigravity, OpenCode, Cursor, Windsurf, or generic stdio MCP
     McpConfig {
-        /// Target MCP client format: generic (default), claude-code, codex, cursor, windsurf
+        /// Target MCP client format: generic (default), claude-code, codex, antigravity, opencode, cursor, windsurf
         #[arg(long, default_value = "generic")]
         client: String,
         /// Safely merge KV-Dive into the target client config (creates a timestamped .bak backup when updating)

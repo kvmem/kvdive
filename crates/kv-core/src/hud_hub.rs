@@ -47,6 +47,10 @@ fn default_asr_lang() -> String {
     "auto".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Redacted summary of one user-saved endpoint profile surfaced to the HUD Settings drawer.
 /// Raw API keys are NEVER sent over localhost HTTP/SSE.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +64,33 @@ pub struct HudEndpointProfileView {
     pub has_api_key: bool,
     #[serde(default)]
     pub active: bool,
+}
+
+/// Summary of one first-class slow-brain CLI detected (or supported) on the local host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudDetectedWorkerView {
+    pub adapter: String,
+    pub display_name: String,
+    pub binary: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub mcp_mode: String,
+}
+
+/// Compact summary of one persisted slow-brain long-horizon session surfaced in HUD.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HudWorkerSessionView {
+    pub scope_key: String,
+    pub session_id: String,
+    pub adapter: String,
+    pub cmd: String,
+    pub workdir: String,
+    pub turns: u32,
+    #[serde(default)]
+    pub last_summary: String,
+    #[serde(default)]
+    pub updated_at_epoch_sec: u64,
 }
 
 /// Runtime settings snapshot surfaced to the HUD Settings drawer.
@@ -123,6 +154,26 @@ pub struct HudSettingsState {
     pub user_habits: String,
     #[serde(default)]
     pub onboarding_done: bool,
+    #[serde(default)]
+    pub worker_enabled: bool,
+    #[serde(default)]
+    pub worker_adapter: String,
+    #[serde(default)]
+    pub worker_display_name: String,
+    #[serde(default)]
+    pub worker_cmd: String,
+    #[serde(default)]
+    pub worker_workdir: String,
+    #[serde(default)]
+    pub worker_persist_session: bool,
+    #[serde(default)]
+    pub worker_mcp_mode: String,
+    #[serde(default)]
+    pub worker_session_scope: String,
+    #[serde(default)]
+    pub detected_workers: Vec<HudDetectedWorkerView>,
+    #[serde(default)]
+    pub worker_sessions: Vec<HudWorkerSessionView>,
 }
 
 impl Default for HudSettingsState {
@@ -167,6 +218,16 @@ impl Default for HudSettingsState {
             saved_endpoints: Vec::new(),
             user_habits: String::new(),
             onboarding_done: false,
+            worker_enabled: false,
+            worker_adapter: "off".into(),
+            worker_display_name: "未启用".into(),
+            worker_cmd: String::new(),
+            worker_workdir: "~/KV-Dive-Workspace".into(),
+            worker_persist_session: true,
+            worker_mcp_mode: String::new(),
+            worker_session_scope: String::new(),
+            detected_workers: Vec::new(),
+            worker_sessions: Vec::new(),
         }
     }
 }
@@ -252,6 +313,16 @@ pub enum HudSignal {
     },
     DeleteEndpointProfile {
         name: String,
+    },
+    UpdateWorker {
+        enabled: bool,
+        adapter: String,
+        cmd: String,
+        workdir: String,
+        persist_session: bool,
+    },
+    ResetWorkerSessions {
+        workdir: Option<String>,
     },
     StartVoiceTest,
     CancelVoiceTest,
@@ -444,6 +515,22 @@ pub enum HudUiAction {
     },
     DeleteEndpointProfile {
         name: String,
+    },
+    UpdateWorker {
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        adapter: String,
+        #[serde(default)]
+        cmd: String,
+        #[serde(default)]
+        workdir: String,
+        #[serde(default = "default_true")]
+        persist_session: bool,
+    },
+    ResetWorkerSessions {
+        #[serde(default)]
+        workdir: Option<String>,
     },
     StartVoiceTest,
     CancelVoiceTest,
@@ -1359,6 +1446,29 @@ async fn handle_http_conn(
                             });
                         }
                     }
+                    HudUiAction::UpdateWorker {
+                        enabled,
+                        adapter,
+                        cmd,
+                        workdir,
+                        persist_session,
+                    } => {
+                        let _ = signal_tx.send(HudSignal::UpdateWorker {
+                            enabled,
+                            adapter: adapter.trim().to_string(),
+                            cmd: cmd.trim().to_string(),
+                            workdir: workdir.trim().to_string(),
+                            persist_session,
+                        });
+                    }
+                    HudUiAction::ResetWorkerSessions { workdir } => {
+                        let cleaned = workdir
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let _ = signal_tx.send(HudSignal::ResetWorkerSessions { workdir: cleaned });
+                    }
                     HudUiAction::StartVoiceTest => {
                         let _ = signal_tx.send(HudSignal::StartVoiceTest);
                     }
@@ -1954,6 +2064,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sig_ref, HudSignal::RefreshPanels);
+
+        let r_w = client
+            .post(&action_url)
+            .json(&serde_json::json!({
+                "type": "update_worker",
+                "enabled": true,
+                "adapter": "antigravity",
+                "cmd": "agy",
+                "workdir": "~/KV-Dive-Workspace",
+                "persist_session": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_w.status(), 200);
+        let sig_w = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig_w,
+            HudSignal::UpdateWorker {
+                enabled: true,
+                adapter: "antigravity".into(),
+                cmd: "agy".into(),
+                workdir: "~/KV-Dive-Workspace".into(),
+                persist_session: true,
+            }
+        );
+
+        let r_rs = client
+            .post(&action_url)
+            .json(&serde_json::json!({
+                "type": "reset_worker_sessions",
+                "workdir": "/tmp/ws"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rs.status(), 200);
+        let sig_rs = tokio::time::timeout(Duration::from_secs(2), sig_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sig_rs,
+            HudSignal::ResetWorkerSessions {
+                workdir: Some("/tmp/ws".into()),
+            }
+        );
 
         hub.shutdown();
     }

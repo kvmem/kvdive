@@ -11,10 +11,14 @@ use kv_audio::{
 use kv_client::{KvMemClient, LlmApiMode};
 use kv_core::audit::{AuditActionKind, AuditLogger, AuditOutcome, SnapshotStore};
 use kv_core::hud_hub::{
-    HudEndpointProfileView, HudRoutineParamView, HudRoutineView, HudSettingsPatch,
-    HudSettingsState, HudUndoFeedback, HudUndoSnapshotView, HudVoiceTestState,
+    HudDetectedWorkerView, HudEndpointProfileView, HudRoutineParamView, HudRoutineView,
+    HudSettingsPatch, HudSettingsState, HudUndoFeedback, HudUndoSnapshotView, HudVoiceTestState,
+    HudWorkerSessionView,
 };
 use kv_core::mcp::McpServer;
+use kv_core::planner::worker_adapter::{
+    adapter_capabilities, detect_installed_workers, resolve_adapter_kind, worker_preset_config,
+};
 use kv_core::prefs::{
     default_settings_write_path, load_preferences, normalize_asr_backend, normalize_asr_lang,
     normalize_dock_corner, normalize_saved_endpoints, parse_hotwords_str, parse_user_habits_str,
@@ -1231,6 +1235,96 @@ impl RuntimeSettingsCtx {
             saved_endpoints,
             user_habits: self.user_habits.join("\n"),
             onboarding_done: self.onboarding_done,
+            worker_enabled: engine.current_worker_config().is_some(),
+            worker_adapter: engine
+                .current_worker_config()
+                .as_ref()
+                .map(|w| resolve_adapter_kind(w).as_str().to_string())
+                .unwrap_or_else(|| "off".into()),
+            worker_display_name: engine
+                .current_worker_config()
+                .as_ref()
+                .map(|w| {
+                    adapter_capabilities(resolve_adapter_kind(w))
+                        .display_name
+                        .to_string()
+                })
+                .unwrap_or_else(|| "未启用".into()),
+            worker_cmd: engine
+                .current_worker_config()
+                .as_ref()
+                .map(|w| w.cmd.clone())
+                .unwrap_or_default(),
+            worker_workdir: engine
+                .current_worker_config()
+                .as_ref()
+                .and_then(|w| w.workdir.clone())
+                .unwrap_or_else(|| "~/KV-Dive-Workspace".into()),
+            worker_persist_session: engine
+                .current_worker_config()
+                .as_ref()
+                .map(|w| w.persist_session_enabled())
+                .unwrap_or(true),
+            worker_mcp_mode: engine
+                .current_worker_config()
+                .as_ref()
+                .map(|w| {
+                    adapter_capabilities(resolve_adapter_kind(w))
+                        .mcp_bridge_mode
+                        .as_str()
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            worker_session_scope: engine
+                .current_worker_config()
+                .as_ref()
+                .map(|w| {
+                    adapter_capabilities(resolve_adapter_kind(w))
+                        .session_scope
+                        .as_str()
+                        .to_string()
+                })
+                .unwrap_or_default(),
+            detected_workers: {
+                let installed = detect_installed_workers();
+                [
+                    kv_core::types::WorkerAdapterKind::Dsh,
+                    kv_core::types::WorkerAdapterKind::ClaudeCode,
+                    kv_core::types::WorkerAdapterKind::Codex,
+                    kv_core::types::WorkerAdapterKind::Antigravity,
+                    kv_core::types::WorkerAdapterKind::OpenCode,
+                ]
+                .into_iter()
+                .map(|kind| {
+                    let caps = adapter_capabilities(kind);
+                    let found = installed.iter().find(|d| d.adapter == kind);
+                    HudDetectedWorkerView {
+                        adapter: kind.as_str().to_string(),
+                        display_name: caps.display_name.to_string(),
+                        binary: found
+                            .map(|f| f.binary.clone())
+                            .unwrap_or_else(|| caps.default_binary.to_string()),
+                        available: found.is_some(),
+                        mcp_mode: caps.mcp_bridge_mode.as_str().to_string(),
+                    }
+                })
+                .collect()
+            },
+            worker_sessions: engine
+                .worker_sessions()
+                .into_iter()
+                .take(12)
+                .map(|s| HudWorkerSessionView {
+                    scope_key: s.scope_key,
+                    session_id: s.session_id,
+                    adapter: s.adapter,
+                    cmd: s.cmd,
+                    workdir: s.workdir,
+                    turns: s.turns,
+                    last_summary: s.last_summary,
+                    updated_at_epoch_sec: s.updated_at_epoch_sec,
+                })
+                .collect(),
         }
     }
 
@@ -1710,6 +1804,99 @@ impl RuntimeSettingsCtx {
             self.sync_to_hud(engine, hud, voice);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn update_worker_config(
+        &mut self,
+        enabled: bool,
+        adapter_raw: &str,
+        cmd_raw: &str,
+        workdir_raw: &str,
+        persist_session: bool,
+        engine: &Arc<DesktopEngine>,
+        hud: &HudHandle,
+        voice: Option<&VoicePipeline>,
+    ) {
+        let adapter_low = adapter_raw.trim().to_ascii_lowercase();
+        let next_worker = if !enabled || adapter_low == "off" || adapter_low.is_empty() {
+            None
+        } else {
+            let kind = kv_core::types::WorkerAdapterKind::parse_strict(&adapter_low)
+                .unwrap_or(kv_core::types::WorkerAdapterKind::Generic);
+            let cmd_trim = cmd_raw.trim();
+            let wd_trim = workdir_raw.trim();
+            let existing = engine.current_worker_config();
+            let same_adapter = existing
+                .as_ref()
+                .is_some_and(|w| resolve_adapter_kind(w) == kind);
+            let mut w = if same_adapter {
+                let mut cur = existing.unwrap();
+                if !cmd_trim.is_empty() {
+                    cur.cmd = cmd_trim.to_string();
+                }
+                cur
+            } else {
+                let cmd_override = (!cmd_trim.is_empty()).then_some(cmd_trim);
+                let mut preset = worker_preset_config(kind, cmd_override);
+                if let Some(prev) = existing.as_ref() {
+                    preset.proxy_port = prev.proxy_port;
+                    if prev.timeout_sec > 0 {
+                        preset.timeout_sec = prev.timeout_sec;
+                    }
+                }
+                preset
+            };
+            if !wd_trim.is_empty() {
+                w.workdir = Some(wd_trim.to_string());
+            } else if w.workdir.is_none() {
+                w.workdir = Some("~/KV-Dive-Workspace".into());
+            }
+            w.persist_session = Some(persist_session);
+            if w.cmd.trim().is_empty() {
+                None
+            } else {
+                Some(w)
+            }
+        };
+
+        let _ = engine.set_worker_config(next_worker.clone()).await;
+        if let Err(e) = save_preferences_patch(
+            &self.settings_path,
+            &PreferencesPatch {
+                worker: Some(next_worker.clone()),
+                ..Default::default()
+            },
+        ) {
+            eprintln!("[设置] 保存慢脑配置失败：{}", e);
+        } else {
+            match next_worker.as_ref() {
+                Some(w) => println!(
+                    "[慢脑] 已热切换至 {} ({}, persist_session={})",
+                    adapter_capabilities(resolve_adapter_kind(w)).display_name,
+                    w.cmd,
+                    w.persist_session_enabled()
+                ),
+                None => println!("[慢脑] 已关闭外部慢脑（仅保留 KV-Dive 快脑与安全文件工具）"),
+            }
+        }
+        self.sync_to_hud(engine, hud, voice);
+    }
+
+    fn reset_worker_sessions(
+        &self,
+        workdir: Option<&str>,
+        engine: &DesktopEngine,
+        hud: &HudHandle,
+        voice: Option<&VoicePipeline>,
+    ) {
+        let removed = engine.reset_worker_sessions(workdir);
+        println!(
+            "[慢脑] 已重置 {} 条持久化长会话{}",
+            removed,
+            workdir.map(|d| format!(" ({})", d)).unwrap_or_default()
+        );
+        self.sync_to_hud(engine, hud, voice);
+    }
 }
 
 fn load_hud_routines() -> Vec<HudRoutineView> {
@@ -2101,7 +2288,8 @@ pub async fn run_chat_mode(
         hud_state(&hud, "error", "模型端点未连接", &settings_ctx.endpoint_detail);
     }
 
-    let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+    let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone(), Some(done_tx.clone()));
 
     let stdin_is_tty = io::stdin().is_terminal();
     let (input_tx, mut input_rx) = mpsc::unbounded_channel::<ChatEvent>();
@@ -2128,7 +2316,6 @@ pub async fn run_chat_mode(
         }
     });
 
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending_piped: VecDeque<String> = VecDeque::new();
     let mut eof_received = false;
@@ -2157,6 +2344,8 @@ pub async fn run_chat_mode(
     loop {
         tokio::select! {
             Some(()) = done_rx.recv() => {
+                settings_ctx.sync_to_hud(&engine, &hud, None);
+                hud.set_undo_snapshots(load_hud_undo_snapshots());
                 if active_task.as_ref().map(|h| h.is_finished()).unwrap_or(true) {
                     active_task = None;
                 }
@@ -2296,12 +2485,12 @@ pub async fn run_chat_mode(
                     }
                     HudSignal::OpenWorkspace => {
                         let _ = kv_core::planner::worker::open_worker_workspace(
-                            engine.config().worker.as_ref(),
+                            engine.current_worker_config().as_ref(),
                         );
                     }
                     HudSignal::OpenFile(path) => {
                         let _ = kv_core::planner::worker::open_workspace_file(
-                            engine.config().worker.as_ref(),
+                            engine.current_worker_config().as_ref(),
                             &path,
                         );
                     }
@@ -2315,6 +2504,7 @@ pub async fn run_chat_mode(
                     | HudSignal::CancelVoiceTest => {}
                     HudSignal::RefreshPanels => {
                         sync_hud_panels(&hud);
+                        settings_ctx.sync_to_hud(&engine, &hud, None);
                     }
                     HudSignal::UndoSnapshot(id) => {
                         handle_hud_undo(&hud, id);
@@ -2372,6 +2562,34 @@ pub async fn run_chat_mode(
                     }
                     HudSignal::DeleteEndpointProfile { name } => {
                         settings_ctx.delete_endpoint_profile(&name, &engine, &hud, None);
+                    }
+                    HudSignal::UpdateWorker {
+                        enabled,
+                        adapter,
+                        cmd,
+                        workdir,
+                        persist_session,
+                    } => {
+                        settings_ctx
+                            .update_worker_config(
+                                enabled,
+                                &adapter,
+                                &cmd,
+                                &workdir,
+                                persist_session,
+                                &engine,
+                                &hud,
+                                None,
+                            )
+                            .await;
+                    }
+                    HudSignal::ResetWorkerSessions { workdir } => {
+                        settings_ctx.reset_worker_sessions(
+                            workdir.as_deref(),
+                            &engine,
+                            &hud,
+                            None,
+                        );
                     }
                     HudSignal::ProbeHealth => {
                         engine.kv().reset_capabilities().await;
@@ -2683,7 +2901,8 @@ pub async fn run_mic_mode(
         );
     }
 
-    let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone());
+    let (panel_refresh_tx, mut panel_refresh_rx) = mpsc::unbounded_channel::<()>();
+    let worker_poller = spawn_worker_hud_poller(engine.clone(), hud.clone(), Some(panel_refresh_tx));
     let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_voice_activity = std::time::Instant::now();
     let mut in_speech_ui = false;
@@ -2707,7 +2926,16 @@ pub async fn run_mic_mode(
 
     loop {
         tokio::select! {
+            Some(()) = panel_refresh_rx.recv() => {
+                settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                hud.set_undo_snapshots(load_hud_undo_snapshots());
+            }
             _ = idle_tick.tick() => {
+                if active_task.as_ref().is_some_and(|h| h.is_finished()) {
+                    active_task = None;
+                    settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                    hud.set_undo_snapshots(load_hud_undo_snapshots());
+                }
                 if voice_test_started.is_some_and(|t| t.elapsed() >= Duration::from_secs(12)) {
                     voice_test_started = None;
                     if let Some(ref v) = voice {
@@ -3051,6 +3279,7 @@ pub async fn run_mic_mode(
                     }
                     HudSignal::RefreshPanels => {
                         sync_hud_panels(&hud);
+                        settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
                     }
                     HudSignal::UndoSnapshot(id) => {
                         handle_hud_undo(&hud, id);
@@ -3214,6 +3443,34 @@ pub async fn run_mic_mode(
                             voice.as_ref(),
                         );
                     }
+                    HudSignal::UpdateWorker {
+                        enabled,
+                        adapter,
+                        cmd,
+                        workdir,
+                        persist_session,
+                    } => {
+                        settings_ctx
+                            .update_worker_config(
+                                enabled,
+                                &adapter,
+                                &cmd,
+                                &workdir,
+                                persist_session,
+                                &engine,
+                                &hud,
+                                voice.as_ref(),
+                            )
+                            .await;
+                    }
+                    HudSignal::ResetWorkerSessions { workdir } => {
+                        settings_ctx.reset_worker_sessions(
+                            workdir.as_deref(),
+                            &engine,
+                            &hud,
+                            voice.as_ref(),
+                        );
+                    }
                     HudSignal::ProbeHealth => {
                         settings_ctx.refresh_mics();
                         engine.kv().reset_capabilities().await;
@@ -3259,12 +3516,12 @@ pub async fn run_mic_mode(
                     }
                     HudSignal::OpenWorkspace => {
                         let _ = kv_core::planner::worker::open_worker_workspace(
-                            engine.config().worker.as_ref(),
+                            engine.current_worker_config().as_ref(),
                         );
                     }
                     HudSignal::OpenFile(path) => {
                         let _ = kv_core::planner::worker::open_workspace_file(
-                            engine.config().worker.as_ref(),
+                            engine.current_worker_config().as_ref(),
                             &path,
                         );
                     }
@@ -3822,6 +4079,8 @@ pub async fn run_mcp_mode(
                 | HudSignal::SaveEndpointProfile { .. }
                 | HudSignal::SwitchEndpointProfile { .. }
                 | HudSignal::DeleteEndpointProfile { .. }
+                | HudSignal::UpdateWorker { .. }
+                | HudSignal::ResetWorkerSessions { .. }
                 | HudSignal::StartVoiceTest
                 | HudSignal::CancelVoiceTest
                 | HudSignal::RunRoutine { .. }
@@ -3958,14 +4217,17 @@ pub fn worker_terminal_env_override() -> Option<bool> {
 fn spawn_worker_hud_poller(
     engine: Arc<DesktopEngine>,
     hud: HudHandle,
+    on_worker_finished: Option<mpsc::UnboundedSender<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut had_running = false;
         loop {
             tick.tick().await;
             let jobs = engine.worker_jobs().await;
             let running: Vec<_> = jobs.into_iter().filter(|j| j.status == "running").collect();
             if let Some(first) = running.first() {
+                had_running = true;
                 let yielded = engine.is_worker_proxy_yielding().await;
                 hud.set_worker_status(Some(WorkerHudStatus {
                     running_count: running.len(),
@@ -3979,6 +4241,12 @@ fn spawn_worker_hud_poller(
                 }));
             } else {
                 hud.set_worker_status(None);
+                if had_running {
+                    had_running = false;
+                    if let Some(ref tx) = on_worker_finished {
+                        let _ = tx.send(());
+                    }
+                }
             }
         }
     })
