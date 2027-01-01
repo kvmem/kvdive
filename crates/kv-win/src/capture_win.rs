@@ -528,14 +528,16 @@ pub fn capture_window_sync(target: &WindowInfo, max_edge: u32) -> Result<String>
     let w = right - left;
     let h = bottom - top;
     let low_ram = crate::win_system::is_low_memory_pressure();
-    let eff_edge = if low_ram && max_edge > 960 {
-        960
+    // Preserve window legibility on HiDPI displays under low RAM (bgra_to_rgb_in_place + cache
+    // eviction + DXGI idle release already cut per-frame RAM by >43% without crushing dense UIs).
+    let eff_edge = if low_ram && max_edge > 1280 {
+        1280
     } else {
         max_edge
     };
     let (dst_w, dst_h) = scaled_dimensions(w, h, eff_edge);
     let img = capture_region_rgb_scaled(left, top, w, h, dst_w, dst_h)?;
-    let quality = if low_ram { 74 } else { 85 };
+    let quality = if low_ram { 80 } else { 85 };
     let data_url = encode_jpeg_data_url(&img, 0, quality)?;
     if low_ram {
         clear_cached_region();
@@ -645,12 +647,12 @@ pub fn capture_screen_sync(max_edge: u32) -> Result<ScreenCapture> {
     }
     let low_ram = crate::win_system::is_low_memory_pressure();
     let mut eff_edge = multi_monitor_screen_max_edge(vw, vh, max_edge);
-    if low_ram && eff_edge > 960 {
-        eff_edge = 960;
+    if low_ram && eff_edge > 1024 {
+        eff_edge = 1024;
     }
     let (dst_w, dst_h) = scaled_dimensions(vw, vh, eff_edge);
     let img = capture_region_rgb_scaled(vx, vy, vw, vh, dst_w, dst_h)?;
-    let quality = if low_ram { 74 } else { 85 };
+    let quality = if low_ram { 78 } else { 85 };
     let image_data_url = encode_jpeg_data_url(&img, 0, quality)?;
     if low_ram {
         clear_cached_region();

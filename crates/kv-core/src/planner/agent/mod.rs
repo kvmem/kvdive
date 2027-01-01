@@ -231,8 +231,12 @@ fn looks_like_mid_task_continuation_narration(reply: &str) -> bool {
     let en_hit = low.starts_with("i'll continue")
         || low.starts_with("i will continue")
         || low.starts_with("let me continue")
+        || low.starts_with("let's continue")
         || low.starts_with("now i'll ")
         || low.starts_with("now i will ")
+        || low.starts_with("next, i'll ")
+        || low.starts_with("next, i will ")
+        || low.starts_with("next i will ")
         || low.starts_with("continuing ")
         || low.contains("continue the task")
         || low.contains("proceed to the next step")
@@ -240,6 +244,8 @@ fn looks_like_mid_task_continuation_narration(reply: &str) -> bool {
     let zh_hit = trimmed.starts_with("接下来我将")
         || trimmed.starts_with("接下来我继续")
         || trimmed.starts_with("我现在继续")
+        || trimmed.starts_with("现在我继续")
+        || trimmed.starts_with("好的，我继续")
         || trimmed.starts_with("我继续完成")
         || trimmed.contains("继续完成任务")
         || trimmed.contains("继续执行下一步");
@@ -1817,7 +1823,8 @@ impl AgentSession {
         let mut consecutive_errors = 0usize;
         let mut failure_guard = ConsecutiveFailureGuard::default();
         let mut retried_no_tool = false;
-        let mut retried_mid_task_narration = false;
+        let mut mid_task_narration_nudges = 0u8;
+        let mut last_click_mismatch: Option<(String, String, String)> = None;
         let mut worker_deliverables_done = false;
         let mut worker_async_started = false;
         let mut worker_already_opened = false;
@@ -2328,17 +2335,18 @@ impl AgentSession {
                     continue;
                 }
                 if !steps.is_empty()
-                    && !retried_mid_task_narration
+                    && mid_task_narration_nudges < 3
                     && !stopped_by_repeat
                     && !worker_async_started
                     && !worker_timed_out
                     && looks_like_mid_task_continuation_narration(&candidate)
                 {
                     tracing::warn!(
-                        "agent rejected mid-task narration-only continuation without tool calls: {}",
+                        "agent rejected mid-task narration-only continuation ({}/3) without tool calls: {}",
+                        mid_task_narration_nudges + 1,
                         candidate.chars().take(80).collect::<String>()
                     );
-                    retried_mid_task_narration = true;
+                    mid_task_narration_nudges += 1;
                     self.history
                         .push(json!({"role": "assistant", "content": candidate}));
                     self.history.push(json!({
@@ -3195,6 +3203,15 @@ impl AgentSession {
                                 let blocked_consecutive_dup_typing = current_plain_typed
                                     .as_ref()
                                     .is_some_and(|cur| last_plain_typed_text.as_ref() == Some(cur));
+                                let blocked_post_mismatch_typing = last_click_mismatch
+                                    .as_ref()
+                                    .is_some_and(|(mw, _, _)| {
+                                        !mw.is_empty()
+                                            && mw == spreadsheet_target_wid
+                                            && ((tc.name == "send_keys"
+                                                && is_blind_spreadsheet_value_send_keys(&args))
+                                                || tc.name == "paste_text")
+                                    });
                                 if blocked_unread_file_typing {
                                     input_file_grounding_nudged = true;
                                     let paths_preview = unread_input_files
@@ -3212,6 +3229,19 @@ impl AgentSession {
                                         format!(
                                             "error: BLOCKED premature GUI text entry before reading referenced local input file(s) [{}]. {} NEVER invent or guess form values from memory.",
                                             paths_preview, read_hint
+                                        ),
+                                        None,
+                                        true,
+                                    )
+                                } else if blocked_post_mismatch_typing {
+                                    let (mw, intended, actual) = last_click_mismatch
+                                        .as_ref()
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    (
+                                        format!(
+                                            "error: BLOCKED blind text entry after click mismatch on window '{}' — previous click aimed at '{}' but landed on '{}', and focus has NOT been moved yet. Navigate to '{}' FIRST (using arrow keys, inspect_window + act_control, or zoomed screenshot(region=...) + click_point) before typing.",
+                                            mw, intended, actual, intended
                                         ),
                                         None,
                                         true,
@@ -5594,6 +5624,52 @@ impl AgentSession {
                         exact_sig_last_label.clear();
                         recent_idempotent_sigs.clear();
                         two_cycle_nudged = false;
+                    }
+                    if !is_err && !cancelled_gate {
+                        if active_win_changed || title_changed {
+                            last_click_mismatch = None;
+                        } else if tc.name == "click_point" {
+                            if parsed_receipt
+                                .as_ref()
+                                .and_then(|v| v.get("target_mismatch"))
+                                .and_then(|x| x.as_bool())
+                                == Some(true)
+                            {
+                                let mm_wid = parsed_receipt
+                                    .as_ref()
+                                    .and_then(|v| v.get("active_window_id"))
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| last_active_win_id.clone());
+                                let intended = parsed_receipt
+                                    .as_ref()
+                                    .and_then(|v| v.get("intended_target"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("target")
+                                    .to_string();
+                                let actual = parsed_receipt
+                                    .as_ref()
+                                    .and_then(|v| v.get("actual_control"))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("wrong control")
+                                    .to_string();
+                                last_click_mismatch = Some((mm_wid, intended, actual));
+                            } else {
+                                last_click_mismatch = None;
+                            }
+                        } else if matches!(
+                            tc.name.as_str(),
+                            "act_control" | "window_action" | "launch_app" | "open_file" | "drag_point"
+                        ) {
+                            last_click_mismatch = None;
+                        } else if tc.name == "send_keys" {
+                            if let Some(a) = parsed_args.as_ref() {
+                                if !is_blind_spreadsheet_value_send_keys(a) {
+                                    last_click_mismatch = None;
+                                }
+                            }
+                        }
                     }
                     if active_win_changed || title_changed {
                         last_clicked_control = None;

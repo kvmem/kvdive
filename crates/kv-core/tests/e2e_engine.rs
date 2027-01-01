@@ -306,6 +306,7 @@ struct BackendState {
     halos: Vec<HaloTarget>,
     screen_clicks: Vec<(i32, i32)>,
     fail_uia_actions: bool,
+    uia_busy_error: bool,
     confirm_decision: Option<ConfirmDecision>,
     confirm_requests: Vec<ConfirmRequest>,
     halo_cleared: usize,
@@ -625,6 +626,9 @@ impl DesktopBackend for StatefulMockBackend {
         let mut st = self.st.lock().unwrap();
         st.actions
             .push(format!("invoke:{}:{}:sel={}", target.id, key, select_only));
+        if st.uia_busy_error {
+            return Err(anyhow::anyhow!("UIA worker busy"));
+        }
         if st.fail_uia_actions {
             return Ok(false);
         }
@@ -645,6 +649,9 @@ impl DesktopBackend for StatefulMockBackend {
         let mut st = self.st.lock().unwrap();
         st.actions
             .push(format!("setval:{}:{}:{}", target.id, key, text));
+        if st.uia_busy_error {
+            return Err(anyhow::anyhow!("UIA worker busy"));
+        }
         if st.fail_uia_actions {
             return Ok(false);
         }
@@ -657,6 +664,9 @@ impl DesktopBackend for StatefulMockBackend {
     async fn click_uia(&self, target: &WindowInfo, key: &str) -> Result<bool> {
         let mut st = self.st.lock().unwrap();
         st.actions.push(format!("click_uia:{}:{}", target.id, key));
+        if st.uia_busy_error {
+            return Err(anyhow::anyhow!("UIA worker busy"));
+        }
         Ok(!st.fail_uia_actions)
     }
 
@@ -17177,4 +17187,244 @@ async fn e2e_tiered_single_server_adaptive_thinking_budget() {
     assert_eq!(reqs[2].body["reasoning_budget_tokens"], json!(384));
     assert_eq!(reqs[3].body["reasoning_budget_tokens"], json!(32));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_click_point_aborts_compound_typing_and_blocks_blind_write_on_target_mismatch() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "screenshot".into(), json!({}))]),
+        // Click aims at cell B4 with inline text="6399", but OS accessibility reports landed on B2
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "click_point".into(),
+            json!({"x": 300, "y": 240, "target": "cell B4", "text": "6399", "press_enter": true, "refine": false}),
+        )]),
+        // Blind follow-up text write without moving focus must be blocked by the universal guard
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "send_keys".into(),
+            json!({"text": "6399"}),
+        )]),
+        // Moving focus with arrow keys clears the mismatch so subsequent typing succeeds
+        MockReply::ToolCalls(vec![(
+            "tc3".into(),
+            "send_keys".into(),
+            json!({"chords": [{"key": "down", "repeat": 2}]}),
+        )]),
+        MockReply::ToolCalls(vec![(
+            "tc4".into(),
+            "send_keys".into(),
+            json!({"text": "6399", "chords": [{"key": "enter"}]}),
+        )]),
+        MockReply::Content("已修正焦点并写入 6399。".into()),
+    ])
+    .await;
+
+    let mut win = browser_win("Budget Table");
+    win.control = Some("ControlType.DataItem \"B2\"".into());
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![win],
+        mutate_on_action: true,
+        control_at_point_seq: VecDeque::from(vec![Some("DataItem \"B2\"".into())]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("在表格 B4 写入 6399").await;
+    assert_eq!(out.route, "delegate->agent");
+
+    // Verify tc1 NEVER dispatched compound send_keys, tc2 was blocked, tc3 sent Down x2, tc4 sent 6399
+    let actions = backend.st.lock().unwrap().actions.clone();
+    let send_keys_actions: Vec<&String> = actions
+        .iter()
+        .filter(|a| a.starts_with("keys:"))
+        .collect();
+    assert_eq!(
+        send_keys_actions.len(),
+        2,
+        "expected only arrow nav + post-nav write, never premature/wrong-target writes: {actions:?}"
+    );
+    assert!(
+        send_keys_actions[0].contains("down"),
+        "first keys must be arrow nav: {:?}",
+        send_keys_actions
+    );
+    assert!(
+        send_keys_actions[1].contains("6399"),
+        "second keys must be post-nav write: {:?}",
+        send_keys_actions
+    );
+
+    // Verify tc1 receipt reported target_mismatch=true, typed_ok=false, focused_control, and Down x2 hint
+    let reqs = rec.lock().unwrap();
+    let agent_reqs: Vec<&RecordedRequest> = reqs
+        .iter()
+        .filter(|r| r.body.get("tools").is_some())
+        .collect();
+    let tc1_tool = agent_reqs[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let tc1_val: Value = serde_json::from_str(tc1_tool).unwrap();
+    assert_eq!(tc1_val["target_mismatch"], json!(true));
+    assert_eq!(tc1_val["typed_ok"], json!(false));
+    assert_eq!(tc1_val["focused_control"], json!("ControlType.DataItem \"B2\""));
+    assert!(
+        tc1_val["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Down x2") && h.contains("ABORTED")),
+        "expected mismatch abort + Down x2 hint: {tc1_tool}"
+    );
+
+    // Verify tc2 returned blocked error before dispatch
+    let tc2_tool = agent_reqs[3].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tc2_tool.contains("BLOCKED blind text entry after click mismatch"),
+        "expected universal mismatch pre-write block, got: {tc2_tool}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_act_control_falls_back_to_coords_when_uia_ipc_busy() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "inspect_window".into(), json!({}))]),
+        MockReply::ToolCalls(vec![(
+            "tc1".into(),
+            "act_control".into(),
+            json!({"key": "apply_btn", "action": "invoke"}),
+        )]),
+        MockReply::Content("已点击应用按钮。".into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Dialog".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![UiaElement {
+            key: "apply_btn".into(),
+            kind: "Button".into(),
+            name: "Apply".into(),
+            enabled: true,
+            invoke_pattern: true,
+            bounds: Some([760, 480, 840, 520]), // center = (800, 500) -> norm (500, 500)
+            ..Default::default()
+        }],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Dialog")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        uia_busy_error: true,
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("点击应用按钮").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert_eq!(out.steps, vec!["inspect_window", "act_control"]);
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        actions.iter().any(|a| a == "click_rel:100:500,500"),
+        "expected coordinate fallback click at (500,500) when UIA worker is busy: {actions:?}"
+    );
+    let reqs = rec.lock().unwrap();
+    let last_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let act_receipt = last_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let val: Value = serde_json::from_str(act_receipt).unwrap();
+    assert_eq!(val["ok"], json!(true));
+    assert_eq!(val["coords_fallback"], json!([500, 500]));
+}
+
+#[tokio::test]
+async fn e2e_click_point_snaps_to_unique_nearby_uia_control() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![("tc0".into(), "inspect_window".into(), json!({}))]),
+        MockReply::ToolCalls(vec![("tc1".into(), "screenshot".into(), json!({}))]),
+        // Visual guess (505, 535) is 35 norm units off from Submit button @(500, 500)
+        MockReply::ToolCalls(vec![(
+            "tc2".into(),
+            "click_point".into(),
+            json!({"x": 505, "y": 535, "target": "Submit button"}),
+        )]),
+        MockReply::Content("已准确点击提交。".into()),
+    ])
+    .await;
+
+    let snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Form".into(),
+        bounds: "0,0,1600,1000".into(),
+        truncated: false,
+        elements: vec![
+            UiaElement {
+                key: "b_sub".into(),
+                kind: "Button".into(),
+                name: "Submit".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([760, 480, 840, 520]), // norm (500, 500)
+                ..Default::default()
+            },
+            UiaElement {
+                key: "b_can".into(),
+                kind: "Button".into(),
+                name: "Cancel".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([760, 520, 840, 560]), // norm (500, 540)
+                ..Default::default()
+            },
+        ],
+    };
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Form")],
+        uia_snapshots: VecDeque::from(vec![snap]),
+        mutate_on_action: true,
+        control_at_point_seq: VecDeque::from(vec![Some("Button \"Submit\"".into())]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend.clone(), url, false);
+    let out = engine.run("点击提交按钮").await;
+    assert_eq!(out.route, "delegate->agent");
+
+    let actions = backend.st.lock().unwrap().actions.clone();
+    assert!(
+        actions.iter().any(|a| a == "click_rel:100:500,500"),
+        "expected click_point to snap to Submit @(500,500), got: {actions:?}"
+    );
+    let reqs = rec.lock().unwrap();
+    let last_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let click_receipt = last_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let val: Value = serde_json::from_str(click_receipt).unwrap();
+    assert_eq!(val["snapped_to_control"]["to"], json!([500, 500]));
+    assert!(val.get("target_mismatch").is_none());
 }

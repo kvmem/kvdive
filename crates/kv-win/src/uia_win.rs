@@ -8,14 +8,15 @@ use crate::windows_win::{id_to_hwnd, window_class_name, window_rect_dpi, window_
 use anyhow::{anyhow, Result};
 use kv_core::types::{HaloStyle, HaloTarget, UiaElement, UiaTreeSnapshot, WindowInfo};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{BSTR, VARIANT};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
@@ -106,6 +107,8 @@ struct UiaLane {
     busy: Arc<AtomicBool>,
 }
 
+const MAX_UIA_LANE_RESPAWNS: usize = 12;
+
 impl UiaLane {
     fn spawn(thread_name: &'static str) -> Self {
         let (tx, rx) = mpsc::channel::<UiaCmd>();
@@ -114,11 +117,11 @@ impl UiaLane {
         std::thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
-                unsafe {
+                let com_init = unsafe {
                     let _ =
                         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                    CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
+                };
                 let uia: Option<IUIAutomation> =
                     unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
                 let tree_cache_req = uia.as_ref().and_then(build_tree_cache_request);
@@ -246,75 +249,166 @@ impl UiaLane {
                         }
                     }
                 }
+                cache.clear();
+                drop(rid_cache_req);
+                drop(point_cache_req);
+                drop(tree_cache_req);
+                drop(uia);
+                if com_init {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
             })
             .expect("spawn uia worker");
         Self { tx, busy }
     }
 
-    async fn wait_until_not_busy(&self, max_wait_ms: u64) -> bool {
-        if !self.busy.load(Ordering::Acquire) {
-            return true;
-        }
-        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
-        while self.busy.load(Ordering::Acquire) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        true
+    fn handle(&self) -> (Sender<UiaCmd>, Arc<AtomicBool>) {
+        (self.tx.clone(), self.busy.clone())
     }
 }
 
-/// Dual-lane COM UIA worker: isolates explicit foreground tool calls (`inspect_window` /
-/// `act_control`, with their own warm element cache) from shallow background `attach_ui_diff`
-/// and passive focus/hit-test probes so a slow webpage diff crawl never starves explicit actions.
+async fn wait_flag_clear(busy: &AtomicBool, max_wait_ms: u64) -> bool {
+    if !busy.load(Ordering::Acquire) {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+    while busy.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    true
+}
+
+/// Three-lane self-healing COM UIA worker:
+/// - `fg`: explicit foreground tool calls (`inspect_window` >360 / `act_control`), auto-respawned
+///   if a synchronous COM `Invoke()` or tree walk ever wedges on a modal dialog;
+/// - `bg`: shallow background `attach_ui_diff` crawls;
+/// - `probe`: lightweight single-element `focused_control` & `element_at_point` hit-tests,
+///   isolated so background tree crawls never starve post-click verification.
 pub struct UiaWorker {
-    fg: UiaLane,
+    fg: Mutex<UiaLane>,
     bg: UiaLane,
+    probe: Mutex<UiaLane>,
+    respawns: AtomicUsize,
 }
 
 impl UiaWorker {
     pub fn spawn() -> Self {
         Self {
-            fg: UiaLane::spawn("kv-uia-fg"),
+            fg: Mutex::new(UiaLane::spawn("kv-uia-fg")),
             bg: UiaLane::spawn("kv-uia-bg"),
+            probe: Mutex::new(UiaLane::spawn("kv-uia-probe")),
+            respawns: AtomicUsize::new(0),
         }
+    }
+
+    fn fg_handle(&self) -> (Sender<UiaCmd>, Arc<AtomicBool>) {
+        self.fg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle()
+    }
+
+    fn probe_handle(&self) -> (Sender<UiaCmd>, Arc<AtomicBool>) {
+        self.probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle()
+    }
+
+    fn respawn_lane_if_wedged(
+        &self,
+        slot: &Mutex<UiaLane>,
+        thread_name: &'static str,
+        reason: &str,
+    ) -> bool {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.busy.load(Ordering::Acquire) {
+            return false;
+        }
+        let prev = self.respawns.load(Ordering::Relaxed);
+        if prev >= MAX_UIA_LANE_RESPAWNS {
+            return false;
+        }
+        if self
+            .respawns
+            .compare_exchange(prev, prev + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            tracing::warn!(
+                "respawning wedged UIA lane '{}' ({}/{}) after {}",
+                thread_name,
+                prev + 1,
+                MAX_UIA_LANE_RESPAWNS,
+                reason
+            );
+            *guard = UiaLane::spawn(thread_name);
+            return true;
+        }
+        false
+    }
+
+    async fn acquire_fg_tx(&self, wait_ms: u64) -> Result<Sender<UiaCmd>> {
+        let (tx, busy) = self.fg_handle();
+        if wait_flag_clear(&busy, wait_ms).await {
+            return Ok(tx);
+        }
+        if self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "busy timeout") {
+            return Ok(self.fg_handle().0);
+        }
+        Err(anyhow!("UIA worker busy"))
     }
 
     pub async fn focused_control(&self) -> Option<(u32, String)> {
-        if self.bg.busy.load(Ordering::Acquire) {
-            return None;
+        let (mut tx, busy) = self.probe_handle();
+        if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 40).await {
+            if self.respawn_lane_if_wedged(&self.probe, "kv-uia-probe", "focused_control busy") {
+                tx = self.probe_handle().0;
+            } else {
+                return None;
+            }
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
-        if self.bg.tx.send(UiaCmd::FocusedControl { reply }).is_err() {
+        if tx.send(UiaCmd::FocusedControl { reply }).is_err() {
             return None;
         }
-        tokio::time::timeout(Duration::from_millis(45), rx)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
+        match tokio::time::timeout(Duration::from_millis(80), rx).await {
+            Ok(Ok(res)) => res,
+            _ => {
+                self.respawn_lane_if_wedged(&self.probe, "kv-uia-probe", "focused_control timeout");
+                None
+            }
+        }
     }
 
     pub async fn element_at_point(&self, x: i32, y: i32) -> Option<String> {
-        if self.bg.busy.load(Ordering::Acquire) {
-            return None;
+        let (mut tx, busy) = self.probe_handle();
+        if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 60).await {
+            if self.respawn_lane_if_wedged(&self.probe, "kv-uia-probe", "element_at_point busy") {
+                tx = self.probe_handle().0;
+            } else {
+                return None;
+            }
         }
         let (reply, rx) = tokio::sync::oneshot::channel();
-        if self
-            .bg
-            .tx
-            .send(UiaCmd::ElementAtPoint { x, y, reply })
-            .is_err()
-        {
+        if tx.send(UiaCmd::ElementAtPoint { x, y, reply }).is_err() {
             return None;
         }
-        tokio::time::timeout(Duration::from_millis(100), rx)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
+        match tokio::time::timeout(Duration::from_millis(150), rx).await {
+            Ok(Ok(res)) => res,
+            _ => {
+                self.respawn_lane_if_wedged(
+                    &self.probe,
+                    "kv-uia-probe",
+                    "element_at_point timeout",
+                );
+                None
+            }
+        }
     }
 
     pub async fn read_tree(
@@ -324,29 +418,35 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
-        let (lane, wait_ms, timeout_ms) = if max_elements <= 360 {
-            (&self.bg, 250, 1100)
+        let is_bg = max_elements <= 360;
+        let (tx, timeout_ms) = if is_bg {
+            if !wait_flag_clear(&self.bg.busy, 250).await {
+                return Err(anyhow!("UIA worker busy"));
+            }
+            (self.bg.tx.clone(), 1100)
         } else {
-            (&self.fg, 1100, 2400)
+            (self.acquire_fg_tx(1100).await?, 2200)
         };
-        if !lane.wait_until_not_busy(wait_ms).await {
-            return Err(anyhow!("UIA worker busy"));
-        }
         let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        lane.tx
-            .send(UiaCmd::ReadTree {
-                hwnd: hwnd.0 as isize,
-                max_elements,
-                max_depth,
-                include_text,
-                reply,
-            })
-            .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(timeout_ms), rx)
-            .await
-            .map_err(|_| anyhow!("UIA read timed out"))?
-            .map_err(|_| anyhow!("UIA read canceled"))?
+        tx.send(UiaCmd::ReadTree {
+            hwnd: hwnd.0 as isize,
+            max_elements,
+            max_depth,
+            include_text,
+            reply,
+        })
+        .map_err(|_| anyhow!("UIA worker stopped"))?;
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("UIA read canceled")),
+            Err(_) => {
+                if !is_bg {
+                    self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "read_tree timeout");
+                }
+                Err(anyhow!("UIA read timed out"))
+            }
+        }
     }
 
     pub async fn invoke(
@@ -358,23 +458,23 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.fg.wait_until_not_busy(2200).await {
-            return Err(anyhow!("UIA worker busy"));
-        }
+        let tx = self.acquire_fg_tx(1200).await?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.fg
-            .tx
-            .send(UiaCmd::Invoke {
-                hwnd: hwnd_raw,
-                key: key.to_string(),
-                select_only,
-                reply,
-            })
-            .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(2600), rx)
-            .await
-            .map_err(|_| anyhow!("UIA invoke timed out"))?
-            .map_err(|_| anyhow!("UIA invoke canceled"))?
+        tx.send(UiaCmd::Invoke {
+            hwnd: hwnd_raw,
+            key: key.to_string(),
+            select_only,
+            reply,
+        })
+        .map_err(|_| anyhow!("UIA worker stopped"))?;
+        match tokio::time::timeout(Duration::from_millis(1800), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("UIA invoke canceled")),
+            Err(_) => {
+                self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "invoke timeout");
+                Err(anyhow!("UIA invoke timed out"))
+            }
+        }
     }
 
     pub async fn set_value(
@@ -386,23 +486,23 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.fg.wait_until_not_busy(2200).await {
-            return Err(anyhow!("UIA worker busy"));
-        }
+        let tx = self.acquire_fg_tx(1200).await?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.fg
-            .tx
-            .send(UiaCmd::SetValue {
-                hwnd: hwnd_raw,
-                key: key.to_string(),
-                text: text.to_string(),
-                reply,
-            })
-            .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(2600), rx)
-            .await
-            .map_err(|_| anyhow!("UIA set_value timed out"))?
-            .map_err(|_| anyhow!("UIA set_value canceled"))?
+        tx.send(UiaCmd::SetValue {
+            hwnd: hwnd_raw,
+            key: key.to_string(),
+            text: text.to_string(),
+            reply,
+        })
+        .map_err(|_| anyhow!("UIA worker stopped"))?;
+        match tokio::time::timeout(Duration::from_millis(1800), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("UIA set_value canceled")),
+            Err(_) => {
+                self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "set_value timeout");
+                Err(anyhow!("UIA set_value timed out"))
+            }
+        }
     }
 
     pub async fn click(
@@ -413,22 +513,22 @@ impl UiaWorker {
         let Some(hwnd_raw) = id_to_hwnd(&target.id).map(|h| h.0 as isize) else {
             return Ok((false, None));
         };
-        if !self.fg.wait_until_not_busy(2200).await {
-            return Err(anyhow!("UIA worker busy"));
-        }
+        let tx = self.acquire_fg_tx(1200).await?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.fg
-            .tx
-            .send(UiaCmd::Click {
-                hwnd: hwnd_raw,
-                key: key.to_string(),
-                reply,
-            })
-            .map_err(|_| anyhow!("UIA worker stopped"))?;
-        tokio::time::timeout(Duration::from_millis(2600), rx)
-            .await
-            .map_err(|_| anyhow!("UIA click timed out"))?
-            .map_err(|_| anyhow!("UIA click canceled"))?
+        tx.send(UiaCmd::Click {
+            hwnd: hwnd_raw,
+            key: key.to_string(),
+            reply,
+        })
+        .map_err(|_| anyhow!("UIA worker stopped"))?;
+        match tokio::time::timeout(Duration::from_millis(1800), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("UIA click canceled")),
+            Err(_) => {
+                self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "click timeout");
+                Err(anyhow!("UIA click timed out"))
+            }
+        }
     }
 }
 
@@ -1247,6 +1347,27 @@ fn invoke_sync(
             {
                 if tp.Toggle().is_ok() {
                     return Ok((true, halo));
+                }
+            }
+            // Standard Win32 common dialogs (`#32770` / `bosa_sdm*`) often spawn nested modal
+            // alerts synchronously inside `InvokePattern::Invoke()`, blocking the COM thread
+            // until the alert closes. Clicking the visible button rectangle directly dispatches
+            // asynchronously in <5ms with zero COM deadlock.
+            if requires_real_input_for_set_value(&window_class_name(hwnd)) {
+                if let Ok(ct) = el.CurrentControlType() {
+                    if ct == UIA_ButtonControlTypeId {
+                        if let Ok(r) = el.CurrentBoundingRectangle() {
+                            if r.right > r.left && r.bottom > r.top {
+                                let cx = r.left + (r.right - r.left) / 2;
+                                let cy = r.top + (r.bottom - r.top) / 2;
+                                let _hud_guard =
+                                    crate::hud_win::with_hud_click_passthrough_for_point(cx, cy);
+                                if click_point_raw(cx, cy) {
+                                    return Ok((true, halo));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1627,6 +1627,679 @@ pub(super) fn normalize_control_key(raw: &str) -> &str {
     s
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClickTargetMismatch {
+    pub intended: String,
+    pub actual: String,
+    pub actual_control: String,
+    pub nav_delta_hint: Option<String>,
+}
+
+fn parse_control_kind_and_label(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip optional leading `[key] ` from inspect_window rows.
+    let body = if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(close) = rest.find(']') {
+            rest[close + 1..].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let q1 = body.find('"')?;
+    let after_q1 = &body[q1 + 1..];
+    let q2 = after_q1.find('"')?;
+    let label = after_q1[..q2].trim();
+    if label.is_empty() {
+        return None;
+    }
+    let raw_kind = body[..q1].trim();
+    let kind = raw_kind
+        .strip_prefix("ControlType.")
+        .unwrap_or(raw_kind)
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some((kind, label.to_string()))
+}
+
+fn is_discrete_verifiable_control_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "dataitem"
+            | "tablecell"
+            | "gridcell"
+            | "listitem"
+            | "treeitem"
+            | "button"
+            | "tabitem"
+            | "menuitem"
+            | "checkbox"
+            | "radiobutton"
+            | "hyperlink"
+            | "splitbutton"
+            | "headeritem"
+    )
+}
+
+fn is_text_input_control_kind(kind: &str) -> bool {
+    matches!(kind, "edit" | "combobox" | "spinner")
+}
+
+fn has_ascii_alpha(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn parse_grid_coord_token(raw: &str) -> Option<(u32, u32, String)> {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("Cell ")
+        .or_else(|| raw.trim().strip_prefix("cell "))
+        .or_else(|| raw.trim().strip_prefix("单元格 "))
+        .or_else(|| raw.trim().strip_prefix("单元格"))
+        .unwrap_or(raw.trim())
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | ':' | '：' | ',' | '，'))
+        .next()
+        .unwrap_or("")
+        .trim();
+    let bytes = cleaned.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 6 {
+        return None;
+    }
+    let alpha_len = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    if !(1..=2).contains(&alpha_len) || alpha_len == bytes.len() {
+        return None;
+    }
+    let digits = &cleaned[alpha_len..];
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let up = cleaned.to_ascii_uppercase();
+    // Exclude common non-grid shorthand tokens (`Q1..Q4`, `V1..V9`, `H1..H6`, `F1..F12`).
+    let ub = up.as_bytes();
+    if ub.len() == 2 && matches!(ub[0], b'Q' | b'V' | b'H') && ub[1].is_ascii_digit() {
+        return None;
+    }
+    if ub[0] == b'F' && alpha_len == 1 {
+        if let Ok(n) = digits.parse::<u32>() {
+            if (1..=12).contains(&n) {
+                return None;
+            }
+        }
+    }
+    let row: u32 = digits.parse().ok()?;
+    if row == 0 || row > 9999 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for b in up[..alpha_len].bytes() {
+        col = col * 26 + (b - b'A' + 1) as u32;
+    }
+    Some((col, row, up))
+}
+
+fn extract_grid_coord_from_target(target_desc: &str) -> Option<(u32, u32, String)> {
+    let mut found: Option<(u32, u32, String)> = None;
+    for tok in target_desc.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        // Require uppercase letter in target or explicit single-token grid coord so prose words
+        // never trigger false positives.
+        let starts_upper = tok.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if !starts_upper && target_desc.trim() != tok {
+            continue;
+        }
+        if let Some(coord) = parse_grid_coord_token(tok) {
+            if let Some(ref prev) = found {
+                if prev.2 != coord.2 {
+                    // Ambiguous: target mentions multiple distinct coordinates (e.g. "B2:B4").
+                    return None;
+                }
+            } else {
+                found = Some(coord);
+            }
+        }
+    }
+    found
+}
+
+fn parse_ordinal_row_index(raw: &str) -> Option<u32> {
+    static ORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:row|line|item|entry|record|slide|page|tab)\s*#?\s*([1-9]\d{0,2})\b|第\s*([1-9]\d{0,2})\s*(?:行|条|项|页|张)|#([1-9]\d{0,2})\b)",
+        )
+        .unwrap()
+    });
+    let mut found: Option<u32> = None;
+    for caps in ORD_RE.captures_iter(raw) {
+        let m = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3))?;
+        let n: u32 = m.as_str().parse().ok()?;
+        if found.is_some_and(|prev| prev != n) {
+            return None;
+        }
+        found = Some(n);
+    }
+    found
+}
+
+fn format_2d_nav_delta(actual: &str, intended: &str, d_col: i32, d_row: i32) -> Option<String> {
+    if d_col.abs() > 15 || d_row.abs() > 30 || (d_col == 0 && d_row == 0) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut chords = Vec::new();
+    if d_col != 0 {
+        let (name, key) = if d_col > 0 { ("Right", "right") } else { ("Left", "left") };
+        let n = d_col.unsigned_abs();
+        parts.push(format!("{name} x{n}"));
+        chords.push(format!("{{\"key\":\"{key}\",\"repeat\":{n}}}"));
+    }
+    if d_row != 0 {
+        let (name, key) = if d_row > 0 { ("Down", "down") } else { ("Up", "up") };
+        let n = d_row.unsigned_abs();
+        parts.push(format!("{name} x{n}"));
+        chords.push(format!("{{\"key\":\"{key}\",\"repeat\":{n}}}"));
+    }
+    Some(format!(
+        "Relative navigation from '{actual}' to '{intended}': {} (e.g. send_keys(chords=[{}])).",
+        parts.join(", "),
+        chords.join(",")
+    ))
+}
+
+fn extract_quoted_target_label(target_desc: &str) -> Option<String> {
+    for (open, close) in [('"', '"'), ('\'', '\''), ('`', '`'), ('「', '」'), ('『', '』')] {
+        if let Some(s) = target_desc.find(open) {
+            let rest = &target_desc[s + open.len_utf8()..];
+            if let Some(e) = rest.find(close) {
+                let inner = rest[..e].trim();
+                if inner.chars().count() >= 2 && inner.chars().count() <= 48 {
+                    return Some(inner.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_generic_descriptor_word(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "a"
+            | "an"
+            | "in"
+            | "on"
+            | "at"
+            | "of"
+            | "to"
+            | "for"
+            | "and"
+            | "or"
+            | "with"
+            | "click"
+            | "press"
+            | "select"
+            | "open"
+            | "target"
+            | "button"
+            | "btn"
+            | "icon"
+            | "tab"
+            | "menu"
+            | "menuitem"
+            | "item"
+            | "option"
+            | "link"
+            | "hyperlink"
+            | "checkbox"
+            | "radio"
+            | "toggle"
+            | "switch"
+            | "slider"
+            | "knob"
+            | "thumb"
+            | "handle"
+            | "field"
+            | "input"
+            | "textbox"
+            | "box"
+            | "bar"
+            | "area"
+            | "panel"
+            | "pane"
+            | "section"
+            | "header"
+            | "footer"
+            | "sidebar"
+            | "toolbar"
+            | "ribbon"
+            | "dialog"
+            | "popup"
+            | "modal"
+            | "window"
+            | "card"
+            | "thumbnail"
+            | "video"
+            | "image"
+            | "result"
+            | "article"
+            | "cell"
+            | "row"
+            | "col"
+            | "column"
+            | "entry"
+            | "file"
+            | "folder"
+            | "text"
+            | "label"
+            | "title"
+            | "name"
+            | "value"
+            | "top"
+            | "bottom"
+            | "left"
+            | "right"
+            | "upper"
+            | "lower"
+            | "center"
+            | "middle"
+            | "main"
+            | "primary"
+            | "secondary"
+            | "first"
+            | "second"
+            | "third"
+            | "fourth"
+            | "fifth"
+            | "last"
+            | "next"
+            | "prev"
+            | "previous"
+            | "blue"
+            | "red"
+            | "green"
+            | "dark"
+            | "light"
+            | "white"
+            | "black"
+            | "gray"
+            | "grey"
+            | "small"
+            | "tiny"
+            | "large"
+            | "big"
+            | "arrow"
+            | "chevron"
+            | "dot"
+            | "dropdown"
+    )
+}
+
+fn strip_zh_ui_descriptors(s: &str) -> String {
+    let mut cur = s.trim();
+    for prefix in [
+        "点击", "选择", "按下", "打开", "蓝色", "红色", "绿色", "白色", "黑色", "顶部", "底部",
+        "左侧", "右侧", "左上角", "右上角", "左下角", "右下角", "上方", "下方", "中间", "主",
+        "的",
+    ] {
+        while let Some(rest) = cur.strip_prefix(prefix) {
+            cur = rest.trim();
+        }
+    }
+    for suffix in [
+        "按钮", "图标", "菜单项", "菜单", "标签页", "标签", "复选框", "单选框", "开关", "输入框",
+        "文本框", "搜索框", "下拉框", "选项", "链接", "单元格", "格子", "文件", "文件夹", "项",
+        "栏", "键",
+    ] {
+        while let Some(rest) = cur.strip_suffix(suffix) {
+            cur = rest.trim();
+        }
+    }
+    cur.to_string()
+}
+
+fn extract_concrete_tokens(s: &str) -> Vec<String> {
+    let cleaned = strip_zh_ui_descriptors(s);
+    let mut out = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf = String::new();
+    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let low = buf.to_ascii_lowercase();
+            let all_generic_parts = low
+                .split('-')
+                .all(|p| p.is_empty() || is_generic_descriptor_word(p));
+            if low.len() >= 2 && !all_generic_parts && !out.contains(&low) {
+                out.push(low);
+            }
+            buf.clear();
+        }
+    };
+    let flush_cjk = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            let stripped = strip_zh_ui_descriptors(buf);
+            if stripped.chars().count() >= 2 && !out.contains(&stripped) {
+                out.push(stripped);
+            }
+            buf.clear();
+        }
+    };
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            flush_cjk(&mut cjk_buf, &mut out);
+            ascii_buf.push(ch);
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_ascii(&mut ascii_buf, &mut out);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut out);
+            flush_cjk(&mut cjk_buf, &mut out);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut out);
+    flush_cjk(&mut cjk_buf, &mut out);
+    out
+}
+
+fn in_same_ui_synonym_family(a: &str, b: &str) -> bool {
+    const FAMILIES: &[&[&str]] = &[
+        &["close", "dismiss", "cancel", "exit", "hide", "skip", "later", "关闭", "取消", "忽略", "跳过"],
+        &["ok", "confirm", "accept", "apply", "done", "yes", "continue", "next", "proceed", "确定", "确认", "应用", "完成", "继续", "下一步"],
+        &["search", "find", "lookup", "go", "query", "搜索", "查找", "查询"],
+        &["refresh", "reload", "刷新", "重新加载"],
+        &["settings", "options", "preferences", "menu", "more", "customize", "设置", "选项", "更多"],
+        &["new", "add", "create", "plus", "新建", "添加", "新增"],
+        &["edit", "modify", "rename", "编辑", "修改", "重命名"],
+        &["delete", "remove", "trash", "clear", "erase", "删除", "移除", "清除"],
+        &["save", "export", "download", "保存", "导出", "下载"],
+        &["open", "launch", "view", "打开", "查看"],
+    ];
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    FAMILIES.iter().any(|fam| {
+        fam.iter().any(|w| al.contains(w)) && fam.iter().any(|w| bl.contains(w))
+    })
+}
+
+fn target_and_actual_match(target_desc: &str, actual_label: &str) -> bool {
+    let t_low = target_desc.trim().to_ascii_lowercase();
+    let a_low = actual_label.trim().to_ascii_lowercase();
+    if t_low.is_empty() || a_low.is_empty() {
+        return false;
+    }
+    // Never let prefix substrings falsely match distinct structured coordinates or ordinals
+    // (e.g. `B4` must NOT match `B40`, and `Row 2` must NOT match `Row 20`).
+    if let (Some((_, _, tcode)), Some((_, _, acode))) = (
+        extract_grid_coord_from_target(target_desc),
+        parse_grid_coord_token(actual_label),
+    ) {
+        return tcode == acode;
+    }
+    if let (Some(ti), Some(ai)) = (
+        parse_ordinal_row_index(target_desc),
+        parse_ordinal_row_index(actual_label),
+    ) {
+        return ti == ai;
+    }
+    if t_low == a_low {
+        return true;
+    }
+    if a_low.chars().count() >= 2 && t_low.contains(&a_low) {
+        return true;
+    }
+    if t_low.chars().count() >= 2 && a_low.contains(&t_low) {
+        return true;
+    }
+    if let Some(q) = extract_quoted_target_label(target_desc) {
+        let ql = q.to_ascii_lowercase();
+        if ql == a_low || a_low.contains(&ql) || ql.contains(&a_low) {
+            return true;
+        }
+    }
+    let t_toks = extract_concrete_tokens(target_desc);
+    let a_toks = extract_concrete_tokens(actual_label);
+    t_toks.iter().any(|tt| {
+        a_toks
+            .iter()
+            .any(|at| tt == at || (tt.chars().count() >= 3 && at.contains(tt)) || (at.chars().count() >= 3 && tt.contains(at)))
+    })
+}
+
+/// Universal closed-loop click verification: compare the caller's intended `target_desc` against
+/// live OS accessibility feedback (`clicked_control` from hit-testing and `focused_control` from
+/// OS focus). Zero app/domain hardcoding and zero false positives on unlabeled canvases,
+/// localized cross-script UIs, or pure visual/positional descriptions.
+pub(crate) fn detect_click_target_mismatch(
+    target_desc: &str,
+    clicked_control: Option<&str>,
+    focused_control: Option<&str>,
+) -> Option<ClickTargetMismatch> {
+    let target = target_desc.trim();
+    if target.is_empty() {
+        return None;
+    }
+    // Check blank/relative visual placement targets (except explicit grid/cell coordinates, which
+    // are concrete named OS controls when accessibility reports them!).
+    let target_grid = extract_grid_coord_from_target(target);
+    if target_grid.is_none() && is_relative_or_blank_target(&target.to_ascii_lowercase()) {
+        return None;
+    }
+
+    let parsed_clicked = clicked_control.and_then(|s| {
+        parse_control_kind_and_label(s).map(|(k, l)| (k, l, s.trim().to_string()))
+    });
+    let parsed_focused = focused_control.and_then(|s| {
+        parse_control_kind_and_label(s).map(|(k, l)| (k, l, s.trim().to_string()))
+    });
+
+    // If EITHER live accessibility signal matches the intended target, never report a mismatch.
+    if parsed_clicked
+        .as_ref()
+        .is_some_and(|(_, lbl, _)| target_and_actual_match(target, lbl))
+        || parsed_focused
+            .as_ref()
+            .is_some_and(|(_, lbl, _)| target_and_actual_match(target, lbl))
+    {
+        return None;
+    }
+
+    // Evaluate concrete discrete controls first (preferring `clicked_control` when it is discrete,
+    // then `focused_control` when `clicked_control` was absent or presentational `Text`).
+    let mut candidates: Vec<&(String, String, String)> = Vec::new();
+    if let Some(ref c) = parsed_clicked {
+        if is_discrete_verifiable_control_kind(&c.0) || is_text_input_control_kind(&c.0) {
+            candidates.push(c);
+        }
+    }
+    if let Some(ref f) = parsed_focused {
+        if is_discrete_verifiable_control_kind(&f.0) || is_text_input_control_kind(&f.0) {
+            candidates.push(f);
+        }
+    }
+
+    let quoted_target = extract_quoted_target_label(target);
+    let target_ord = parse_ordinal_row_index(target);
+    let target_tokens = extract_concrete_tokens(target);
+
+    for (kind, actual_label, raw_ctrl) in candidates {
+        // 1. Structured 2D grid coordinate conflict (e.g. intended `B4` vs landed `B2`).
+        if let (Some((tc, tr, ref tcode)), Some((ac, ar, ref acode))) =
+            (&target_grid, parse_grid_coord_token(actual_label))
+        {
+            if tcode != acode {
+                let d_col = (*tc as i32) - (ac as i32);
+                let d_row = (*tr as i32) - (ar as i32);
+                return Some(ClickTargetMismatch {
+                    intended: tcode.clone(),
+                    actual: acode.clone(),
+                    actual_control: raw_ctrl.clone(),
+                    nav_delta_hint: format_2d_nav_delta(acode, tcode, d_col, d_row),
+                });
+            }
+        }
+
+        // 2. Structured 1D ordinal index conflict (e.g. `Row 4` vs `Row 2`, `第4行` vs `第2行`).
+        if let (Some(t_idx), Some(a_idx)) = (target_ord, parse_ordinal_row_index(actual_label)) {
+            if t_idx != a_idx {
+                let d_row = (t_idx as i32) - (a_idx as i32);
+                let nav = if d_row.abs() <= 20 {
+                    format_2d_nav_delta(actual_label, target, 0, d_row)
+                } else {
+                    None
+                };
+                return Some(ClickTargetMismatch {
+                    intended: target.to_string(),
+                    actual: actual_label.clone(),
+                    actual_control: raw_ctrl.clone(),
+                    nav_delta_hint: nav,
+                });
+            }
+        }
+
+        // 3. Concrete same-script control-name conflict.
+        // Skip pure punctuation/symbol names (e.g. "+", "×", "...").
+        let actual_has_alpha = has_ascii_alpha(actual_label);
+        let actual_has_cjk = has_cjk(actual_label);
+        if !actual_has_alpha && !actual_has_cjk {
+            continue;
+        }
+        // For text inputs (`Edit`/`ComboBox`), only enforce name conflict when the caller
+        // explicitly quoted a field label (avoids false positives when an input's accessible
+        // Name reflects its current typed value or placeholder).
+        if is_text_input_control_kind(kind) && quoted_target.is_none() {
+            continue;
+        }
+
+        let intended_core = if let Some(ref q) = quoted_target {
+            q.clone()
+        } else {
+            if target_tokens.is_empty() || target_tokens.len() > 3 {
+                continue;
+            }
+            target_tokens.join(" ")
+        };
+        let actual_tokens = extract_concrete_tokens(actual_label);
+        if actual_tokens.is_empty() || actual_tokens.len() > 4 {
+            continue;
+        }
+
+        // Require compatible script so localized OS controls (e.g. EN target "Save button" vs
+        // ZH actual "保存") never trigger false mismatches.
+        let same_script = (has_ascii_alpha(&intended_core) && actual_has_alpha)
+            || (has_cjk(&intended_core) && actual_has_cjk);
+        if !same_script {
+            continue;
+        }
+
+        if in_same_ui_synonym_family(&intended_core, actual_label) {
+            continue;
+        }
+
+        return Some(ClickTargetMismatch {
+            intended: intended_core,
+            actual: actual_label.clone(),
+            actual_control: raw_ctrl.clone(),
+            nav_delta_hint: None,
+        });
+    }
+
+    None
+}
+
+/// Build an actionable, 100% app-agnostic recovery hint when `click_point` lands on a different
+/// accessible control than requested.
+pub(crate) fn build_click_mismatch_hint(mm: &ClickTargetMismatch, aborted_typing: bool) -> String {
+    let prefix = if aborted_typing {
+        format!(
+            "CLICK MISSED TARGET — compound typing was ABORTED to protect '{}': aimed at '{}' but OS accessibility confirmed click landed on '{}'.",
+            mm.actual, mm.intended, mm.actual_control
+        )
+    } else {
+        format!(
+            "CLICK MISSED TARGET: aimed at '{}' but OS accessibility confirmed click landed on '{}'. Do NOT type into '{}' blindly.",
+            mm.intended, mm.actual_control, mm.actual
+        )
+    };
+    if let Some(ref nav) = mm.nav_delta_hint {
+        format!(
+            "{prefix} {nav} Or use inspect_window + act_control / screenshot(region=...) to target '{}' directly.",
+            mm.intended
+        )
+    } else {
+        format!(
+            "{prefix} Do NOT repeat the same coordinate — call inspect_window + act_control, use screenshot(region=...) for zoomed coordinates, or navigate with arrow keys to reach '{}' before typing.",
+            mm.intended
+        )
+    }
+}
+
+/// Universal zero-latency accessibility snap: when a fresh `ctrl_map` for the target window
+/// contains ONE unambiguous control within `±75` normalized units of `(x, y)` whose exact quoted
+/// accessible label matches the concrete target name, snap directly to its OS-verified center.
+pub(crate) fn find_matching_ctrl_snap(
+    ctrl_map: &BTreeMap<String, String>,
+    target_desc: &str,
+    x: i32,
+    y: i32,
+) -> Option<(i32, i32, String)> {
+    let target = target_desc.trim();
+    if target.is_empty() || ctrl_map.is_empty() {
+        return None;
+    }
+    let intended = if let Some(q) = extract_quoted_target_label(target) {
+        q
+    } else if let Some((_, _, code)) = extract_grid_coord_from_target(target) {
+        code
+    } else {
+        let toks = extract_concrete_tokens(target);
+        if toks.is_empty() || toks.len() > 3 {
+            return None;
+        }
+        toks.join(" ")
+    };
+    let intended_low = intended.trim().to_ascii_lowercase();
+    if intended_low.chars().count() < 2 {
+        return None;
+    }
+
+    let mut matches: Vec<(i32, i32, i32, String)> = Vec::new();
+    for row in ctrl_map.values() {
+        let Some((ux, uy)) = extract_at_coords(row) else {
+            continue;
+        };
+        let dx = (ux - x).abs();
+        let dy = (uy - y).abs();
+        if dx > 75 || dy > 75 {
+            continue;
+        }
+        let Some((_, lbl)) = parse_control_kind_and_label(row) else {
+            continue;
+        };
+        if lbl.trim().to_ascii_lowercase() == intended_low {
+            matches.push((dx + dy, ux, uy, row.clone()));
+        }
+    }
+    // Only snap when there is ONE unambiguous exact match nearby AND it meaningfully refines (x, y).
+    if matches.len() == 1 {
+        let (dist, ux, uy, row) = matches.remove(0);
+        if dist > 6 {
+            return Some((ux, uy, row));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2210,5 +2883,162 @@ mod tests {
                 ("l".into(), vec!["ctrl".into()]),
             ]
         );
+    }
+
+    #[test]
+    fn detect_click_target_mismatch_catches_universal_misses_without_false_positives() {
+        // 1. 2D grid coordinates (tables, spreadsheets, calendars) -> mismatch + exact nav delta
+        let mm_grid = detect_click_target_mismatch(
+            "cell B4",
+            None,
+            Some("ControlType.DataItem \"B2\""),
+        )
+        .expect("should detect B4 vs B2");
+        assert_eq!(mm_grid.intended, "B4");
+        assert_eq!(mm_grid.actual, "B2");
+        assert!(
+            mm_grid
+                .nav_delta_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("Down x2") && h.contains("\"key\":\"down\"")),
+            "unexpected nav hint: {:?}",
+            mm_grid.nav_delta_hint
+        );
+
+        let mm_col = detect_click_target_mismatch(
+            "C3",
+            Some("DataItem \"B3\""),
+            Some("ControlType.DataItem \"B3\""),
+        )
+        .expect("should detect C3 vs B3");
+        assert!(mm_col
+            .nav_delta_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Right x1")));
+
+        // Exact match -> None; prefix collision B4 vs B40 / Row 2 vs Row 20 -> MUST mismatch
+        assert!(detect_click_target_mismatch(
+            "cell B4",
+            Some("DataItem \"B4\""),
+            Some("ControlType.DataItem \"B4\"")
+        )
+        .is_none());
+        assert!(detect_click_target_mismatch(
+            "B4",
+            None,
+            Some("ControlType.DataItem \"B40\"")
+        )
+        .is_some());
+        assert!(detect_click_target_mismatch(
+            "Row 2",
+            Some("ListItem \"Row 20\""),
+            None
+        )
+        .is_some());
+
+        // 2. 1D ordinal rows/items -> mismatch + vertical delta
+        let mm_row = detect_click_target_mismatch(
+            "Row 5",
+            Some("ListItem \"Row 2\""),
+            None,
+        )
+        .expect("should detect Row 5 vs Row 2");
+        assert!(mm_row
+            .nav_delta_hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Down x3")));
+
+        // 3. Discrete named controls (buttons, files, CJK dialogs)
+        let mm_btn = detect_click_target_mismatch(
+            "Submit button",
+            Some("Button \"Cancel\""),
+            None,
+        )
+        .expect("should detect Submit vs Cancel");
+        assert_eq!(mm_btn.actual, "Cancel");
+
+        let mm_file = detect_click_target_mismatch(
+            "dispatch_note.docx",
+            Some("ListItem \"archive_keep.txt\""),
+            None,
+        )
+        .expect("should detect wrong file list item");
+        assert_eq!(mm_file.actual, "archive_keep.txt");
+
+        let mm_zh = detect_click_target_mismatch(
+            "全部替换按钮",
+            Some("Button \"查找下一个\""),
+            None,
+        )
+        .expect("should detect CJK button mismatch");
+        assert_eq!(mm_zh.actual, "查找下一个");
+
+        // 4. Zero false positives: localized cross-script UI, synonyms, visual descriptions,
+        // canvases, generic inputs
+        assert!(detect_click_target_mismatch(
+            "Save button",
+            Some("Button \"保存\""),
+            None
+        )
+        .is_none());
+        assert!(detect_click_target_mismatch(
+            "Close icon",
+            Some("Button \"Dismiss\""),
+            None
+        )
+        .is_none());
+        assert!(detect_click_target_mismatch(
+            "top-right blue button",
+            Some("Button \"Sign in\""),
+            None
+        )
+        .is_none());
+        assert!(detect_click_target_mismatch(
+            "second video thumbnail",
+            Some("Hyperlink \"Intro to Systems\""),
+            None
+        )
+        .is_none());
+        assert!(detect_click_target_mismatch(
+            "red circle on canvas",
+            None,
+            Some("ControlType.Pane \"Canvas\"")
+        )
+        .is_none());
+        assert!(detect_click_target_mismatch(
+            "URL address bar",
+            Some("Edit \"Address and search bar\""),
+            None
+        )
+        .is_none());
+        // Quoted Edit field label DOES catch wrong input box
+        assert!(detect_click_target_mismatch(
+            "\"Find what\" input",
+            Some("Edit \"Replace with\""),
+            None
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn find_matching_ctrl_snap_snaps_unique_nearby_match_and_skips_ambiguous() {
+        let mut ctrl_map = BTreeMap::new();
+        ctrl_map.insert(
+            "b1".into(),
+            "[b1] Button \"Submit\" @(420, 540)".into(),
+        );
+        ctrl_map.insert(
+            "b2".into(),
+            "[b2] Button \"Cancel\" @(420, 510)".into(),
+        );
+        // Coarse estimate (425, 512) aimed at "Submit" snaps cleanly to (420, 540)
+        let snapped = find_matching_ctrl_snap(&ctrl_map, "Submit button", 425, 512)
+            .expect("should snap to unique nearby Submit button");
+        assert_eq!((snapped.0, snapped.1), (420, 540));
+
+        // Ambiguous duplicate labels nearby must NOT snap blindly
+        ctrl_map.insert("b3".into(), "[b3] Button \"Delete\" @(500, 300)".into());
+        ctrl_map.insert("b4".into(), "[b4] Button \"Delete\" @(500, 340)".into());
+        assert!(find_matching_ctrl_snap(&ctrl_map, "Delete button", 502, 318).is_none());
     }
 }

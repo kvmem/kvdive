@@ -1,10 +1,11 @@
 use crate::types::{event_settle_enabled, EVENT_SETTLE_QUIET_MS};
 use super::guardrails::{
-    assemble_send_keys_chords, extract_at_coords, extract_quoted_control_label,
-    find_ctrl_row_at_point, has_gui_lock_file, is_destructive_gui_target, is_file_write_locked,
+    assemble_send_keys_chords, build_click_mismatch_hint, detect_click_target_mismatch,
+    extract_at_coords, extract_quoted_control_label, find_ctrl_row_at_point,
+    find_matching_ctrl_snap, has_gui_lock_file, is_destructive_gui_target, is_file_write_locked,
     is_transient_nav_title, normalize_control_key, parse_and_validate_send_keys_chords,
     parse_bare_nav_key_for_visual, parse_braced_special_keys, parse_window_bounds,
-    point_matches_ctrl_map, should_refine_target, visual_click_confirm_label,
+    point_matches_ctrl_map, should_refine_target, visual_click_confirm_label, ClickTargetMismatch,
 };
 use super::{window_bounds_size, SavedWindowShot};
 use super::reanchor::{
@@ -2072,8 +2073,14 @@ pub(super) async fn execute_agent_tool(
             }
             let mut fell_back_to_click = false;
             let mut fell_back_to_invoke = false;
+            let mut fell_back_to_coords: Option<[i32; 2]> = None;
             let mut verified_after: Option<WindowInfo> = None;
             let mut act_err: Option<String> = None;
+            let ctrl_coords_before = if ctrl_cache_trusted || live_ctrl_row.is_some() {
+                extract_at_coords(ctrl_row_before)
+            } else {
+                None
+            };
             let ok = match act {
                 "click" => {
                     let (r, e1) = unwrap_backend_bool(backend.click_uia(&w, key).await);
@@ -2135,12 +2142,30 @@ pub(super) async fn execute_agent_tool(
                 "invoke" => {
                     let (r, e1) = unwrap_backend_bool(backend.invoke_uia(&w, key, false).await);
                     if !r {
-                        fell_back_to_click = true;
-                        let (r2, e2) = unwrap_backend_bool(backend.click_uia(&w, key).await);
-                        if !r2 {
-                            act_err = e2.or(e1);
+                        // If synchronous COM Invoke() timed out because the button already opened
+                        // a nested modal dialog, confirm whether a new active window appeared
+                        // before falling back (never double-click an already-activated button).
+                        let modal_opened_on_timeout = e1
+                            .as_deref()
+                            .is_some_and(|m| m.contains("timed out") || m.contains("busy"));
+                        let spawned_win = if modal_opened_on_timeout {
+                            query_active_window(backend)
+                                .await
+                                .filter(|aw| !aw.same_identity(&before_win))
+                        } else {
+                            None
+                        };
+                        if let Some(aw) = spawned_win {
+                            verified_after = Some(aw);
+                            true
+                        } else {
+                            fell_back_to_click = true;
+                            let (r2, e2) = unwrap_backend_bool(backend.click_uia(&w, key).await);
+                            if !r2 {
+                                act_err = e2.or(e1);
+                            }
+                            r2
                         }
-                        r2
                     } else if is_toggle_ctrl {
                         tokio::time::sleep(Duration::from_millis(75)).await;
                         let toggled_ok = backend
@@ -2273,6 +2298,52 @@ pub(super) async fn execute_agent_tool(
                 }
                 _ => return ("error: unsupported action".into(), None, true),
             };
+            // Universal accessibility-IPC fallback: if invoke/click failed due to a transient
+            // accessibility worker busy/timeout error while fresh verified coordinates `@(ux, uy)`
+            // are already known for this control in the target window, click those coordinates
+            // directly so modal dialogs and heavy trees never stall execution.
+            let ok = if !ok && matches!(act, "invoke" | "click") {
+                let uia_ipc_stalled = act_err
+                    .as_deref()
+                    .is_some_and(|e| e.contains("busy") || e.contains("timed out"));
+                if uia_ipc_stalled {
+                    if let Some(aw) = query_active_window(backend)
+                        .await
+                        .filter(|aw| !aw.same_identity(&before_win))
+                    {
+                        verified_after = Some(aw);
+                        act_err = None;
+                        true
+                    } else if let Some((ux, uy)) = ctrl_coords_before {
+                        let (rc, ec) = unwrap_backend_bool(
+                            backend
+                                .click_window_relative_button(
+                                    &w,
+                                    ux.clamp(1, 999),
+                                    uy.clamp(1, 999),
+                                    MouseButton::Left,
+                                )
+                                .await,
+                        );
+                        if rc {
+                            fell_back_to_coords = Some([ux.clamp(1, 999), uy.clamp(1, 999)]);
+                            act_err = None;
+                            true
+                        } else {
+                            if ec.is_some() {
+                                act_err = ec;
+                            }
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                ok
+            };
             if !ok {
                 if let Some(err) = act_err {
                     return (
@@ -2362,23 +2433,22 @@ pub(super) async fn execute_agent_tool(
                 }
                 None => (false, "uncertain/none".into()),
             };
-            (
-                json!({
-                    "ok": ok,
-                    "before_title": before_win.title,
-                    "active_title": after_title,
-                    "active_doc_path": after_doc_path,
-                    "active_window_id": after_wid,
-                    "active_window_changed": active_window_changed,
-                    "screen_changed": screen_changed,
-                    "verify": verify_str,
-                    "click_fallback": fell_back_to_click,
-                    "invoke_fallback": fell_back_to_invoke,
-                })
-                .to_string(),
-                None,
-                !ok,
-            )
+            let mut receipt = json!({
+                "ok": ok,
+                "before_title": before_win.title,
+                "active_title": after_title,
+                "active_doc_path": after_doc_path,
+                "active_window_id": after_wid,
+                "active_window_changed": active_window_changed,
+                "screen_changed": screen_changed,
+                "verify": verify_str,
+                "click_fallback": fell_back_to_click,
+                "invoke_fallback": fell_back_to_invoke,
+            });
+            if let Some(coords) = fell_back_to_coords {
+                receipt["coords_fallback"] = json!(coords);
+            }
+            (receipt.to_string(), None, !ok)
         }
         "send_keys" => {
             let wid = match parse_optional_window_id(args) {
@@ -3946,8 +4016,40 @@ pub(super) async fn execute_agent_tool(
             let explicit_refine = args.get("refine").and_then(|v| v.as_bool());
             let mut click_x = (x as i32).clamp(1, 999);
             let mut click_y = (y as i32).clamp(1, 999);
+            let ctrl_cache_trusted = trace
+                .as_deref()
+                .and_then(|t| t.ctrl_map_fresh_for_win.as_ref())
+                .is_some_and(|cw| cw.same_identity(&w));
+            // Universal zero-latency accessibility snap: when the fresh accessibility tree for
+            // this window already contains ONE unambiguous exact match for `target_desc` nearby,
+            // lock directly onto its OS-verified center instead of missing by 1-2 dense rows.
+            let mut snapped_ctrl_json: Option<Value> = None;
+            if ctrl_cache_trusted
+                && explicit_refine != Some(false)
+                && !target_desc.is_empty()
+                && matches!(button, MouseButton::Left | MouseButton::Double)
+            {
+                if let Some((sx, sy, snap_row)) =
+                    find_matching_ctrl_snap(last_ctrl_map, target_desc, click_x, click_y)
+                {
+                    snapped_ctrl_json = Some(json!({
+                        "from": [click_x, click_y],
+                        "to": [sx, sy],
+                        "control": snap_row,
+                    }));
+                    click_x = sx;
+                    click_y = sy;
+                }
+            }
+            // Only treat a nearby accessibility control as grounding-verified when its label is
+            // compatible with `target_desc` (never skip 1:1 refinement just because a DIFFERENT
+            // adjacent control sits within ±14 norm units).
+            let pre_matched_ctrl = find_ctrl_row_at_point(last_ctrl_map, click_x, click_y);
             let uia_grounded_non_tiny = explicit_refine.is_none()
-                && point_matches_ctrl_map(last_ctrl_map, click_x, click_y)
+                && (snapped_ctrl_json.is_some()
+                    || (pre_matched_ctrl.is_some()
+                        && detect_click_target_mismatch(target_desc, pre_matched_ctrl, None)
+                            .is_none()))
                 && !super::guardrails::is_tiny_or_ordinal_target(target_desc);
             let want_refine = !uia_grounded_non_tiny
                 && should_refine_target(explicit_refine, target_desc, just_zoomed);
@@ -4017,9 +4119,14 @@ pub(super) async fn execute_agent_tool(
             {
                 if let Some(wb) = parse_window_bounds(&before_win) {
                     let (cx, cy) = map_point([click_x, click_y], wb);
-                    let crop_sz = (((wb[2] - wb[0]) as f64) * 0.17)
-                        .round()
-                        .clamp(448.0, 480.0) as u32;
+                    let wb_w = (wb[2] - wb[0]) as f64;
+                    // On HiDPI windows (>=2000px wide), widen the 1:1 native crop slightly so
+                    // 1-3 adjacent dense rows/controls remain visible for accurate relocation.
+                    let crop_sz = if wb_w >= 2000.0 {
+                        (wb_w * 0.20).round().clamp(480.0, 640.0) as u32
+                    } else {
+                        (wb_w * 0.17).round().clamp(448.0, 480.0) as u32
+                    };
                     if let Ok(crop) = backend.crop_screen(cx, cy, crop_sz).await {
                         telemetry.observe(format!(
                             "1:1 局部精定位 · {}",
@@ -4036,11 +4143,10 @@ pub(super) async fn execute_agent_tool(
                         let marked_crop =
                             annotate_crop_anchor_ticks(&crop.image_data_url, anchor_nx, anchor_ny);
                         let refine_prompt = format!(
-                            "Task: {}\nTarget: {}\nCoarse tick anchor: ({}, {}). Stay near row y={} unless blank; return exact target center (x,y in 2..998) or {{\"blocked\":true}}.",
+                            "Task: {}\nTarget: {}\nCoarse tick estimate: ({}, {}). If the requested Target is visible elsewhere in this crop (even 1-3 rows/cols away), move directly to the exact center of the ACTUAL Target; return (x,y in 2..998) or {{\"blocked\":true}}.",
                             serde_json::to_string(spoken).unwrap_or_default(),
                             serde_json::to_string(target_desc).unwrap_or_default(),
                             anchor_nx,
-                            anchor_ny,
                             anchor_ny,
                         );
                         match query_vision_point(
@@ -4240,6 +4346,9 @@ pub(super) async fn execute_agent_tool(
                 .unwrap_or(false);
             let mut typed_ok = false;
             let mut typed_err: Option<String> = None;
+            let mut target_mismatch: Option<ClickTargetMismatch> = None;
+            let mut pre_type_clicked_control: Option<String> = None;
+            let mut pre_type_focused_control: Option<String> = None;
             if ok {
                 if let Some((hx, hy)) = screen_pt {
                     backend.emit_halo(&HaloTarget {
@@ -4261,28 +4370,65 @@ pub(super) async fn execute_agent_tool(
                 }
                 if let Some(ref txt) = compound_text {
                     tokio::time::sleep(Duration::from_millis(65)).await;
-                    match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
-                        ForegroundGateResult::Ready(_, _) => {
-                            let mut chords: Vec<(String, Vec<String>)> =
-                                vec![(format!("\0lit:{}", txt), vec![])];
-                            if compound_enter {
-                                chords.push(("enter".into(), vec![]));
+                    // Universal closed-loop safety gate: verify OS accessibility focus/hit before
+                    // dispatching compound typing so a slight pixel miss never corrupts an
+                    // adjacent cell, form field, or list item.
+                    if !target_desc.is_empty() && button != MouseButton::Hover {
+                        if let Some((sx, sy)) = screen_pt {
+                            pre_type_clicked_control = backend
+                                .control_at_point(sx, sy)
+                                .await
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                        }
+                        pre_type_focused_control = backend
+                            .list_windows(true, true)
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                v.into_iter()
+                                    .find(|x| x.active && x.same_identity(&w))
+                                    .and_then(|x| x.control)
+                            })
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        target_mismatch = detect_click_target_mismatch(
+                            target_desc,
+                            pre_type_clicked_control.as_deref(),
+                            pre_type_focused_control.as_deref(),
+                        );
+                    }
+                    if let Some(ref mm) = target_mismatch {
+                        typed_ok = false;
+                        typed_err = Some(format!(
+                            "aborted compound typing: aimed at '{}' but click landed on '{}'",
+                            mm.intended, mm.actual_control
+                        ));
+                    } else {
+                        match confirm_foreground_and_gate(backend, &w, telemetry, &cancel).await {
+                            ForegroundGateResult::Ready(_, _) => {
+                                let mut chords: Vec<(String, Vec<String>)> =
+                                    vec![(format!("\0lit:{}", txt), vec![])];
+                                if compound_enter {
+                                    chords.push(("enter".into(), vec![]));
+                                }
+                                (typed_ok, typed_err) =
+                                    unwrap_backend_bool(backend.send_keys(&w, &chords).await);
                             }
-                            (typed_ok, typed_err) =
-                                unwrap_backend_bool(backend.send_keys(&w, &chords).await);
-                        }
-                        ForegroundGateResult::Cancelled(_) => {
-                            typed_ok = false;
-                            typed_err = Some(
-                                "click_point cancelled after click; skipped compound typing".into(),
-                            );
-                        }
-                        ForegroundGateResult::LostFocus(_, reason) => {
-                            typed_ok = false;
-                            typed_err = Some(format!(
-                                "{}; skipped compound typing after click_point",
-                                reason
-                            ));
+                            ForegroundGateResult::Cancelled(_) => {
+                                typed_ok = false;
+                                typed_err = Some(
+                                    "click_point cancelled after click; skipped compound typing"
+                                        .into(),
+                                );
+                            }
+                            ForegroundGateResult::LostFocus(_, reason) => {
+                                typed_ok = false;
+                                typed_err = Some(format!(
+                                    "{}; skipped compound typing after click_point",
+                                    reason
+                                ));
+                            }
                         }
                     }
                 }
@@ -4439,7 +4585,9 @@ pub(super) async fn execute_agent_tool(
                     .map(|wb| map_point([click_x, click_y], wb))
             });
             let clicked_control = if ok {
-                if let Some((sx, sy)) = hit_screen_pt {
+                if let Some(c) = pre_type_clicked_control {
+                    Some(c)
+                } else if let Some((sx, sy)) = hit_screen_pt {
                     backend
                         .control_at_point(sx, sy)
                         .await
@@ -4451,6 +4599,25 @@ pub(super) async fn execute_agent_tool(
             } else {
                 None
             };
+            let focused_control = after_win
+                .as_ref()
+                .and_then(|aw| aw.control.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(pre_type_focused_control);
+            if ok
+                && target_mismatch.is_none()
+                && !target_desc.is_empty()
+                && button != MouseButton::Hover
+                && !active_window_changed
+            {
+                target_mismatch = detect_click_target_mismatch(
+                    target_desc,
+                    clicked_control.as_deref(),
+                    focused_control.as_deref(),
+                );
+            }
             let visual_changed_json = if fast_intermediate_unmeasured && !screen_changed {
                 Value::Null
             } else {
@@ -4473,11 +4640,26 @@ pub(super) async fn execute_agent_tool(
             if let Some(ctrl) = clicked_control {
                 receipt["clicked_control"] = json!(ctrl);
             }
+            if let Some(fc) = focused_control {
+                receipt["focused_control"] = json!(fc);
+            }
+            if let Some(snap) = snapped_ctrl_json {
+                receipt["snapped_to_control"] = snap;
+            }
             if let Some(rf) = refined_json {
                 receipt["refined"] = rf;
             }
             if let Some(re) = reanchored_json {
                 receipt["reanchored"] = re;
+            }
+            if let Some(ref mm) = target_mismatch {
+                receipt["target_mismatch"] = json!(true);
+                receipt["intended_target"] = json!(mm.intended);
+                receipt["actual_control"] = json!(mm.actual_control);
+                receipt["hint"] = json!(build_click_mismatch_hint(
+                    mm,
+                    compound_text.is_some() && !typed_ok
+                ));
             }
             if let Some(txt) = compound_text {
                 receipt["typed_text"] = json!(txt);
