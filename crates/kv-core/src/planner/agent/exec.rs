@@ -2525,11 +2525,15 @@ pub(super) async fn execute_agent_tool(
                 if !focused {
                     let obs = query_active_window(backend).await;
                     set_trace_observed(&mut trace, obs.as_ref());
-                    let reason = focus_err.unwrap_or_else(|| {
-                        format!(
+                    let reason = focus_err.unwrap_or_else(|| match obs.as_ref() {
+                        Some(aw) if !aw.same_identity(&w) => format!(
+                            "failed to focus target window '{}' (window_id={}) before send_keys; active foreground window is '{}' (window_id={}) — a modal dialog may be blocking it. Pass window_id=\"{}\" (or inspect_window(window_id=\"{}\")) to interact with the active dialog directly.",
+                            w.title, w.id, aw.title, aw.id, aw.id, aw.id
+                        ),
+                        _ => format!(
                             "failed to focus target window '{}' (window_id={}) before send_keys",
                             w.title, w.id
-                        )
+                        ),
                     });
                     return (
                         json!({
@@ -3306,11 +3310,15 @@ pub(super) async fn execute_agent_tool(
                     unwrap_backend_bool(backend.window_action(&w, WindowAction::Focus).await);
                 if !focused {
                     let obs = query_active_window(backend).await;
-                    let reason = focus_err.unwrap_or_else(|| {
-                        format!(
+                    let reason = focus_err.unwrap_or_else(|| match obs.as_ref() {
+                        Some(aw) if !aw.same_identity(&w) => format!(
+                            "failed to focus target window '{}' (window_id={}) before paste_text; active foreground window is '{}' (window_id={}) — a modal dialog may be blocking it. Pass window_id=\"{}\" (or inspect_window(window_id=\"{}\")) to interact with the active dialog directly.",
+                            w.title, w.id, aw.title, aw.id, aw.id, aw.id
+                        ),
+                        _ => format!(
                             "failed to focus target window '{}' (window_id={}) before paste_text",
                             w.title, w.id
-                        )
+                        ),
                     });
                     return make_pre_input_err(&mut trace, &baseline_title, obs, false, reason);
                 }

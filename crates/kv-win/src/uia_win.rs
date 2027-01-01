@@ -89,22 +89,31 @@ enum UiaCmd {
     },
 }
 
-struct BusyGuard(Arc<AtomicBool>);
+struct BusyGuard {
+    flag: Arc<AtomicBool>,
+    since: Arc<Mutex<Option<Instant>>>,
+}
 impl BusyGuard {
-    fn acquire(flag: &Arc<AtomicBool>) -> Self {
+    fn acquire(flag: &Arc<AtomicBool>, since: &Arc<Mutex<Option<Instant>>>) -> Self {
+        *since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         flag.store(true, Ordering::Release);
-        Self(flag.clone())
+        Self {
+            flag: flag.clone(),
+            since: since.clone(),
+        }
     }
 }
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.flag.store(false, Ordering::Release);
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
 struct UiaLane {
     tx: Sender<UiaCmd>,
     busy: Arc<AtomicBool>,
+    busy_since: Arc<Mutex<Option<Instant>>>,
 }
 
 const MAX_UIA_LANE_RESPAWNS: usize = 12;
@@ -113,7 +122,9 @@ impl UiaLane {
     fn spawn(thread_name: &'static str) -> Self {
         let (tx, rx) = mpsc::channel::<UiaCmd>();
         let busy = Arc::new(AtomicBool::new(false));
+        let busy_since = Arc::new(Mutex::new(None));
         let busy_bg = busy.clone();
+        let since_bg = busy_since.clone();
         std::thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
@@ -132,7 +143,7 @@ impl UiaLane {
 
                 while let Ok(cmd) = rx.recv() {
                     let Some(ref auto) = uia else {
-                        let _busy_guard = BusyGuard::acquire(&busy_bg);
+                        let _busy_guard = BusyGuard::acquire(&busy_bg, &since_bg);
                         match cmd {
                             UiaCmd::ReadTree { reply, .. } => {
                                 let _ = reply.send(Err(anyhow!("IUIAutomation unavailable")));
@@ -152,7 +163,7 @@ impl UiaLane {
                         continue;
                     };
 
-                    let _busy_guard = BusyGuard::acquire(&busy_bg);
+                    let _busy_guard = BusyGuard::acquire(&busy_bg, &since_bg);
                     match cmd {
                         UiaCmd::FocusedControl { reply } => {
                             if reply.is_closed() {
@@ -261,11 +272,26 @@ impl UiaLane {
                 }
             })
             .expect("spawn uia worker");
-        Self { tx, busy }
+        Self {
+            tx,
+            busy,
+            busy_since,
+        }
     }
 
     fn handle(&self) -> (Sender<UiaCmd>, Arc<AtomicBool>) {
         (self.tx.clone(), self.busy.clone())
+    }
+
+    fn busy_elapsed_ms(&self) -> u64 {
+        if !self.busy.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.busy_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0)
     }
 }
 
@@ -293,7 +319,8 @@ pub struct UiaWorker {
     fg: Mutex<UiaLane>,
     bg: UiaLane,
     probe: Mutex<UiaLane>,
-    respawns: AtomicUsize,
+    fg_respawns: AtomicUsize,
+    probe_respawns: AtomicUsize,
 }
 
 impl UiaWorker {
@@ -302,7 +329,8 @@ impl UiaWorker {
             fg: Mutex::new(UiaLane::spawn("kv-uia-fg")),
             bg: UiaLane::spawn("kv-uia-bg"),
             probe: Mutex::new(UiaLane::spawn("kv-uia-probe")),
-            respawns: AtomicUsize::new(0),
+            fg_respawns: AtomicUsize::new(0),
+            probe_respawns: AtomicUsize::new(0),
         }
     }
 
@@ -321,30 +349,31 @@ impl UiaWorker {
     }
 
     fn respawn_lane_if_wedged(
-        &self,
         slot: &Mutex<UiaLane>,
+        counter: &AtomicUsize,
+        min_stuck_ms: u64,
         thread_name: &'static str,
         reason: &str,
     ) -> bool {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.busy.load(Ordering::Acquire) {
+        if !guard.busy.load(Ordering::Acquire) || guard.busy_elapsed_ms() < min_stuck_ms {
             return false;
         }
-        let prev = self.respawns.load(Ordering::Relaxed);
+        let prev = counter.load(Ordering::Relaxed);
         if prev >= MAX_UIA_LANE_RESPAWNS {
             return false;
         }
-        if self
-            .respawns
+        if counter
             .compare_exchange(prev, prev + 1, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             tracing::warn!(
-                "respawning wedged UIA lane '{}' ({}/{}) after {}",
+                "respawning wedged UIA lane '{}' ({}/{}) after {} (stuck={}ms)",
                 thread_name,
                 prev + 1,
                 MAX_UIA_LANE_RESPAWNS,
-                reason
+                reason,
+                guard.busy_elapsed_ms()
             );
             *guard = UiaLane::spawn(thread_name);
             return true;
@@ -357,7 +386,13 @@ impl UiaWorker {
         if wait_flag_clear(&busy, wait_ms).await {
             return Ok(tx);
         }
-        if self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "busy timeout") {
+        if Self::respawn_lane_if_wedged(
+            &self.fg,
+            &self.fg_respawns,
+            1200,
+            "kv-uia-fg",
+            "busy timeout",
+        ) {
             return Ok(self.fg_handle().0);
         }
         Err(anyhow!("UIA worker busy"))
@@ -365,8 +400,16 @@ impl UiaWorker {
 
     pub async fn focused_control(&self) -> Option<(u32, String)> {
         let (mut tx, busy) = self.probe_handle();
-        if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 40).await {
-            if self.respawn_lane_if_wedged(&self.probe, "kv-uia-probe", "focused_control busy") {
+        if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 120).await {
+            // Only respawn the read-only probe lane if it has been genuinely stuck >=3s,
+            // never on routine 100-250ms cross-process Windows UIA IPC latency.
+            if Self::respawn_lane_if_wedged(
+                &self.probe,
+                &self.probe_respawns,
+                3000,
+                "kv-uia-probe",
+                "focused_control wedged",
+            ) {
                 tx = self.probe_handle().0;
             } else {
                 return None;
@@ -376,19 +419,23 @@ impl UiaWorker {
         if tx.send(UiaCmd::FocusedControl { reply }).is_err() {
             return None;
         }
-        match tokio::time::timeout(Duration::from_millis(80), rx).await {
-            Ok(Ok(res)) => res,
-            _ => {
-                self.respawn_lane_if_wedged(&self.probe, "kv-uia-probe", "focused_control timeout");
-                None
-            }
-        }
+        tokio::time::timeout(Duration::from_millis(220), rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
     }
 
     pub async fn element_at_point(&self, x: i32, y: i32) -> Option<String> {
         let (mut tx, busy) = self.probe_handle();
-        if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 60).await {
-            if self.respawn_lane_if_wedged(&self.probe, "kv-uia-probe", "element_at_point busy") {
+        if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 150).await {
+            if Self::respawn_lane_if_wedged(
+                &self.probe,
+                &self.probe_respawns,
+                3000,
+                "kv-uia-probe",
+                "element_at_point wedged",
+            ) {
                 tx = self.probe_handle().0;
             } else {
                 return None;
@@ -398,17 +445,11 @@ impl UiaWorker {
         if tx.send(UiaCmd::ElementAtPoint { x, y, reply }).is_err() {
             return None;
         }
-        match tokio::time::timeout(Duration::from_millis(150), rx).await {
-            Ok(Ok(res)) => res,
-            _ => {
-                self.respawn_lane_if_wedged(
-                    &self.probe,
-                    "kv-uia-probe",
-                    "element_at_point timeout",
-                );
-                None
-            }
-        }
+        tokio::time::timeout(Duration::from_millis(320), rx)
+            .await
+            .ok()?
+            .ok()
+            .flatten()
     }
 
     pub async fn read_tree(
@@ -442,7 +483,13 @@ impl UiaWorker {
             Ok(Err(_)) => Err(anyhow!("UIA read canceled")),
             Err(_) => {
                 if !is_bg {
-                    self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "read_tree timeout");
+                    Self::respawn_lane_if_wedged(
+                        &self.fg,
+                        &self.fg_respawns,
+                        1200,
+                        "kv-uia-fg",
+                        "read_tree timeout",
+                    );
                 }
                 Err(anyhow!("UIA read timed out"))
             }
@@ -471,7 +518,13 @@ impl UiaWorker {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("UIA invoke canceled")),
             Err(_) => {
-                self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "invoke timeout");
+                Self::respawn_lane_if_wedged(
+                    &self.fg,
+                    &self.fg_respawns,
+                    1200,
+                    "kv-uia-fg",
+                    "invoke timeout",
+                );
                 Err(anyhow!("UIA invoke timed out"))
             }
         }
@@ -499,7 +552,13 @@ impl UiaWorker {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("UIA set_value canceled")),
             Err(_) => {
-                self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "set_value timeout");
+                Self::respawn_lane_if_wedged(
+                    &self.fg,
+                    &self.fg_respawns,
+                    1200,
+                    "kv-uia-fg",
+                    "set_value timeout",
+                );
                 Err(anyhow!("UIA set_value timed out"))
             }
         }
@@ -525,7 +584,13 @@ impl UiaWorker {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("UIA click canceled")),
             Err(_) => {
-                self.respawn_lane_if_wedged(&self.fg, "kv-uia-fg", "click timeout");
+                Self::respawn_lane_if_wedged(
+                    &self.fg,
+                    &self.fg_respawns,
+                    1200,
+                    "kv-uia-fg",
+                    "click timeout",
+                );
                 Err(anyhow!("UIA click timed out"))
             }
         }
