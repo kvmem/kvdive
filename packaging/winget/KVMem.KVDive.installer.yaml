@@ -2,21 +2,21 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: KVMem.KVDive
-PackageVersion: 0.3.3
+PackageVersion: 0.5.0
 Platform:
 - Windows.Desktop
 MinimumOSVersion: 10.0.19041.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-- RelativeFilePath: kv-dive-v0.3.3-windows-x86_64\kv-dive.exe
+- RelativeFilePath: kv-dive-v0.5.0-windows-x86_64\kv-dive.exe
   PortableCommandAlias: kv-dive
 Commands:
 - kv-dive
 ReleaseDate: 2027-01-01
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/kvmem/kvdive/releases/download/v0.3.3/kv-dive-v0.3.3-windows-x86_64.zip
-  InstallerSha256: A3B31DF946F8337FB7B4EF9408078E10C2B28713719D7DFF4BC12E25A852EDF8
+  InstallerUrl: https://github.com/kvmem/kvdive/releases/download/v0.5.0/kv-dive-v0.5.0-windows-x86_64.zip
+  InstallerSha256: 9E2388B5BCE197AC3E4AA638EB786FA045A07FAE2D9675DA7CFC41514DDD4B42
 ManifestType: installer
 ManifestVersion: 1.6.0
