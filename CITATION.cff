@@ -6,7 +6,7 @@ authors:
   - name: "KV-Dive Contributors"
 repository-code: "https://github.com/kvmem/kvdive"
 url: "https://kvmem.github.io/kvdive/"
-abstract: "A native Rust, local-first full-duplex voice, chat, and 16-tool MCP desktop agent for Windows and Linux X11, co-designed with KVMem prefix caching and OS-level DXGI/XDamage event-driven capture."
+abstract: "A native Rust, local-first full-duplex voice, chat, and 18-tool MCP desktop agent for Windows and Linux X11, co-designed with KVMem prefix caching and OS-level DXGI/XDamage event-driven capture."
 keywords:
   - computer-use
   - desktop-agent
@@ -16,5 +16,5 @@ keywords:
   - voice-assistant
   - local-llm
 license: MIT
-version: "0.3.0"
+version: "0.3.1"
 date-released: "2027-01-01"

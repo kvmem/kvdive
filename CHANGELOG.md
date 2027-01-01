@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+First-minute zero-GPU onboarding & MCP reliability hotfix release verified end-to-end on clean Windows 11 and Linux X11 profiles (`edc2a56`).
+
+### Fixed
+
+- **Windows 11 Offline Cold-Start Stall (`>35 s` → `4.15 s`, `>8.4×` faster)**:
+  - Short-circuited loopback `e.is_connect()` refusals in `KvMemClient::probe_health` / `probe_capabilities_checked` and skipped dead-port lane prewarms in `DesktopEngine::warm` when no local server is listening (eliminating 18+ sequential 2-second Windows TCP SYN retries on first launch).
+- **Zero-CLI First-Minute HUD Onboarding**:
+  - Auto-opened the 60-second 3-step onboarding drawer once on first launch when no endpoint is connected yet (`!onboardingDone && !endpointOk`), fixed the startup pill badge so booting shows `启动` instead of `监听 · 理解中`, updated the pill mic icon in text-only mode, and distinguished missing optional voice models from missing microphone hardware.
+- **MCP Cloud API Key Handling & Error Propagation**:
+  - Switched Codex TOML generation (`kv-dive mcp-config --client codex --install`) from literal `KVMEM_API_KEY = "${...}"` to Codex's native `env_vars = ["KVMEM_API_KEY", "<PROVIDER_KEY>"]`, and added a runtime guard filtering unexpanded `${...}` / `$VAR` / `%VAR%` placeholders so saved DPAPI/`0600` keys in `settings.json` are never clobbered.
+  - Propagated structured LLM errors (`TurnOutcome.error`) so MCP `desktop_do` returns `ok: false` + `isError: true`, CLI `--run` exits with code `1`, remote endpoints report cloud-model errors instead of calling them local models, and `list_windows` includes `window_id` alongside `id`.
+- **Diagnostics, Profile Isolation & Linux Preset Parity**:
+  - Preserved HTTP `401`/`403` API key rejection details in `kv-dive doctor`, `kv-dive init`, and `kv-dive --check` instead of collapsing them to `unreachable`.
+  - Stopped `--mic` and `--chat` from printing a misleading "ready" banner when the model endpoint is offline, prevented explicit `KVDIVE_SETTINGS` paths from silently falling back to default user settings when absent, and synced `gemini` / `zhipu` / `minicpm-o` presets into `scripts/setup-linux.sh`.
+
 ## [0.3.0] - 2027-01-01
 
 Major release delivering 60-second zero-GPU onboarding with 11 provider presets, generic user-saved endpoint profiles, pluggable slow-brain CLI adapters, HUD 2.0 routines/undo/voice self-test, macOS native backend MVP, zero-plugin Windows 11 acceleration + read-only browser DOM bridge, Linux real-daily parity, and graceful human handoff.
