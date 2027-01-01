@@ -39,7 +39,7 @@ body:
     attributes:
       label: KV-Dive Version
       description: Output of `kv-dive --version` (or git commit SHA if built from source)
-      placeholder: "kv-dive 0.2.1"
+      placeholder: "kv-dive 0.3.0"
     validations:
       required: true
 

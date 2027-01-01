@@ -7,7 +7,7 @@
 [![CI](https://github.com/kvmem/kvdive/actions/workflows/ci.yml/badge.svg)](https://github.com/kvmem/kvdive/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/kvmem/kvdive?color=10b981)](https://github.com/kvmem/kvdive/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11-6366f1)](#quick-start)
+[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11%20%7C%20macOS%20MVP-6366f1)](#quick-start)
 [![MCP](https://img.shields.io/badge/MCP-16%20Desktop%20Tools-a855f7)](#1-3-line-claude-code--codex-mcp-setup)
 
 <h3>Control your Windows or Linux desktop by voice, chat, routines, or MCP —<br/>3.88× faster with KVMem, interruptible in 0 ms, and built to run locally or zero-GPU.</h3>
@@ -60,8 +60,8 @@ Three hard desktop interaction tasks back-to-back in **20.1 seconds at 1× real 
 
 - **Fast enough for daily work** — Native OS capture (`DXGI` on Windows, `XDamage + MIT-SHM` on Linux) + [KVMem](https://github.com/kvmem/kvmem) prefix reuse cuts multi-step runs by **3.88×** (`96–99%` KV hit). Also runs zero-GPU with Anthropic (automatic `<=3` prompt cache breakpoints), OpenAI, DeepSeek, DashScope, OpenRouter, Ollama, vLLM, or `llama-server`.
 - **Interrupt or steer in `0 ms`** — Redirect mid-flight while keeping completed work, or touch your physical mouse to take over instantly. Hard `SIGKILL` mid-drag still releases keys in `4.2 ms`.
-- **HUD 2.0 & resilient voice pipeline** — Click-passthrough HUD with live mic meter & KV badge, adaptive pause VAD, context-grounded ASR repair, chatter guard, and pluggable ASR backends (`sensevoice`, `openai-audio`, `omni-chat`).
-- **Declarative routines, undo & audit trail** — Run repeatable parameterized workflows (`kv-dive routine`), roll back pre-edit workspace snapshots (`kv-dive undo`), and inspect sanitized JSONL logs (`kv-dive audit`).
+- **HUD 2.0, saved endpoint profiles & resilient voice pipeline** — Click-passthrough HUD with 60s 3-step onboarding, generic user-saved endpoint hot-switching (Win DPAPI / Unix `0600`), local-only user habits, in-HUD Routines & Undo panels, 3-second safe mic test, live mic meter & KV badge, adaptive pause VAD, context-grounded ASR repair, and pluggable ASR backends (`sensevoice`, `qwen3`, `openai-audio`, `omni-chat`).
+- **Declarative routines, undo, audit & graceful human handoff** — Run repeatable parameterized workflows (`kv-dive routine`), roll back pre-edit snapshots (`kv-dive undo`), inspect sanitized JSONL logs (`kv-dive audit`), and pause cleanly via `request_human_help` on anti-bot/CAPTCHA, 2FA, or payment gates.
 - **Two brains on one GPU + hard safety boundaries** — Offload multi-file analysis to a pluggable background CLI worker (Claude Code, Codex, OpenCode, generic) via a foreground-yielding proxy; destructive clicks require physical confirmation (`DIVE_CONFIRM_GATE=1`).
 
 ---
@@ -73,7 +73,7 @@ No local GPU or voice pack required to start — pick a cloud API or local serve
 ### 1. 3-Line Claude Code / Codex MCP Setup
 
 ```bash
-kv-dive init --preset anthropic --yes                  # 9 presets: anthropic, openai, dashscope, deepseek, openrouter, ollama, llama-server, minicpm-o, kvmem
+kv-dive init --preset anthropic --yes                  # 11 presets: kvmem, deepseek, gemini, zhipu, dashscope, openai, anthropic, openrouter, ollama, llama-server, minicpm-o
 kv-dive mcp-config --client claude-code --install      # also: codex | cursor | windsurf (saves .bak backup; preview via --dry-run)
 kv-dive doctor
 ```
@@ -159,7 +159,7 @@ Same RTX 4090, same `Qwen4-35B-A3B`, same 8-department spreadsheet. Right (`KV-D
 
 See **[docs/performance-tuning.md](docs/performance-tuning.md)** for full 0 GB / 8 GB / 16 GB / 24 GB recipes, Issue #17 tiered routing A/B data (`LOW=0/HIGH=384` `-14.7%` faster), and upstream `kvmem/kvmem` synergy flags (`#595`–`#601`).
 
-**Current limits (upfront):** Native **macOS** support is explicitly deferred and tracked in [Issue #41](https://github.com/kvmem/kvdive/issues/41); Linux currently targets **X11** (Wayland pending); 80+ step pure-pixel games remain model-limited (`2/5`). Reproducible suites live in [benchmarks/README.md](benchmarks/README.md).
+**Current limits (upfront):** Native **macOS** backend MVP shipped in `#62` (native AppKit HUD tracked in [Issue #41](https://github.com/kvmem/kvdive/issues/41)); Linux currently targets **X11** (Wayland pending); 80+ step pure-pixel games remain model-limited (`2/5`). Reproducible suites live in [benchmarks/README.md](benchmarks/README.md).
 
 <details>
 <summary><strong>Watch 4 more individual 1× real-app clips (Dual Brain, 4-Node Excalidraw, 0ms Steer, Safety Gate)</strong></summary>

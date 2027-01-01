@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+Major release delivering 60-second zero-GPU onboarding with 11 provider presets, generic user-saved endpoint profiles, pluggable slow-brain CLI adapters, HUD 2.0 routines/undo/voice self-test, macOS native backend MVP, zero-plugin Windows 11 acceleration + read-only browser DOM bridge, Linux real-daily parity, and graceful human handoff.
+
+### Added
+
+- **60-Second Zero-GPU Onboarding, 11 Provider Presets & Generic Named Endpoint Profiles (`#16`, `#61`, `433ae2f`)**:
+  - Added 11 built-in provider presets (`kvmem`, `deepseek`, `gemini` free tier, `zhipu` free tier, `dashscope`, `openai`, `anthropic` with automatic `<= 3` prompt-cache breakpoints, `openrouter`, `ollama`, `llama-server`, `minicpm-o`), `kv-dive init --preset`, and `kv-dive mcp-config --client claude-code|codex|cursor|windsurf --install` (with timestamped `.bak` backups and `--dry-run`).
+  - Added generic local-only `savedEndpoints` (up to 12 user-defined named endpoint profiles with Windows DPAPI / Unix `chmod 0600` protection and redacted SSE snapshots) for 1-click hot endpoint switching in HUD Settings.
+  - Upgraded the HUD quick-setup card into a dismissible 3-step 60-second onboarding guide (`onboardingDone`) and added local-only `userHabits` (up to 10 concise lines hot-reloaded on `DesktopEngine`, injected only when non-empty).
+- **Pluggable Slow-Brain CLI Adapters (`#29`)**:
+  - Introduced `WorkerAdapter` supporting `dsh`, `claude-code`, `codex`, `opencode`, and `generic` CLIs with automatic RAII `0600` MCP bridge configs, `useKvmemProxy: "auto" | true | false` decoupling, and `< 50 ms` local toolchain discovery (`KVDIVE_LOCAL_TOOLS`).
+- **macOS Native Backend MVP (`#41`, `#62`)**:
+  - Added zero-extra-dependency native macOS backend (`crates/kv-dive/src/mac/`) covering CoreGraphics window management, Retina `screencapture`, `CGEvent` keyboard/mouse + `pbcopy` paste, `AXUIElement` accessibility traversal, `.app` discovery/launching, POSIX shell, `flock` single-instance lock, and `doctor` Screen Recording / Accessibility diagnostics (native AppKit HUD tracked in `#41`).
+- **HUD 2.0, Resilient Voice Pipeline & One-Line Installers (`#56`, `#57`, `#59`, `#63`)**:
+  - Added click-passthrough HUD (`S05`), live mic meter & KV badge, 4-corner docking, in-HUD **Routines (`⚡`)** and **Undo (`↩`)** panels, 3-second safe voice recognition self-test, 1-click prompt edit-and-resend (`✎ 改字`), adaptive `750 ms` pause VAD, ambient chatter guard, screen-context ASR repair, pluggable ASR backends (`sensevoice`, `qwen3`, `openai-audio`, `omni-chat`), and `--replay-wav` offline diagnostics.
+  - Added standalone console-free Windows desktop launcher (`--no-console`), `scripts/install-win.ps1`, `scripts/install-linux.sh`, `scripts/regress-linux.sh`, and WinGet/Scoop manifests.
+- **Declarative Routines, Pre-Edit Rollback & Sanitized Audit Trail (`#57`)**:
+  - Added `kv-dive routine`, `kv-dive undo` (SHA-256 verified pre-edit workspace snapshots), and `kv-dive audit` (redacted JSONL trail).
+- **Zero-Plugin Windows 11 Acceleration, Read-Only Browser DOM Bridge & Human Handoff (`#58`, `e0b414b`, `5ccd817`, `b714c83`, `6219ecd`, `99c3cff`)**:
+  - Batched Windows `IUIAutomationCacheRequest` traversal + dedicated bounded `kv-shell-com` STA worker (`click_point` `-54.6%`, `act_control` `-43.9%`, `TTFA` `-39.0%`), plus optional read-only Manifest V3 browser DOM bridge (`ws://127.0.0.1:18203/ws`, zero `eval`, no password/form value capture).
+  - Added `request_human_help` tool and `RecoveryAdvisor` human-handoff detection for anti-bot/CAPTCHA, 2FA login, and payment confirmation gates, plus `Escape` menu-trap recovery, blind zero-change streak guard, and browser search-submit no-op hints.
+  - Added Issue `#17` opt-in dual-model / tiered thinking routing (`DIVE_TIERED_THINKING`, `DIVE_FAST_MODEL`) and `docs/performance-tuning.md`.
+
+### Fixed
+
+- **Linux Real-Daily Parity & Cross-Platform Office Hardening (`2160bfe`, `7c3c987`, `5e9b5d9`, `5012c17`, `b714c83`, `99c3cff`)**:
+  - Replaced hardcoded Linux browser fallbacks with `xdg-settings` + freedesktop `WebBrowser` `.desktop` scanning, deprioritized `Terminal=true` CLI editors, added direct local file/folder launching (`launch_app`) with `w.doc_path`/`w.folder` collision prevention, and bypassed proxies automatically for private/LAN GPU servers (`kv-client`).
+  - Hardened `#32770` / Office Find & Replace inputs, multiline formula guard, `about:blank` address-bar focus, WinUI 3 `PopupHost` filtering, long-text clipboard pasting, smooth scroll/drag pacing, UTF-8 BOM `settings.json` loading, and single-GPU concurrency worker yielding.
+
 ## [0.2.1] - 2026-12-30
 
 Major performance, reliability, voice, and open-source onboarding release covering OS-native DXGI/XDamage event-driven capture, optional Qwen-Omni audio streaming, hardened UIA/AT-SPI/input safety, and an interactive GitHub Pages showcase.

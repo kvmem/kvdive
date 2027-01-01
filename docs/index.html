@@ -394,18 +394,18 @@
             <div class="qs-header">
               <div>
                 <h3 id="qsTitle">30-Second Zero-GPU Cloud Setup</h3>
-                <p id="qsDesc">0 MiB VRAM needed. Built-in presets for Anthropic (auto &lt;=3 prompt cache breakpoints), OpenAI, DeepSeek, DashScope, and OpenRouter.</p>
+                <p id="qsDesc">0 MiB VRAM needed. 11 built-in presets including Anthropic (auto &lt;=3 prompt cache breakpoints), OpenAI, Gemini &amp; Zhipu free tiers, DeepSeek, DashScope, and OpenRouter.</p>
               </div>
               <button type="button" class="btn" id="copyQsBtn" style="padding:6px 12px;font-size:12px;white-space:nowrap;">Copy</button>
             </div>
             <pre id="qsCode"># Windows: winget install --id KVMem.KVDive -e   (or Scoop / Release ZIP)
 # Linux:   sudo apt install ./kv-dive_&lt;ver&gt;_amd64.deb  (or AppImage)
 
-kv-dive init --preset anthropic --yes   # or: openai | dashscope | deepseek | openrouter
+kv-dive init --preset anthropic --yes   # or: gemini | zhipu | openai | dashscope | deepseek | openrouter
 kv-dive doctor
 kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --chat)</pre>
             <div class="qs-foot">
-              <span id="qsNote">Works on Windows 10/11 &amp; Linux X11 (macOS deferred in #41).</span>
+              <span id="qsNote">Works on Windows 10/11, Linux X11 &amp; macOS MVP (AppKit HUD in #41).</span>
               <a id="qsLink" href="https://github.com/kvmem/kvdive/blob/main/README.md">Read README →</a>
             </div>
           </div>
@@ -537,7 +537,7 @@ kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --ch
               <td><strong>Known Open Boundaries</strong></td>
               <td>Transparent roadmap</td>
               <td style="color:var(--amber);font-weight:700;">Deferred / Open</td>
-              <td>Native macOS explicitly deferred (#41); Linux Wayland pending; 80+ step pixel games (2/5)</td>
+              <td>macOS native backend MVP shipped (#62; AppKit HUD in #41); Linux Wayland pending; 80+ step pixel games (2/5)</td>
             </tr>
           </tbody>
         </table>
@@ -609,14 +609,14 @@ kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --ch
     const QUICKSTART = {
       cloud: {
         title: "30-Second Zero-GPU Cloud Setup",
-        desc: "0 MiB VRAM needed. Built-in presets for Anthropic (auto <=3 prompt cache breakpoints), OpenAI, DeepSeek, DashScope, and OpenRouter.",
+        desc: "0 MiB VRAM needed. 11 built-in presets including Anthropic (auto <=3 prompt cache breakpoints), OpenAI, Gemini & Zhipu free tiers, DeepSeek, DashScope, and OpenRouter.",
         code: `# Windows: winget install --id KVMem.KVDive -e   (or Scoop / Release ZIP)
 # Linux:   sudo apt install ./kv-dive_<ver>_amd64.deb  (or AppImage)
 
-kv-dive init --preset anthropic --yes   # or: openai | dashscope | deepseek | openrouter
+kv-dive init --preset anthropic --yes   # or: gemini | zhipu | openai | dashscope | deepseek | openrouter
 kv-dive doctor
 kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --chat)`,
-        note: "Works on Windows 10/11 & Linux X11 (macOS deferred in #41).",
+        note: "Works on Windows 10/11, Linux X11 & macOS MVP (AppKit HUD in #41).",
         linkText: "Read README →",
         linkHref: "https://github.com/kvmem/kvdive/blob/main/README.md"
       },

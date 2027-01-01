@@ -7,7 +7,7 @@
 [![CI](https://github.com/kvmem/kvdive/actions/workflows/ci.yml/badge.svg)](https://github.com/kvmem/kvdive/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/kvmem/kvdive?color=10b981)](https://github.com/kvmem/kvdive/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11-6366f1)](#30-秒快速上手)
+[![Platforms](https://img.shields.io/badge/OS-Windows%2010%2F11%20%7C%20Linux%20X11%20%7C%20macOS%20MVP-6366f1)](#30-秒快速上手)
 [![MCP](https://img.shields.io/badge/MCP-16%20个桌面工具-a855f7)](#1-三行安装给-claude-code--codex-装上桌面手脚mcp)
 
 <h3>用语音、文字、工作流或 MCP 操控你的 Windows / Linux 电脑——<br/>配合 KVMem 快 3.88×、执行中随时 0 ms 改口打断、本地与零 GPU 云端皆可即用。</h3>
@@ -60,8 +60,8 @@
 
 - **快到适合日用**：原生抓屏（Windows `DXGI` / Linux `XDamage + MIT-SHM`）配合 [KVMem](https://github.com/kvmem/kvmem) 前缀复用实测提速 **3.88×**（KV 命中 `96–99%`）；同时零显卡直连 Claude（自动挂 `<=3` 个 Prompt Cache 断点）、OpenAI、百炼、DeepSeek、OpenRouter、Ollama、vLLM 与 `llama-server`。
 - **随时 `0 ms` 急停或改口**：干到一半随时喊停或改要求，保住已完成进度原地转向；手碰鼠标即刻接管，Linux 端即使拖拽中被 `SIGKILL` 强杀也能 `4.2 ms` 释放按键。
-- **HUD 2.0 与鲁棒语音链路**：鼠标穿透悬浮窗（带实时音量条与 KV 徽章）、自适应停顿 VAD、基于屏幕上下文的 ASR 纠错、闲聊过滤，支持可插拔 ASR 后端（本地 `sensevoice` / `openai-audio` / `omni-chat`）。
-- **声明式工作流、文件回滚与审计**：`kv-dive routine` 一键复跑参数化日常流程，`kv-dive undo` 回滚编辑前工作区快照，`kv-dive audit` 查看脱敏 JSONL 审计日志。
+- **HUD 2.0、多端点热切与鲁棒语音链路**：鼠标穿透悬浮窗内置 60 秒 3 步新手引导、用户自配常用端点一键热切（Win DPAPI / Unix `0600` 保护）、本机个人习惯、工作流与撤销面板、3 秒安全测麦与说错秒改、自适应停顿 VAD 与上下文 ASR 纠错，支持可插拔 ASR（`sensevoice` / `qwen3` / `openai-audio` / `omni-chat`）。
+- **声明式工作流、文件回滚、审计与优雅人工交接**：`kv-dive routine` 一键复跑参数化日常流程，`kv-dive undo` 回滚编辑前工作区快照，`kv-dive audit` 查看脱敏审计日志；遇到人机验证、2FA 登录或支付确认页时通过 `request_human_help` 礼貌交接给用户，绝不硬绕验证码。
 - **单卡双脑并行 + 硬安全门禁**：可插拔后台慢脑（Claude Code / Codex / OpenCode / 通用 CLI）通过让路代理与前台共享单卡；高危操作弹出不可自批准的物理确认卡（`DIVE_CONFIRM_GATE=1`）。
 
 ---
@@ -73,7 +73,7 @@
 ### 1. 三行安装：给 Claude Code / Codex 装上桌面手脚（MCP）
 
 ```bash
-kv-dive init --preset dashscope --yes                  # 9 种预设：anthropic / openai / dashscope / deepseek / openrouter / ollama / llama-server / minicpm-o / kvmem
+kv-dive init --preset dashscope --yes                  # 11 种预设：kvmem / deepseek / gemini / zhipu / dashscope / openai / anthropic / openrouter / ollama / llama-server / minicpm-o
 kv-dive mcp-config --client claude-code --install      # 也支持 codex / cursor / windsurf（自动留 .bak 备份，可先加 --dry-run 预览）
 kv-dive doctor
 ```
@@ -159,7 +159,7 @@ kv-dive audit --tail 20                                        # 查看最近 20
 
 完整 0 GB 云端 / 8 GB / 16 GB / 24 GB 调优参数、Issue #17 分层路由实测 A/B（`LOW=0/HIGH=384` 快 `-14.7%`）及上游 `kvmem/kvmem` 协同开关（`#595`–`#601`）详见 **[docs/performance-tuning.md](docs/performance-tuning.md)**。
 
-**坦诚说明当前边界**：原生 **macOS** 支持已明确延后，进度跟踪见 [Issue #41](https://github.com/kvmem/kvdive/issues/41)；Linux 当前仅支持 **X11**（Wayland 待适配）；80 步以上纯像素游戏仍受模型空间记忆限制（`2/5`）。可复现评测脚本见 [benchmarks/README.md](benchmarks/README.md)。
+**坦诚说明当前边界**：原生 **macOS** 后端 MVP 已随 `#62` 合入（原生 AppKit 悬浮窗进度跟踪见 [Issue #41](https://github.com/kvmem/kvdive/issues/41)）；Linux 当前仅支持 **X11**（Wayland 待适配）；80 步以上纯像素游戏仍受模型空间记忆限制（`2/5`）。可复现评测脚本见 [benchmarks/README.md](benchmarks/README.md)。
 
 <details>
 <summary><strong>展开查看另外 4 条单场景 1× 实录（单卡双脑、4 节点架构图、0ms 改口、高危拦截）</strong></summary>
