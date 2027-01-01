@@ -1606,6 +1606,7 @@
     "minicpm-o": { url: "http://127.0.0.1:18088", apiMode: "openai_compatible", model: "minicpm-o-5.5" }
   };
   const ASR_HTTP_PRESETS = {
+    "dashscope-omni": { backend: "omni-chat", url: "https://dashscope.aliyuncs.com/compatible-mode", model: "qwen-omni-turbo" },
     groq: { backend: "openai-audio", url: "https://api.groq.com/openai", model: "whisper-large-v3-turbo" },
     siliconflow: { backend: "openai-audio", url: "https://api.siliconflow.cn", model: "FunAudioLLM/SenseVoiceSmall" },
     "openai-whisper": { backend: "openai-audio", url: "https://api.openai.com", model: "whisper-1" },
@@ -1728,7 +1729,7 @@
           '<span class="qs-mic-name" title="' + escHtml(micLabel) + '">② ' + escHtml(micLabel) + '</span>' +
           (voiceOk
             ? '<button type="button" class="pill-btn" data-act="start-voice-test">3秒测麦</button>'
-            : '<span>文字模式</span>') +
+            : '<button type="button" class="pill-btn" data-act="open-cloud-asr">配云端高精度语音</button>') +
         '</div>' +
         '<div class="qs-actions">' +
           '<button type="button" class="qs-chip" style="flex:1;" data-quick-demo="列出我当前打开的桌面窗口"' + (epOk ? '' : ' disabled') + '>③ 试一试：列出当前窗口</button>' +
@@ -2508,10 +2509,11 @@
                     '</div>' +
                     (asrUsesHttp ? (
                       '<div>' +
-                        '<div class="set-field-lbl">快捷 API 预设</div>' +
+                        '<div class="set-field-lbl">快捷高精度云端 / Omni 预设（免下载本地语音模型）</div>' +
                         '<div class="asr-preset-row">' +
-                          '<button type="button" class="qs-chip" data-asr-preset="groq">Groq Whisper Turbo</button>' +
+                          '<button type="button" class="qs-chip" data-asr-preset="dashscope-omni">阿里云 Qwen-Omni</button>' +
                           '<button type="button" class="qs-chip" data-asr-preset="siliconflow">硅基流动 SenseVoice</button>' +
+                          '<button type="button" class="qs-chip" data-asr-preset="groq">Groq Whisper Turbo</button>' +
                           '<button type="button" class="qs-chip" data-asr-preset="openai-whisper">OpenAI Whisper</button>' +
                           '<button type="button" class="qs-chip" data-asr-preset="local-whisper">本地 Whisper</button>' +
                         '</div>' +
@@ -3750,6 +3752,33 @@
     } else if (act === "toggle-habits-panel") {
       habitsOpen = !habitsOpen;
       render();
+    } else if (act === "open-cloud-asr") {
+      settingsOpen = true;
+      asrOpen = true;
+      snap.drawer_open = true;
+      const curBackend = (snap.settings && snap.settings.asr_backend) || "auto";
+      if (curBackend !== "openai-audio" && curBackend !== "omni-chat") {
+        const ap = ASR_HTTP_PRESETS["dashscope-omni"];
+        asrDraft = {
+          backend: ap.backend,
+          lang: (snap.settings && snap.settings.asr_lang) || "zh",
+          url: ap.url,
+          model: ap.model,
+          apiKey: "",
+          hotwords: (snap.settings && snap.settings.asr_hotwords) || "",
+          dirty: true,
+        };
+      }
+      sendAction({ type: "drawer_changed", open: true });
+      syncHudInteractiveState();
+      render();
+      requestAnimationFrame(() => {
+        const kEl = document.getElementById("set-asr-key");
+        if (kEl) {
+          ensureHostFocusableForControl();
+          kEl.focus();
+        }
+      });
     } else if (act === "finish-onboarding") {
       if (snap.settings) snap.settings.onboarding_done = true;
       sendAction({ type: "update_settings", onboarding_done: true });

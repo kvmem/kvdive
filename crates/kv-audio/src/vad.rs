@@ -1058,6 +1058,17 @@ impl UtteranceDetector {
         )
     }
 
+    /// Zero-dependency pure-Rust adaptive energy VAD detector used when `sherpa-onnx` /
+    /// `silero_vad.onnx` are not installed on disk (e.g. instant zero-download cloud/Omni ASR).
+    pub fn energy_fallback_with_config(cfg: VadConfig) -> Self {
+        let silence_sec: f32 = cfg.silence_ms.clamp(300, 2500) as f32 / 1000.0;
+        let preview_sec = (silence_sec - (10.0 * 512.0 / 16000.0)).max(0.25);
+        let preview = Box::new(EnergyVadBackend::new(preview_sec));
+        let final_vad = Box::new(EnergyVadBackend::new(silence_sec));
+        Self::new(Some(preview), final_vad, cfg.pre_roll_ms, cfg.rolling_ms)
+            .with_adaptive_pause(cfg.adaptive)
+    }
+
     fn slice_history_from_parts(
         hist: &VecDeque<Vec<u8>>,
         base: usize,
@@ -1495,6 +1506,128 @@ pub(crate) mod test_support {
     }
 }
 
+/// Pure-Rust adaptive noise-floor RMS voice activity detector (`VadBackend`) for zero-asset
+/// cloud/Omni ASR setups when `sherpa-onnx` or `silero_vad.onnx` are not installed locally.
+pub struct EnergyVadBackend {
+    min_silence_frames: usize,
+    min_speech_frames: usize,
+    max_speech_samples: usize,
+    noise_floor: f32,
+    sample_cursor: usize,
+    in_speech: bool,
+    speech_run: usize,
+    silence_run: usize,
+    pending_start: usize,
+    pre_buf: VecDeque<Vec<f32>>,
+    active_samples: Vec<f32>,
+    segments: VecDeque<VadSegment>,
+}
+
+impl EnergyVadBackend {
+    pub fn new(min_silence_duration_sec: f32) -> Self {
+        let frames_per_sec = 16000.0 / 512.0;
+        let min_silence_frames = (min_silence_duration_sec.clamp(0.2, 3.0) * frames_per_sec)
+            .round()
+            .max(6.0) as usize;
+        Self {
+            min_silence_frames,
+            min_speech_frames: 2,
+            max_speech_samples: 16000 * 30,
+            noise_floor: 0.004,
+            sample_cursor: 0,
+            in_speech: false,
+            speech_run: 0,
+            silence_run: 0,
+            pending_start: 0,
+            pre_buf: VecDeque::with_capacity(8),
+            active_samples: Vec::new(),
+            segments: VecDeque::new(),
+        }
+    }
+
+    fn flush_segment(&mut self) {
+        if self.active_samples.len() >= 1600 {
+            let samples = std::mem::take(&mut self.active_samples);
+            self.segments.push_back(VadSegment {
+                start: self.pending_start,
+                samples,
+            });
+        } else {
+            self.active_samples.clear();
+        }
+        self.in_speech = false;
+        self.speech_run = 0;
+        self.silence_run = 0;
+    }
+}
+
+impl VadBackend for EnergyVadBackend {
+    fn accept_waveform(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        let start_thresh = (self.noise_floor * 2.8).max(0.014);
+        let cont_thresh = (self.noise_floor * 1.9).max(0.0095);
+
+        if !self.in_speech {
+            if rms >= start_thresh {
+                self.speech_run += 1;
+                if self.speech_run == 1 {
+                    let pre_len: usize = self.pre_buf.iter().map(Vec::len).sum();
+                    self.pending_start = self.sample_cursor.saturating_sub(pre_len);
+                }
+                if self.pre_buf.len() >= 6 {
+                    self.pre_buf.pop_front();
+                }
+                self.pre_buf.push_back(samples.to_vec());
+                if self.speech_run >= self.min_speech_frames {
+                    self.in_speech = true;
+                    self.silence_run = 0;
+                    self.active_samples.clear();
+                    while let Some(chunk) = self.pre_buf.pop_front() {
+                        self.active_samples.extend_from_slice(&chunk);
+                    }
+                }
+            } else {
+                self.speech_run = 0;
+                // Track slow noise floor EMA during genuine silence
+                self.noise_floor = (self.noise_floor * 0.95 + rms * 0.05).clamp(0.002, 0.035);
+                if self.pre_buf.len() >= 4 {
+                    self.pre_buf.pop_front();
+                }
+                self.pre_buf.push_back(samples.to_vec());
+            }
+        } else {
+            self.active_samples.extend_from_slice(samples);
+            if rms >= cont_thresh {
+                self.silence_run = 0;
+            } else {
+                self.silence_run += 1;
+                if self.silence_run >= self.min_silence_frames
+                    || self.active_samples.len() >= self.max_speech_samples
+                {
+                    self.flush_segment();
+                }
+            }
+        }
+        self.sample_cursor = self.sample_cursor.saturating_add(samples.len());
+    }
+
+    fn is_detected(&self) -> bool {
+        self.in_speech
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    fn pop_segment(&mut self) -> Option<VadSegment> {
+        self.segments.pop_front()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::EnergyMockVad;
@@ -1761,5 +1894,42 @@ mod tests {
             evaluate_chatter_guard("什么东西", 1200, 0.05),
             ChatterDecision::Allow
         );
+    }
+
+    #[test]
+    fn energy_vad_fallback_segments_speech_and_silence_without_sherpa() {
+        let cfg = VadConfig {
+            silence_ms: 400,
+            pre_roll_ms: 160,
+            rolling_ms: None,
+            adaptive: AdaptivePauseConfig::disabled(),
+        };
+        let mut det = UtteranceDetector::energy_fallback_with_config(cfg);
+        let quiet = vec![0u8; 1024];
+        let loud: Vec<u8> = (0..512).flat_map(|_| (9000i16).to_le_bytes()).collect();
+
+        // Warm noise floor with quiet frames
+        for _ in 0..10 {
+            assert!(det.feed(&quiet).is_empty());
+        }
+        let mut saw_start = false;
+        let mut finals: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..18 {
+            for ev in det.feed(&loud) {
+                if matches!(ev, VadOutput::SpeechStart) {
+                    saw_start = true;
+                }
+            }
+        }
+        for _ in 0..35 {
+            for ev in det.feed(&quiet) {
+                if let VadOutput::Final(seg) = ev {
+                    finals.push(seg);
+                }
+            }
+        }
+        assert!(saw_start, "EnergyVad must detect speech onset");
+        assert_eq!(finals.len(), 1, "EnergyVad must emit one clean final segment");
+        assert!(finals[0].len() >= 18 * 1024 / 2);
     }
 }

@@ -2897,6 +2897,7 @@ impl AgentSession {
                             | "desktop_overlay"
                             | "edit_file"
                             | "write_file"
+                            | "move_file"
                             | "open_file"
                             | "run_command"
                             | "delegate_worker"
@@ -5936,6 +5937,8 @@ impl AgentSession {
                                     | "launch_app"
                                     | "open_file"
                                     | "write_file"
+                                    | "edit_file"
+                                    | "move_file"
                                     | "run_command"
                                     | "desktop_overlay"
                                     | "delegate_worker"
@@ -8346,6 +8349,7 @@ fn friendly_stream_tool_label(name: &str) -> &'static str {
     match name {
         "write_file" => "文件内容",
         "edit_file" => "局部修改",
+        "move_file" => "移动归档",
         "run_command" => "终端脚本",
         "delegate_worker" => "深度任务指令",
         "read_file" => "读取参数",
@@ -8812,6 +8816,10 @@ fn describe_agent_tool_step(name: &str, args: &Value) -> (crate::types::Activity
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             (ActivityKind::Action, format!("写入文件 · {}", clip(p, 24)))
         }
+        "move_file" => {
+            let d = args.get("destination").and_then(|v| v.as_str()).unwrap_or("");
+            (ActivityKind::Action, format!("移动文件 · {}", clip(d, 24)))
+        }
         "preview_doc" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let pg = args.get("page").and_then(|v| v.as_u64()).unwrap_or(1);
@@ -9208,12 +9216,28 @@ mod tests {
         assert!(standalone.iter().any(|n| n == "read_file"));
         assert!(standalone.iter().any(|n| n == "edit_file"));
         assert!(standalone.iter().any(|n| n == "write_file"));
+        assert!(standalone.iter().any(|n| n == "move_file"));
         assert!(standalone.iter().any(|n| n == "open_file"));
         assert!(standalone.iter().any(|n| n == "fetch_url"));
         assert!(standalone.iter().any(|n| n == "preview_doc"));
 
-        // When external slow-brain worker is active, KV-Dive drops overlapping coding/file tools
-        // so fast-brain GUI tools and slow-brain delegation stay cleanly separated.
+        // Safe everyday Hybrid mode (`files=true, shell=false, worker=false`) exposes
+        // fast safe file tools + move_file + open_file WITHOUT arbitrary shell execution.
+        let hybrid_daily: Vec<String> = agent_tools_schema_with_files(false, true, false, true)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+            .collect();
+        assert!(hybrid_daily.iter().any(|n| n == "read_file"));
+        assert!(hybrid_daily.iter().any(|n| n == "write_file"));
+        assert!(hybrid_daily.iter().any(|n| n == "edit_file"));
+        assert!(hybrid_daily.iter().any(|n| n == "move_file"));
+        assert!(hybrid_daily.iter().any(|n| n == "open_file"));
+        assert!(!hybrid_daily.iter().any(|n| n == "run_command"));
+
+        // When external slow-brain worker is active, lightweight safe file tools remain available
+        // in Hybrid mode while arbitrary shell execution (`run_command`) stays cleanly delegated.
         let split = names(true, true, true);
         assert!(split.iter().any(|n| n == "delegate_worker"));
         assert!(split.iter().any(|n| n == "worker_jobs"));
@@ -9221,13 +9245,14 @@ mod tests {
         assert!(split.iter().any(|n| n == "desktop_overlay"));
         assert!(split.iter().any(|n| n == "open_file"));
         assert!(split.iter().any(|n| n == "preview_doc"));
+        assert!(split.iter().any(|n| n == "list_dir"));
+        assert!(split.iter().any(|n| n == "search_files"));
+        assert!(split.iter().any(|n| n == "read_file"));
+        assert!(split.iter().any(|n| n == "edit_file"));
+        assert!(split.iter().any(|n| n == "write_file"));
+        assert!(split.iter().any(|n| n == "move_file"));
+        assert!(split.iter().any(|n| n == "fetch_url"));
         assert!(!split.iter().any(|n| n == "run_command"));
-        assert!(!split.iter().any(|n| n == "list_dir"));
-        assert!(!split.iter().any(|n| n == "search_files"));
-        assert!(!split.iter().any(|n| n == "read_file"));
-        assert!(!split.iter().any(|n| n == "edit_file"));
-        assert!(!split.iter().any(|n| n == "write_file"));
-        assert!(!split.iter().any(|n| n == "fetch_url"));
     }
 
     #[test]

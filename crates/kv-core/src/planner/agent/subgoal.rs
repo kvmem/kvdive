@@ -276,15 +276,15 @@ pub fn extract_step_milestones(
         }
     }
 
-    // 2. Workspace artifact written (write_file, edit_file, run_command, delegate_worker)
-    if matches!(tool_name, "write_file" | "edit_file") {
+    // 2. Workspace artifact written or archived (write_file, edit_file, move_file, run_command, delegate_worker)
+    if matches!(tool_name, "write_file" | "edit_file" | "move_file") {
         let locked = receipt
             .and_then(|v| v.get("write_locked_by_app"))
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
         if !locked {
             if let Some(p) = args
-                .and_then(|a| a.get("path"))
+                .and_then(|a| a.get("path").or_else(|| a.get("destination")))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
             {

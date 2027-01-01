@@ -2,6 +2,7 @@
 //! toolchain discovery helpers for the desktop agent.
 
 use super::guardrails::{has_gui_lock_file, is_file_write_locked};
+use crate::audit::{AuditActionKind, AuditLogger, AuditOutcome, SnapshotStore};
 use crate::planner::worker::{expand_path, open_in_default_viewer};
 use crate::types::DesktopBackend;
 use base64::Engine;
@@ -1023,6 +1024,53 @@ pub(crate) fn tool_read_file(args: &Value, default_cwd: Option<&str>) -> (String
     (obj.to_string(), false)
 }
 
+const AUTO_SNAPSHOT_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+fn auto_snapshot_enabled() -> bool {
+    match std::env::var("DIVE_AUTO_SNAPSHOT") {
+        Ok(v) => {
+            let t = v.trim();
+            t.is_empty()
+                || (t != "0" && !t.eq_ignore_ascii_case("false") && !t.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+fn auto_snapshot_with_store(
+    store: &SnapshotStore,
+    path: &Path,
+    reason: &str,
+) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > AUTO_SNAPSHOT_MAX_BYTES {
+        return None;
+    }
+    let outcome = store
+        .create_snapshot(&[path.to_path_buf()], reason, true)
+        .ok()?;
+    if outcome.manifest.files.is_empty() {
+        return None;
+    }
+    Some(outcome.manifest.id)
+}
+
+fn auto_snapshot_before_mutation(path: &Path, tool_name: &str) -> Option<String> {
+    if !auto_snapshot_enabled() {
+        return None;
+    }
+    let store = SnapshotStore::default_store();
+    let snap_id = auto_snapshot_with_store(&store, path, &format!("auto:{}", tool_name))?;
+    let _ = AuditLogger::default_logger().record(
+        AuditActionKind::FileMutation,
+        format!("{}: pre-edit snapshot for {}", tool_name, path.display()),
+        Some(path.to_string_lossy().into_owned()),
+        AuditOutcome::Ok,
+        Some(snap_id.clone()),
+    );
+    Some(snap_id)
+}
+
 pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
     let Some(raw) = args
         .get("path")
@@ -1106,19 +1154,22 @@ pub(crate) fn tool_edit_file(args: &Value, default_cwd: Option<&str>) -> (String
     } else {
         content.replacen(old_text, new_text, 1)
     };
+    let snapshot_id = auto_snapshot_before_mutation(&path, "edit_file");
     match std::fs::write(&path, updated.as_bytes()) {
-        Ok(()) => (
-            json!({
+        Ok(()) => {
+            let mut receipt = json!({
                 "ok": true,
                 "path": path_str,
                 "replacements": if replace_all { count } else { 1 },
                 "bytes_before": bytes.len(),
                 "bytes_after": updated.len(),
                 "gui_lock_file": has_gui_lock_file(&path_str),
-            })
-            .to_string(),
-            false,
-        ),
+            });
+            if let Some(sid) = snapshot_id {
+                receipt["snapshot_id"] = json!(sid);
+            }
+            (receipt.to_string(), false)
+        }
         Err(e) => (
             format!("error: failed to write {}: {}", path.display(), e),
             true,
@@ -1660,6 +1711,11 @@ pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (Strin
         );
     }
     let existed = path.exists();
+    let snapshot_id = if existed && path.is_file() {
+        auto_snapshot_before_mutation(&path, "write_file")
+    } else {
+        None
+    };
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -1685,22 +1741,240 @@ pub(crate) fn tool_write_file(args: &Value, default_cwd: Option<&str>) -> (Strin
                 .map(|m| m.len())
                 .unwrap_or(content.len() as u64);
             let gui_lock = has_gui_lock_file(&path_str);
-            (
-                json!({
-                    "ok": true,
-                    "path": path_str,
-                    "bytes_written": content.len(),
-                    "file_size": size,
-                    "created": !existed,
-                    "append": append,
-                    "gui_lock_file": gui_lock,
-                })
-                .to_string(),
-                false,
-            )
+            let mut receipt = json!({
+                "ok": true,
+                "path": path_str,
+                "bytes_written": content.len(),
+                "file_size": size,
+                "created": !existed,
+                "append": append,
+                "gui_lock_file": gui_lock,
+            });
+            if let Some(sid) = snapshot_id {
+                receipt["snapshot_id"] = json!(sid);
+            }
+            (receipt.to_string(), false)
         }
         Err(e) => (
             format!("error: failed to write {}: {}", path.display(), e),
+            true,
+        ),
+    }
+}
+
+/// Safely move or rename a single regular local file (never deletes files or directories,
+/// rejects symlinks, protected system paths, and GUI write-locked files, auto-creates
+/// destination subdirectories, and records a pre-overwrite rollback snapshot + audit entry).
+pub(crate) fn tool_move_file(args: &Value, default_cwd: Option<&str>) -> (String, bool) {
+    let Some(raw_src) = args
+        .get("source")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return ("error: missing source path".into(), true);
+    };
+    let Some(raw_dst) = args
+        .get("destination")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return ("error: missing destination path".into(), true);
+    };
+    let overwrite = args
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let src = resolve_user_path(raw_src, default_cwd);
+    if is_protected_write_path(&src) {
+        return (
+            format!("error: refused to move protected path: {}", src.display()),
+            true,
+        );
+    }
+    let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+        return (
+            format!("error: source file not found: {}", src.display()),
+            true,
+        );
+    };
+    if src_meta.file_type().is_symlink() {
+        return (
+            format!("error: refused to move symlink: {}", src.display()),
+            true,
+        );
+    }
+    if !src_meta.is_file() {
+        return (
+            format!(
+                "error: move_file only moves regular files (got non-file {})",
+                src.display()
+            ),
+            true,
+        );
+    }
+    let src_str = src.to_string_lossy().into_owned();
+    if is_file_write_locked(&src_str) {
+        return (
+            json!({
+                "ok": false,
+                "source": src_str,
+                "write_locked_by_app": true,
+                "error": "source file is exclusively locked by a running GUI application"
+            })
+            .to_string(),
+            true,
+        );
+    }
+    let Some(src_name) = src.file_name() else {
+        return (
+            format!("error: cannot determine filename for {}", src.display()),
+            true,
+        );
+    };
+
+    let dst_raw_trimmed = raw_dst.trim();
+    let dst_hint_dir = dst_raw_trimmed.ends_with('/') || dst_raw_trimmed.ends_with('\\');
+    let dst_base = resolve_user_path(dst_raw_trimmed, default_cwd);
+    let dst_missing = std::fs::symlink_metadata(&dst_base).is_err();
+    let dst_is_dotfile = dst_base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.starts_with('.'));
+    let inferred_new_dir = !dst_hint_dir
+        && dst_missing
+        && src.extension().is_some()
+        && dst_base.extension().is_none()
+        && !dst_is_dotfile;
+    let dest_path = if dst_hint_dir || dst_base.is_dir() || inferred_new_dir {
+        dst_base.join(src_name)
+    } else {
+        dst_base
+    };
+
+    if is_protected_write_path(&dest_path) {
+        return (
+            format!(
+                "error: refused to move into protected destination: {}",
+                dest_path.display()
+            ),
+            true,
+        );
+    }
+    if src == dest_path {
+        return (
+            json!({
+                "ok": true,
+                "source": src_str,
+                "destination": dest_path.to_string_lossy(),
+                "bytes": src_meta.len(),
+                "unchanged": true
+            })
+            .to_string(),
+            false,
+        );
+    }
+
+    let mut overwritten = false;
+    let mut snapshot_id = None;
+    if let Ok(dst_meta) = std::fs::symlink_metadata(&dest_path) {
+        if dst_meta.file_type().is_symlink() || dst_meta.is_dir() {
+            return (
+                format!(
+                    "error: destination exists as symlink or directory: {}",
+                    dest_path.display()
+                ),
+                true,
+            );
+        }
+        if !overwrite {
+            return (
+                format!(
+                    "error: destination already exists: {} (pass overwrite=true to replace)",
+                    dest_path.display()
+                ),
+                true,
+            );
+        }
+        let dst_str = dest_path.to_string_lossy().into_owned();
+        if is_file_write_locked(&dst_str) {
+            return (
+                json!({
+                    "ok": false,
+                    "destination": dst_str,
+                    "write_locked_by_app": true,
+                    "error": "destination file is exclusively locked by a running GUI application"
+                })
+                .to_string(),
+                true,
+            );
+        }
+        snapshot_id = auto_snapshot_before_mutation(&dest_path, "move_file");
+        overwritten = true;
+    }
+
+    if let Some(parent) = dest_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return (
+                    format!("error: failed to create destination directory: {}", e),
+                    true,
+                );
+            }
+        }
+    }
+
+    let expected_len = src_meta.len();
+    let move_res = match std::fs::rename(&src, &dest_path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Cross-device/volume fallback: copy, verify length, then remove original.
+            std::fs::copy(&src, &dest_path).and_then(|copied| {
+                if copied != expected_len {
+                    let _ = std::fs::remove_file(&dest_path);
+                    return Err(std::io::Error::other(format!(
+                        "copied {} bytes, expected {}",
+                        copied, expected_len
+                    )));
+                }
+                std::fs::remove_file(&src)
+            })
+        }
+    };
+
+    match move_res {
+        Ok(()) => {
+            let dst_str = dest_path.to_string_lossy().into_owned();
+            let _ = AuditLogger::default_logger().record(
+                AuditActionKind::FileMutation,
+                format!("move_file: {} -> {}", src.display(), dest_path.display()),
+                Some(dst_str.clone()),
+                AuditOutcome::Ok,
+                snapshot_id.clone(),
+            );
+
+            let mut receipt = json!({
+                "ok": true,
+                "source": src_str,
+                "destination": dst_str,
+                "bytes": expected_len,
+                "overwritten": overwritten,
+            });
+            if let Some(sid) = snapshot_id {
+                receipt["snapshot_id"] = json!(sid);
+            }
+            if inferred_new_dir {
+                receipt["inferred_directory"] = json!(true);
+            }
+            (receipt.to_string(), false)
+        }
+        Err(e) => (
+            format!(
+                "error: failed to move {} to {}: {}",
+                src.display(),
+                dest_path.display(),
+                e
+            ),
             true,
         ),
     }
@@ -2504,6 +2778,102 @@ wzip(d / "deck.odp", "application/vnd.oasis.opendocument.presentation", '''<?xml
         assert!(
             pout.contains("Slide 2/2") && pout.contains("下季度目标"),
             "odp: {pout}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_file_and_auto_snapshot_rollback_work_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "kvdive_move_snap_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // Create two notes and move one into a new archive subdirectory (trailing slash)
+        let note_a = dir.join("note_a.txt");
+        let note_b = dir.join("note_b.txt");
+        std::fs::write(&note_a, "alpha payload\n").unwrap();
+        std::fs::write(&note_b, "beta payload\n").unwrap();
+
+        let (mout, merr) = tool_move_file(
+            &json!({"source": "note_a.txt", "destination": "archived/"}),
+            Some(&dir_s),
+        );
+        assert!(!merr, "move_file failed: {mout}");
+        let mv: Value = serde_json::from_str(&mout).unwrap();
+        assert_eq!(mv["ok"], true);
+        assert!(!note_a.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("archived/note_a.txt")).unwrap(),
+            "alpha payload\n"
+        );
+
+        // Moving note_b onto existing archived/note_a.txt without overwrite=true must refuse
+        let (clob_out, clob_err) = tool_move_file(
+            &json!({"source": "note_b.txt", "destination": "archived/note_a.txt"}),
+            Some(&dir_s),
+        );
+        assert!(clob_err, "expected clobber guard: {clob_out}");
+        assert!(note_b.exists());
+
+        // Moving a second file into a brand-new extensionless folder name (without trailing '/')
+        // must infer a subdirectory rather than turning the file into an extensionless blob.
+        let note_c = dir.join("note_c.txt");
+        let note_d = dir.join("note_d.txt");
+        std::fs::write(&note_c, "gamma payload\n").unwrap();
+        std::fs::write(&note_d, "delta payload\n").unwrap();
+        let (m1, e1) = tool_move_file(
+            &json!({"source": "note_c.txt", "destination": "archived_txt"}),
+            Some(&dir_s),
+        );
+        assert!(!e1, "extensionless dir move 1 failed: {m1}");
+        let mv1: Value = serde_json::from_str(&m1).unwrap();
+        assert_eq!(mv1["inferred_directory"], true);
+        let (m2, e2) = tool_move_file(
+            &json!({"source": "note_d.txt", "destination": "archived_txt"}),
+            Some(&dir_s),
+        );
+        assert!(!e2, "extensionless dir move 2 failed: {m2}");
+        assert!(dir.join("archived_txt").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("archived_txt/note_c.txt")).unwrap(),
+            "gamma payload\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("archived_txt/note_d.txt")).unwrap(),
+            "delta payload\n"
+        );
+
+        // Moving a directory must be rejected
+        let (_, dir_err) = tool_move_file(
+            &json!({"source": "archived", "destination": "archived2"}),
+            Some(&dir_s),
+        );
+        assert!(dir_err);
+
+        // Pre-edit snapshot helper creates a valid restorable SHA-256 snapshot
+        let snap_root = dir.join("snaps");
+        let store = SnapshotStore::new(snap_root, crate::audit::SnapshotLimits::default());
+        let target = dir.join("report.md");
+        std::fs::write(&target, "original content v1\n").unwrap();
+        let snap_id = auto_snapshot_with_store(&store, &target, "auto:edit_file")
+            .expect("snapshot created");
+        std::fs::write(&target, "mutated content v2\n").unwrap();
+        let restored = store
+            .restore_snapshot(Some(&snap_id), false)
+            .expect("restore succeeds");
+        assert_eq!(restored.items.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original content v1\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

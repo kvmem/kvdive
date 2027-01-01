@@ -12,8 +12,8 @@ use super::reanchor::{
     roi_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH,
 };
 use super::tools_io::{
-    tool_edit_file, tool_fetch_url, tool_list_dir, tool_open_file, tool_preview_doc,
-    tool_read_file, tool_search_files, tool_write_file,
+    tool_edit_file, tool_fetch_url, tool_list_dir, tool_move_file, tool_open_file,
+    tool_preview_doc, tool_read_file, tool_search_files, tool_write_file,
 };
 use super::ui::{clean_control_name, resolve_window_arg, FRAME_CHROME_BTN_RE};
 use super::visual_annotate::annotate_zoom_crop;
@@ -327,7 +327,17 @@ pub(crate) fn build_uncommitted_grid_input_hint(
     if has_modifier || has_commit_key || is_plain_text_doc_path(doc_path) {
         return None;
     }
-    let raw = text_arg?.trim();
+    let raw_full = text_arg?;
+    if raw_full.ends_with('\n')
+        || raw_full.ends_with('\r')
+        || raw_full.ends_with('\t')
+        || raw_full.ends_with("\\n")
+        || raw_full.ends_with("\\r")
+        || raw_full.ends_with("\\t")
+    {
+        return None;
+    }
+    let raw = raw_full.trim();
     if raw.is_empty() {
         return None;
     }
@@ -741,14 +751,41 @@ fn elevated_input_error(w: &WindowInfo) -> Option<String> {
     ))
 }
 
-fn should_route_paste_via_literal_keys(visual_only_window: bool, text: &str) -> bool {
-    // Never route CR/LF/Tab through `\0lit:` because backends translate `\n`/`\r` into
-    // synthetic Enter keypresses (bypassing the single-Enter foreground guard) and `\t`
-    // into synthetic Tab focus jumps; route those atomically via clipboard paste instead.
+/// Convert bare Windows SendKeys caret-Ctrl shorthand (e.g. `"^s"`, `"^a"`, `"^l"`) passed
+/// accidentally in `send_keys.text` into a real Ctrl chord so literal `"^s"` never corrupts
+/// user documents.
+fn parse_caret_ctrl_shorthand(text: &str) -> Option<Vec<(String, Vec<String>)>> {
+    let t = text.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() == 2 && bytes[0] == b'^' && bytes[1].is_ascii_alphabetic() {
+        let key = (bytes[1] as char).to_ascii_lowercase();
+        if matches!(
+            key,
+            'a' | 'c' | 'f' | 'g' | 'h' | 'l' | 'n' | 'o' | 'p' | 'r' | 's' | 't' | 'v' | 'w' | 'x' | 'y' | 'z'
+        ) {
+            return Some(vec![(key.to_string(), vec!["ctrl".into()])]);
+        }
+    }
+    None
+}
+
+fn should_route_paste_via_literal_keys(
+    visual_only_window: bool,
+    window_title: &str,
+    text: &str,
+) -> bool {
+    // Never route CR/LF/Tab, URLs, local file paths, non-ASCII text, or browser-shell windows
+    // through `\0lit:` — literal key synthesis is vulnerable to IME interference and drops
+    // punctuation on browser address bars; route those atomically via clipboard paste instead.
     visual_only_window
         && !text.is_empty()
+        && text.is_ascii()
         && text.chars().count() <= 64
         && !text.chars().any(|c| matches!(c, '\n' | '\r' | '\t'))
+        && !looks_like_nav_url(text)
+        && !looks_like_local_file_path_text(text)
+        && !is_about_blank_title(window_title)
+        && !title_looks_like_browser_shell(window_title)
 }
 
 async fn query_active_window(backend: &dyn DesktopBackend) -> Option<WindowInfo> {
@@ -2153,6 +2190,13 @@ pub(super) async fn execute_agent_tool(
                 if let Some(special) = parse_braced_special_keys(text) {
                     raw_chords.extend(special);
                     text_arg = None;
+                } else if args.get("chords").is_none()
+                    && parse_caret_ctrl_shorthand(text).is_some()
+                {
+                    if let Some(ch) = parse_caret_ctrl_shorthand(text) {
+                        raw_chords.extend(ch);
+                        text_arg = None;
+                    }
                 } else if visual_only_window {
                     if let Some(nav) = parse_bare_nav_key_for_visual(text) {
                         raw_chords.extend(nav);
@@ -2837,7 +2881,8 @@ pub(super) async fn execute_agent_tool(
                 return (multiline_formula_rejection_receipt(&w.id), None, true);
             }
             set_trace_target(&mut trace, &w);
-            let use_literal_keys = should_route_paste_via_literal_keys(visual_only_window, text);
+            let use_literal_keys =
+                should_route_paste_via_literal_keys(visual_only_window, &w.title, text);
             let input_method = if use_literal_keys {
                 "literal_keys"
             } else {
@@ -4806,13 +4851,6 @@ pub(super) async fn execute_agent_tool(
             (msg, None, false)
         }
         "list_dir" => {
-            if cfg.worker.is_some() {
-                return (
-                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
-                    None,
-                    true,
-                );
-            }
             if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -4824,13 +4862,6 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "search_files" => {
-            if cfg.worker.is_some() {
-                return (
-                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
-                    None,
-                    true,
-                );
-            }
             if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -4842,13 +4873,6 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "read_file" => {
-            if cfg.worker.is_some() {
-                return (
-                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
-                    None,
-                    true,
-                );
-            }
             if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -4873,13 +4897,6 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "edit_file" => {
-            if cfg.worker.is_some() {
-                return (
-                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
-                    None,
-                    true,
-                );
-            }
             if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -4904,7 +4921,9 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "preview_doc" => {
-            if (!cfg.shell_actions && cfg.worker.is_none()) || !cfg.visual_enabled {
+            if (!cfg.shell_actions && !cfg.folder_actions && cfg.worker.is_none())
+                || !cfg.visual_enabled
+            {
                 return (
                     "error: document visual preview is disabled by configuration".into(),
                     None,
@@ -4914,13 +4933,6 @@ pub(super) async fn execute_agent_tool(
             tool_preview_doc(args, default_cwd, cfg.visual_max_edge)
         }
         "write_file" => {
-            if cfg.worker.is_some() {
-                return (
-                    "error: external slow-brain worker is configured; use delegate_worker for file/script operations".into(),
-                    None,
-                    true,
-                );
-            }
             if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: local file tools are disabled by configuration".into(),
@@ -4934,6 +4946,38 @@ pub(super) async fn execute_agent_tool(
                     .ok()
                     .and_then(|v| v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
                     .or_else(|| args.get("path").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                {
+                    telemetry.record_object(
+                        crate::runtime::memory::EntityKind::File,
+                        p,
+                        crate::runtime::memory::EntityStatus::Produced,
+                    );
+                }
+            }
+            (out, None, is_err)
+        }
+        "move_file" => {
+            if !cfg.shell_actions && !cfg.folder_actions {
+                return (
+                    "error: local file tools are disabled by configuration".into(),
+                    None,
+                    true,
+                );
+            }
+            let (out, is_err) = tool_move_file(args, default_cwd);
+            if !is_err {
+                if let Some(p) = serde_json::from_str::<Value>(&out)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("destination")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .or_else(|| {
+                        args.get("destination")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    })
                 {
                     telemetry.record_object(
                         crate::runtime::memory::EntityKind::File,
@@ -4969,13 +5013,6 @@ pub(super) async fn execute_agent_tool(
             (out, None, is_err)
         }
         "fetch_url" => {
-            if cfg.worker.is_some() {
-                return (
-                    "error: external slow-brain worker is configured; use delegate_worker for web/file research".into(),
-                    None,
-                    true,
-                );
-            }
             if !cfg.shell_actions && !cfg.folder_actions {
                 return (
                     "error: URL fetch tool is disabled by configuration".into(),
@@ -5380,6 +5417,34 @@ mod tests {
     }
 
     #[test]
+    fn uncommitted_grid_hint_skips_when_text_ends_with_commit_newline_or_tab() {
+        assert!(build_uncommitted_grid_input_hint(
+            Some("=SUM(B2:B4)\\n"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .is_none());
+        assert!(build_uncommitted_grid_input_hint(
+            Some("=SUM(B2:B4)\n"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .is_none());
+        assert!(build_uncommitted_grid_input_hint(
+            Some("=SUM(B2:B4)"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .is_some());
+    }
+
+    #[test]
     fn assemble_send_keys_chords_orders_prefix_clear_before_text_and_commit_after() {
         // Prefix clear chords (Ctrl+A, Delete) MUST run before literal text
         let cleared = assemble_send_keys_chords(
@@ -5638,15 +5703,73 @@ mod tests {
 
     #[test]
     fn visual_canvas_short_paste_routes_via_literal_keys() {
-        assert!(should_route_paste_via_literal_keys(true, "Hello Canvas"));
-        assert!(!should_route_paste_via_literal_keys(false, "Hello Canvas"));
-        assert!(!should_route_paste_via_literal_keys(true, ""));
+        assert!(should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "Hello Canvas"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            false,
+            "Whiteboard",
+            "Hello Canvas"
+        ));
+        assert!(!should_route_paste_via_literal_keys(true, "Whiteboard", ""));
         // Embedded CR/LF/Tab must route via clipboard paste so `\0lit:` never sends extra Enter/Tab.
-        assert!(!should_route_paste_via_literal_keys(true, "line1\nline2"));
-        assert!(!should_route_paste_via_literal_keys(true, "line1\r"));
-        assert!(!should_route_paste_via_literal_keys(true, "col1\tcol2"));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "line1\nline2"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "line1\r"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "col1\tcol2"
+        ));
+        // URLs, local file paths, non-ASCII text, and browser windows must ALWAYS use clipboard paste.
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "about:blank - Google Chrome",
+            "https://news.ycombinator.com"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "https://example.com"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "C:\\Temp\\demo\\file.txt"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            "中文内容"
+        ));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "New Tab - Microsoft Edge",
+            "PostgreSQL"
+        ));
         let long_text = "a".repeat(80);
-        assert!(!should_route_paste_via_literal_keys(true, &long_text));
+        assert!(!should_route_paste_via_literal_keys(
+            true,
+            "Whiteboard",
+            &long_text
+        ));
+
+        // SendKeys caret-Ctrl shorthand normalization
+        assert_eq!(
+            parse_caret_ctrl_shorthand("^s"),
+            Some(vec![("s".into(), vec!["ctrl".into()])])
+        );
+        assert_eq!(parse_caret_ctrl_shorthand("^2"), None);
+        assert_eq!(parse_caret_ctrl_shorthand("x^2 + y"), None);
     }
 
     #[test]

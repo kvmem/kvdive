@@ -945,6 +945,53 @@ fn repair_spaced_acronyms(
             }
         }
 
+        // Also check 2-word split fuzzy compound (e.g. "Excala draw" -> "Excalidraw")
+        // when neither word is a common short English bigram and combined length >= 7.
+        if best_match.is_none() && i + 1 < spans.len() {
+            let gap = &input[spans[i].end..spans[i + 1].start];
+            if !gap.is_empty()
+                && gap.chars().all(|c| c.is_whitespace() || c == '-')
+                && !is_common_english_bigram(&spans[i].lower, &spans[i + 1].lower)
+            {
+                let mut combined = String::with_capacity(spans[i].lower.len() + spans[i + 1].lower.len());
+                combined.push_str(&spans[i].lower);
+                combined.push_str(&spans[i + 1].lower);
+                if combined.len() >= 7 {
+                    let comb_ph = ascii_phonetic_key(&combined);
+                    let comb_first = combined.chars().next();
+                    let comb_last = combined.chars().last();
+                    let mut fuzzy_cands: Vec<(usize, bool, &VocabToken)> = Vec::new();
+                    for tok in &index.tokens {
+                        if tok.lower.len() < 7 || tok.lower.len().abs_diff(combined.len()) > 2 {
+                            continue;
+                        }
+                        let dist = damerau_levenshtein(&combined, &tok.lower);
+                        if dist == 0 || dist > 2 {
+                            continue;
+                        }
+                        let ph = !comb_ph.is_empty() && comb_ph == tok.phonetic;
+                        let same_edges = comb_first == tok.lower.chars().next()
+                            && comb_last == tok.lower.chars().last();
+                        if (dist == 1 && (ph || same_edges)) || (dist == 2 && same_edges && ph) {
+                            fuzzy_cands.push((dist, ph, tok));
+                        }
+                    }
+                    fuzzy_cands.sort_by_key(|(d, ph, tok)| (*d, !*ph, tok.priority));
+                    if let Some((bd, bph, btok)) = fuzzy_cands.first().copied() {
+                        let tied = fuzzy_cands.iter().skip(1).any(|(d, ph, tok)| {
+                            *d == bd && *ph == bph && !tok.lower.eq_ignore_ascii_case(&btok.lower)
+                        });
+                        if !tied {
+                            let raw_slice = input[spans[i].start..spans[i + 1].end].to_string();
+                            if raw_slice != btok.canonical {
+                                best_match = Some((i + 1, btok, raw_slice));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some((end_idx, tok, raw_slice)) = best_match {
             replacements.push((spans[i].start, spans[end_idx].end, tok.canonical.clone()));
             token_repairs.push((raw_slice, tok.canonical.clone()));
@@ -1021,6 +1068,27 @@ fn ground_tokens_and_build_hints(
             }
         }
 
+        // 2a. Stuttered trailing letter on uppercase vocab acronym (e.g. "PDFf" -> "PDF")
+        if span.lower.len() >= 4 && !is_common_english_word(&span.lower) {
+            let mut chs = span.lower.chars();
+            let last = chs.next_back();
+            let second_last = chs.next_back();
+            if last.is_some() && last == second_last {
+                let trimmed = &span.lower[..span.lower.len() - 1];
+                if trimmed.len() >= 3 {
+                    if let Some(ids) = index.by_lower.get(trimmed) {
+                        if let Some(best_tok) = pick_best_vocab_token(index, ids) {
+                            if best_tok.canonical.chars().all(|c| !c.is_ascii_lowercase()) {
+                                replacements.push((span.start, span.end, best_tok.canonical.clone()));
+                                token_repairs.push((span.text.clone(), best_tok.canonical.clone()));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Fuzzy phonetic + Damerau-Levenshtein matching (strictly length >= 4)
         if span.lower.len() < 4 {
             continue;
@@ -1028,6 +1096,7 @@ fn ground_tokens_and_build_hints(
         let is_common = is_common_english_word(&span.lower);
         let span_phonetic = ascii_phonetic_key(&span.lower);
         let span_first = span.lower.chars().next();
+        let span_last = span.lower.chars().last();
 
         // Check prefix-stem hint for common short words matching a longer visible label
         // (e.g. spoken "ship" when visible label is "3. Shipped" -> non-destructive hint ONLY!)
@@ -1071,11 +1140,21 @@ fn ground_tokens_and_build_hints(
             }
             let phonetic_match = !span_phonetic.is_empty() && span_phonetic == tok.phonetic;
             let same_first = span_first == tok.lower.chars().next();
+            let same_last = span_last == tok.lower.chars().last();
             let accepted = if dist == 1 {
                 same_first || phonetic_match
             } else {
-                // dist == 2 (only allowed when len >= 7): require phonetic match + same initial
-                phonetic_match && same_first
+                // dist == 2 (only allowed when len >= 7): require same initial AND either
+                // exact phonetic match or same ending + phonetic/letter ordered subsequence
+                // (e.g. "Opidian"->"Obsidian", "PostgsQL"->"PostgreSQL").
+                same_first
+                    && (phonetic_match
+                        || (same_last
+                            && (is_ordered_subseq(&span.lower, &tok.lower)
+                                || is_ordered_subseq(&tok.lower, &span.lower)
+                                || (!span_phonetic.is_empty()
+                                    && (is_ordered_subseq(&span_phonetic, &tok.phonetic)
+                                        || is_ordered_subseq(&tok.phonetic, &span_phonetic))))))
             };
             if accepted {
                 candidates.push((dist, phonetic_match, tok));
@@ -1131,6 +1210,22 @@ fn ground_tokens_and_build_hints(
 
 fn is_cjk(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn is_ordered_subseq(needle: &str, haystack: &str) -> bool {
+    let mut n_it = needle.chars();
+    let Some(mut target) = n_it.next() else {
+        return true;
+    };
+    for h in haystack.chars() {
+        if h == target {
+            match n_it.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
 }
 
 fn add_cjk_anchor_hints(text: &str, index: &VocabIndex, hints: &mut Vec<RepairHint>) {
@@ -1475,6 +1570,32 @@ mod tests {
         assert_eq!(out.repaired, "把 3. Pending 改成已完成");
         assert!(out.context_hints.is_empty());
         assert_eq!(out.planner_text, out.repaired);
+    }
+
+    #[test]
+    fn repairs_bilingual_split_compounds_stuttered_acronyms_and_long_tech_terms() {
+        let vocab = ScreenVocab::from_terms([
+            "Excalidraw",
+            "Obsidian",
+            "PDF",
+            "PostgreSQL",
+            "3. Pending",
+            "Shipped",
+        ]);
+        let r1 = repair_transcript("Excala draw pending shipped.", &vocab);
+        assert!(r1.repaired.contains("Excalidraw"), "got: {}", r1.repaired);
+        assert!(r1.repaired.contains("Pending"), "got: {}", r1.repaired);
+        assert!(r1.repaired.contains("Shipped"), "got: {}", r1.repaired);
+
+        let r2 = repair_transcript("Opidian Q4.", &vocab);
+        assert!(r2.repaired.contains("Obsidian"), "got: {}", r2.repaired);
+
+        let r3 = repair_transcript("export to PDFf now", &vocab);
+        assert!(r3.repaired.contains("PDF "), "got: {}", r3.repaired);
+        assert!(!r3.repaired.contains("PDFf"), "got: {}", r3.repaired);
+
+        let r4 = repair_transcript("Chrome PostgsQL.", &vocab);
+        assert!(r4.repaired.contains("PostgreSQL"), "got: {}", r4.repaired);
     }
 
     #[test]

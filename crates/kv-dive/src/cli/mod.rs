@@ -119,6 +119,12 @@ pub enum CliCommand {
         /// Optional slow-brain CLI adapter preset: claude-code, codex, opencode, dsh
         #[arg(long)]
         worker: Option<String>,
+        /// Optional high-accuracy cloud/Omni or local ASR preset: dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, sensevoice
+        #[arg(long)]
+        asr_preset: Option<String>,
+        /// Optional ASR API key for cloud/Omni voice transcription (stored via Windows DPAPI or Unix chmod 0600)
+        #[arg(long)]
+        asr_api_key: Option<String>,
     },
     /// Print or safely auto-install MCP client configuration for Claude Code, Codex CLI, Cursor, Windsurf, or generic stdio MCP
     McpConfig {

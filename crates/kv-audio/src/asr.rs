@@ -947,6 +947,15 @@ impl AsrServer {
         }
     }
 
+    /// Returns `true` when the active authoritative ASR backend is a remote HTTP/Omni engine
+    /// (so local SenseVoice rolling previews must NOT replace the final authoritative remote pass).
+    pub fn is_remote(&self) -> bool {
+        matches!(
+            self.backend,
+            AsrBackend::OpenAiAudio { .. } | AsrBackend::OmniChat { .. }
+        )
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match &self.backend {
             AsrBackend::SenseVoice(_) => "SenseVoice-Small (CPU ONNX)",

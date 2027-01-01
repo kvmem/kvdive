@@ -238,6 +238,7 @@ struct ReplayWavReport {
     input_channels: u16,
     input_duration_ms: u64,
     asr_backend: String,
+    vad_backend: String,
     vad_config: ReplayWavVadConfigReport,
     summary: ReplayWavSummary,
     segments: Vec<ReplayWavSegmentReport>,
@@ -277,9 +278,14 @@ async fn finalize_replay_segment(
     repair_on: bool,
     vocab: &kv_core::asr_repair::ScreenVocab,
 ) -> Result<ReplayWavSegmentReport> {
-    let reused_cand = cached.take().and_then(|(cand_pcm, res)| {
-        is_silent_tail_for_replay(&cand_pcm, &seg_pcm).then_some(res)
-    });
+    let reused_cand = if asr.is_remote() {
+        let _ = cached.take();
+        None
+    } else {
+        cached.take().and_then(|(cand_pcm, res)| {
+            is_silent_tail_for_replay(&cand_pcm, &seg_pcm).then_some(res)
+        })
+    };
     let seg_rms = kv_audio::pcm_s16le_rms(&seg_pcm);
     let duration_ms = (seg_pcm.len() / 32) as u64;
     let start_ms = span_samples.0.saturating_sub(lead_pad_samples) as u64 / 16;
@@ -346,13 +352,6 @@ pub async fn run_replay_wav(
         .map_err(|e| anyhow::anyhow!("Failed to read WAV {}: {}", wav_path.display(), e))?;
     let decoded = kv_audio::decode_wav_to_pcm16_16k(&bytes)?;
 
-    let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
-        anyhow::anyhow!(
-            "sherpa-onnx C-API shared library not found under {}",
-            audio_dir.display()
-        )
-    })?;
-    let sherpa_lib = SherpaLib::load(&lib_path)?;
     let vad_cfg = kv_audio::VadConfig::from_env();
     let chatter_guard_on = kv_audio::chatter_guard_enabled_from_env();
     let repair_on = kv_core::asr_repair::asr_repair_enabled_from_env();
@@ -361,12 +360,44 @@ pub async fn run_replay_wav(
         .unwrap_or_default();
     let prompt_bias = vocab.to_asr_prompt_bias(240);
 
-    let mut det = kv_audio::vad::UtteranceDetector::from_sherpa_lib_with_config(
-        sherpa_lib.clone(),
-        &audio_dir,
-        vad_cfg,
-    )?;
-    let asr = kv_audio::asr::AsrServer::from_audio_dir(audio_dir, Some(sherpa_lib));
+    let requested_asr = kv_audio::AsrBackendKind::from_env();
+    let allow_energy_vad = matches!(
+        requested_asr,
+        kv_audio::AsrBackendKind::OpenAiAudio | kv_audio::AsrBackendKind::OmniChat
+    );
+    let (sherpa_lib, mut det, vad_backend_name): (
+        Option<std::sync::Arc<SherpaLib>>,
+        kv_audio::vad::UtteranceDetector,
+        &'static str,
+    ) = match find_sherpa_lib(&audio_dir).and_then(|p| SherpaLib::load(&p).ok()) {
+        Some(lib) => {
+            match kv_audio::vad::UtteranceDetector::from_sherpa_lib_with_config(
+                lib.clone(),
+                &audio_dir,
+                vad_cfg,
+            ) {
+                Ok(d) => (Some(lib), d, "silero"),
+                Err(_) if allow_energy_vad => (
+                    Some(lib),
+                    kv_audio::vad::UtteranceDetector::energy_fallback_with_config(vad_cfg),
+                    "energy_fallback",
+                ),
+                Err(e) => return Err(e),
+            }
+        }
+        None if allow_energy_vad => (
+            None,
+            kv_audio::vad::UtteranceDetector::energy_fallback_with_config(vad_cfg),
+            "energy_fallback",
+        ),
+        None => {
+            return Err(anyhow::anyhow!(
+                "sherpa-onnx C-API shared library not found under {}",
+                audio_dir.display()
+            ));
+        }
+    };
+    let asr = kv_audio::asr::AsrServer::from_audio_dir(audio_dir, sherpa_lib);
     let _load_ms = asr.ensure_started(false).await?;
     let cancel = tokio_util::sync::CancellationToken::new();
 
@@ -484,6 +515,7 @@ pub async fn run_replay_wav(
         input_channels: decoded.input_channels,
         input_duration_ms: decoded.input_duration_ms,
         asr_backend: backend_name,
+        vad_backend: vad_backend_name.to_string(),
         vad_config: ReplayWavVadConfigReport {
             silence_ms: vad_cfg.silence_ms,
             adaptive_pause: vad_cfg.adaptive.enabled,
@@ -2515,16 +2547,16 @@ pub async fn run_mic_mode(
     let init_asr_cfg = settings_ctx.to_asr_runtime_config();
     let warm_fut = engine.warm();
     let voice_fut = VoicePipeline::start_with_asr_config(
-        audio_dir,
+        audio_dir.clone(),
         prefs.input_device.clone(),
         init_requested_echo,
         init_policy.headphone_aec_bypass,
-        ev_tx,
+        ev_tx.clone(),
         omni_direct_audio,
         init_asr_cfg,
     );
     let (warm_ms, voice_res) = tokio::join!(warm_fut, voice_fut);
-    let voice: Option<VoicePipeline> = match voice_res {
+    let mut voice: Option<VoicePipeline> = match voice_res {
         Ok(v) => {
             settings_ctx.voice_available = true;
             settings_ctx.voice_backend = v.backend_name().to_string();
@@ -2668,7 +2700,7 @@ pub async fn run_mic_mode(
     });
 
     let mut active_task: Option<tokio::task::JoinHandle<()>> = None;
-    let voice_ev_open = voice.is_some();
+    let mut voice_ev_open = voice.is_some();
     let mut stdin_open = true;
     let mut voice_test_started: Option<std::time::Instant> = None;
     let mut last_loopback_active = voice.as_ref().is_some_and(|v| v.is_loopback_active());
@@ -3053,9 +3085,78 @@ pub async fn run_mic_mode(
                     }
                     HudSignal::UpdateSettings(patch) => {
                         let echo_patched = patch.echo_suppress.is_some();
+                        let asr_patched = patch.asr_backend.is_some()
+                            || patch.asr_url.is_some()
+                            || patch.asr_model.is_some()
+                            || patch.asr_api_key.is_some();
                         settings_ctx
                             .apply_patch(*patch, &engine, &hud, voice.as_ref())
                             .await;
+                        // Hot-start VoicePipeline on-the-fly when user enables cloud/Omni ASR
+                        // from text-only mode (uses built-in EnergyVad if sherpa-onnx is absent).
+                        if voice.is_none()
+                            && asr_patched
+                            && matches!(
+                                kv_audio::AsrBackendKind::parse_str(&settings_ctx.asr_backend),
+                                kv_audio::AsrBackendKind::OpenAiAudio
+                                    | kv_audio::AsrBackendKind::OmniChat
+                            )
+                        {
+                            let req_echo =
+                                EchoSuppressMode::from_str_lossy(&settings_ctx.echo_suppress);
+                            let hot_policy = resolve_audio_guard_policy(AudioGuardInput {
+                                requested_echo: req_echo,
+                                echo_env_forced,
+                                media_guard_mode,
+                                media_guard_explicit,
+                                is_headphones,
+                                loopback_active: false,
+                                speaker_playing,
+                            });
+                            let dev_opt = settings_ctx
+                                .input_device
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            match VoicePipeline::start_with_asr_config(
+                                audio_dir.clone(),
+                                dev_opt,
+                                req_echo,
+                                hot_policy.headphone_aec_bypass,
+                                ev_tx.clone(),
+                                omni_direct_audio,
+                                settings_ctx.to_asr_runtime_config(),
+                            )
+                            .await
+                            {
+                                Ok(v) => {
+                                    settings_ctx.voice_available = true;
+                                    settings_ctx.voice_backend = format!(
+                                        "{} (VAD={})",
+                                        v.backend_name(),
+                                        v.vad_backend_name()
+                                    );
+                                    let vm = VoiceMode::from_str_lossy(&settings_ctx.voice_mode);
+                                    v.set_voice_mode(vm);
+                                    if vm == VoiceMode::Session {
+                                        v.set_session_active(false);
+                                    }
+                                    hud.set_voice_hotkey_mode(vm.as_str());
+                                    voice = Some(v);
+                                    voice_ev_open = true;
+                                    println!(
+                                        "[语音引擎] 已免重启热启动云端/Omni 语音：{}",
+                                        settings_ctx.voice_backend
+                                    );
+                                    settings_ctx.sync_to_hud(&engine, &hud, voice.as_ref());
+                                    settings_ctx.sync_idle_hud(&hud, voice.as_ref());
+                                }
+                                Err(e) => {
+                                    eprintln!("[语音引擎] 热启动云端/Omni 语音失败：{}", e);
+                                }
+                            }
+                        }
                         if echo_patched {
                             let policy = apply_audio_guard(
                                 echo_env_forced,

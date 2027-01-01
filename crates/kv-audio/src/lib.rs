@@ -272,7 +272,8 @@ pub enum VoiceEvent {
 
 pub struct VoicePipeline {
     audio_dir: PathBuf,
-    shared_lib: Arc<SherpaLib>,
+    shared_lib: Option<Arc<SherpaLib>>,
+    vad_backend_name: &'static str,
     muted: Arc<AtomicBool>,
     voice_mode: Arc<AtomicU8>,
     session_active: Arc<AtomicBool>,
@@ -448,17 +449,61 @@ impl VoicePipeline {
         direct_audio: bool,
         asr_cfg: AsrRuntimeConfig,
     ) -> Result<Self> {
-        let lib_path = find_sherpa_lib(&audio_dir).ok_or_else(|| {
-            anyhow!(
-                "sherpa-onnx C-API shared library not found under {}",
-                audio_dir.display()
-            )
-        })?;
-        let sherpa_lib = SherpaLib::load(&lib_path)?;
-        let mut detector = UtteranceDetector::from_sherpa_lib(sherpa_lib.clone(), &audio_dir)?;
+        let requested_kind = asr_cfg.backend.unwrap_or_else(AsrBackendKind::from_env);
+        let allow_energy_fallback = direct_audio
+            || matches!(
+                requested_kind,
+                AsrBackendKind::OpenAiAudio | AsrBackendKind::OmniChat
+            );
+        let vad_cfg = VadConfig::from_env();
+        let (sherpa_lib, mut detector, vad_backend_name): (
+            Option<Arc<SherpaLib>>,
+            UtteranceDetector,
+            &'static str,
+        ) = match find_sherpa_lib(&audio_dir).and_then(|p| SherpaLib::load(&p).ok()) {
+            Some(lib) => {
+                match UtteranceDetector::from_sherpa_lib_with_config(
+                    lib.clone(),
+                    &audio_dir,
+                    vad_cfg,
+                ) {
+                    Ok(det) => (Some(lib), det, "silero"),
+                    Err(_) if allow_energy_fallback => {
+                        tracing::info!(
+                            "silero_vad.onnx absent; using pure-Rust adaptive energy VAD for {:?}",
+                            requested_kind
+                        );
+                        (
+                            Some(lib),
+                            UtteranceDetector::energy_fallback_with_config(vad_cfg),
+                            "energy_fallback",
+                        )
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            None if allow_energy_fallback => {
+                tracing::info!(
+                    "sherpa-onnx absent under {}; using pure-Rust adaptive energy VAD for {:?}",
+                    audio_dir.display(),
+                    requested_kind
+                );
+                (
+                    None,
+                    UtteranceDetector::energy_fallback_with_config(vad_cfg),
+                    "energy_fallback",
+                )
+            }
+            None => {
+                return Err(anyhow!(
+                    "sherpa-onnx C-API shared library not found under {}",
+                    audio_dir.display()
+                ));
+            }
+        };
         let asr_candidate = Arc::new(AsrServer::from_audio_dir_with_config(
             audio_dir.clone(),
-            Some(sherpa_lib.clone()),
+            sherpa_lib.clone(),
             &asr_cfg,
             true,
         ));
@@ -913,7 +958,7 @@ impl VoicePipeline {
                             let cur_asr = asr_bg.read().await.clone();
                             let cur_bias = prompt_bias_bg.read().ok().and_then(|g| g.clone());
                             let res = if let Some(asr_c) = cur_asr {
-                                if !cur_voice_test {
+                                if !cur_voice_test && !asr_c.is_remote() {
                                     if let Some((cand_pcm, handle)) = cached_preview.take() {
                                         if is_silent_tail_extension(&cand_pcm, &pcm) {
                                             reused = true;
@@ -1045,6 +1090,7 @@ impl VoicePipeline {
         Ok(Self {
             audio_dir,
             shared_lib: sherpa_lib,
+            vad_backend_name,
             muted,
             voice_mode,
             session_active,
@@ -1301,7 +1347,7 @@ impl VoicePipeline {
         self.set_prompt_bias(cfg.prompt.clone());
         let next = Arc::new(AsrServer::from_audio_dir_with_config(
             self.audio_dir.clone(),
-            Some(self.shared_lib.clone()),
+            self.shared_lib.clone(),
             &cfg,
             false,
         ));
@@ -1325,6 +1371,10 @@ impl VoicePipeline {
             .lock()
             .map(|g| *g)
             .unwrap_or("SenseVoice-Small (CPU ONNX)")
+    }
+
+    pub fn vad_backend_name(&self) -> &'static str {
+        self.vad_backend_name
     }
 
     pub async fn close(&self) {

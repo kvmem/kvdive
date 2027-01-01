@@ -239,7 +239,7 @@ pub(crate) fn is_commit_tool_call(
     ctrl_map: &BTreeMap<String, String>,
 ) -> bool {
     match tool_name {
-        "write_file" | "edit_file" | "run_command" | "delegate_worker" => true,
+        "write_file" | "edit_file" | "move_file" | "run_command" | "delegate_worker" => true,
         "paste_text" => args
             .get("submit")
             .and_then(|v| v.as_bool())
@@ -270,7 +270,7 @@ pub(crate) fn is_explicit_save_tool_call(
     ctrl_map: &BTreeMap<String, String>,
 ) -> bool {
     match tool_name {
-        "write_file" | "edit_file" => true,
+        "write_file" | "edit_file" | "move_file" => true,
         "send_keys" => is_ctrl_s_send_keys(args),
         "act_control" => args
             .get("key")

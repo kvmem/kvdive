@@ -112,6 +112,8 @@ async fn async_main(args: CliArgs) -> Result<()> {
                 api_mode,
                 api_key,
                 worker,
+                asr_preset,
+                asr_api_key,
             } => {
                 run_init(
                     InitOptions {
@@ -124,6 +126,8 @@ async fn async_main(args: CliArgs) -> Result<()> {
                         api_mode,
                         api_key,
                         worker,
+                        asr_preset,
+                        asr_api_key,
                     },
                     &audio_dir,
                     &cfg,

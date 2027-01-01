@@ -39,6 +39,72 @@ pub struct InitOptions {
     pub api_mode: Option<String>,
     pub api_key: Option<String>,
     pub worker: Option<String>,
+    pub asr_preset: Option<String>,
+    pub asr_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAsrPreset {
+    pub id: &'static str,
+    pub backend: &'static str,
+    pub url: &'static str,
+    pub model: &'static str,
+    pub lang: &'static str,
+    pub api_key_env: Option<&'static str>,
+}
+
+pub(crate) fn find_asr_preset(raw: &str) -> Option<ResolvedAsrPreset> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dashscope-omni" | "dashscope" | "qwen-omni" | "omni" => Some(ResolvedAsrPreset {
+            id: "dashscope-omni",
+            backend: "omni-chat",
+            url: "https://dashscope.aliyuncs.com/compatible-mode",
+            model: "qwen-omni-turbo",
+            lang: "zh",
+            api_key_env: Some("DASHSCOPE_API_KEY"),
+        }),
+        "siliconflow" | "silicon" => Some(ResolvedAsrPreset {
+            id: "siliconflow",
+            backend: "openai-audio",
+            url: "https://api.siliconflow.cn",
+            model: "FunAudioLLM/SenseVoiceSmall",
+            lang: "zh",
+            api_key_env: Some("SILICONFLOW_API_KEY"),
+        }),
+        "groq" | "groq-whisper" => Some(ResolvedAsrPreset {
+            id: "groq",
+            backend: "openai-audio",
+            url: "https://api.groq.com/openai",
+            model: "whisper-large-v3-turbo",
+            lang: "auto",
+            api_key_env: Some("GROQ_API_KEY"),
+        }),
+        "openai-whisper" | "openai" | "whisper" => Some(ResolvedAsrPreset {
+            id: "openai-whisper",
+            backend: "openai-audio",
+            url: "https://api.openai.com",
+            model: "whisper-1",
+            lang: "auto",
+            api_key_env: Some("OPENAI_API_KEY"),
+        }),
+        "local-whisper" | "faster-whisper" => Some(ResolvedAsrPreset {
+            id: "local-whisper",
+            backend: "openai-audio",
+            url: "http://127.0.0.1:8000",
+            model: "Systran/faster-whisper-large-v3",
+            lang: "auto",
+            api_key_env: None,
+        }),
+        "sensevoice" | "local" | "auto" => Some(ResolvedAsrPreset {
+            id: "sensevoice",
+            backend: "sensevoice",
+            url: "",
+            model: "",
+            lang: "zh",
+            api_key_env: None,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +115,8 @@ pub(crate) struct ResolvedInitConfig {
     pub model: String,
     pub api_key: Option<String>,
     pub worker_preset: Option<WorkerAdapterKind>,
+    pub asr_preset: Option<ResolvedAsrPreset>,
+    pub asr_api_key: Option<String>,
 }
 
 pub(crate) fn resolve_init_provider_non_interactive(
@@ -117,6 +185,28 @@ pub(crate) fn resolve_init_provider_non_interactive(
         None => None,
     };
 
+    let asr_preset = match opts.asr_preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(find_asr_preset(raw).ok_or_else(|| {
+            anyhow!(
+                "Unknown --asr-preset '{}'. Expected: dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, or sensevoice",
+                raw
+            )
+        })?),
+        None => None,
+    };
+    let explicit_asr_key = opts
+        .asr_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let env_asr_key = asr_preset
+        .as_ref()
+        .and_then(|p| p.api_key_env)
+        .and_then(|env_k| std::env::var(env_k).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     Ok(ResolvedInitConfig {
         preset_id: preset.map(|p| p.id),
         url,
@@ -124,6 +214,8 @@ pub(crate) fn resolve_init_provider_non_interactive(
         model,
         api_key: explicit_key.or(env_key),
         worker_preset,
+        asr_preset,
+        asr_api_key: explicit_asr_key.or(env_asr_key),
     })
 }
 
@@ -152,10 +244,32 @@ pub(crate) fn apply_init_to_settings_file(
         Some(raw) if !raw.trim().is_empty() => Some(Some(platform_protect_secret(raw)?)),
         _ => None,
     };
+    let protected_asr_key = match resolved.asr_api_key.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(Some(platform_protect_secret(raw)?)),
+        _ => None,
+    };
 
     let worker_cfg: Option<WorkerConfig> = resolved
         .worker_preset
         .map(|kind| worker_preset_config(kind, None));
+
+    let (asr_backend, asr_url, asr_model, asr_lang) = match resolved.asr_preset.as_ref() {
+        Some(ap) => (
+            Some(ap.backend.to_string()),
+            Some(if ap.url.is_empty() {
+                None
+            } else {
+                Some(ap.url.to_string())
+            }),
+            Some(if ap.model.is_empty() {
+                None
+            } else {
+                Some(ap.model.to_string())
+            }),
+            Some(ap.lang.to_string()),
+        ),
+        None => (None, None, None, None),
+    };
 
     save_preferences_patch(
         settings_path,
@@ -166,6 +280,11 @@ pub(crate) fn apply_init_to_settings_file(
             model: Some(resolved.model.clone()),
             api_key: protected_key,
             worker: worker_cfg,
+            asr_backend,
+            asr_url,
+            asr_model,
+            asr_api_key: protected_asr_key,
+            asr_lang,
             ..Default::default()
         },
     )?;
@@ -206,7 +325,9 @@ pub async fn run_init(
         || opts.model.is_some()
         || opts.api_mode.is_some()
         || opts.api_key.is_some()
-        || opts.worker.is_some();
+        || opts.worker.is_some()
+        || opts.asr_preset.is_some()
+        || opts.asr_api_key.is_some();
 
     let interactive = !opts.yes && !explicit_provider_flags && io::stdin().is_terminal();
 
@@ -279,6 +400,8 @@ pub async fn run_init(
                 },
                 api_key: key_val,
                 worker_preset: resolved.worker_preset,
+                asr_preset: resolved.asr_preset.clone(),
+                asr_api_key: resolved.asr_api_key.clone(),
             };
         } else if settings_path.is_file() && !opts.force {
             println!("  [OK] Keeping existing settings file (pass --force or --preset <id> to update).");
@@ -1200,16 +1323,41 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
     let sv_ok = find_sensevoice_assets(audio_dir).is_some();
     let qwen_ok = has_qwen_asr_assets(audio_dir);
     let inputs_cnt = list_inputs().map(|v| v.len()).unwrap_or(0);
+    let eff_asr_backend = std::env::var("DIVE_ASR_BACKEND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| prefs.asr_backend.clone())
+        .unwrap_or_else(|| "auto".into());
+    let cloud_asr_configured = matches!(
+        kv_audio::AsrBackendKind::parse_str(&eff_asr_backend),
+        kv_audio::AsrBackendKind::OpenAiAudio | kv_audio::AsrBackendKind::OmniChat
+    );
     if silero_ok && lib_path.is_some() && (sv_ok || qwen_ok) {
         checks.push(DoctorCheck {
             id: "audio_pipeline".into(),
             status: "ok".into(),
             summary: format!(
-                "VAD=OK, sherpa-onnx={}, sensevoice={}, qwen3={}, mic_inputs={}",
+                "VAD=silero, sherpa-onnx={}, sensevoice={}, qwen3={}, asr_backend={}, mic_inputs={}",
                 if sherpa_ver.is_empty() { "OK" } else { sherpa_ver.as_str() },
                 sv_ok,
                 qwen_ok,
+                eff_asr_backend,
                 inputs_cnt
+            ),
+            fix: None,
+        });
+    } else if cloud_asr_configured {
+        let vad_label = if silero_ok && lib_path.is_some() {
+            "silero"
+        } else {
+            "energy_fallback (zero local download)"
+        };
+        checks.push(DoctorCheck {
+            id: "audio_pipeline".into(),
+            status: "ok".into(),
+            summary: format!(
+                "Cloud/Omni ASR active (backend={}, VAD={}, mic_inputs={})",
+                eff_asr_backend, vad_label, inputs_cnt
             ),
             fix: None,
         });
@@ -1218,7 +1366,7 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
             id: "audio_pipeline".into(),
             status: "warn".into(),
             summary: format!(
-                "Incomplete voice assets in {} (silero={}, sherpa={}, sensevoice={}, qwen3={}, mic_inputs={})",
+                "Incomplete local voice assets in {} (silero={}, sherpa={}, sensevoice={}, qwen3={}, mic_inputs={})",
                 audio_dir.display(),
                 silero_ok,
                 lib_path.is_some(),
@@ -1226,7 +1374,7 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
                 qwen_ok,
                 inputs_cnt
             ),
-            fix: Some("Place silero_vad.onnx, sherpa-onnx C-API, and SenseVoice-Small ONNX in DIVE_AUDIO_DIR (optional for --chat/--mcp)".into()),
+            fix: Some("Run `kv-dive init --asr-preset dashscope-omni --asr-api-key <KEY>` (or groq/siliconflow/openai-whisper) for instant zero-download cloud voice, OR install local Silero/SenseVoice assets into DIVE_AUDIO_DIR (optional for --chat/--mcp)".into()),
         });
     }
 
@@ -2423,11 +2571,21 @@ mod tests {
             api_mode: None,
             api_key: Some("test-placeholder-token".into()),
             worker: Some("claude-code".into()),
+            asr_preset: Some("dashscope-omni".into()),
+            asr_api_key: Some("test-asr-token".into()),
         };
         let fallback = EngineConfig::default();
         let resolved = resolve_init_provider_non_interactive(&opts, &fallback).unwrap();
         assert_eq!(resolved.preset_id, Some("dashscope"));
         assert_eq!(resolved.worker_preset, Some(WorkerAdapterKind::ClaudeCode));
+        assert_eq!(
+            resolved.asr_preset.as_ref().map(|a| a.backend),
+            Some("omni-chat")
+        );
+        assert_eq!(
+            resolved.asr_preset.as_ref().map(|a| a.model),
+            Some("qwen-omni-turbo")
+        );
         assert_eq!(
             resolved.url,
             "https://dashscope.aliyuncs.com/compatible-mode"
