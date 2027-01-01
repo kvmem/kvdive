@@ -479,13 +479,35 @@ fn runtime_id_string(el: &IUIAutomationElement) -> Option<String> {
     }
 }
 
+fn format_focused_control(prog: &str, name: Option<&str>, is_password: bool) -> String {
+    if is_password {
+        return prog.to_string();
+    }
+    if let Some(raw) = name {
+        let clean = sanitize_control_text(raw, 48);
+        if !clean.is_empty() {
+            return format!("{prog} \"{clean}\"");
+        }
+    }
+    prog.to_string()
+}
+
 fn focused_control_sync(auto: &IUIAutomation) -> Option<(u32, String)> {
     unsafe {
         let el = auto.GetFocusedElement().ok()?;
         let pid = el.CurrentProcessId().ok()? as u32;
         let ct = el.CurrentControlType().ok()?;
         let (_, prog) = control_type_name(ct);
-        Some((pid, prog.to_string()))
+        let is_pw = el
+            .CurrentIsPassword()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let name = if is_pw {
+            None
+        } else {
+            el.CurrentName().ok().map(|b| b.to_string())
+        };
+        Some((pid, format_focused_control(prog, name.as_deref(), is_pw)))
     }
 }
 
@@ -2094,5 +2116,25 @@ mod tests {
         assert!(!super::control_type_requires_real_input(
             super::UIA_EditControlTypeId.0
         ));
+    }
+
+    #[test]
+    fn format_focused_control_includes_safe_name_and_hides_passwords() {
+        assert_eq!(
+            super::format_focused_control("ControlType.DataItem", Some("A1"), false),
+            "ControlType.DataItem \"A1\""
+        );
+        assert_eq!(
+            super::format_focused_control("ControlType.Edit", Some("名称框"), false),
+            "ControlType.Edit \"名称框\""
+        );
+        assert_eq!(
+            super::format_focused_control("ControlType.Edit", Some("SecretPass"), true),
+            "ControlType.Edit"
+        );
+        assert_eq!(
+            super::format_focused_control("ControlType.Edit", Some("   "), false),
+            "ControlType.Edit"
+        );
     }
 }

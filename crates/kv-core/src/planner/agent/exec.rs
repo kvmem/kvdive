@@ -30,8 +30,9 @@ use crate::types::{
     MouseButton, UiaTreeSnapshot, WindowAction, WindowInfo,
 };
 use kv_client::KvMemClient;
+use regex::Regex;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -373,6 +374,19 @@ pub(crate) fn build_uncommitted_grid_input_hint(
             ));
         }
     }
+    let looks_like_plain_number = raw
+        .trim_start_matches(['+', '-'])
+        .replace(',', "")
+        .parse::<f64>()
+        .is_ok();
+    let in_spreadsheet = is_spreadsheet_doc_path(doc_path)
+        || extract_focused_spreadsheet_cell(focused_control).is_some();
+    if looks_like_plain_number && in_spreadsheet {
+        return Some(format!(
+            "Typed numeric value '{}' into spreadsheet without Enter/Tab — the cell is still in uncommitted edit mode (do NOT type '{}' a second time or it will concatenate into '{}{}'). Press Enter now to commit this cell value before navigating or saving.",
+            raw, raw, raw, raw
+        ));
+    }
     None
 }
 
@@ -467,12 +481,169 @@ fn multiline_formula_rejection_receipt(window_id: &str) -> String {
     .to_string()
 }
 
+fn is_spreadsheet_doc_path(doc_path: Option<&str>) -> bool {
+    let Some(p) = doc_path else {
+        return false;
+    };
+    std::path::Path::new(p)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "numbers"
+            )
+        })
+}
+
+/// Extract an active spreadsheet cell coordinate (e.g. `"A1"`, `"B4"`) from an OS-reported
+/// focused control string (such as `ControlType.DataItem "A1"` or `[1/12] TableCell "B4"`).
+/// Returns `None` for Name Box / Edit / ComboBox / formula inputs so jumping via Name Box or
+/// Go To dialogs is never confused with direct grid-cell typing.
+pub(crate) fn extract_focused_spreadsheet_cell(focused_control: Option<&str>) -> Option<String> {
+    let fc = focused_control?.trim();
+    if fc.is_empty() {
+        return None;
+    }
+    let low = fc.to_ascii_lowercase();
+    if low.contains("name box")
+        || low.contains("名称框")
+        || low.contains("formula")
+        || low.contains("编辑栏")
+        || is_native_text_input_control(Some(fc))
+    {
+        return None;
+    }
+    let looks_like_grid_cell = low.contains("dataitem")
+        || low.contains("tablecell")
+        || low.contains("gridcell")
+        || low.contains("listitem")
+        || low.starts_with("cell ")
+        || low.contains(" cell ");
+    if !looks_like_grid_cell {
+        return None;
+    }
+    let first_q = fc.find('"')?;
+    let rest = &fc[first_q + 1..];
+    let second_q = rest.find('"')?;
+    let label = rest[..second_q].trim();
+    // Accept exact `"A1"` or `"Cell A1"` / `"单元格 A1"` / `"A1 (Header)"`
+    let candidate = label
+        .strip_prefix("Cell ")
+        .or_else(|| label.strip_prefix("cell "))
+        .or_else(|| label.strip_prefix("单元格 "))
+        .or_else(|| label.strip_prefix("单元格"))
+        .unwrap_or(label)
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | '（' | ':' | '：'))
+        .next()
+        .unwrap_or("")
+        .trim();
+    if looks_like_bare_cell_ref(candidate) {
+        Some(candidate.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+static PROMPT_EXPLICIT_CELL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:(?:单元格|格子?|\bcell\b)\s*(?P<c1>[A-Z]{1,2}[1-9]\d{0,3})\b|\b(?P<c2>[A-Z]{1,2}[1-9]\d{0,3})\s*(?:单元格|格子?|列|中写入|里写入|中填入|里填入|中填写|里填写|改为|改成|设为|设成|更新为|写入|填入|填写|=)|(?:把|将|在|写入|填入|填写|更新|修改|改|填|和|与|、|\b(?:into|in|at|to|set|update|edit|and)\b)\s*(?:the\s+)?(?:cell\s+)?(?P<c3>[A-Z]{1,2}[1-9]\d{0,3})\b)",
+    )
+    .unwrap()
+});
+
+fn is_non_cell_shorthand(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() == 2 {
+        // Common non-cell shorthands: Q1..Q4 (quarters), V1..V9 (versions), H1..H6 (headings)
+        if matches!(bytes[0], b'Q' | b'V' | b'H') && bytes[1].is_ascii_digit() {
+            return true;
+        }
+    }
+    // Function keys F1..F12
+    if bytes.starts_with(b"F") {
+        if let Ok(n) = tok[1..].parse::<u32>() {
+            if (1..=12).contains(&n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract explicit spreadsheet target cell coordinates named in `prompt` (e.g. `["B4"]`,
+/// `["C2", "B5", "C5"]`) using strict cell-phrasing context so quarters (`Q4`), versions
+/// (`V2`), and function keys (`F5`) are never mistaken for cell addresses.
+pub(crate) fn extract_prompt_target_cells(prompt: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    for caps in PROMPT_EXPLICIT_CELL_RE.captures_iter(prompt) {
+        let Some(m) = caps
+            .name("c1")
+            .or_else(|| caps.name("c2"))
+            .or_else(|| caps.name("c3"))
+        else {
+            continue;
+        };
+        let raw = m.as_str();
+        // Require uppercase column letter in original prompt (or explicit `单元格`/`cell` prefix)
+        // so lowercase English words/codes like `in v2` or `to a1` without `cell` are conservative.
+        let explicit_cell_word = caps.name("c1").is_some();
+        if !explicit_cell_word && !raw.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let up = raw.to_ascii_uppercase();
+        if !looks_like_bare_cell_ref(&up) || is_non_cell_shorthand(&up) {
+            continue;
+        }
+        if !cells.iter().any(|c| c == &up) {
+            cells.push(up);
+        }
+    }
+    cells
+}
+
+/// Pre-write contract protecting the default top-left spreadsheet header cell (`A1`) from
+/// accidental overwrite when live OS accessibility confirms focus is still on `A1` while the
+/// user explicitly asked to edit other cell(s) (e.g. `B4`, `C2`, `C5`) and NOT `A1`.
+pub(crate) fn check_spreadsheet_wrong_cell_write(
+    prompt: &str,
+    text: &str,
+    has_modifier: bool,
+    doc_path: Option<&str>,
+    focused_control: Option<&str>,
+) -> Option<String> {
+    if has_modifier || is_plain_text_doc_path(doc_path) {
+        return None;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let focused_cell = extract_focused_spreadsheet_cell(focused_control)?;
+    if focused_cell != "A1" {
+        return None;
+    }
+    let targets = extract_prompt_target_cells(prompt);
+    if targets.is_empty() || targets.iter().any(|c| c == "A1") {
+        return None;
+    }
+    let target_list = targets.join(", ");
+    let first_target = &targets[0];
+    Some(format!(
+        "Blocked write to spreadsheet cell 'A1' (likely a header cell): live OS focus is still on 'A1', while the request targets cell(s) [{}]. Did NOT overwrite A1. Navigate to {} FIRST (click/focus the Name Box or press Ctrl+G / F5, enter '{}\\n' WITH Enter, confirm focus moved to {}), then enter the value.",
+        target_list, first_target, first_target, first_target
+    ))
+}
+
 fn is_native_text_input_control(focused_control: Option<&str>) -> bool {
     focused_control.is_some_and(|kind| {
-        matches!(
-            kind.trim(),
-            "ControlType.Edit" | "ControlType.ComboBox" | "Edit" | "ComboBox"
-        )
+        let k = kind.trim();
+        for prefix in ["ControlType.Edit", "ControlType.ComboBox", "Edit", "ComboBox"] {
+            if k == prefix || k.starts_with(&format!("{prefix} ")) {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -2264,6 +2435,40 @@ pub(super) async fn execute_agent_tool(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let has_modifier = chords.iter().any(|(_, m)| !m.is_empty());
+            if let Some(raw_text) = text_arg {
+                let mut live_ctrl = w.control.clone();
+                if live_ctrl.is_none() && is_spreadsheet_doc_path(w.doc_path.as_deref()) {
+                    live_ctrl = backend
+                        .list_windows(true, true)
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v.into_iter()
+                                .find(|aw| aw.active && aw.same_identity(&w))
+                                .and_then(|aw| aw.control)
+                        });
+                }
+                if let Some(guard_msg) = check_spreadsheet_wrong_cell_write(
+                    spoken,
+                    raw_text,
+                    has_modifier,
+                    w.doc_path.as_deref(),
+                    live_ctrl.as_deref(),
+                ) {
+                    return (
+                        json!({
+                            "ok": false,
+                            "sent": 0,
+                            "window_id": w.id,
+                            "focused_control": live_ctrl,
+                            "error": guard_msg,
+                        })
+                        .to_string(),
+                        None,
+                        true,
+                    );
+                }
+            }
             let canvas_edit_shortcut = visual_only_window && is_canvas_edit_shortcut(&chords);
             let tab_nav_shortcut = is_tab_nav_shortcut(&chords);
             let is_save = chords.iter().any(|(k, m)| {
@@ -2694,30 +2899,49 @@ pub(super) async fn execute_agent_tool(
                     }
                 }
             }
-            // Some desktop suites (e.g. Office Find/Replace `Ctrl+H` SDM dialogs) take ~350-450ms
-            // to spawn and activate a separate child modal HWND owned by the same PID. On a
-            // zero-change modifier shortcut, run one extra all-windows check before declaring noop.
+            // Some desktop suites (e.g. Find/Replace `Ctrl+H` or Go To `Ctrl+G` modal dialogs)
+            // take ~300-450ms to spawn and activate a separate child modal HWND owned by the same
+            // PID. Even when `shortcut_visual_changed == Some(true)` (the popup drew pixels over
+            // the parent window), the initial title poll may have finished before Windows switched
+            // foreground to the modal HWND; check for an active/same-PID child dialog whenever a
+            // modifier shortcut did not already report `active_window_changed`.
             let mut modal_dialog_controls: Option<Vec<String>> = None;
             if ok
                 && measure_mod_visual
                 && !title_changed
                 && !active_window_changed
-                && shortcut_visual_changed == Some(false)
                 && w.pid != 0
             {
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                if shortcut_visual_changed == Some(false) {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                }
                 if let Ok(all_wins) = backend.list_windows(false, false).await {
+                    let parent_still_active =
+                        all_wins.iter().any(|x| x.same_identity(&w) && x.active);
                     let child_modal = all_wins
                         .iter()
                         .find(|cand| {
                             !cand.min
                                 && !cand.is_self_window()
                                 && !cand.same_identity(&w)
-                                && (cand.active || cand.pid == w.pid)
+                                && cand.active
+                        })
+                        .or_else(|| {
+                            if shortcut_visual_changed == Some(false) && !parent_still_active {
+                                all_wins.iter().find(|cand| {
+                                    !cand.min
+                                        && !cand.is_self_window()
+                                        && !cand.same_identity(&w)
+                                        && cand.pid == w.pid
+                                })
+                            } else {
+                                None
+                            }
                         })
                         .cloned();
                     if let Some(mw) = child_modal {
-                        if mw.active || mw.pid == w.pid {
+                        if mw.active || (shortcut_visual_changed == Some(false) && mw.pid == w.pid)
+                        {
                             after_title = mw.title.clone();
                             after_wid = mw.id.clone();
                             after_win = Some(mw.clone());
@@ -2843,6 +3067,9 @@ pub(super) async fn execute_agent_tool(
             if tab_nav_shortcut {
                 receipt["tab_nav_shortcut"] = json!(true);
             }
+            if let Some(fc) = after_win.as_ref().and_then(|aw| aw.control.as_ref()) {
+                receipt["focused_control"] = json!(fc);
+            }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
             }
@@ -2881,6 +3108,38 @@ pub(super) async fn execute_agent_tool(
                 return (multiline_formula_rejection_receipt(&w.id), None, true);
             }
             set_trace_target(&mut trace, &w);
+            let mut paste_live_ctrl = w.control.clone();
+            if paste_live_ctrl.is_none() && is_spreadsheet_doc_path(w.doc_path.as_deref()) {
+                paste_live_ctrl = backend
+                    .list_windows(true, true)
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.into_iter()
+                            .find(|aw| aw.active && aw.same_identity(&w))
+                            .and_then(|aw| aw.control)
+                    });
+            }
+            if let Some(guard_msg) = check_spreadsheet_wrong_cell_write(
+                spoken,
+                text,
+                false,
+                w.doc_path.as_deref(),
+                paste_live_ctrl.as_deref(),
+            ) {
+                return (
+                    json!({
+                        "ok": false,
+                        "window_id": w.id,
+                        "focused_control": paste_live_ctrl,
+                        "input_dispatched": false,
+                        "error": guard_msg,
+                    })
+                    .to_string(),
+                    None,
+                    true,
+                );
+            }
             let use_literal_keys =
                 should_route_paste_via_literal_keys(visual_only_window, &w.title, text);
             let input_method = if use_literal_keys {
@@ -3214,6 +3473,9 @@ pub(super) async fn execute_agent_tool(
                 {
                     receipt["hint"] = json!(dlg_hint);
                 }
+            }
+            if let Some(fc) = observed_active.as_ref().and_then(|aw| aw.control.as_ref()) {
+                receipt["focused_control"] = json!(fc);
             }
             if let Some(err) = backend_err {
                 receipt["error"] = json!(err);
@@ -5810,10 +6072,98 @@ mod tests {
         assert!(looks_like_nav_url("  http://localhost:8080/test "));
         assert!(!looks_like_nav_url("search query"));
         assert!(is_native_text_input_control(Some("ControlType.Edit")));
+        assert!(is_native_text_input_control(Some("ControlType.Edit \"Address and search bar\"")));
         assert!(is_native_text_input_control(Some("ControlType.ComboBox")));
+        assert!(is_native_text_input_control(Some("ControlType.ComboBox \"Search\"")));
         assert!(is_native_text_input_control(Some("Edit")));
         assert!(!is_native_text_input_control(Some("ControlType.Document")));
+        assert!(!is_native_text_input_control(Some("ControlType.DataItem \"A1\"")));
         assert!(!is_native_text_input_control(None));
+
+        // Focused spreadsheet cell extraction & A1 header-overwrite protection
+        assert_eq!(
+            extract_focused_spreadsheet_cell(Some("ControlType.DataItem \"A1\"")).as_deref(),
+            Some("A1")
+        );
+        assert_eq!(
+            extract_focused_spreadsheet_cell(Some("[4/20] TableCell \"B4\"")).as_deref(),
+            Some("B4")
+        );
+        assert_eq!(
+            extract_focused_spreadsheet_cell(Some("ControlType.Edit \"Name Box\"")),
+            None
+        );
+        assert_eq!(
+            extract_prompt_target_cells("切回表格，将计算结果填入 B4 单元格并保存"),
+            vec!["B4".to_string()]
+        );
+        assert_eq!(
+            extract_prompt_target_cells("将 C2 改为 3995，在 B5 和 C5 中写入 =SUM(B2:B4)，Q4 报告不变"),
+            vec!["C2".to_string(), "B5".to_string(), "C5".to_string()]
+        );
+        let blocked = check_spreadsheet_wrong_cell_write(
+            "将计算结果填入 B4 单元格并保存",
+            "6399\n",
+            false,
+            Some("order_sheet.xlsx"),
+            Some("ControlType.DataItem \"A1\""),
+        )
+        .expect("must block typing into A1 when request targets B4");
+        assert!(blocked.contains("A1") && blocked.contains("B4"));
+        // Allowed once focus actually moved to B4
+        assert!(check_spreadsheet_wrong_cell_write(
+            "将计算结果填入 B4 单元格并保存",
+            "6399\n",
+            false,
+            Some("order_sheet.xlsx"),
+            Some("ControlType.DataItem \"B4\""),
+        )
+        .is_none());
+        // Allowed when user explicitly asked to edit A1
+        assert!(check_spreadsheet_wrong_cell_write(
+            "把 A1 单元格改成总览",
+            "总览\n",
+            false,
+            Some("order_sheet.xlsx"),
+            Some("ControlType.DataItem \"A1\""),
+        )
+        .is_none());
+        // Allowed when typing cell address into Name Box
+        assert!(check_spreadsheet_wrong_cell_write(
+            "将计算结果填入 B4 单元格并保存",
+            "B4\n",
+            false,
+            Some("order_sheet.xlsx"),
+            Some("ControlType.Edit \"名称框\""),
+        )
+        .is_none());
+
+        // Uncommitted numeric value in spreadsheet warns against double-typing (e.g. 6399 -> 63996399)
+        let num_hint = build_uncommitted_grid_input_hint(
+            Some("6399"),
+            false,
+            false,
+            Some("order_sheet.xlsx"),
+            Some("ControlType.DataItem \"B4\""),
+        )
+        .expect("uncommitted numeric entry in spreadsheet must warn to press Enter");
+        assert!(num_hint.contains("63996399") && num_hint.contains("Enter"));
+        assert!(build_uncommitted_grid_input_hint(
+            Some("6399\n"),
+            false,
+            false,
+            Some("order_sheet.xlsx"),
+            Some("ControlType.DataItem \"B4\""),
+        )
+        .is_none());
+        assert!(build_uncommitted_grid_input_hint(
+            Some("6399"),
+            false,
+            false,
+            Some("notes.txt"),
+            None,
+        )
+        .is_none());
 
         assert!(is_canvas_edit_shortcut(&clear_and_type));
         assert!(!is_canvas_edit_shortcut(&[("w".into(), vec!["ctrl".into()])]));

@@ -1012,7 +1012,10 @@ fn try_paste_preserving_clipboard(target: &WindowInfo, text: &str) -> bool {
     }
     std::thread::sleep(Duration::from_millis(24));
     let pasted = send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])]).is_ok();
-    std::thread::sleep(Duration::from_millis(160));
+    // Heavy desktop office apps (e.g. spreadsheets in Ready Mode under memory load) can take
+    // 200-350ms to asynchronously read CF_UNICODETEXT via OLE; wait cleanly before restoring
+    // or clearing the clipboard so long pasted strings are never dropped to empty.
+    std::thread::sleep(Duration::from_millis(420));
     match snap {
         ClipboardSnapshot::Text(prev) => {
             let _ = set_clipboard_unicode(&prev);
@@ -1258,7 +1261,8 @@ pub fn set_clipboard_unicode(text: &str) -> Result<()> {
 
 pub fn paste_text_sync(target: &WindowInfo, text: &str) -> std::result::Result<(), String> {
     let _hwnd = resolve_foreground_hwnd(target)?;
-    set_clipboard_unicode(text).map_err(|e| format!("failed to write clipboard: {}", e))?;
+    let normalized = normalize_windows_newlines(text);
+    set_clipboard_unicode(&normalized).map_err(|e| format!("failed to write clipboard: {}", e))?;
     std::thread::sleep(Duration::from_millis(25));
     send_keys_sync(target, &[("v".into(), vec!["ctrl".into()])])
 }

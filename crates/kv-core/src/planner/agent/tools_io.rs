@@ -81,8 +81,9 @@ fn extract_ooxml_via_dotnet(path: &Path, ext: &str) -> Result<String, String> {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$z = [System.IO.Compression.ZipFile]::OpenRead($env:KVDIVE_DOC_PATH)
+Add-Type -AssemblyName System.IO.Compression
+$fs = [System.IO.File]::Open($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+$z = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
 try {
     $shared = New-Object System.Collections.Generic.List[string]
     $ssEntry = $z.GetEntry('xl/sharedStrings.xml')
@@ -148,8 +149,9 @@ try {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$z = [System.IO.Compression.ZipFile]::OpenRead($env:KVDIVE_DOC_PATH)
+Add-Type -AssemblyName System.IO.Compression
+$fs = [System.IO.File]::Open($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+$z = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
 try {
     $entry = $z.GetEntry('word/document.xml')
     if ($null -eq $entry) { throw 'word/document.xml not found' }
@@ -190,8 +192,9 @@ try {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$z = [System.IO.Compression.ZipFile]::OpenRead($env:KVDIVE_DOC_PATH)
+Add-Type -AssemblyName System.IO.Compression
+$fs = [System.IO.File]::Open($env:KVDIVE_DOC_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+$z = [System.IO.Compression.ZipArchive]::new($fs, [System.IO.Compression.ZipArchiveMode]::Read, $false)
 try {
     $slides = $z.Entries | Where-Object { $_.FullName -match '^ppt/slides/slide\d+\.xml$' } | Sort-Object { [int]([regex]::Match($_.FullName, '\d+').Value) }
     $total = @($slides).Count

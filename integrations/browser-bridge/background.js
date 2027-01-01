@@ -86,17 +86,8 @@ function inspectPageDomInTab(expectedTitle, wb, filterRaw, customSelRaw, maxItem
     return cls ? `${tag}.${cls}` : tag;
   };
 
-  const canvases = [];
-  for (const c of document.querySelectorAll("canvas")) {
-    const r = c.getBoundingClientRect();
-    if (r.width >= 40 && r.height >= 40 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw) {
-      canvases.push({
-        id: c.id || "",
-        win_box: [toWinX(r.left), toWinY(r.top), toWinX(r.right), toWinY(r.bottom)],
-      });
-    }
-  }
-
+  const fields =
+    'input, textarea, select, option, [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="combobox" i]';
   const defaultSel =
     'button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"], ' +
     '[role="slider"], [role="separator"], [role="switch"], [role="checkbox"], [role="radio"], ' +
@@ -104,20 +95,136 @@ function inspectPageDomInTab(expectedTitle, wb, filterRaw, customSelRaw, maxItem
     '[role="textbox"], [draggable="true"], [contenteditable="true"], h1, h2, h3, h4, label, ' +
     "[data-testid], [data-card], [data-tool]";
 
-  let nodes = [];
+  const collectDeep = (root, sel, ox, oy, depth, state, out, seen) => {
+    if (!root || depth > 6 || state.roots >= 80) return;
+    state.roots++;
+    let matched = [];
+    try {
+      matched = root.querySelectorAll(sel);
+    } catch (e) {
+      if (depth === 0) throw e;
+      return;
+    }
+    for (const el of matched) {
+      if (!seen.has(el)) {
+        seen.add(el);
+        out.push({ el, ox, oy, root });
+      }
+    }
+    let allNodes = [];
+    try {
+      allNodes = root.querySelectorAll("*");
+    } catch (_e) {
+      return;
+    }
+    const cap = Math.min(allNodes.length, 2500);
+    for (let i = 0; i < cap && state.roots < 80; i++) {
+      const ch = allNodes[i];
+      if (ch.shadowRoot) {
+        collectDeep(ch.shadowRoot, sel, ox, oy, depth + 1, state, out, seen);
+      } else if (ch.tagName === "IFRAME") {
+        try {
+          const idoc = ch.contentDocument;
+          if (idoc) {
+            const ir = ch.getBoundingClientRect();
+            if (ir.width >= 8 && ir.height >= 8) {
+              collectDeep(idoc, sel, ox + ir.left, oy + ir.top, depth + 1, state, out, seen);
+            }
+          }
+        } catch (_e) {}
+      }
+    }
+  };
+
+  const isInsideFieldDeep = (el) => {
+    let cur = el;
+    let hops = 0;
+    while (cur && hops < 24) {
+      hops++;
+      if (cur.nodeType === 1) {
+        if (cur.isContentEditable) return true;
+        try {
+          if (cur.matches && cur.matches(fields)) return true;
+        } catch (_e) {}
+      }
+      if (cur.parentElement) {
+        cur = cur.parentElement;
+      } else {
+        const rn = cur.getRootNode ? cur.getRootNode() : null;
+        cur = rn && rn.host ? rn.host : null;
+      }
+    }
+    return false;
+  };
+
+  const containsFieldDeep = (el, depth) => {
+    if (!el || depth > 4) return false;
+    try {
+      if (el.querySelector && el.querySelector(fields)) return true;
+    } catch (_e) {}
+    if (el.shadowRoot) {
+      try {
+        if (el.shadowRoot.querySelector(fields)) return true;
+      } catch (_e) {}
+      let sub = [];
+      try {
+        sub = el.shadowRoot.querySelectorAll("*");
+      } catch (_e) {}
+      const lim = Math.min(sub.length, 200);
+      for (let i = 0; i < lim; i++) {
+        if (sub[i].shadowRoot && containsFieldDeep(sub[i], depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+
+  const deepElementFromPoint = (root, rx, ry) => {
+    if (!root || typeof root.elementFromPoint !== "function") return null;
+    let hit = root.elementFromPoint(rx, ry);
+    let hops = 0;
+    while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && hops < 8) {
+      hops++;
+      const inner = hit.shadowRoot.elementFromPoint(rx, ry);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+
+  const canvasRefs = [];
+  collectDeep(document, "canvas", 0, 0, 0, { roots: 0 }, canvasRefs, new Set());
+  const canvases = [];
+  for (const { el: c, ox, oy } of canvasRefs) {
+    const r = c.getBoundingClientRect();
+    const l = r.left + ox;
+    const t = r.top + oy;
+    const rt = r.right + ox;
+    const b = r.bottom + oy;
+    if (r.width >= 40 && r.height >= 40 && b > 0 && t < vh && rt > 0 && l < vw) {
+      canvases.push({
+        id: c.id || "",
+        win_box: [toWinX(l), toWinY(t), toWinX(rt), toWinY(b)],
+      });
+    }
+  }
+
+  const nodeRefs = [];
   try {
-    nodes = Array.from(document.querySelectorAll(customSel || defaultSel));
+    collectDeep(document, customSel || defaultSel, 0, 0, 0, { roots: 0 }, nodeRefs, new Set());
   } catch (_e) {
     return { error: "invalid CSS selector" };
   }
 
-  // Strictly redact user-entered form values, labels, and ancestor text on input fields.
-  const fields =
-    'input, textarea, select, option, [contenteditable], [role~="textbox" i], [role~="searchbox" i], [role~="combobox" i]';
+  // Strictly redact user-entered form values, labels, and ancestor text on input fields
+  // (including across Shadow DOM boundaries).
   const items = [];
-  for (const el of nodes) {
+  for (const { el, ox, oy, root } of nodeRefs) {
     const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4 || r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) {
+    const l = r.left + ox;
+    const t = r.top + oy;
+    const rt = r.right + ox;
+    const b = r.bottom + oy;
+    if (r.width < 4 || r.height < 4 || b <= 0 || t >= vh || rt <= 0 || l >= vw) {
       continue;
     }
     const st = getComputedStyle(el);
@@ -126,9 +233,9 @@ function inspectPageDomInTab(expectedTitle, wb, filterRaw, customSelRaw, maxItem
     }
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute("role") || "";
-    const field = el.isContentEditable || !!el.closest(fields);
+    const field = isInsideFieldDeep(el);
     const slider = tag === "input" && el.type === "range";
-    const mutableText = field || !!el.querySelector(fields);
+    const mutableText = field || containsFieldDeep(el, 0);
     const text = mutableText ? "" : (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 64);
     const label = mutableText && !slider
       ? ""
@@ -139,15 +246,16 @@ function inspectPageDomInTab(expectedTitle, wb, filterRaw, customSelRaw, maxItem
       const hay = `${tag} ${role} ${text} ${label} ${val} ${sel}`.toLowerCase();
       if (!hay.includes(filter)) continue;
     }
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const topHit = document.elementFromPoint(cx, cy);
+    const cx = l + r.width / 2;
+    const cy = t + r.height / 2;
+    const hitRoot = root && root.nodeType === 9 ? root : el.ownerDocument || document;
+    const topHit = deepElementFromPoint(hitRoot, cx - ox, cy - oy);
     const occluded = !!(topHit && topHit !== el && !el.contains(topHit) && !topHit.contains(el));
     const entry = {
       tag,
       sel,
       win_pt: [toWinX(cx), toWinY(cy)],
-      win_box: [toWinX(r.left), toWinY(r.top), toWinX(r.right), toWinY(r.bottom)],
+      win_box: [toWinX(l), toWinY(t), toWinX(rt), toWinY(b)],
     };
     if (role) entry.role = role;
     if (text) entry.text = text;
@@ -181,7 +289,7 @@ function inspectPageDomInTab(expectedTitle, wb, filterRaw, customSelRaw, maxItem
     ) {
       entry.selected = true;
     }
-    items.push({ row: Math.floor(r.top / 24), left: Math.round(r.left), entry });
+    items.push({ row: Math.floor(t / 24), left: Math.round(l), entry });
   }
   items.sort((a, b) => a.row - b.row || a.left - b.left);
   return {

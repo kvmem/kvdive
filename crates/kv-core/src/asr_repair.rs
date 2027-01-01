@@ -527,6 +527,30 @@ pub fn ascii_phonetic_key(raw: &str) -> String {
     out
 }
 
+/// Group phonetically confusable initial letters (voiced/unvoiced stops, fricatives,
+/// unstressed initial vowels, and dropped initial `e` before `x`) so high-confidence
+/// vocabulary grounding handles typical bilingual ASR initial-sound drift.
+fn same_phonetic_initial(a: Option<char>, b: Option<char>) -> bool {
+    let (Some(ca), Some(cb)) = (a, b) else {
+        return false;
+    };
+    if ca == cb {
+        return true;
+    }
+    matches!(
+        (ca, cb),
+        ('c' | 'k' | 'q', 'c' | 'k' | 'q')
+            | ('p' | 'b', 'p' | 'b')
+            | ('t' | 'd', 't' | 'd')
+            | ('g' | 'k', 'g' | 'k')
+            | ('f' | 'v' | 'w', 'f' | 'v' | 'w')
+            | ('s' | 'z' | 'x', 's' | 'z' | 'x')
+            | ('a' | 'e' | 'i' | 'o' | 'u', 'a' | 'e' | 'i' | 'o' | 'u')
+            | ('e', 'x')
+            | ('x', 'e')
+    )
+}
+
 /// Optimal string alignment (Damerau-Levenshtein) edit distance supporting adjacent transpositions.
 pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
     let sa: Vec<char> = a.chars().collect();
@@ -927,13 +951,27 @@ fn repair_spaced_acronyms(
             }
             if let Some(ids) = index.by_skeleton.get(&skeleton) {
                 if let Some(best_tok) = pick_best_vocab_token(index, ids) {
-                    // For plain (non-compound) vocab words, require spelled-out short tokens
-                    // (e.g. "q 4" -> "Q4", "a p i" -> "API"). For explicit hyphenated/underscored
-                    // compounds in ScreenVocab (e.g. "KV-Dive", "Q4_Budget", "API-Key"), also allow
-                    // joining space-separated parts like "KV dive" -> "KV-Dive".
+                    // Allow exact skeleton joins when:
+                    // - the target is a hyphenated/underscored/dotted compound (e.g. "KV dive" -> "KV-Dive"),
+                    // - the speaker spelled out short tokens (e.g. "q 4" -> "Q4", "a p i" -> "API"), OR
+                    // - a non-common multi-part technical/proper token (>=5 chars or CamelCase) was
+                    //   split by ASR whitespace (e.g. "kv mem" -> "kvmem", "Git hub" -> "GitHub",
+                    //   "Post gre SQL" -> "PostgreSQL", "Excali draw" -> "Excalidraw").
                     let single_char_count = group.iter().filter(|s| s.text.len() == 1).count();
                     let short_count = group.iter().filter(|s| s.text.len() <= 2).count();
-                    if !best_tok.is_compound && single_char_count == 0 && short_count < 2 {
+                    let has_internal_upper = best_tok
+                        .canonical
+                        .chars()
+                        .skip(1)
+                        .any(|c| c.is_ascii_uppercase());
+                    let is_split_technical_exact = !is_common_english_word(&best_tok.lower)
+                        && (skeleton.len() >= 5 || has_internal_upper)
+                        && !group.iter().all(|s| is_common_english_word(&s.lower));
+                    if !best_tok.is_compound
+                        && single_char_count == 0
+                        && short_count < 2
+                        && !is_split_technical_exact
+                    {
                         continue;
                     }
                     let raw_slice = input[spans[i].start..spans[j].end].to_string();
@@ -945,47 +983,71 @@ fn repair_spaced_acronyms(
             }
         }
 
-        // Also check 2-word split fuzzy compound (e.g. "Excala draw" -> "Excalidraw")
-        // when neither word is a common short English bigram and combined length >= 7.
-        if best_match.is_none() && i + 1 < spans.len() {
-            let gap = &input[spans[i].end..spans[i + 1].start];
-            if !gap.is_empty()
-                && gap.chars().all(|c| c.is_whitespace() || c == '-')
-                && !is_common_english_bigram(&spans[i].lower, &spans[i + 1].lower)
-            {
-                let mut combined = String::with_capacity(spans[i].lower.len() + spans[i + 1].lower.len());
-                combined.push_str(&spans[i].lower);
-                combined.push_str(&spans[i + 1].lower);
-                if combined.len() >= 7 {
-                    let comb_ph = ascii_phonetic_key(&combined);
-                    let comb_first = combined.chars().next();
-                    let comb_last = combined.chars().last();
-                    let mut fuzzy_cands: Vec<(usize, bool, &VocabToken)> = Vec::new();
-                    for tok in &index.tokens {
-                        if tok.lower.len() < 7 || tok.lower.len().abs_diff(combined.len()) > 2 {
-                            continue;
-                        }
-                        let dist = damerau_levenshtein(&combined, &tok.lower);
-                        if dist == 0 || dist > 2 {
-                            continue;
-                        }
-                        let ph = !comb_ph.is_empty() && comb_ph == tok.phonetic;
-                        let same_edges = comb_first == tok.lower.chars().next()
-                            && comb_last == tok.lower.chars().last();
-                        if (dist == 1 && (ph || same_edges)) || (dist == 2 && same_edges && ph) {
-                            fuzzy_cands.push((dist, ph, tok));
-                        }
+        // Also check 2- to 3-word split fuzzy compounds (e.g. "Excala draw" / "Ex cali draw" ->
+        // "Excalidraw", "Post gre S Q L" -> "PostgreSQL") when combined length >= 7 and not a
+        // common English phrase.
+        if best_match.is_none() {
+            for span_len in [3usize, 2usize] {
+                if i + span_len > spans.len() {
+                    continue;
+                }
+                let end_i = i + span_len - 1;
+                let mut contiguous = true;
+                for k in i..end_i {
+                    let gap = &input[spans[k].end..spans[k + 1].start];
+                    if gap.is_empty() || !gap.chars().all(|c| c.is_whitespace() || c == '-') {
+                        contiguous = false;
+                        break;
                     }
-                    fuzzy_cands.sort_by_key(|(d, ph, tok)| (*d, !*ph, tok.priority));
-                    if let Some((bd, bph, btok)) = fuzzy_cands.first().copied() {
-                        let tied = fuzzy_cands.iter().skip(1).any(|(d, ph, tok)| {
-                            *d == bd && *ph == bph && !tok.lower.eq_ignore_ascii_case(&btok.lower)
-                        });
-                        if !tied {
-                            let raw_slice = input[spans[i].start..spans[i + 1].end].to_string();
-                            if raw_slice != btok.canonical {
-                                best_match = Some((i + 1, btok, raw_slice));
-                            }
+                }
+                if !contiguous {
+                    continue;
+                }
+                if span_len == 2
+                    && (is_common_english_bigram(&spans[i].lower, &spans[i + 1].lower)
+                        || (is_common_english_function_word(&spans[i].lower)
+                            && spans[i + 1].lower.len() >= 2
+                            && spans[i + 1].lower.chars().all(|c| c.is_ascii_alphabetic())))
+                {
+                    continue;
+                }
+                let combined: String = spans[i..=end_i]
+                    .iter()
+                    .map(|s| alnum_skeleton(&s.text))
+                    .collect();
+                if combined.len() < 7 {
+                    continue;
+                }
+                let comb_ph = ascii_phonetic_key(&combined);
+                let comb_first = combined.chars().next();
+                let comb_last = combined.chars().last();
+                let mut fuzzy_cands: Vec<(usize, bool, &VocabToken)> = Vec::new();
+                for tok in &index.tokens {
+                    if tok.lower.len() < 7 || tok.lower.len().abs_diff(combined.len()) > 2 {
+                        continue;
+                    }
+                    let dist = damerau_levenshtein(&combined, &tok.lower);
+                    if dist == 0 || dist > 2 {
+                        continue;
+                    }
+                    let ph = !comb_ph.is_empty() && comb_ph == tok.phonetic;
+                    let same_init = same_phonetic_initial(comb_first, tok.lower.chars().next());
+                    let same_end = comb_last == tok.lower.chars().last();
+                    let same_edges = same_init && same_end;
+                    if (dist == 1 && (ph || same_edges)) || (dist == 2 && same_edges && ph) {
+                        fuzzy_cands.push((dist, ph, tok));
+                    }
+                }
+                fuzzy_cands.sort_by_key(|(d, ph, tok)| (*d, !*ph, tok.priority));
+                if let Some((bd, bph, btok)) = fuzzy_cands.first().copied() {
+                    let tied = fuzzy_cands.iter().skip(1).any(|(d, ph, tok)| {
+                        *d == bd && *ph == bph && !tok.lower.eq_ignore_ascii_case(&btok.lower)
+                    });
+                    if !tied {
+                        let raw_slice = input[spans[i].start..spans[end_i].end].to_string();
+                        if raw_slice != btok.canonical {
+                            best_match = Some((end_i, btok, raw_slice));
+                            break;
                         }
                     }
                 }
@@ -1125,7 +1187,7 @@ fn ground_tokens_and_build_hints(
         }
 
         // Non-common token: evaluate phonetic + edit-distance candidates
-        let max_dist = if span.lower.len() >= 7 { 2 } else { 1 };
+        let max_dist = if span.lower.len() >= 5 { 2 } else { 1 };
         let mut candidates: Vec<(usize, bool, &VocabToken)> = Vec::new();
         for tok in &index.tokens {
             if tok.lower.len() < 4 {
@@ -1139,14 +1201,18 @@ fn ground_tokens_and_build_hints(
                 continue;
             }
             let phonetic_match = !span_phonetic.is_empty() && span_phonetic == tok.phonetic;
-            let same_first = span_first == tok.lower.chars().next();
+            let same_first = same_phonetic_initial(span_first, tok.lower.chars().next());
             let same_last = span_last == tok.lower.chars().last();
             let accepted = if dist == 1 {
                 same_first || phonetic_match
+            } else if span.lower.len() < 7 {
+                // dist == 2 on 5-6 char tokens requires strict exact phonetic skeleton match
+                // plus compatible initial & identical ending (e.g. "Krypto" -> "Crypto").
+                phonetic_match && same_first && same_last
             } else {
-                // dist == 2 (only allowed when len >= 7): require same initial AND either
+                // dist == 2 (len >= 7): require phonetically compatible initial AND either
                 // exact phonetic match or same ending + phonetic/letter ordered subsequence
-                // (e.g. "Opidian"->"Obsidian", "PostgsQL"->"PostgreSQL").
+                // (e.g. "Opidian"->"Obsidian", "PostgsQL"->"PostgreSQL", "Xcalidraw"->"Excalidraw").
                 same_first
                     && (phonetic_match
                         || (same_last
@@ -1596,6 +1662,30 @@ mod tests {
 
         let r4 = repair_transcript("Chrome PostgsQL.", &vocab);
         assert!(r4.repaired.contains("PostgreSQL"), "got: {}", r4.repaired);
+
+        // Exact split technical tokens, 3-token fuzzy splits, and phonetic initial drift
+        let vocab_ext = ScreenVocab::from_terms([
+            "GitHub",
+            "kvmem",
+            "Issues",
+            "Excalidraw",
+            "Obsidian",
+            "PostgreSQL",
+            "Chrome",
+        ]);
+        let r5 = repair_transcript("打开 Git hub 上 kv mem 的 issue 页面", &vocab_ext);
+        assert!(r5.repaired.contains("GitHub"), "got: {}", r5.repaired);
+        assert!(r5.repaired.contains("kvmem"), "got: {}", r5.repaired);
+        assert!(r5.repaired.contains("Issues"), "got: {}", r5.repaired);
+
+        let r6 = repair_transcript("用 Ex cali draw 和 Post gre SQL", &vocab_ext);
+        assert!(r6.repaired.contains("Excalidraw"), "got: {}", r6.repaired);
+        assert!(r6.repaired.contains("PostgreSQL"), "got: {}", r6.repaired);
+
+        let r7 = repair_transcript("打开 Krome 里的 Xcalidraw 和 Opsidian", &vocab_ext);
+        assert!(r7.repaired.contains("Chrome"), "got: {}", r7.repaired);
+        assert!(r7.repaired.contains("Excalidraw"), "got: {}", r7.repaired);
+        assert!(r7.repaired.contains("Obsidian"), "got: {}", r7.repaired);
     }
 
     #[test]
