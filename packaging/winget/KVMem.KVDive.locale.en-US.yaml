@@ -2,7 +2,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 
 PackageIdentifier: KVMem.KVDive
-PackageVersion: 0.2.1
+PackageVersion: 0.3.0
 PackageLocale: en-US
 Publisher: KVMem
 PublisherUrl: https://github.com/kvmem
@@ -28,7 +28,7 @@ Tags:
 - computer-use
 - rust
 - automation
-ReleaseNotesUrl: https://github.com/kvmem/kvdive/releases/tag/v0.2.1
+ReleaseNotesUrl: https://github.com/kvmem/kvdive/releases/tag/v0.3.0
 Documentations:
 - DocumentLabel: Documentation
   DocumentUrl: https://github.com/kvmem/kvdive/tree/main/docs
