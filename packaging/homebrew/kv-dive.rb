@@ -7,14 +7,14 @@ class KvDive < Formula
   on_macos do
     on_arm do
       url "https://github.com/kvmem/kvdive/releases/download/v#{version}/kv-dive-v#{version}-macos-arm64.tar.gz"
-      sha256 "PENDING_RELEASE_SHA256_MACOS_ARM64"
+      sha256 "7667eaf541e17c0ceb608441ea06c79c063ce87ee6daa567125a9c5c8584677a"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kvmem/kvdive/releases/download/v#{version}/kv-dive-v#{version}-linux-x86_64.tar.gz"
-      sha256 "PENDING_RELEASE_SHA256_LINUX_X86_64"
+      sha256 "7419a08ce303bb0a65e9ab2b7832280a6d1ca67d1ca3b3a84cee5db8afff11b2"
     end
   end
 
