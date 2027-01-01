@@ -73,7 +73,6 @@ pub struct TempMcpConfigGuard {
 
 impl TempMcpConfigGuard {
     pub fn write_mcp_json(payload: &Value) -> Result<Self, String> {
-        use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -91,6 +90,7 @@ impl TempMcpConfigGuard {
             .map_err(|e| format!("serialize temp mcp config failed: {e}"))?;
         #[cfg(unix)]
         {
+            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .create_new(true)
@@ -120,7 +120,6 @@ impl TempMcpConfigGuard {
         server_key: &str,
         server_entry: Value,
     ) -> Result<Self, String> {
-        use std::io::Write;
         let agents_dir = workdir.join(".agents");
         let created_dir = if !agents_dir.exists() {
             std::fs::create_dir_all(&agents_dir).map_err(|e| {
@@ -187,6 +186,7 @@ impl TempMcpConfigGuard {
         ));
         #[cfg(unix)]
         {
+            use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .create(true)
