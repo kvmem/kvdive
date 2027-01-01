@@ -12,7 +12,8 @@ use kv_client::{
 use kv_core::audit::{format_utc_iso8601, now_epoch_ms, AuditActionKind, AuditLogger, AuditOutcome};
 use kv_core::config::RuntimeConfigSnapshot;
 use kv_core::planner::worker_adapter::{
-    detect_installed_workers, probe_local_capabilities, resolve_adapter_kind, worker_preset_config,
+    adapter_capabilities, detect_installed_workers, probe_local_capabilities, resolve_adapter_kind,
+    worker_preset_config,
 };
 use kv_core::prefs::{
     default_user_settings_path, load_preferences, save_preferences_patch, write_default_settings,
@@ -178,7 +179,7 @@ pub(crate) fn resolve_init_provider_non_interactive(
     let worker_preset = match opts.worker.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(WorkerAdapterKind::parse_strict(raw).ok_or_else(|| {
             anyhow!(
-                "Unknown --worker adapter '{}'. Expected: claude-code, codex, opencode, dsh, or generic",
+                "Unknown --worker adapter '{}'. Expected: claude-code, codex, antigravity, opencode, dsh, or generic",
                 raw
             )
         })?),
@@ -532,6 +533,7 @@ pub async fn run_init(
 pub enum McpClientKind {
     ClaudeCode,
     Codex,
+    Antigravity,
     Cursor,
     Windsurf,
     Generic,
@@ -542,11 +544,12 @@ impl McpClientKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
             "cursor" => Ok(Self::Cursor),
             "windsurf" => Ok(Self::Windsurf),
             "generic" | "" => Ok(Self::Generic),
             other => Err(anyhow!(
-                "Unknown --client '{}'. Supported clients: claude-code, codex, cursor, windsurf, generic",
+                "Unknown --client '{}'. Supported clients: claude-code, codex, antigravity, cursor, windsurf, generic",
                 other
             )),
         }
@@ -556,6 +559,7 @@ impl McpClientKind {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::Cursor => "cursor",
             Self::Windsurf => "windsurf",
             Self::Generic => "generic",
@@ -620,13 +624,17 @@ pub(crate) fn default_mcp_client_config_path(client: McpClientKind) -> Result<Pa
             }
             Ok(user_home_dir()?.join(".codex").join("config.toml"))
         }
+        McpClientKind::Antigravity => Ok(user_home_dir()?
+            .join(".gemini")
+            .join("antigravity")
+            .join("mcp_config.json")),
         McpClientKind::Cursor => Ok(user_home_dir()?.join(".cursor").join("mcp.json")),
         McpClientKind::Windsurf => Ok(user_home_dir()?
             .join(".codeium")
             .join("windsurf")
             .join("mcp_config.json")),
         McpClientKind::Generic => Err(anyhow!(
-            "--install with --client generic requires --config-path <FILE> (or choose --client claude-code|codex|cursor|windsurf)"
+            "--install with --client generic requires --config-path <FILE> (or choose --client claude-code|codex|antigravity|cursor|windsurf)"
         )),
     }
 }
@@ -641,6 +649,11 @@ fn mcp_next_steps(client: McpClientKind, target: &Path) -> Vec<String> {
         McpClientKind::Codex => vec![
             format!("Verify [mcp_servers.kv-dive] in {}", target.display()),
             "Run `codex mcp list` to confirm `kv-dive` is registered".into(),
+            "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
+        ],
+        McpClientKind::Antigravity => vec![
+            format!("Verify `kv-dive` in {}", target.display()),
+            "Run `agy mcp list` (or `agy mcp add kv-dive -- kv-dive --mcp`) to confirm `kv-dive` is registered".into(),
             "Run `kv-dive doctor` to confirm your LLM endpoint & permissions".into(),
         ],
         McpClientKind::Cursor => vec![
@@ -1059,6 +1072,17 @@ pub fn run_mcp_config(opts: McpConfigOptions, cfg: &EngineConfig) -> Result<()> 
             println!("\n# 3. Or add to ~/.codex/config.toml:");
             println!("{}", render_codex_mcp_toml_block(&exe, cfg));
         }
+        McpClientKind::Antigravity => {
+            println!("# 1. Auto-install into ~/.gemini/antigravity/mcp_config.json (with .bak backup):");
+            println!("kv-dive mcp-config --client antigravity --install");
+            println!("\n# 2. Or register via Antigravity CLI:");
+            println!(
+                "agy mcp add -e KVMEM_URL={} -e KVMEM_MODEL={} -e DIVE_CONFIRM_GATE=1 kv-dive -- \"{}\" --mcp",
+                cfg.kvmem_url, cfg.model, exe
+            );
+            println!("\n# 3. Or add to ~/.gemini/antigravity/mcp_config.json:");
+            println!("{}", serde_json::to_string_pretty(&json_cfg)?);
+        }
         McpClientKind::Cursor => {
             println!("# 1. Auto-install into ~/.cursor/mcp.json (with .bak backup):");
             println!("kv-dive mcp-config --client cursor --install");
@@ -1401,6 +1425,7 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
     let local_caps = probe_local_capabilities();
     if let Some(ref w) = cfg.worker {
         let adapter_kind = resolve_adapter_kind(w);
+        let caps = adapter_capabilities(adapter_kind);
         let expanded = if let Some(rest) = w.cmd.strip_prefix("~/").or_else(|| w.cmd.strip_prefix("~\\")) {
             std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1415,11 +1440,15 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
             id: "slow_brain_worker".into(),
             status: if exists { "ok".into() } else { "warn".into() },
             summary: format!(
-                "Configured: {} (adapter={}, proxy={}, mcp_bridge={}, timeout={}s, proxy_port={:?}, local_tools=[{}])",
+                "Configured: {} (adapter={}, resume={}, persist_session={}, scope={}, proxy={}, mcp_bridge={} [{}], timeout={}s, proxy_port={:?}, local_tools=[{}])",
                 w.cmd,
                 adapter_kind.as_str(),
+                caps.supports_resume,
+                w.persist_session_enabled(),
+                caps.session_scope.as_str(),
                 w.use_kvmem_proxy.as_str(),
                 w.enable_mcp_bridge.unwrap_or(true),
+                caps.mcp_bridge_mode.as_str(),
                 w.timeout_sec,
                 w.proxy_port,
                 local_caps.tools.join(", ")

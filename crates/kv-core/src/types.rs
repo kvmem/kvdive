@@ -335,6 +335,9 @@ pub enum WorkerAdapterKind {
     /// OpenAI Codex CLI (`exec --json -`, `-c mcp_servers.kvdive.*` with env bearer token, stdin prompt).
     #[serde(alias = "codex_cli", alias = "codex-cli")]
     Codex,
+    /// Google Antigravity CLI (`agy --output-format stream-json --resume <id> --print <prompt>`).
+    #[serde(alias = "agy", alias = "antigravity_cli", alias = "antigravity-cli")]
+    Antigravity,
     /// OpenCode CLI (`run --format json`, env MCP bridge).
     #[serde(alias = "open_code", alias = "open-code")]
     OpenCode,
@@ -349,6 +352,7 @@ impl WorkerAdapterKind {
             Self::Dsh => "dsh",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
             Self::Generic => "generic",
         }
@@ -360,6 +364,9 @@ impl WorkerAdapterKind {
             "dsh" | "dsh-kvmem" | "dsh_cli" => Some(Self::Dsh),
             "claude-code" | "claude_code" | "claude" => Some(Self::ClaudeCode),
             "codex" | "codex-cli" | "codex_cli" => Some(Self::Codex),
+            "antigravity" | "agy" | "antigravity-cli" | "antigravity_cli" => {
+                Some(Self::Antigravity)
+            }
             "opencode" | "open-code" | "open_code" => Some(Self::OpenCode),
             "generic" | "custom" => Some(Self::Generic),
             _ => None,

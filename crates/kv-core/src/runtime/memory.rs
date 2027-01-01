@@ -91,6 +91,54 @@ pub struct EpisodeEntry {
     pub reply: String,
 }
 
+/// Structured, privacy-filtered short-term desktop context handed off from KV-Dive
+/// to any external slow-brain harness (DSH, Claude Code, Codex, Antigravity, OpenCode).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextHandoff {
+    pub resumed_session: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_desktop: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_objects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_desktop_turns: Vec<String>,
+}
+
+impl ContextHandoff {
+    pub fn is_empty(&self) -> bool {
+        self.active_desktop.is_none()
+            && self.recent_objects.is_empty()
+            && self.recent_desktop_turns.is_empty()
+    }
+
+    /// Render a strictly bounded compact text envelope suitable for CLI prompt prefixes.
+    pub fn render_compact(&self, max_chars: usize) -> String {
+        let mut lines = Vec::new();
+        if let Some(ref active) = self.active_desktop {
+            lines.push(active.clone());
+        }
+        if !self.recent_objects.is_empty() {
+            lines.push("Recent desktop files/URLs:".into());
+            lines.extend(self.recent_objects.iter().cloned());
+        }
+        if !self.recent_desktop_turns.is_empty() {
+            lines.push("Recent desktop turns:".into());
+            lines.extend(self.recent_desktop_turns.iter().cloned());
+        }
+        let header = if self.resumed_session {
+            "[KV-Dive live desktop context (resumed slow-brain session)]"
+        } else {
+            "[KV-Dive live desktop context]"
+        };
+        let mut body = format!("{}\n{}", header, lines.join("\n"));
+        if max_chars > 1 && body.chars().count() > max_chars {
+            body = body.chars().take(max_chars - 1).collect();
+            body.push('…');
+        }
+        body
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SessionMemory {
     turn_counter: u64,
@@ -568,20 +616,15 @@ impl SessionMemory {
         }
     }
 
-    /// Compact, privacy-safe live desktop context handed off from KV-Dive's short-term
-    /// memory to an external persistent slow-brain worker (DSH / Claude Code / Codex / OpenCode).
-    ///
-    /// Strictly bounded (~700 chars) so the external brain receives exact active window/file
-    /// locators and recent non-worker desktop actions without bloating its long-horizon context.
-    pub fn render_for_worker_handoff(&self, resumed_session: bool) -> Option<String> {
-        let mut lines = Vec::new();
-        // 1. Currently active foreground desktop object (file/folder/url/window)
+    /// Build a structured, privacy-safe `ContextHandoff` envelope from KV-Dive's short-term
+    /// memory for an external persistent slow-brain harness.
+    pub fn build_worker_handoff(&self, resumed_session: bool) -> Option<ContextHandoff> {
         let active_obj = self
             .entities
             .iter()
             .filter(|e| e.status == EntityStatus::Active)
             .max_by_key(|e| (e.locator.is_some(), e.last_turn));
-        if let Some(e) = active_obj {
+        let active_desktop = active_obj.map(|e| {
             let mut seg = format!("Active desktop: {} ({})", e.label, e.kind.as_str());
             if let Some(ref loc) = e.locator {
                 seg.push_str(&format!(" path={:?}", loc));
@@ -589,11 +632,10 @@ impl SessionMemory {
             if let Some(ref app) = e.app {
                 seg.push_str(&format!(" app={}", app));
             }
-            lines.push(seg);
-        }
+            seg
+        });
 
-        // 2. Up to 5 concrete desktop objects with real paths/URLs (excluding duplicate active)
-        let mut concrete = Vec::new();
+        let mut recent_objects = Vec::new();
         for e in self.ranked_objects(8) {
             let Some(ref loc) = e.locator else {
                 continue;
@@ -601,24 +643,19 @@ impl SessionMemory {
             if active_obj.is_some_and(|a| a.locator.as_deref() == Some(loc.as_str())) {
                 continue;
             }
-            concrete.push(format!(
+            recent_objects.push(format!(
                 "- [{} {}] {} ({})",
                 e.status.as_str(),
                 e.kind.as_str(),
                 e.label,
                 loc
             ));
-            if concrete.len() >= 4 {
+            if recent_objects.len() >= 4 {
                 break;
             }
         }
-        if !concrete.is_empty() {
-            lines.push("Recent desktop files/URLs:".into());
-            lines.extend(concrete);
-        }
 
-        // 3. Up to 3 recent non-worker desktop turns (avoid echoing the worker's own turns back)
-        let desktop_turns: Vec<String> = self
+        let recent_desktop_turns: Vec<String> = self
             .episodes
             .iter()
             .rev()
@@ -638,25 +675,26 @@ impl SessionMemory {
                 format!("- #{} \"{}\" -> {}", ep.turn_id, ep.spoken, detail)
             })
             .collect();
-        if !desktop_turns.is_empty() {
-            lines.push("Recent desktop turns:".into());
-            lines.extend(desktop_turns);
-        }
 
-        if lines.is_empty() {
-            return None;
-        }
-        let header = if resumed_session {
-            "[KV-Dive live desktop context (resumed slow-brain session)]"
-        } else {
-            "[KV-Dive live desktop context]"
+        let env = ContextHandoff {
+            resumed_session,
+            active_desktop,
+            recent_objects,
+            recent_desktop_turns,
         };
-        let mut body = format!("{}\n{}", header, lines.join("\n"));
-        if body.chars().count() > 750 {
-            body = body.chars().take(749).collect();
-            body.push('…');
+        if env.is_empty() {
+            None
+        } else {
+            Some(env)
         }
-        Some(body)
+    }
+
+    /// Compact, privacy-safe live desktop context handed off from KV-Dive's short-term
+    /// memory to an external persistent slow-brain worker (DSH / Claude Code / Codex /
+    /// Antigravity / OpenCode).
+    pub fn render_for_worker_handoff(&self, resumed_session: bool) -> Option<String> {
+        self.build_worker_handoff(resumed_session)
+            .map(|h| h.render_compact(750))
     }
 }
 

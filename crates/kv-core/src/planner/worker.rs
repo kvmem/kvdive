@@ -3983,4 +3983,302 @@ printf '{"type":"final","sessionId":"%s","reason":"stop","text":"sid=%s lines=%s
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_brain_conformance_all_five_first_class_adapters_sync_and_async() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("kv-conformance-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Single Python mock harness simulating the exact wire protocol, flag syntax,
+        // prompt transport, and stale-session error format of all 5 first-class CLIs.
+        let py_driver = root.join("harness_mock.py");
+        let mock_py = r#"#!/usr/bin/env python3
+import json, os, sys, time, uuid
+
+mode = os.environ["MOCK_HARNESS"]
+args = sys.argv[1:]
+sid = None
+prompt = ""
+
+if mode == "dsh":
+    i = 0
+    while i < len(args):
+        if args[i] == "--session-id":
+            sid = args[i + 1]; i += 2
+        elif args[i] == "--json":
+            i += 1
+        else:
+            prompt = args[i]; i += 1
+elif mode == "claude-code":
+    assert "-p" in args and "--output-format" in args and "stream-json" in args, f"bad claude args: {args}"
+    if "--resume" in args:
+        sid = args[args.index("--resume") + 1]
+    if "--mcp-config" in args:
+        mcp_p = args[args.index("--mcp-config") + 1]
+        assert os.path.isfile(mcp_p), f"missing temp mcp config: {mcp_p}"
+    prompt = sys.stdin.read()
+elif mode == "codex":
+    assert args[0] == "exec" and "--json" in args and "--skip-git-repo-check" in args, f"bad codex args: {args}"
+    if len(args) > 2 and args[1] == "resume":
+        sid = args[2]
+    prompt = sys.stdin.read()
+elif mode == "antigravity":
+    assert "--output-format" in args and "stream-json" in args and "--print" in args, f"bad agy args: {args}"
+    p_idx = args.index("--print")
+    if "--resume" in args:
+        r_idx = args.index("--resume")
+        assert r_idx < p_idx, f"--resume must come before --print: {args}"
+        sid = args[r_idx + 1]
+    prompt = args[p_idx + 1]
+elif mode == "opencode":
+    assert args[0] == "run" and "--format" in args and "json" in args, f"bad opencode args: {args}"
+    if "--session" in args:
+        sid = args[args.index("--session") + 1]
+    prompt = args[-1]
+
+if "SLEEP_SHORT" in prompt:
+    time.sleep(0.25)
+
+cwd = os.getcwd()
+if sid:
+    path = os.path.join(cwd, f".sess_{mode}_{sid}.json")
+    if not os.path.isfile(path):
+        if mode == "antigravity":
+            msg = f'conversation "{sid}" not found'
+            sys.stderr.write(f"error: {msg}\n")
+            print(json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "ERROR", "response": "", "error": msg}}))
+        elif mode == "codex":
+            sys.stderr.write(f"thread not found: {sid}\n")
+        elif mode == "claude-code":
+            sys.stderr.write(f"No conversation found with session ID: {sid}\n")
+        else:
+            sys.stderr.write(f'session "{sid}" not found\n')
+        sys.exit(1)
+    hist = json.load(open(path))
+else:
+    sid = f"{mode}-{uuid.uuid4().hex[:10]}"
+    path = os.path.join(cwd, f".sess_{mode}_{sid}.json")
+    hist = []
+
+hist.append(prompt)
+json.dump(hist, open(path, "w"))
+recalled = "YES_RECALL" if any("SECRET_TOKEN_42" in h for h in hist[:-1]) else "NO_RECALL"
+saw_handoff = "YES_HANDOFF" if "/tmp/desktop_ctx.xlsx" in prompt else "NO_HANDOFF"
+reply = f"mode={mode} sid={sid} turns={len(hist)} recall={recalled} handoff={saw_handoff}"
+
+if mode == "dsh":
+    print(json.dumps({"type": "session", "sessionId": sid, "cwd": cwd}))
+    print(json.dumps({"type": "final", "sessionId": sid, "reason": "stop", "text": reply}))
+elif mode == "claude-code":
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
+    print(json.dumps({"type": "system", "subtype": "thinking_tokens", "estimated_tokens": 5, "session_id": sid}))
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": sid}))
+elif mode == "codex":
+    print(json.dumps({"type": "thread.started", "thread_id": sid}))
+    print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": reply}}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 20, "output_tokens": 10}}))
+elif mode == "antigravity":
+    print(json.dumps({"event": "init", "conversation_id": sid, "init": {"cwd": cwd}}))
+    print(json.dumps({"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": reply}}))
+    print(json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": reply}}))
+elif mode == "opencode":
+    print(json.dumps({"type": "step_start", "sessionID": sid}))
+    print(json.dumps({"type": "text", "sessionID": sid, "part": {"text": reply}}))
+    print(json.dumps({"type": "step_finish", "sessionID": sid, "part": {"tokens": {"input": 40, "output": 8}}}))
+"#;
+        std::fs::write(&py_driver, mock_py).unwrap();
+        let mut perms = std::fs::metadata(&py_driver).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&py_driver, perms).unwrap();
+
+        let adapters = [
+            (WorkerAdapterKind::Dsh, "dsh"),
+            (WorkerAdapterKind::ClaudeCode, "claude-code"),
+            (WorkerAdapterKind::Codex, "codex"),
+            (WorkerAdapterKind::Antigravity, "antigravity"),
+            (WorkerAdapterKind::OpenCode, "opencode"),
+        ];
+        let kv = KvMemClient::new("http://127.0.0.1:1", false, false);
+
+        for (kind, mode_name) in adapters {
+            let dir_a = root.join(format!("{}_a", mode_name));
+            let dir_b = root.join(format!("{}_b", mode_name));
+            let store_path = root.join(format!("{}_sessions.json", mode_name));
+            std::fs::create_dir_all(&dir_a).unwrap();
+            std::fs::create_dir_all(&dir_b).unwrap();
+
+            let mut env = HashMap::new();
+            env.insert("MOCK_HARNESS".into(), mode_name.into());
+            let mut cfg = crate::planner::worker_adapter::worker_preset_config(
+                kind,
+                Some(py_driver.to_string_lossy().as_ref()),
+            );
+            cfg.workdir = Some(dir_a.to_string_lossy().into_owned());
+            cfg.timeout_sec = 20;
+            cfg.env = env;
+
+            let mem = Arc::new(Mutex::new(SessionMemory::new()));
+            {
+                let mut m = mem.lock().await;
+                let t = m.next_turn_id();
+                m.observe_path(
+                    "/tmp/desktop_ctx.xlsx",
+                    EntityKind::File,
+                    Some("Calc"),
+                    EntityStatus::Active,
+                    t,
+                );
+            }
+
+            // 1. Turn 1 fresh + outbound ContextHandoff
+            let mgr1 = Arc::new(BackgroundWorkerManager::with_session_store_path(
+                1,
+                Some(store_path.clone()),
+            ));
+            mgr1.set_session_memory(Arc::clone(&mem));
+            mgr1.set_mcp_bridge(Some(("http://127.0.0.1:18201/mcp".into(), "tok-test".into())))
+                .await;
+            let o1 = mgr1
+                .run_sync_job(
+                    &cfg,
+                    "remember SECRET_TOKEN_42",
+                    None,
+                    false,
+                    false,
+                    &kv,
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
+            assert!(o1.ok, "[{}] turn 1 failed: {:?}", mode_name, o1);
+            assert!(!o1.resumed_session, "[{}] turn 1 must be fresh", mode_name);
+            assert!(
+                o1.summary.contains("handoff=YES_HANDOFF"),
+                "[{}] missing desktop handoff: {}",
+                mode_name,
+                o1.summary
+            );
+            let sid1 = o1
+                .session_id
+                .clone()
+                .unwrap_or_else(|| panic!("[{}] missing session_id on turn 1", mode_name));
+
+            // 2. Turn 2 across process restart -> exact resume + recall
+            let mgr2 = Arc::new(BackgroundWorkerManager::with_session_store_path(
+                1,
+                Some(store_path.clone()),
+            ));
+            mgr2.set_mcp_bridge(Some(("http://127.0.0.1:18201/mcp".into(), "tok-test".into())))
+                .await;
+            let o2 = mgr2
+                .run_sync_job(
+                    &cfg,
+                    "recall secret",
+                    None,
+                    false,
+                    false,
+                    &kv,
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
+            assert!(o2.ok, "[{}] turn 2 failed: {:?}", mode_name, o2);
+            assert!(o2.resumed_session, "[{}] turn 2 must resume", mode_name);
+            assert_eq!(o2.session_id.as_deref(), Some(sid1.as_str()));
+            assert!(
+                o2.summary.contains("turns=2") && o2.summary.contains("recall=YES_RECALL"),
+                "[{}] turn 2 did not recall turn 1: {}",
+                mode_name,
+                o2.summary
+            );
+
+            // 3. Async queued Job 1 (new_session=true) -> queued Job 2 resumes Job 1's fresh session!
+            let j1 = mgr2
+                .spawn_job_with_options(
+                    cfg.clone(),
+                    "SLEEP_SHORT remember SECRET_TOKEN_42 async".into(),
+                    None,
+                    false,
+                    true,
+                    kv.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(j1.status, "running");
+            let j2 = mgr2
+                .spawn_job_with_options(
+                    cfg.clone(),
+                    "async followup recall".into(),
+                    None,
+                    false,
+                    false,
+                    kv.clone(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(j2.status, "queued");
+            let done_jobs = mgr2.await_all(Duration::from_secs(10)).await;
+            let j1_done = done_jobs.iter().find(|j| j.job_id == j1.job_id).unwrap();
+            let j2_done = done_jobs.iter().find(|j| j.job_id == j2.job_id).unwrap();
+            assert_eq!(j1_done.status, "completed", "[{}] async j1: {:?}", mode_name, j1_done);
+            assert_eq!(j2_done.status, "completed", "[{}] async j2: {:?}", mode_name, j2_done);
+            assert!(j2_done.resumed_session, "[{}] queued j2 must resume j1", mode_name);
+            assert_eq!(j2_done.session_id, j1_done.session_id);
+            assert!(
+                j2_done.summary.contains("recall=YES_RECALL"),
+                "[{}] queued j2 did not recall j1: {}",
+                mode_name,
+                j2_done.summary
+            );
+            let async_sid = j1_done.session_id.clone().unwrap();
+
+            // 4. Stale/deleted session recovery
+            std::fs::remove_file(dir_a.join(format!(".sess_{}_{}.json", mode_name, async_sid)))
+                .unwrap();
+            let o_rec = mgr2
+                .run_sync_job(
+                    &cfg,
+                    "after deletion",
+                    None,
+                    false,
+                    false,
+                    &kv,
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
+            assert!(o_rec.ok, "[{}] stale recovery failed: {:?}", mode_name, o_rec);
+            assert!(
+                o_rec.stale_session_reset,
+                "[{}] must flag stale_session_reset",
+                mode_name
+            );
+            assert_ne!(o_rec.session_id.as_deref(), Some(async_sid.as_str()));
+
+            // 5. Cross-workdir isolation + targeted reset
+            let o_b = mgr2
+                .run_sync_job(
+                    &cfg,
+                    "other dir",
+                    Some(dir_b.to_string_lossy().as_ref()),
+                    false,
+                    false,
+                    &kv,
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
+            assert!(o_b.ok && !o_b.resumed_session);
+            assert_eq!(
+                mgr2.reset_persisted_sessions(Some(dir_a.to_string_lossy().as_ref())),
+                1
+            );
+            assert_eq!(mgr2.list_persisted_sessions().len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

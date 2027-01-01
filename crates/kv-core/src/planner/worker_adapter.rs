@@ -5,13 +5,15 @@
 //! Built-in first-class adapters:
 //! - `dsh`: preserves 100% backward compatibility with existing DSH NDJSON configs
 //! - `claude-code`: temp `0600` `--mcp-config`, `stream-json` parsing, stdin prompt, proxy isolation
-//! - `codex`: `codex exec --json -`, `-c mcp_servers.kvdive.*` with env bearer token, stdin prompt
+//! - `codex`: `codex exec --json --skip-git-repo-check -`, `-c mcp_servers.kvdive.*` with env bearer token, stdin prompt
+//! - `antigravity`: `agy --output-format stream-json --resume <id> --print <prompt>`, NDJSON event parsing, proxy isolation
 //! - `opencode`: `opencode run --format json`, env MCP bridge, JSON/text parsing
 //! - `generic`: arbitrary CLI agents with `{prompt}` or stdin transport and generic JSONL/plain parsing
 
 use crate::types::{
     WorkerAdapterKind, WorkerConfig, WorkerPromptTransport, WorkerProxyPolicy,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -116,19 +118,110 @@ pub struct PreparedWorkerLaunch {
     pub temp_mcp_guard: Option<TempMcpConfigGuard>,
 }
 
+/// How the external slow-brain harness scopes its persisted conversations/sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScopeMode {
+    /// Sessions are bound to `cwd`; resuming from a different directory is rejected by the CLI.
+    PerWorkdir,
+    /// Conversation/thread IDs are stored globally (KV-Dive still keys by workdir by default).
+    GlobalId,
+}
+
+impl SessionScopeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerWorkdir => "per_workdir",
+            Self::GlobalId => "global_id",
+        }
+    }
+}
+
+/// How KV-Dive wires its `:18201/mcp` desktop bridge into the slow-brain child process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpBridgeMode {
+    /// Export `KVDIVE_MCP_URL` & `KVDIVE_MCP_TOKEN` env vars (wrapper script or user config consumes them).
+    EnvOnly,
+    /// Write an ephemeral `0600` JSON file and pass `--mcp-config <path>` (Claude Code).
+    TempMcpJsonFlag,
+    /// Splice `-c mcp_servers.kvdive.url=...` + `-c mcp_servers.kvdive.bearer_token_env_var="KVDIVE_MCP_TOKEN"` (Codex).
+    CodexConfigFlags,
+}
+
+impl McpBridgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOnly => "env",
+            Self::TempMcpJsonFlag => "temp_mcp_json",
+            Self::CodexConfigFlags => "codex_flags",
+        }
+    }
+}
+
+/// Declarative strategy for injecting a persisted session ID into custom or default CLI args.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeStrategy {
+    /// Splice `[flag, sid]` before prompt flags (`--print`, `-p`, `{prompt}`, trailing `-`).
+    FlagBeforePrompt {
+        flag: &'static str,
+        existing_flags: &'static [&'static str],
+    },
+    /// Insert `[subcommand, sid]` directly after `parent` subcommand (e.g. `codex exec resume <id>`),
+    /// ensuring each flag in `ensure_flags` is present for non-git workspace resilience.
+    SubcommandAfter {
+        parent: &'static str,
+        subcommand: &'static str,
+        ensure_flags: &'static [&'static str],
+    },
+    /// Expand `{session_id}` placeholder and export `KVDIVE_WORKER_SESSION_ID` without altering flags.
+    EnvAndPlaceholderOnly,
+}
+
+/// Introspectable capability descriptor reported by every slow-brain adapter (`doctor`, `init`, launch pipeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SlowBrainCapabilities {
+    pub kind: WorkerAdapterKind,
+    pub display_name: &'static str,
+    pub default_binary: &'static str,
+    pub supports_resume: bool,
+    pub session_scope: SessionScopeMode,
+    pub mcp_bridge_mode: McpBridgeMode,
+    pub default_stdin: bool,
+    pub default_kvmem_proxy: bool,
+    pub streaming_events: bool,
+}
+
 /// Pluggable adapter contract for external slow-brain CLI agents.
+///
+/// Adapters declare their capabilities (`capabilities`, `resume_strategy`, `default_args`) and
+/// implement wire-format parsing (`parse_stream_line`, `extract_summary`); the shared
+/// `prepare_launch` default method handles resume-flag injection, MCP bridge wiring, prompt
+/// transport, template expansion, and proxy isolation uniformly across all harnesses.
 pub trait WorkerAdapter: Send + Sync {
-    fn kind(&self) -> WorkerAdapterKind;
+    fn kind(&self) -> WorkerAdapterKind {
+        self.capabilities().kind
+    }
+
+    /// Declarative capability manifest for this slow-brain harness.
+    fn capabilities(&self) -> SlowBrainCapabilities;
+
+    /// Declarative session-resume injection strategy for custom `WorkerConfig.args`.
+    fn resume_strategy(&self) -> ResumeStrategy;
 
     /// Default CLI flags used when `WorkerConfig.args` is empty.
     fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String>;
 
     /// Whether this adapter prefers UTF-8 piped stdin for prompt delivery by default.
-    fn uses_stdin_by_default(&self) -> bool;
+    fn uses_stdin_by_default(&self) -> bool {
+        self.capabilities().default_stdin
+    }
 
     /// Whether `OPENAI_BASE_URL` should default to KV-Dive's local KVMem priority proxy
     /// when `WorkerConfig.use_kvmem_proxy == Auto`.
-    fn auto_injects_kvmem_proxy(&self) -> bool;
+    fn auto_injects_kvmem_proxy(&self) -> bool {
+        self.capabilities().default_kvmem_proxy
+    }
 
     /// Prepare concrete launch arguments, env vars, optional stdin prompt, and MCP bridge config.
     fn prepare_launch(
@@ -139,13 +232,131 @@ pub trait WorkerAdapter: Send + Sync {
         proxy_base_url: Option<&str>,
         mcp_bridge: Option<(&str, &str)>,
         resume_session_id: Option<&str>,
-    ) -> Result<PreparedWorkerLaunch, String>;
+    ) -> Result<PreparedWorkerLaunch, String> {
+        build_standard_launch(
+            self,
+            cfg,
+            task,
+            workdir,
+            proxy_base_url,
+            mcp_bridge,
+            resume_session_id,
+        )
+    }
 
     /// Parse one raw stdout line into zero or more normalized `WorkerEvent`s.
     fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent>;
 
     /// Extract the final human-readable summary from captured stdout/stderr lines.
     fn extract_summary(&self, stdout_lines: &[String], stderr_lines: &[String]) -> String;
+}
+
+/// Shared launch-preparation pipeline driven declaratively by `WorkerAdapter::capabilities()`
+/// and `WorkerAdapter::resume_strategy()`.
+fn build_standard_launch<A: WorkerAdapter + ?Sized>(
+    adapter: &A,
+    cfg: &WorkerConfig,
+    task: &str,
+    workdir: &Path,
+    proxy_base_url: Option<&str>,
+    mcp_bridge: Option<(&str, &str)>,
+    resume_session_id: Option<&str>,
+) -> Result<PreparedWorkerLaunch, String> {
+    let caps = adapter.capabilities();
+    let clean_sid = clean_resume_session_id(resume_session_id);
+
+    let mut template = if cfg.args.is_empty() {
+        adapter.default_args(clean_sid)
+    } else {
+        let mut custom = cfg.args.clone();
+        if let Some(sid) = clean_sid {
+            apply_resume_strategy(&mut custom, adapter.resume_strategy(), sid);
+        }
+        custom
+    };
+    let use_stdin = should_use_stdin(cfg, caps.default_stdin, &template);
+
+    let mut temp_mcp_guard = None;
+    let mcp_enabled = cfg.enable_mcp_bridge.unwrap_or(true);
+    if mcp_enabled {
+        if let Some((mcp_url, mcp_tok)) = mcp_bridge {
+            match caps.mcp_bridge_mode {
+                McpBridgeMode::EnvOnly => {}
+                McpBridgeMode::TempMcpJsonFlag => {
+                    let user_has_mcp_flag = template.iter().any(|a| a == "--mcp-config");
+                    if !user_has_mcp_flag {
+                        let payload = json!({
+                            "mcpServers": {
+                                "kvdive": {
+                                    "type": "http",
+                                    "url": mcp_url,
+                                    "headers": {
+                                        "Authorization": format!("Bearer {}", mcp_tok)
+                                    }
+                                }
+                            }
+                        });
+                        let guard = TempMcpConfigGuard::write_mcp_json(&payload)?;
+                        let insert_pos = prompt_anchor_index(&template);
+                        template.splice(
+                            insert_pos..insert_pos,
+                            [
+                                "--mcp-config".to_string(),
+                                guard.path().to_string_lossy().into_owned(),
+                            ],
+                        );
+                        temp_mcp_guard = Some(guard);
+                    }
+                }
+                McpBridgeMode::CodexConfigFlags => {
+                    let user_has_kvdive_mcp = template
+                        .iter()
+                        .any(|a| a.contains("mcp_servers.kvdive."));
+                    if !user_has_kvdive_mcp {
+                        // Inject `-c` overrides before any trailing `-` stdin marker; keep bearer
+                        // token strictly in `KVDIVE_MCP_TOKEN` env var (never in `/proc/cmdline`).
+                        let insert_pos = if template.last().map(String::as_str) == Some("-") {
+                            template.len() - 1
+                        } else {
+                            template.len()
+                        };
+                        let url_cfg =
+                            format!("mcp_servers.kvdive.url=\"{}\"", mcp_url.replace('"', ""));
+                        let tok_cfg =
+                            "mcp_servers.kvdive.bearer_token_env_var=\"KVDIVE_MCP_TOKEN\""
+                                .to_string();
+                        template.splice(
+                            insert_pos..insert_pos,
+                            ["-c".into(), url_cfg, "-c".into(), tok_cfg],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let args = expand_template_args(
+        &template,
+        task,
+        workdir,
+        proxy_base_url,
+        clean_sid,
+        use_stdin,
+    );
+    let env_overrides = build_common_env(
+        cfg,
+        caps.default_kvmem_proxy,
+        proxy_base_url,
+        mcp_bridge,
+        clean_sid,
+    );
+    Ok(PreparedWorkerLaunch {
+        adapter_kind: caps.kind,
+        args,
+        env_overrides,
+        stdin_prompt: use_stdin.then(|| task.to_string()),
+        temp_mcp_guard,
+    })
 }
 
 /// Resolve the concrete adapter kind from `KVDIVE_WORKER_ADAPTER`, `cfg.adapter`, or `cfg.cmd`.
@@ -184,6 +395,12 @@ pub fn infer_adapter_from_cmd(cmd: &str) -> WorkerAdapterKind {
         WorkerAdapterKind::ClaudeCode
     } else if stem == "codex" || stem == "codex-cli" || stem.starts_with("codex-") {
         WorkerAdapterKind::Codex
+    } else if stem == "agy"
+        || stem == "antigravity"
+        || stem.starts_with("agy-")
+        || stem.starts_with("antigravity-")
+    {
+        WorkerAdapterKind::Antigravity
     } else if stem == "opencode" || stem == "open-code" {
         WorkerAdapterKind::OpenCode
     } else if stem == "dsh" || stem.starts_with("dsh-") || stem.starts_with("dsh_") {
@@ -198,6 +415,7 @@ pub fn adapter_for_kind(kind: WorkerAdapterKind) -> Box<dyn WorkerAdapter> {
         WorkerAdapterKind::Dsh => Box::new(DshAdapter),
         WorkerAdapterKind::ClaudeCode => Box::new(ClaudeCodeAdapter),
         WorkerAdapterKind::Codex => Box::new(CodexAdapter),
+        WorkerAdapterKind::Antigravity => Box::new(AntigravityAdapter),
         WorkerAdapterKind::OpenCode => Box::new(OpenCodeAdapter),
         WorkerAdapterKind::Auto | WorkerAdapterKind::Generic => Box::new(GenericAdapter),
     }
@@ -205,6 +423,11 @@ pub fn adapter_for_kind(kind: WorkerAdapterKind) -> Box<dyn WorkerAdapter> {
 
 pub fn resolve_adapter(cfg: &WorkerConfig) -> Box<dyn WorkerAdapter> {
     adapter_for_kind(resolve_adapter_kind(cfg))
+}
+
+/// Return the declarative capability manifest for the resolved slow-brain adapter.
+pub fn adapter_capabilities(kind: WorkerAdapterKind) -> SlowBrainCapabilities {
+    adapter_for_kind(kind).capabilities()
 }
 
 /// Construct a zero-boilerplate preset `WorkerConfig` for a supported slow-brain adapter.
@@ -216,22 +439,17 @@ pub fn worker_preset_config(kind: WorkerAdapterKind, cmd_override: Option<&str>)
     } else {
         kind
     };
-    let default_cmd = match resolved_kind {
-        WorkerAdapterKind::ClaudeCode => "claude",
-        WorkerAdapterKind::Codex => "codex",
-        WorkerAdapterKind::OpenCode => "opencode",
-        WorkerAdapterKind::Dsh => "dsh",
-        WorkerAdapterKind::Auto | WorkerAdapterKind::Generic => "",
-    };
+    let caps = adapter_capabilities(resolved_kind);
     let cmd = cmd_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(default_cmd)
+        .unwrap_or(caps.default_binary)
         .to_string();
     let args = match resolved_kind {
         WorkerAdapterKind::Dsh => vec!["--json".into(), "{prompt}".into()],
         WorkerAdapterKind::ClaudeCode
         | WorkerAdapterKind::Codex
+        | WorkerAdapterKind::Antigravity
         | WorkerAdapterKind::OpenCode => Vec::new(), // adapter supplies canonical flags dynamically
         WorkerAdapterKind::Auto | WorkerAdapterKind::Generic => vec!["{prompt}".into()],
     };
@@ -260,7 +478,22 @@ fn clean_resume_session_id(raw: Option<&str>) -> Option<&str> {
     Some(sid)
 }
 
-/// Splice `[flag, sid]` into an adapter argv template before `{prompt}` (or trailing `-`),
+/// Locate the safest index before prompt delivery (`--print {prompt}`, `-p={prompt}`,
+/// positional `{prompt}`, or trailing `-`) so injected flags never split a flag from its value.
+fn prompt_anchor_index(template: &[String]) -> usize {
+    if let Some(pos) = template.iter().position(|a| a.contains("{prompt}")) {
+        if pos > 0 && matches!(template[pos - 1].as_str(), "--print" | "-p" | "--prompt") {
+            return pos - 1;
+        }
+        return pos;
+    }
+    if template.last().map(String::as_str) == Some("-") {
+        return template.len() - 1;
+    }
+    template.len()
+}
+
+/// Splice `[flag, sid]` into an adapter argv template before prompt flags/placeholders,
 /// skipping if `{session_id}` placeholder or any equivalent flag is already present.
 fn inject_flag_before_prompt(
     template: &mut Vec<String>,
@@ -279,17 +512,42 @@ fn inject_flag_before_prompt(
     if already_has_flag {
         return;
     }
-    let insert_pos = template
-        .iter()
-        .position(|a| a.contains("{prompt}"))
-        .or_else(|| {
-            (template.last().map(String::as_str) == Some("-")).then(|| template.len() - 1)
-        })
-        .unwrap_or(template.len());
+    let insert_pos = prompt_anchor_index(template);
     template.splice(
         insert_pos..insert_pos,
         [flag.to_string(), sid.to_string()],
     );
+}
+
+fn apply_resume_strategy(template: &mut Vec<String>, strategy: ResumeStrategy, sid: &str) {
+    match strategy {
+        ResumeStrategy::FlagBeforePrompt {
+            flag,
+            existing_flags,
+        } => inject_flag_before_prompt(template, flag, sid, existing_flags),
+        ResumeStrategy::SubcommandAfter {
+            parent,
+            subcommand,
+            ensure_flags,
+        } => {
+            if template.iter().any(|a| a.contains("{session_id}")) {
+                return;
+            }
+            if template.first().map(String::as_str) == Some(parent)
+                && !template.iter().any(|a| a == subcommand)
+            {
+                template.splice(1..1, [subcommand.to_string(), sid.to_string()]);
+                let mut pos = prompt_anchor_index(template);
+                for &flag in ensure_flags {
+                    if !template.iter().any(|a| a == flag) {
+                        template.insert(pos, flag.to_string());
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        ResumeStrategy::EnvAndPlaceholderOnly => {}
+    }
 }
 
 /// Pure detector for slow-brain startup failures caused by a stale, deleted, locked,
@@ -442,6 +700,10 @@ fn is_productive_tool_name(tool: &str) -> bool {
             | "read_image"
             | "write_file"
             | "edit_file"
+            | "multi_replace_file_content"
+            | "sed_file"
+            | "generate_image"
+            | "call_mcp_tool"
             | "apply_patch"
             | "file_change"
     ) || lower.starts_with("mcp__")
@@ -460,12 +722,16 @@ fn summarize_tool_call(tool: &str, input: Option<&Value>) -> (String, String) {
     let detail = input
         .and_then(|inp| {
             inp.get("command")
+                .or_else(|| inp.get("CommandLine"))
                 .or_else(|| inp.get("cmd"))
                 .or_else(|| inp.get("path"))
+                .or_else(|| inp.get("Path"))
                 .or_else(|| inp.get("file_path"))
+                .or_else(|| inp.get("TargetFile"))
                 .or_else(|| inp.get("pattern"))
                 .or_else(|| inp.get("description"))
                 .or_else(|| inp.get("query"))
+                .or_else(|| inp.get("Query"))
                 .and_then(Value::as_str)
         })
         .unwrap_or("")
@@ -513,8 +779,25 @@ fn fallback_plain_summary(stdout_lines: &[String], stderr_lines: &[String]) -> S
 pub struct DshAdapter;
 
 impl WorkerAdapter for DshAdapter {
-    fn kind(&self) -> WorkerAdapterKind {
-        WorkerAdapterKind::Dsh
+    fn capabilities(&self) -> SlowBrainCapabilities {
+        SlowBrainCapabilities {
+            kind: WorkerAdapterKind::Dsh,
+            display_name: "DSH",
+            default_binary: "dsh",
+            supports_resume: true,
+            session_scope: SessionScopeMode::PerWorkdir,
+            mcp_bridge_mode: McpBridgeMode::EnvOnly,
+            default_stdin: false,
+            default_kvmem_proxy: true,
+            streaming_events: true,
+        }
+    }
+
+    fn resume_strategy(&self) -> ResumeStrategy {
+        ResumeStrategy::FlagBeforePrompt {
+            flag: "--session-id",
+            existing_flags: &["--session-id", "--resume"],
+        }
     }
 
     fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
@@ -525,63 +808,6 @@ impl WorkerAdapter for DshAdapter {
         }
         args.push("{prompt}".into());
         args
-    }
-
-    fn uses_stdin_by_default(&self) -> bool {
-        false
-    }
-
-    fn auto_injects_kvmem_proxy(&self) -> bool {
-        true
-    }
-
-    fn prepare_launch(
-        &self,
-        cfg: &WorkerConfig,
-        task: &str,
-        workdir: &Path,
-        proxy_base_url: Option<&str>,
-        mcp_bridge: Option<(&str, &str)>,
-        resume_session_id: Option<&str>,
-    ) -> Result<PreparedWorkerLaunch, String> {
-        let clean_sid = clean_resume_session_id(resume_session_id);
-        let template = if cfg.args.is_empty() {
-            self.default_args(clean_sid)
-        } else {
-            let mut custom = cfg.args.clone();
-            if let Some(sid) = clean_sid {
-                inject_flag_before_prompt(
-                    &mut custom,
-                    "--session-id",
-                    sid,
-                    &["--session-id", "--resume"],
-                );
-            }
-            custom
-        };
-        let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-        let args = expand_template_args(
-            &template,
-            task,
-            workdir,
-            proxy_base_url,
-            clean_sid,
-            use_stdin,
-        );
-        let env_overrides = build_common_env(
-            cfg,
-            self.auto_injects_kvmem_proxy(),
-            proxy_base_url,
-            mcp_bridge,
-            clean_sid,
-        );
-        Ok(PreparedWorkerLaunch {
-            adapter_kind: self.kind(),
-            args,
-            env_overrides,
-            stdin_prompt: use_stdin.then(|| task.to_string()),
-            temp_mcp_guard: None,
-        })
     }
 
     fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent> {
@@ -760,8 +986,25 @@ impl WorkerAdapter for DshAdapter {
 pub struct ClaudeCodeAdapter;
 
 impl WorkerAdapter for ClaudeCodeAdapter {
-    fn kind(&self) -> WorkerAdapterKind {
-        WorkerAdapterKind::ClaudeCode
+    fn capabilities(&self) -> SlowBrainCapabilities {
+        SlowBrainCapabilities {
+            kind: WorkerAdapterKind::ClaudeCode,
+            display_name: "Claude Code",
+            default_binary: "claude",
+            supports_resume: true,
+            session_scope: SessionScopeMode::PerWorkdir,
+            mcp_bridge_mode: McpBridgeMode::TempMcpJsonFlag,
+            default_stdin: true,
+            default_kvmem_proxy: false,
+            streaming_events: true,
+        }
+    }
+
+    fn resume_strategy(&self) -> ResumeStrategy {
+        ResumeStrategy::FlagBeforePrompt {
+            flag: "--resume",
+            existing_flags: &["--resume", "-r", "--continue", "-c"],
+        }
     }
 
     fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
@@ -773,92 +1016,11 @@ impl WorkerAdapter for ClaudeCodeAdapter {
             "--permission-mode".into(),
             "bypassPermissions".into(),
         ];
-        if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sid) = clean_resume_session_id(resume_session_id) {
             args.push("--resume".into());
             args.push(sid.to_string());
         }
         args
-    }
-
-    fn uses_stdin_by_default(&self) -> bool {
-        true
-    }
-
-    fn auto_injects_kvmem_proxy(&self) -> bool {
-        false
-    }
-
-    fn prepare_launch(
-        &self,
-        cfg: &WorkerConfig,
-        task: &str,
-        workdir: &Path,
-        proxy_base_url: Option<&str>,
-        mcp_bridge: Option<(&str, &str)>,
-        resume_session_id: Option<&str>,
-    ) -> Result<PreparedWorkerLaunch, String> {
-        let clean_sid = clean_resume_session_id(resume_session_id);
-        let mut template = if cfg.args.is_empty() {
-            self.default_args(clean_sid)
-        } else {
-            let mut custom = cfg.args.clone();
-            if let Some(sid) = clean_sid {
-                inject_flag_before_prompt(
-                    &mut custom,
-                    "--resume",
-                    sid,
-                    &["--resume", "-r", "--continue", "-c"],
-                );
-            }
-            custom
-        };
-        let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-
-        let mut temp_mcp_guard = None;
-        let mcp_enabled = cfg.enable_mcp_bridge.unwrap_or(true);
-        let user_has_mcp_flag = template.iter().any(|a| a == "--mcp-config");
-        if mcp_enabled && !user_has_mcp_flag {
-            if let Some((mcp_url, mcp_tok)) = mcp_bridge {
-                let payload = json!({
-                    "mcpServers": {
-                        "kvdive": {
-                            "type": "http",
-                            "url": mcp_url,
-                            "headers": {
-                                "Authorization": format!("Bearer {}", mcp_tok)
-                            }
-                        }
-                    }
-                });
-                let guard = TempMcpConfigGuard::write_mcp_json(&payload)?;
-                template.push("--mcp-config".into());
-                template.push(guard.path().to_string_lossy().into_owned());
-                temp_mcp_guard = Some(guard);
-            }
-        }
-
-        let args = expand_template_args(
-            &template,
-            task,
-            workdir,
-            proxy_base_url,
-            clean_sid,
-            use_stdin,
-        );
-        let env_overrides = build_common_env(
-            cfg,
-            self.auto_injects_kvmem_proxy(),
-            proxy_base_url,
-            mcp_bridge,
-            clean_sid,
-        );
-        Ok(PreparedWorkerLaunch {
-            adapter_kind: self.kind(),
-            args,
-            env_overrides,
-            stdin_prompt: use_stdin.then(|| task.to_string()),
-            temp_mcp_guard,
-        })
     }
 
     fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent> {
@@ -1035,17 +1197,36 @@ impl WorkerAdapter for ClaudeCodeAdapter {
 pub struct CodexAdapter;
 
 impl WorkerAdapter for CodexAdapter {
-    fn kind(&self) -> WorkerAdapterKind {
-        WorkerAdapterKind::Codex
+    fn capabilities(&self) -> SlowBrainCapabilities {
+        SlowBrainCapabilities {
+            kind: WorkerAdapterKind::Codex,
+            display_name: "Codex",
+            default_binary: "codex",
+            supports_resume: true,
+            session_scope: SessionScopeMode::GlobalId,
+            mcp_bridge_mode: McpBridgeMode::CodexConfigFlags,
+            default_stdin: true,
+            default_kvmem_proxy: false,
+            streaming_events: true,
+        }
+    }
+
+    fn resume_strategy(&self) -> ResumeStrategy {
+        ResumeStrategy::SubcommandAfter {
+            parent: "exec",
+            subcommand: "resume",
+            ensure_flags: &["--skip-git-repo-check"],
+        }
     }
 
     fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
-        if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sid) = clean_resume_session_id(resume_session_id) {
             vec![
                 "exec".into(),
                 "resume".into(),
                 sid.to_string(),
                 "--json".into(),
+                "--skip-git-repo-check".into(),
                 "-".into(),
             ]
         } else {
@@ -1056,84 +1237,6 @@ impl WorkerAdapter for CodexAdapter {
                 "-".into(),
             ]
         }
-    }
-
-    fn uses_stdin_by_default(&self) -> bool {
-        true
-    }
-
-    fn auto_injects_kvmem_proxy(&self) -> bool {
-        false
-    }
-
-    fn prepare_launch(
-        &self,
-        cfg: &WorkerConfig,
-        task: &str,
-        workdir: &Path,
-        proxy_base_url: Option<&str>,
-        mcp_bridge: Option<(&str, &str)>,
-        resume_session_id: Option<&str>,
-    ) -> Result<PreparedWorkerLaunch, String> {
-        let clean_sid = clean_resume_session_id(resume_session_id);
-        let mut template = if cfg.args.is_empty() {
-            self.default_args(clean_sid)
-        } else {
-            let mut custom = cfg.args.clone();
-            if let Some(sid) = clean_sid {
-                if !custom.iter().any(|a| a.contains("{session_id}"))
-                    && custom.first().map(String::as_str) == Some("exec")
-                    && !custom.iter().any(|a| a == "resume")
-                {
-                    custom.splice(1..1, ["resume".to_string(), sid.to_string()]);
-                }
-            }
-            custom
-        };
-        let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-
-        let mcp_enabled = cfg.enable_mcp_bridge.unwrap_or(true);
-        let user_has_kvdive_mcp = template
-            .iter()
-            .any(|a| a.contains("mcp_servers.kvdive."));
-        if mcp_enabled && !user_has_kvdive_mcp {
-            if let Some((mcp_url, _mcp_tok)) = mcp_bridge {
-                // Inject `-c` overrides before any trailing `-` stdin marker; keep bearer token
-                // strictly in `KVDIVE_MCP_TOKEN` env var (never in `/proc/<pid>/cmdline`).
-                let insert_pos = if template.last().map(String::as_str) == Some("-") {
-                    template.len() - 1
-                } else {
-                    template.len()
-                };
-                let url_cfg = format!("mcp_servers.kvdive.url=\"{}\"", mcp_url.replace('"', ""));
-                let tok_cfg = "mcp_servers.kvdive.bearer_token_env_var=\"KVDIVE_MCP_TOKEN\"".to_string();
-                let extra = vec!["-c".into(), url_cfg, "-c".into(), tok_cfg];
-                template.splice(insert_pos..insert_pos, extra);
-            }
-        }
-
-        let args = expand_template_args(
-            &template,
-            task,
-            workdir,
-            proxy_base_url,
-            clean_sid,
-            use_stdin,
-        );
-        let env_overrides = build_common_env(
-            cfg,
-            self.auto_injects_kvmem_proxy(),
-            proxy_base_url,
-            mcp_bridge,
-            clean_sid,
-        );
-        Ok(PreparedWorkerLaunch {
-            adapter_kind: self.kind(),
-            args,
-            env_overrides,
-            stdin_prompt: use_stdin.then(|| task.to_string()),
-            temp_mcp_guard: None,
-        })
     }
 
     fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent> {
@@ -1348,14 +1451,289 @@ impl WorkerAdapter for CodexAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// 4. OpenCode Adapter (`opencode run --format json`)
+// 4. Google Antigravity CLI Adapter (`agy --output-format stream-json --print`)
+// ---------------------------------------------------------------------------
+
+pub struct AntigravityAdapter;
+
+impl WorkerAdapter for AntigravityAdapter {
+    fn capabilities(&self) -> SlowBrainCapabilities {
+        SlowBrainCapabilities {
+            kind: WorkerAdapterKind::Antigravity,
+            display_name: "Antigravity",
+            default_binary: "agy",
+            supports_resume: true,
+            session_scope: SessionScopeMode::GlobalId,
+            mcp_bridge_mode: McpBridgeMode::EnvOnly,
+            default_stdin: false,
+            default_kvmem_proxy: false,
+            streaming_events: true,
+        }
+    }
+
+    fn resume_strategy(&self) -> ResumeStrategy {
+        ResumeStrategy::FlagBeforePrompt {
+            flag: "--resume",
+            existing_flags: &["--resume", "--conversation", "-r", "--continue", "-c"],
+        }
+    }
+
+    fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
+        let mut args = vec![
+            "--output-format".into(),
+            "stream-json".into(),
+            "--disable-slash-commands".into(),
+            "--dangerously-skip-permissions".into(),
+        ];
+        if let Some(sid) = clean_resume_session_id(resume_session_id) {
+            args.push("--resume".into());
+            args.push(sid.to_string());
+        }
+        args.push("--print".into());
+        args.push("{prompt}".into());
+        args
+    }
+
+    fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let ev_name = v.get("event").and_then(Value::as_str).unwrap_or("");
+            let mut out = Vec::new();
+            match ev_name {
+                "init" => {
+                    if let Some(cid) = v
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(WorkerEvent::SessionId {
+                            id: cid.to_string(),
+                        });
+                    }
+                    return out;
+                }
+                "step_update" => {
+                    if let Some(su) = v.get("step_update") {
+                        if let Some(cid) = su
+                            .get("conversation_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.push(WorkerEvent::SessionId {
+                                id: cid.to_string(),
+                            });
+                        }
+                        let step_idx = su.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                        let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                        let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+                        match step_type {
+                            "tool" => {
+                                let tool_info = su.get("tool_info");
+                                let tool_name = su
+                                    .get("tool_name")
+                                    .or_else(|| tool_info.and_then(|t| t.get("name")))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool");
+                                if state == "ACTIVE" {
+                                    if step_idx > 0 {
+                                        out.push(WorkerEvent::StepStart { step: step_idx });
+                                    }
+                                    let params = tool_info.and_then(|t| t.get("parameters"));
+                                    let (args_json, summary) =
+                                        summarize_tool_call(tool_name, params);
+                                    out.push(WorkerEvent::ToolCall {
+                                        name: tool_name.to_string(),
+                                        args_json,
+                                        summary,
+                                        is_productive: is_productive_tool_name(tool_name),
+                                    });
+                                } else if state == "DONE" {
+                                    let err = tool_info
+                                        .and_then(|t| t.get("error"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty());
+                                    let snippet = err
+                                        .or_else(|| {
+                                            tool_info
+                                                .and_then(|t| t.get("output"))
+                                                .and_then(Value::as_str)
+                                        })
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    out.push(WorkerEvent::ToolResult {
+                                        ok: err.is_none(),
+                                        snippet,
+                                    });
+                                }
+                            }
+                            "agent_response" => {
+                                if let Some(delta) = su
+                                    .get("text_delta")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    out.push(WorkerEvent::AssistantText {
+                                        text: delta.to_string(),
+                                    });
+                                }
+                                if state == "DONE" {
+                                    if let Some(u) = su.get("usage") {
+                                        out.push(WorkerEvent::Usage {
+                                            input_tokens: u
+                                                .get("input_tokens")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0),
+                                            output_tokens: u
+                                                .get("output_tokens")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0),
+                                            cache_read_tokens: u
+                                                .get("cache_read_tokens")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0),
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return out;
+                }
+                "result" => {
+                    if let Some(res) = v.get("result") {
+                        let cid = res
+                            .get("conversation_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        if let Some(ref id) = cid {
+                            out.push(WorkerEvent::SessionId { id: id.clone() });
+                        }
+                        let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+                        let err_msg = res
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if status.eq_ignore_ascii_case("ERROR") || err_msg.is_some() {
+                            out.push(WorkerEvent::Error {
+                                message: err_msg.unwrap_or("Antigravity run failed").to_string(),
+                            });
+                        } else {
+                            let text = res
+                                .get("response")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            if !text.is_empty() {
+                                out.push(WorkerEvent::FinalSummary {
+                                    text: text.to_string(),
+                                    session_id: cid,
+                                });
+                            }
+                        }
+                        if let Some(u) = res.get("usage") {
+                            out.push(WorkerEvent::Usage {
+                                input_tokens: u
+                                    .get("input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                output_tokens: u
+                                    .get("output_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                cache_read_tokens: u
+                                    .get("cache_read_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                            });
+                        }
+                    }
+                    return out;
+                }
+                _ => {}
+            }
+        }
+        vec![WorkerEvent::PlainLine {
+            text: trimmed.to_string(),
+        }]
+    }
+
+    fn extract_summary(&self, stdout_lines: &[String], stderr_lines: &[String]) -> String {
+        for line in stdout_lines.iter().rev() {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                if v.get("event").and_then(Value::as_str) == Some("result") {
+                    if let Some(res) = v.get("result") {
+                        if let Some(resp) = res
+                            .get("response")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return resp.chars().take(2400).collect();
+                        }
+                        if let Some(err) = res
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return err.chars().take(1200).collect();
+                        }
+                    }
+                }
+            }
+        }
+        let mut deltas = String::new();
+        for line in stdout_lines {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                if v.get("event").and_then(Value::as_str) == Some("step_update") {
+                    if let Some(d) = v.pointer("/step_update/text_delta").and_then(Value::as_str) {
+                        deltas.push_str(d);
+                    }
+                }
+            }
+        }
+        let trimmed = deltas.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(2400).collect();
+        }
+        fallback_plain_summary(stdout_lines, stderr_lines)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. OpenCode Adapter (`opencode run --format json`)
 // ---------------------------------------------------------------------------
 
 pub struct OpenCodeAdapter;
 
 impl WorkerAdapter for OpenCodeAdapter {
-    fn kind(&self) -> WorkerAdapterKind {
-        WorkerAdapterKind::OpenCode
+    fn capabilities(&self) -> SlowBrainCapabilities {
+        SlowBrainCapabilities {
+            kind: WorkerAdapterKind::OpenCode,
+            display_name: "OpenCode",
+            default_binary: "opencode",
+            supports_resume: true,
+            session_scope: SessionScopeMode::PerWorkdir,
+            mcp_bridge_mode: McpBridgeMode::EnvOnly,
+            default_stdin: false,
+            default_kvmem_proxy: false,
+            streaming_events: true,
+        }
+    }
+
+    fn resume_strategy(&self) -> ResumeStrategy {
+        ResumeStrategy::FlagBeforePrompt {
+            flag: "--session",
+            existing_flags: &["--session", "-s", "--continue", "-c"],
+        }
     }
 
     fn default_args(&self, resume_session_id: Option<&str>) -> Vec<String> {
@@ -1366,63 +1744,6 @@ impl WorkerAdapter for OpenCodeAdapter {
         }
         args.push("{prompt}".into());
         args
-    }
-
-    fn uses_stdin_by_default(&self) -> bool {
-        false
-    }
-
-    fn auto_injects_kvmem_proxy(&self) -> bool {
-        false
-    }
-
-    fn prepare_launch(
-        &self,
-        cfg: &WorkerConfig,
-        task: &str,
-        workdir: &Path,
-        proxy_base_url: Option<&str>,
-        mcp_bridge: Option<(&str, &str)>,
-        resume_session_id: Option<&str>,
-    ) -> Result<PreparedWorkerLaunch, String> {
-        let clean_sid = clean_resume_session_id(resume_session_id);
-        let template = if cfg.args.is_empty() {
-            self.default_args(clean_sid)
-        } else {
-            let mut custom = cfg.args.clone();
-            if let Some(sid) = clean_sid {
-                inject_flag_before_prompt(
-                    &mut custom,
-                    "--session",
-                    sid,
-                    &["--session", "-s", "--continue", "-c"],
-                );
-            }
-            custom
-        };
-        let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-        let args = expand_template_args(
-            &template,
-            task,
-            workdir,
-            proxy_base_url,
-            clean_sid,
-            use_stdin,
-        );
-        let env_overrides = build_common_env(
-            cfg,
-            self.auto_injects_kvmem_proxy(),
-            proxy_base_url,
-            mcp_bridge,
-            clean_sid,
-        );
-        Ok(PreparedWorkerLaunch {
-            adapter_kind: self.kind(),
-            args,
-            env_overrides,
-            stdin_prompt: use_stdin.then(|| task.to_string()),
-            temp_mcp_guard: None,
-        })
     }
 
     fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent> {
@@ -1555,60 +1876,26 @@ impl WorkerAdapter for OpenCodeAdapter {
 pub struct GenericAdapter;
 
 impl WorkerAdapter for GenericAdapter {
-    fn kind(&self) -> WorkerAdapterKind {
-        WorkerAdapterKind::Generic
+    fn capabilities(&self) -> SlowBrainCapabilities {
+        SlowBrainCapabilities {
+            kind: WorkerAdapterKind::Generic,
+            display_name: "Generic CLI",
+            default_binary: "",
+            supports_resume: false,
+            session_scope: SessionScopeMode::PerWorkdir,
+            mcp_bridge_mode: McpBridgeMode::EnvOnly,
+            default_stdin: false,
+            default_kvmem_proxy: true,
+            streaming_events: false,
+        }
+    }
+
+    fn resume_strategy(&self) -> ResumeStrategy {
+        ResumeStrategy::EnvAndPlaceholderOnly
     }
 
     fn default_args(&self, _resume_session_id: Option<&str>) -> Vec<String> {
         vec!["{prompt}".into()]
-    }
-
-    fn uses_stdin_by_default(&self) -> bool {
-        false
-    }
-
-    fn auto_injects_kvmem_proxy(&self) -> bool {
-        true
-    }
-
-    fn prepare_launch(
-        &self,
-        cfg: &WorkerConfig,
-        task: &str,
-        workdir: &Path,
-        proxy_base_url: Option<&str>,
-        mcp_bridge: Option<(&str, &str)>,
-        resume_session_id: Option<&str>,
-    ) -> Result<PreparedWorkerLaunch, String> {
-        let clean_sid = clean_resume_session_id(resume_session_id);
-        let template = if cfg.args.is_empty() {
-            self.default_args(clean_sid)
-        } else {
-            cfg.args.clone()
-        };
-        let use_stdin = should_use_stdin(cfg, self.uses_stdin_by_default(), &template);
-        let args = expand_template_args(
-            &template,
-            task,
-            workdir,
-            proxy_base_url,
-            clean_sid,
-            use_stdin,
-        );
-        let env_overrides = build_common_env(
-            cfg,
-            self.auto_injects_kvmem_proxy(),
-            proxy_base_url,
-            mcp_bridge,
-            clean_sid,
-        );
-        Ok(PreparedWorkerLaunch {
-            adapter_kind: self.kind(),
-            args,
-            env_overrides,
-            stdin_prompt: use_stdin.then(|| task.to_string()),
-            temp_mcp_guard: None,
-        })
     }
 
     fn parse_stream_line(&self, raw: &str) -> Vec<WorkerEvent> {
@@ -1656,11 +1943,13 @@ fn find_on_path(candidates: &[&str]) -> Option<(String, PathBuf)> {
     None
 }
 
-/// Probe `PATH` once for installed first-class slow-brain CLIs (Claude Code, Codex, OpenCode, DSH).
+/// Probe `PATH` once for installed first-class slow-brain CLIs
+/// (Claude Code, Codex, Antigravity, OpenCode, DSH).
 pub fn detect_installed_workers() -> Vec<DetectedWorkerCli> {
     let specs: &[(WorkerAdapterKind, &[&str])] = &[
         (WorkerAdapterKind::ClaudeCode, &["claude"]),
         (WorkerAdapterKind::Codex, &["codex"]),
+        (WorkerAdapterKind::Antigravity, &["agy", "antigravity"]),
         (WorkerAdapterKind::OpenCode, &["opencode"]),
         (WorkerAdapterKind::Dsh, &["dsh"]),
     ];
@@ -2074,7 +2363,35 @@ mod tests {
         let cx = CodexAdapter
             .prepare_launch(&cx_cfg, "next", &dir, None, None, Some("thr-9"))
             .unwrap();
-        assert_eq!(cx.args, vec!["exec", "resume", "thr-9", "--json", "-"]);
+        assert_eq!(
+            cx.args,
+            vec!["exec", "resume", "thr-9", "--json", "--skip-git-repo-check", "-"]
+        );
+
+        let agy_cfg = WorkerConfig {
+            cmd: "agy".into(),
+            args: vec![
+                "--output-format".into(),
+                "stream-json".into(),
+                "--print".into(),
+                "{prompt}".into(),
+            ],
+            ..Default::default()
+        };
+        let agy = AntigravityAdapter
+            .prepare_launch(&agy_cfg, "next", &dir, None, None, Some("conv-42"))
+            .unwrap();
+        assert_eq!(
+            agy.args,
+            vec![
+                "--output-format",
+                "stream-json",
+                "--resume",
+                "conv-42",
+                "--print",
+                "next"
+            ]
+        );
 
         let oc_cfg = WorkerConfig {
             cmd: "opencode".into(),
@@ -2114,5 +2431,114 @@ mod tests {
         ));
         assert!(!is_stale_session_error("Connection refused to 127.0.0.1:18201", &[]));
         assert!(!is_stale_session_error("SyntaxError: invalid python code", &[]));
+        assert!(is_stale_session_error(
+            r#"conversation "00000000-0000-0000-0000-000000000000" not found"#,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn antigravity_adapter_preset_launch_and_golden_stream_json() {
+        assert_eq!(
+            infer_adapter_from_cmd("/usr/local/bin/agy"),
+            WorkerAdapterKind::Antigravity
+        );
+        assert_eq!(
+            infer_adapter_from_cmd("antigravity"),
+            WorkerAdapterKind::Antigravity
+        );
+        let cfg = worker_preset_config(WorkerAdapterKind::Antigravity, None);
+        assert_eq!(cfg.cmd, "agy");
+        assert!(cfg.args.is_empty());
+
+        let dir = std::env::temp_dir();
+        let launch = AntigravityAdapter
+            .prepare_launch(
+                &cfg,
+                "Summarize repo",
+                &dir,
+                Some("http://127.0.0.1:18201/v1"),
+                Some(("http://127.0.0.1:18201/mcp", "tok-agy")),
+                Some("275a1100-c9aa-440c-b48f-ab180eeed468"),
+            )
+            .unwrap();
+        assert!(launch.stdin_prompt.is_none());
+        assert!(!launch
+            .env_overrides
+            .iter()
+            .any(|(k, _)| k == "OPENAI_BASE_URL"));
+        assert!(launch
+            .env_overrides
+            .iter()
+            .any(|(k, v)| k == "KVDIVE_MCP_URL" && v == "http://127.0.0.1:18201/mcp"));
+        assert_eq!(
+            launch.args,
+            vec![
+                "--output-format",
+                "stream-json",
+                "--disable-slash-commands",
+                "--dangerously-skip-permissions",
+                "--resume",
+                "275a1100-c9aa-440c-b48f-ab180eeed468",
+                "--print",
+                "Summarize repo",
+            ]
+        );
+
+        // Golden fixture verbatim from live `agy 1.5.32 --output-format stream-json`
+        let lines = vec![
+            r#"{"event":"init","conversation_id":"275a1100-c9aa-440c-b48f-ab180eeed468","init":{"cwd":"/tmp","tools":["read_file","write_file"]}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"275a1100-c9aa-440c-b48f-ab180eeed468","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"/tmp/out.md"}}}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"275a1100-c9aa-440c-b48f-ab180eeed468","step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","output":"wrote 12 bytes"}}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"275a1100-c9aa-440c-b48f-ab180eeed468","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ZEBRA-9"}}"#.to_string(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"275a1100-c9aa-440c-b48f-ab180eeed468","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":2316,"output_tokens":50,"cache_read_tokens":36553}}}"#.to_string(),
+            r#"{"event":"result","result":{"conversation_id":"275a1100-c9aa-440c-b48f-ab180eeed468","status":"SUCCESS","response":"ZEBRA-9\n","usage":{"input_tokens":40915,"output_tokens":301,"cache_read_tokens":57619}}}"#.to_string(),
+        ];
+        let mut events = Vec::new();
+        for l in &lines {
+            events.extend(AntigravityAdapter.parse_stream_line(l));
+        }
+        assert!(events.contains(&WorkerEvent::SessionId {
+            id: "275a1100-c9aa-440c-b48f-ab180eeed468".into()
+        }));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::ToolCall {
+                name,
+                summary,
+                is_productive: true,
+                ..
+            } if name == "write_file" && summary.contains("/tmp/out.md")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::ToolResult { ok: true, .. }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Usage {
+                cache_read_tokens: 36553,
+                ..
+            }
+        )));
+        assert_eq!(AntigravityAdapter.extract_summary(&lines, &[]), "ZEBRA-9");
+    }
+
+    #[test]
+    fn capability_manifest_covers_every_first_class_slow_brain() {
+        for kind in [
+            WorkerAdapterKind::Dsh,
+            WorkerAdapterKind::ClaudeCode,
+            WorkerAdapterKind::Codex,
+            WorkerAdapterKind::Antigravity,
+            WorkerAdapterKind::OpenCode,
+        ] {
+            let caps = adapter_capabilities(kind);
+            assert_eq!(caps.kind, kind);
+            assert!(caps.supports_resume, "{:?} must support resume", kind);
+            assert!(caps.streaming_events, "{:?} must stream events", kind);
+            assert!(!caps.default_binary.is_empty());
+        }
+        assert!(!adapter_capabilities(WorkerAdapterKind::Generic).supports_resume);
     }
 }

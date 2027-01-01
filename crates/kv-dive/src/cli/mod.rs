@@ -116,7 +116,7 @@ pub enum CliCommand {
         /// Optional API key (stored via Windows DPAPI or Linux chmod 0600)
         #[arg(long)]
         api_key: Option<String>,
-        /// Optional slow-brain CLI adapter preset: claude-code, codex, opencode, dsh
+        /// Optional slow-brain CLI adapter preset: claude-code, codex, antigravity, opencode, dsh
         #[arg(long)]
         worker: Option<String>,
         /// Optional high-accuracy cloud/Omni or local ASR preset: dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, sensevoice
