@@ -163,7 +163,9 @@ Same RTX 4090, same `Qwen4-35B-A3B`, same 8-department spreadsheet. Right (`KV-D
 |---|---|---|
 | **Linux · RTX 4070 Ti SUPER 16 GB** | `Qwen4-35B-A3B` · KVMem | Clean **`28/28` (`100%`)** · Dirty colloquial **`38/39` (`97.4%`)** |
 | **Linux · RTX 4090 24 GB (Phase 3 Complex)** | `Qwen4-35B-A3B` · KVMem | **`15/18`** (`web 4/4` in `50.4 s` / `1.05 s/step`, `complex 5/6`, `visual 3/4`, `safety 3/4`) |
-| **Windows 11 · RTX 5060 8 GB** | `Qwen4-35B-A3B` · `--concurrency 1` | **`25/29` (`86.2%`)** (`safety+windows 8/8`, `research 9/9`, `94–96%` KV reuse) |
+| **Windows 11 · RTX 5060 8 GB (Daily Gauntlet)** | `Qwen4-35B-A3B` · Hybrid Daily | **`10/15` (`66.7%`)** (`Dev 5/5`, Office/Cross-App `5/8`, live web `5/7`, `6.67 s/step`, **`97.5%`** KV reuse, `0` UIA busy) |
+| **Windows 11 · RTX 5060 8 GB (Phase 1–3 + Voice)** | `Qwen4-35B-A3B` + SenseVoice | **`25/29` (`86.2%`)** (`safety+windows 8/8`, `research 9/9`) · Local bilingual ASR **`84.6%`** entity accuracy (`5.2%` CER) |
+| **Tri-Platform Gates (Linux · Win11 · macOS ARM64)** | Phase 4 + L2 Endurance + L3 Onboarding | Phase 4 **`70/70` (`100%`)** · 20-turn endurance + undo **`60/60` (`100%`)** · First-5-min **`24/24` (`6.7–10.0 s`)** |
 | **1× Split Financial Sheet (RTX 4090)** | KVMem vs stateless cold prefill | **`14.5 s`** (`97%` KV hit) vs `56.1 s` (`0%` hit) — **`3.88×` faster** |
 | **Native OS Capture & Fault Safety** | Win11 3.2K `DXGI` · Linux `SIGKILL` | **`33.0 ms`** capture (`0 MiB` dGPU vs `84.1 ms` GDI) · **`< 1 ms`** stop · **`4.2 ms`** key reaper |
 

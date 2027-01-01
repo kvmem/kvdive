@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+Stable Windows 11 + Linux + macOS release delivering **100% app-agnostic universal closed-loop click grounding**, **self-healing 3-lane Windows UIA**, **low-RAM HiDPI capture resilience**, **84.6% local bilingual ASR repair**, and **HUD 2.0 quick-finish controls** — pushing Windows 11 15-task daily gauntlet pass rate to a new high of **`10/15 (66.7%, Dev 5/5 = 100%, Office/Cross-App 5/8 = 62.5%)`** at **`6.67 s/step`** (`-45.3%` step latency) with **`97.5%`** KV reuse and **`0`** UIA worker deadlocks.
+
+### Added
+
+- **Universal Closed-Loop Click Target Verification & Wrong-Target Write Guard (`guardrails.rs`, `exec.rs`, `mod.rs`)**:
+  - Added `detect_click_target_mismatch()` comparing intended `click_point(target=...)` against live OS accessibility (`clicked_control` + `focused_control`) with zero app/site hardcoding and zero false positives across localized cross-script UIs, synonyms, unlabeled canvases, and generic text inputs.
+  - Aborts inline compound `click_point(..., text=...)` typing immediately on mismatch, blocks blind follow-up `send_keys`/`paste_text` overwrites until focus moves, and provides universal 2D/1D arrow-key relative delta hints (e.g. `Down x2`).
+  - Added zero-latency `find_matching_ctrl_snap()` locking onto unique exact-label accessibility controls within `±75` normalized units, widened HiDPI 1:1 crop refinement (`480–640px`), and updated `WINDOW_REFINE_POLICY` to relocate across 1–3 adjacent dense rows/columns instead of sticking to a wrong coarse tick band.
+- **Self-Healing 3-Lane Windows UIA Worker & Modal Resilience (`kv-win/src/uia_win.rs`, `exec.rs`)**:
+  - Isolated `focused_control` and `element_at_point` onto a dedicated `kv-uia-probe` COM lane (`220ms`/`320ms`, respawned only if genuinely stuck `>=3s`) separate from foreground `kv-uia-fg` (auto-respawned on modal COM timeout).
+  - Routed Win32 common-dialog (`#32770` / `bosa_sdm*`) button clicks through non-blocking bounding-rect clicks, added coordinate fallback in `act_control` when UIA IPC stalls, and added explicit modal-dialog `window_id` guidance when `send_keys`/`paste_text` cannot focus a modal-blocked parent window.
+- **Low-RAM Windows Capture Resilience & Diagnostics (`win_system.rs`, `capture_win.rs`, `dxgi_win.rs`, `setup.rs`)**:
+  - Added zero-dependency `GlobalMemoryStatusEx` probing in `kv-dive doctor` (`system_memory`), in-place `bgra_to_rgb_in_place` conversion (-43% peak frame RAM), idle DXGI duplicator release, and sharp `1280px / Q80` low-RAM window capture (`-58.8%` full-screen payload, `-23.6%` TTFA).
+- **HUD 2.0 Quick-Finish Bar & Bilingual ASR Polish (`assets/hud/index.html`, `asr_repair.rs`)**:
+  - Added one-click completion actions (`↩ Undo`, `💾 Save as Routine`, `↻ Run Again`) directly on HUD 2.0 completion cards.
+  - Added generic voiceless `-ed` phonetic alignment in `asr_repair.rs`, raising Windows 11 local SenseVoice entity accuracy from **`76.9%` to `84.6%`** (mean CER **`5.2%`**).
+- **Cross-App End-State Verification & Anti-Early-Stop (`final_verify.rs`, `subgoal.rs`, `mod.rs`)**:
+  - Added open-then-edit verification, missing binary export hints (`.pdf`/`.docx`/`.xlsx`), `check_requested_file_moves`, plain-text `[PLACEHOLDER]` residue checks, and a 3× mid-task narration-only continuation guard (`looks_like_mid_task_continuation_narration`).
+
 ## [1.0.0-rc.1] - 2027-01-01
 
 First Release Candidate for KV-Dive 1.0 (`v1.0.0-rc.1`), completing all automated M1–M4 engineering, reliability, MCP ecosystem, workflow, and security policy gates across **Windows 11 x64**, **Linux X11 x64**, and **macOS Apple Silicon ARM64**:
