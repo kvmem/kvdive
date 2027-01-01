@@ -64,7 +64,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -e "${BASH_SOURCE[0]:-}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 mkdir -p "$INSTALL_DIR"
 INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
 DEST_BIN="$INSTALL_DIR/kv-dive"
@@ -120,7 +123,7 @@ if [[ -n "$LOCAL_BINARY" ]]; then
   stop_running_kvdive
   backup_existing_bin
   install -m 0755 "$SRC_BIN" "$DEST_BIN"
-  if [[ -f "$SCRIPT_DIR/setup-linux.sh" ]]; then
+  if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/setup-linux.sh" ]]; then
     mkdir -p "$INSTALL_DIR/scripts"
     cp -f "$SCRIPT_DIR/setup-linux.sh" "$SETUP_SCRIPT"
     chmod +x "$SETUP_SCRIPT"
@@ -128,43 +131,26 @@ if [[ -n "$LOCAL_BINARY" ]]; then
   echo "[OK] Updated kv-dive from local build ($SRC_BIN)"
 else
   command -v curl >/dev/null 2>&1 || { echo "[ERR] curl is required for release downloads" >&2; exit 1; }
-  command -v python3 >/dev/null 2>&1 || { echo "[ERR] python3 is required to parse GitHub release metadata" >&2; exit 1; }
   command -v tar >/dev/null 2>&1 || { echo "[ERR] tar is required to unpack release archives" >&2; exit 1; }
 
-  if [[ "$TAG" == "latest" ]]; then
-    API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  else
-    API_URL="https://api.github.com/repos/${REPO}/releases/tags/${TAG}"
-  fi
-
-  echo "[CHECK] Querying release metadata: $API_URL"
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kvdive-install.XXXXXX")"
   trap 'rm -rf "$TMP_DIR"' EXIT
 
-  META_JSON="$TMP_DIR/release.json"
-  curl -fsSL --retry 2 --connect-timeout 15 -H "User-Agent: kv-dive-linux-installer" "$API_URL" -o "$META_JSON"
+  if [[ "$TAG" == "latest" ]]; then
+    echo "[CHECK] Resolving latest release tag from https://github.com/${REPO}/releases/latest"
+    FINAL_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' --retry 2 --connect-timeout 15 "https://github.com/${REPO}/releases/latest")"
+    REL_TAG="${FINAL_URL##*/}"
+    if [[ -z "$REL_TAG" || "$REL_TAG" == "latest" || "$REL_TAG" == "releases" ]]; then
+      echo "[ERR] Failed to resolve latest release tag (got '$FINAL_URL'). Pass --tag vX.Y.Z explicitly." >&2
+      exit 1
+    fi
+  else
+    REL_TAG="$TAG"
+  fi
 
-  readarray -t ASSET_INFO < <(python3 - "$META_JSON" <<'PY'
-import json, re, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    rel = json.load(f)
-tag = rel.get("tag_name", "unknown")
-assets = rel.get("assets", [])
-tar_asset = next((a for a in assets if re.match(r"^kv-dive-.*-linux-x86_64\.tar\.gz$", a.get("name", ""))), None)
-if not tar_asset:
-    sys.exit(f"No Linux x86_64 .tar.gz asset found in release {tag}")
-sums_asset = next((a for a in assets if a.get("name") == "SHA256SUMS.txt"), None)
-print(tag)
-print(tar_asset["name"])
-print(tar_asset["browser_download_url"])
-print(sums_asset["browser_download_url"] if sums_asset else "")
-PY
-  )
-
-  REL_TAG="${ASSET_INFO[0]}"
-  TAR_NAME="${ASSET_INFO[1]}"
-  TAR_URL="${ASSET_INFO[2]}"
-  SUMS_URL="${ASSET_INFO[3]:-}"
+  TAR_NAME="kv-dive-${REL_TAG}-linux-x86_64.tar.gz"
+  TAR_URL="https://github.com/${REPO}/releases/download/${REL_TAG}/${TAR_NAME}"
+  SUMS_URL="https://github.com/${REPO}/releases/download/${REL_TAG}/SHA256SUMS.txt"
   TAR_PATH="$TMP_DIR/$TAR_NAME"
 
   echo "[DL] ${TAR_NAME} (${REL_TAG})..."

@@ -57,43 +57,69 @@ if ($LocalBinary) {
     Copy-Item -Path $destExe -Destination "$destExe.bak" -Force
   }
   Copy-Item -Path $srcBin -Destination $destExe -Force
-  $localSetup = Join-Path $PSScriptRoot "setup-win.ps1"
-  if (Test-Path $localSetup) {
-    New-Item -ItemType Directory -Path (Join-Path $InstallDir "scripts") -Force | Out-Null
-    Copy-Item -Path $localSetup -Destination $setupScript -Force
+  if ($PSScriptRoot) {
+    $localSetup = Join-Path $PSScriptRoot "setup-win.ps1"
+    if (Test-Path $localSetup) {
+      New-Item -ItemType Directory -Path (Join-Path $InstallDir "scripts") -Force | Out-Null
+      Copy-Item -Path $localSetup -Destination $setupScript -Force
+    }
   }
   Write-Host "[OK] Updated kv-dive.exe from local build ($srcBin)" -ForegroundColor Green
 } else {
-  $apiUrl = if ($Tag -eq "latest") {
-    "https://api.github.com/repos/$Repo/releases/latest"
+  if ($Tag -eq "latest") {
+    Write-Host "[CHECK] Resolving latest release tag from https://github.com/$Repo/releases/latest" -ForegroundColor Yellow
+    $relTag = ""
+    if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+      $finalUrl = (& curl.exe -fsSL -o NUL -w "%{url_effective}" --retry 2 --connect-timeout 15 "https://github.com/$Repo/releases/latest")
+      if ($LASTEXITCODE -eq 0 -and $finalUrl) {
+        $relTag = ($finalUrl.TrimEnd('/') -split '/')[-1]
+      }
+    }
+    if (-not $relTag -or $relTag -eq "latest" -or $relTag -eq "releases") {
+      $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+      $req.UserAgent = "kv-dive-win-installer"
+      $req.Timeout = 15000
+      $req.AllowAutoRedirect = $true
+      $resp = $req.GetResponse()
+      try {
+        $relTag = ($resp.ResponseUri.AbsoluteUri.TrimEnd('/') -split '/')[-1]
+      } finally {
+        $resp.Close()
+      }
+    }
+    if (-not $relTag -or $relTag -eq "latest" -or $relTag -eq "releases") {
+      throw "Failed to resolve latest release tag. Pass -Tag vX.Y.Z explicitly."
+    }
   } else {
-    "https://api.github.com/repos/$Repo/releases/tags/$Tag"
+    $relTag = $Tag
   }
-  Write-Host "[CHECK] Querying release metadata: $apiUrl" -ForegroundColor Yellow
-  $headers = @{ "User-Agent" = "kv-dive-win-installer" }
-  $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 25
-  $zipAsset = $release.assets | Where-Object { $_.name -match '^kv-dive-.*-windows-x86_64\.zip$' } | Select-Object -First 1
-  if (-not $zipAsset) {
-    throw "No Windows x86_64 release zip found in release $($release.tag_name)"
-  }
-  $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+
+  $zipName = "kv-dive-$relTag-windows-x86_64.zip"
+  $zipUrl = "https://github.com/$Repo/releases/download/$relTag/$zipName"
+  $sumsUrl = "https://github.com/$Repo/releases/download/$relTag/SHA256SUMS.txt"
 
   $tmpDir = Join-Path $env:TEMP ("kvdive-install-" + [Guid]::NewGuid().ToString("N"))
   New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
   try {
-    $zipPath = Join-Path $tmpDir $zipAsset.name
-    Write-Host "[DL] $($zipAsset.name) ($($release.tag_name))..." -ForegroundColor Yellow
+    $zipPath = Join-Path $tmpDir $zipName
+    Write-Host "[DL] $zipName ($relTag)..." -ForegroundColor Yellow
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-      & curl.exe -fL --retry 2 --connect-timeout 15 --progress-bar -o $zipPath $zipAsset.browser_download_url
+      & curl.exe -fL --retry 2 --connect-timeout 15 --progress-bar -o $zipPath $zipUrl
       if ($LASTEXITCODE -ne 0) { throw "Download failed with exit code $LASTEXITCODE" }
     } else {
-      Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -UseBasicParsing -TimeoutSec 180
+      Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 180
     }
 
-    if ($sumsAsset) {
-      $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
-      Invoke-WebRequest -Uri $sumsAsset.browser_download_url -OutFile $sumsPath -UseBasicParsing -TimeoutSec 30
-      $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match ([regex]::Escape($zipAsset.name)) } | Select-Object -First 1
+    $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
+    $sumsOk = $false
+    try {
+      Invoke-WebRequest -Uri $sumsUrl -OutFile $sumsPath -UseBasicParsing -TimeoutSec 30
+      $sumsOk = $true
+    } catch {
+      $sumsOk = $false
+    }
+    if ($sumsOk -and (Test-Path $sumsPath)) {
+      $expectedLine = Get-Content $sumsPath | Where-Object { $_ -match ([regex]::Escape($zipName)) } | Select-Object -First 1
       if ($expectedLine) {
         $expectedHash = ($expectedLine.Trim() -split '\s+')[0].ToLowerInvariant()
         $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -120,7 +146,7 @@ if ($LocalBinary) {
       if ($item.Name -ieq "audio") { continue }
       Copy-Item -Path $item.FullName -Destination (Join-Path $InstallDir $item.Name) -Recurse -Force
     }
-    Write-Host "[OK] Installed $($release.tag_name) into $InstallDir" -ForegroundColor Green
+    Write-Host "[OK] Installed $relTag into $InstallDir" -ForegroundColor Green
   } finally {
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
   }
