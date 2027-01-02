@@ -900,6 +900,7 @@ pub struct AgentSession {
     saved_window_shot_soft_ttl_override: Option<Duration>,
     system_audio: Option<Arc<dyn SystemAudioProvider>>,
     last_sys_audio_seq: u64,
+    screen_memory: Arc<crate::planner::screen_memory::ScreenMemoryStore>,
 }
 
 impl Default for AgentSession {
@@ -923,6 +924,9 @@ impl AgentSession {
             saved_window_shot_soft_ttl_override: None,
             system_audio: None,
             last_sys_audio_seq: 0,
+            screen_memory: Arc::new(crate::planner::screen_memory::ScreenMemoryStore::new(
+                crate::planner::screen_memory::ScreenMemoryConfig::from_env(),
+            )),
         }
     }
 
@@ -1840,6 +1844,12 @@ impl AgentSession {
                 });
                 last_visual_win = focused.cloned();
             }
+            if let Some(fw) = focused {
+                if backend.available_memory_mb().is_none_or(|mb| mb >= 512) {
+                    self.screen_memory
+                        .record_data_url(fw, &pv.data_url, "turn_start", None);
+                }
+            }
             let mut parts = vec![
                 json!({"type": "text", "text": task_msg}),
                 json!({"type": "image_url", "image_url": {"url": pv.data_url}}),
@@ -2188,7 +2198,11 @@ impl AgentSession {
             let is_adaptive_short_step = think_plan.consumed_adaptive_slot;
             let mut used_kv: &KvMemClient = active_kv;
             let mut executed_tier = tier_decision.tier;
+            let low_ram_shed = backend
+                .available_memory_mb()
+                .is_some_and(|mb| mb < 640);
             let watch_target_opt: Option<WindowInfo> = if motion_cfg.enabled
+                && !low_ram_shed
                 && include_vision
                 && took_screenshot_this_turn
                 && (motion_cfg.force_all_windows || visual_only_window)
@@ -2719,6 +2733,7 @@ impl AgentSession {
                 let batch_n = res.tool_calls.len();
                 telemetry.observe(format!("并行读取 {} 项信息…", batch_n));
                 let sys_audio_arc = self.system_audio.clone();
+                let screen_mem_arc = self.screen_memory.clone();
                 let futs = res.tool_calls.iter().map(|tc| {
                     let cwd = default_cwd.as_deref();
                     let open_docs = &open_doc_paths;
@@ -2735,6 +2750,7 @@ impl AgentSession {
                         (had_prior_turn_history || handoff.is_some()) && !took_screenshot_this_turn;
                     let cancel_c = cancel.clone();
                     let sys_audio_c = sys_audio_arc.clone();
+                    let screen_mem_c = screen_mem_arc.clone();
                     async move {
                         let t0 = Instant::now();
                         let (out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
@@ -2772,6 +2788,7 @@ impl AgentSession {
                                     None,
                                     None,
                                     sys_audio_c.as_deref(),
+                                    Some(screen_mem_c.as_ref()),
                                 ))
                                 .await
                             }
@@ -3041,8 +3058,19 @@ impl AgentSession {
                         {
                             self.visual_dirty = None;
                         }
+                        if tc.name == "recall_screen" && !is_err {
+                            img_caption = "[RECALLED HISTORICAL SCREENSHOT — read-only memory snapshot from earlier in this session; NOT the current live desktop]".to_string();
+                        }
                         if img_caption.starts_with("[LIVE ") {
                             shot_taken_after_last_action = true;
+                        }
+                        if img_caption.starts_with("[LIVE SCREENSHOT")
+                            && backend.available_memory_mb().is_none_or(|mb| mb >= 512)
+                        {
+                            if let Some(ref lw) = last_visual_win {
+                                self.screen_memory
+                                    .record_data_url(lw, &model_img, &tc.name, None);
+                            }
                         }
                         pending_images.push(PendingImage {
                             url: model_img,
@@ -3716,6 +3744,7 @@ impl AgentSession {
                                         Some(&mut tool_win_trace),
                                         Some(&mut step_observe_motion),
                                         self.system_audio.as_deref(),
+                                        Some(self.screen_memory.as_ref()),
                                     ))
                                     .await
                                 }
@@ -6300,8 +6329,24 @@ impl AgentSession {
                         batch_recovery_cues.push(hit.cue);
                     }
                     if let Some(img) = img_opt {
+                        if tc.name == "recall_screen" && !is_err {
+                            img_caption = "[RECALLED HISTORICAL SCREENSHOT — read-only memory snapshot from earlier in this session; NOT the current live desktop]".to_string();
+                        }
                         if img_caption.starts_with("[LIVE ") {
                             shot_taken_after_last_action = true;
+                        }
+                        if img_caption.starts_with("[LIVE SCREENSHOT")
+                            && backend.available_memory_mb().is_none_or(|mb| mb >= 512)
+                        {
+                            let mem_win = full_window_meta
+                                .as_ref()
+                                .map(|(w, _, _)| w)
+                                .or(last_visual_win.as_ref())
+                                .or(captured_window.as_ref());
+                            if let Some(mw) = mem_win {
+                                self.screen_memory
+                                    .record_data_url(mw, &img, &tc.name, None);
+                            }
                         }
                         if matches!(tc.name.as_str(), "screenshot" | "zoom_region") && !is_err {
                             took_screenshot_this_turn = true;
@@ -7984,6 +8029,8 @@ fn is_parallel_readonly_tool(name: &str) -> bool {
             | "calc"
             | "list_windows"
             | "inspect_dom"
+            | "recall_screen"
+            | "highlight_screen"
     )
 }
 

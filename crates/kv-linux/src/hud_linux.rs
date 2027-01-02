@@ -1620,14 +1620,20 @@ Gtk.main()
                                             let _ = conn.destroy_window(old);
                                         }
                                         if let Ok(hw) = conn.generate_id() {
-                                            let w_px = h.width.unwrap_or(36).clamp(36, 260) as u16;
-                                            let h_px = h.height.unwrap_or(36).clamp(28, 120) as u16;
+                                            let (max_w, max_h) = if h.style == HaloStyle::Annotate {
+                                                (720, 420)
+                                            } else {
+                                                (260, 120)
+                                            };
+                                            let w_px = h.width.unwrap_or(36).clamp(36, max_w) as u16;
+                                            let h_px = h.height.unwrap_or(36).clamp(28, max_h) as u16;
                                             let t = 3u16;
                                             let hx = (h.x - (w_px as i32 / 2)).max(0) as i16;
                                             let hy = (h.y - (h_px as i32 / 2)).max(0) as i16;
                                             let color = match h.style {
                                                 HaloStyle::Risky => 0xD94E28,
                                                 HaloStyle::Preview => 0x38BDF8,
+                                                HaloStyle::Annotate => 0x06B6D4,
                                                 HaloStyle::Click => 0x10B981,
                                             };
                                             let aux = CreateWindowAux::new()
@@ -1696,6 +1702,7 @@ Gtk.main()
                                                 let _ = conn.flush();
                                                 let dur_ms = match h.style {
                                                     HaloStyle::Risky => 12_000,
+                                                    HaloStyle::Annotate => 3_600,
                                                     HaloStyle::Preview => 500,
                                                     HaloStyle::Click => 260,
                                                 };

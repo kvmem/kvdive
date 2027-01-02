@@ -17747,3 +17747,97 @@ async fn e2e_system_audio_passive_transcript_and_listen_tool() {
         "expected listen_system_audio transcript in tool receipt"
     );
 }
+
+#[tokio::test]
+async fn e2e_recall_screen_and_highlight_screen_zero_click() {
+    use kv_core::types::HaloStyle;
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        // Turn 1: capture screenshot of Dashboard window (recorded into screen_memory)
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_shot".into(),
+            "screenshot".into(),
+            json!({}),
+        )]),
+        MockReply::Content("已查看监控面板。".into()),
+        // Turn 2 (after switching to Notes): recall_screen + zero-click highlight_screen
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![
+            (
+                "tc_recall".into(),
+                "recall_screen".into(),
+                json!({"minutes_ago": 10, "query": "Release Dashboard"}),
+            ),
+            (
+                "tc_hl".into(),
+                "highlight_screen".into(),
+                json!({"x1": 700, "y1": 100, "x2": 900, "y2": 200, "label": "导出按钮"}),
+            ),
+        ]),
+        MockReply::Content("已调出之前的监控面板截图并在屏幕上圈出导出按钮。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Release Dashboard v0.7")],
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = true;
+    cfg.compact_enabled = false;
+    cfg.visual_enabled = true;
+    let engine = DesktopEngine::new(backend.clone(), cfg);
+
+    let out1 = engine.run("先看一眼当前页面").await;
+    assert_eq!(out1.route, "delegate->agent");
+
+    // Switch foreground window to a different app before Turn 2.
+    {
+        let mut st = backend.st.lock().unwrap();
+        st.windows = vec![WindowInfo {
+            id: "w_notes".into(),
+            pid: 99,
+            exe: "notes.exe".into(),
+            name: "Notes".into(),
+            title: "Meeting Notes".into(),
+            active: true,
+            bounds: Some("100,50,1100,1050".into()),
+            ..Default::default()
+        }];
+    }
+
+    let out2 = engine.run("帮我回忆一下刚才监控面板，顺便把右上角导出按钮圈出来别点").await;
+    assert_eq!(out2.route, "delegate->agent");
+    assert!(out2.reply.contains("导出按钮"), "reply={}", out2.reply);
+
+    // Zero clicks/keys injected (only read-only screenshot captures), exact Annotate halo emitted at (900, 200)
+    let st = backend.st.lock().unwrap();
+    assert!(
+        st.actions
+            .iter()
+            .all(|a| a.starts_with("cap_win:") || a.starts_with("uia:"))
+            && st.screen_clicks.is_empty(),
+        "highlight_screen must be strictly zero-click, got actions={:?}",
+        st.actions
+    );
+    let hl = st
+        .halos
+        .iter()
+        .find(|h| h.style == HaloStyle::Annotate)
+        .expect("expected HaloStyle::Annotate emitted by highlight_screen");
+    assert_eq!((hl.x, hl.y), (900, 200));
+    assert_eq!(hl.width, Some(200));
+    assert_eq!(hl.height, Some(100));
+    assert_eq!(hl.label, "导出按钮");
+
+    // Verify recall_screen returned the historical frame and marked it as RECALLED (not LIVE)
+    let reqs = rec.lock().unwrap();
+    let last_msgs_str = serde_json::to_string(&reqs.last().unwrap().body["messages"]).unwrap();
+    assert!(
+        last_msgs_str.contains("Release Dashboard v0.7")
+            && last_msgs_str.contains("[RECALLED HISTORICAL SCREENSHOT"),
+        "expected recalled historical screenshot caption in Turn 2 messages"
+    );
+}

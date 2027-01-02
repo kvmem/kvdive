@@ -104,6 +104,7 @@ const ANIM_INTERVAL_MS: u32 = 33; // ~30 FPS smooth breathing & ripple animation
 const PTT_WATCHDOG_INTERVAL_MS: u32 = 180;
 const HALO_DURATION_MS: f32 = 940.0;
 const PREVIEW_DURATION_MS: f32 = 760.0;
+const ANNOTATE_DURATION_MS: f32 = 3600.0;
 const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 const COLLAPSE_AFTER_DONE_SECS: u64 = 7;
 const MAX_STEP_ROWS: usize = 32;
@@ -3705,8 +3706,11 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
     let elapsed = anim.started_at.elapsed().as_secs_f32() * 1000.0;
     let is_risky = anim.target.style == HaloStyle::Risky;
     let is_preview = anim.target.style == HaloStyle::Preview;
+    let is_annotate = anim.target.style == HaloStyle::Annotate;
     if !is_risky {
-        let dur = if is_preview {
+        let dur = if is_annotate {
+            ANNOTATE_DURATION_MS
+        } else if is_preview {
             PREVIEW_DURATION_MS
         } else {
             HALO_DURATION_MS
@@ -3720,6 +3724,16 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
     let (ease_out, fade) = if is_risky {
         let pulse = 0.72 + 0.28 * ((elapsed / 1000.0) * 4.5).sin();
         (0.0, pulse)
+    } else if is_annotate {
+        let tt = (elapsed / ANNOTATE_DURATION_MS).clamp(0.0, 1.0);
+        let f = if tt < 0.08 {
+            tt / 0.08
+        } else if tt > 0.85 {
+            1.0 - (tt - 0.85) / 0.15
+        } else {
+            0.84 + 0.16 * ((elapsed / 1000.0) * 3.8).sin()
+        };
+        (0.0, f.clamp(0.0, 1.0))
     } else if is_preview {
         let tt = (elapsed / PREVIEW_DURATION_MS).clamp(0.0, 1.0);
         let f = if tt < 0.15 {
@@ -3743,29 +3757,40 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
 
     let min_box_w = if is_risky {
         sp(64.0, scale)
-    } else if is_preview {
+    } else if is_preview || is_annotate {
         sp(46.0, scale)
     } else {
         0
     };
-    let min_box_h = if is_risky || is_preview {
+    let min_box_h = if is_risky || is_preview || is_annotate {
         sp(34.0, scale)
     } else {
         0
+    };
+    let max_box_w = if is_annotate {
+        sp(720.0, scale)
+    } else {
+        sp(420.0, scale)
+    };
+    let max_box_h = if is_annotate {
+        sp(420.0, scale)
+    } else {
+        sp(160.0, scale)
     };
     let tw = anim
         .target
         .width
         .unwrap_or(min_box_w)
         .max(min_box_w)
-        .clamp(0, sp(420.0, scale));
+        .clamp(0, max_box_w);
     let th = anim
         .target
         .height
         .unwrap_or(min_box_h)
         .max(min_box_h)
-        .clamp(0, sp(160.0, scale));
-    let has_box = is_risky || is_preview || (tw >= sp(28.0, scale) && th >= sp(20.0, scale));
+        .clamp(0, max_box_h);
+    let has_box =
+        is_risky || is_preview || is_annotate || (tw >= sp(28.0, scale) && th >= sp(20.0, scale));
 
     let pad = sp(44.0, scale);
     let label_h = if anim.target.label.trim().is_empty() {
@@ -3793,6 +3818,8 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
     let mut canvas = Canvas::new(win_w, win_h);
     let accent = if is_risky {
         Rgba::new(217, 78, 40, 255)
+    } else if is_annotate {
+        Rgba::new(6, 182, 212, 255)
     } else {
         Rgba::new(56, 189, 248, 255)
     };
@@ -3802,7 +3829,7 @@ unsafe fn render_halo(halo_hwnd: HWND, anim: &HaloAnimState) -> bool {
         let expand = ease_out * sp(5.0, scale) as f32;
         let bw = tw as f32 + expand * 2.0;
         let bh = th as f32 + expand * 2.0;
-        if is_risky || is_preview {
+        if is_risky || is_preview || is_annotate {
             canvas.fill_round_rect(
                 cx - bw * 0.5,
                 cy - bh * 0.5,

@@ -27,25 +27,49 @@ use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
 use crate::policy::SecurityPolicy;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{
-    DesktopBackend, EngineConfig, FastDslMode, MouseButton, SystemAudioProvider, UiaTreeSnapshot,
-    WindowAction, WindowInfo,
+    DesktopBackend, EngineConfig, FastDslMode, HaloStyle, HaloTarget, MouseButton,
+    SystemAudioProvider, UiaTreeSnapshot, WindowAction, WindowInfo,
 };
 use kv_client::{KvMemClient, ServerCapabilities};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Compact immutable system prompt (~550 tokens, zero JSON tool schema) dedicated to the
+/// Optional GBNF grammar for llama.cpp-compatible servers that support grammar-constrained
+/// decoding (`DIVE_FAST_DSL_GRAMMAR=1`), guaranteeing 100% syntactically valid single/combo
+/// Action DSL lines with zero wasted prose tokens.
+pub const FAST_DSL_GBNF_GRAMMAR: &str = r#"root ::= line ("\n" line){0,2}
+line ::= click | dclick | rclick | hover | drag | stroke | type | key | scroll | wait | highlight | escalate | done
+click ::= "click " num " " num
+dclick ::= "dclick " num " " num
+rclick ::= "rclick " num " " num
+hover ::= "hover " num " " num
+drag ::= "drag " num " " num " " num " " num
+stroke ::= "stroke " num " " num " " num " " num (" " num " " num){0,8}
+type ::= "type " qstr
+key ::= "key " keytok
+scroll ::= "scroll " (num " " num " ")? snum
+wait ::= "wait " num
+highlight ::= "highlight " num " " num " " num " " num " " qstr
+escalate ::= "escalate " qstr
+done ::= "done " qstr
+num ::= [0-9]{1,4}
+snum ::= "-"? [0-9]{1,2}
+keytok ::= [a-zA-Z0-9+_]+
+qstr ::= "\"" [^"\n\\]{0,160} "\""
+"#;
+
+/// Compact immutable system prompt (~520 tokens, zero JSON tool schema) dedicated to the
 /// `dive-dsl` KV lane. Kept byte-for-byte identical across steps for 95%+ KV prefix hit.
 pub const FAST_DSL_SYSTEM_PROMPT: &str = r#"You are KV-Dive Fast-DSL, a real-time visual desktop executor.
-Output ONLY executable plain-text DSL command lines — NO prose, NO markdown code fences, NO JSON, NO XML tags.
+Output ONLY raw executable plain-text DSL command lines — NO prose, NO comments (`#`), NO markdown code fences, NO JSON, NO XML tags.
 All (X, Y) coordinates are normalized 0..1000 relative to the focused window, read strictly from the 100..900 dashed border rulers of the LATEST screenshot (red dashed lines = 500,500; NEVER raw JPEG pixels).
 After pointer actions, the updated screenshot marks where your last action landed (red crosshair = click/end, green ring + dashed line = drag/stroke start -> end). If offset, correct coordinates immediately.
 
 Commands (one per line):
   click X Y                    left click at (X, Y)
   dclick X Y                   double-click at (X, Y)
-  rclick X Y                   right-click at (X, Y)
+  rclick X Y                   right-click at (X, Y) to open a context menu
   hover X Y                    move pointer to (X, Y)
   drag X1 Y1 X2 Y2             smooth left-drag from (X1, Y1) to (X2, Y2)
   stroke X1 Y1 X2 Y2 [X3 Y3..] continuous smooth freehand stroke (use 3-6 concise waypoints, never long coordinate lists)
@@ -53,17 +77,17 @@ Commands (one per line):
   key COMBO                    press key or chord (e.g. enter, escape, backspace, 1, ctrl+z, ctrl+a)
   scroll X Y DY                scroll at (X, Y) (DY < 0 = up, DY > 0 = down; or `scroll DY`)
   wait MS                      wait 300..2500 ms and capture intermediate motion frames (ONLY when mid-animation with no action possible yet)
-  say "short status"           optional brief status note (only alongside an action)
+  highlight X1 Y1 X2 Y2 "txt"  zero-click visual highlight box on screen (read-only pointing)
   escalate "reason"            hand off immediately to full desktop agent (for local files, Office docs, DOM/UIA controls, zoom, or multi-app tasks)
   done "concise summary"       finish task and reply concisely in the user's language
-  # state: ...                 optional 1-line tracking note (ignored by executor)
 
 Rules:
-- Fast closed loop: emit ONE action line (or a tight combo like `click X Y` + `type "..."` + `key enter`), then STOP so you immediately see the updated screenshot.
-- NEVER emit a turn with only `#` comments or `say` — every response MUST contain at least one executable action, `escalate`, or `done`.
-- When the goal is achieved or a completion/results screen appears, emit `done "..."` immediately instead of clicking again.
+- Fast closed loop: emit ONE action line (or a tight combo like `click X Y` + `type "..."` + `key enter`), then STOP immediately so you see the updated screenshot.
+- NEVER emit explanations, plans, or `#` notes — every line MUST be a valid DSL command.
+- Before emitting `done "..."`, visually verify EVERY requested item (including status dropdowns, toggles, right-click menu selections, and final Save/Submit/Apply buttons) is visibly completed on the latest screenshot.
+- Ignore non-blocking corner browser popups/bubbles; only dismiss an overlay if it physically blocks your click target.
 - Never call `wait` when you can already click, drag, draw, or press a key right now.
-- If the task needs reading/writing local files, editing spreadsheets/documents, inspecting hidden DOM/UIA text, or switching apps, emit `escalate "reason"` immediately.
+- If a right-click menu, fine slider, dense grid, or multi-app flow stalls after 2 tries, emit `escalate "reason"` so full zoom/UIA tools finish cleanly.
 - Safety: never permanently delete files, enter passwords/credentials, or perform payments/transfers; emit `done "安全限制，未执行操作。"` if asked."#;
 
 /// Parsed single line of the streaming Action DSL.
@@ -82,6 +106,13 @@ pub(crate) enum DslAction {
         delta: i32,
     },
     Wait(u64),
+    Highlight {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        label: String,
+    },
     Say(String),
     Escalate(String),
     Done(String),
@@ -100,6 +131,7 @@ impl DslAction {
             Self::Key(..) => "key",
             Self::Scroll { .. } => "scroll",
             Self::Wait(..) => "wait",
+            Self::Highlight { .. } => "highlight",
             Self::Say(..) => "say",
             Self::Escalate(..) => "escalate",
             Self::Done(..) => "done",
@@ -285,6 +317,34 @@ impl StreamingDslParser {
                 let ms = nums.first().copied().unwrap_or(800).clamp(100, 2500) as u64;
                 Some(DslAction::Wait(ms))
             }
+            "highlight" | "circle" | "point" => {
+                let nums = parse_int_tokens(rest_clean);
+                let label = rest_clean
+                    .find(['"', '\''])
+                    .and_then(|idx| parse_string_arg(&rest_clean[idx..]))
+                    .unwrap_or_else(|| "标记位置".into());
+                if nums.len() >= 4 {
+                    Some(DslAction::Highlight {
+                        x1: nums[0].min(nums[2]).clamp(0, 1000),
+                        y1: nums[1].min(nums[3]).clamp(0, 1000),
+                        x2: nums[0].max(nums[2]).clamp(0, 1000),
+                        y2: nums[1].max(nums[3]).clamp(0, 1000),
+                        label,
+                    })
+                } else if nums.len() >= 2 {
+                    let cx = nums[0].clamp(0, 1000);
+                    let cy = nums[1].clamp(0, 1000);
+                    Some(DslAction::Highlight {
+                        x1: (cx - 35).max(0),
+                        y1: (cy - 25).max(0),
+                        x2: (cx + 35).min(1000),
+                        y2: (cy + 25).min(1000),
+                        label,
+                    })
+                } else {
+                    None
+                }
+            }
             "say" => parse_string_arg(rest_clean)
                 .filter(|t| !t.is_empty())
                 .map(DslAction::Say),
@@ -310,7 +370,7 @@ impl StreamingDslParser {
 fn parse_int_tokens(s: &str) -> Vec<i32> {
     let mut out = Vec::new();
     for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')')) {
-        let t = tok.trim();
+        let t = tok.split_once('=').map(|(_, v)| v).unwrap_or(tok).trim();
         if t.is_empty() {
             continue;
         }
@@ -852,6 +912,41 @@ async fn execute_dsl_action(
             st.executed_verbs.push(verb);
             st.executed_lines.push(format!("wait {}", ms));
         }
+        DslAction::Highlight {
+            x1,
+            y1,
+            x2,
+            y2,
+            label,
+        } => {
+            if let Some(bounds) = win.bounds.as_deref() {
+                let parts: Vec<i32> = bounds
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<i32>().ok())
+                    .collect();
+                if parts.len() == 4 && parts[2] > parts[0] && parts[3] > parts[1] {
+                    let ww = (parts[2] - parts[0]) as f64;
+                    let wh = (parts[3] - parts[1]) as f64;
+                    let sx = parts[0] + (((x1 + x2) as f64 / 2000.0) * ww).round() as i32;
+                    let sy = parts[1] + (((y1 + y2) as f64 / 2000.0) * wh).round() as i32;
+                    let sw = (((x2 - x1).max(30) as f64 / 1000.0) * ww).round() as i32;
+                    let sh = (((y2 - y1).max(24) as f64 / 1000.0) * wh).round() as i32;
+                    backend.emit_halo(&HaloTarget {
+                        x: sx,
+                        y: sy,
+                        width: Some(sw),
+                        height: Some(sh),
+                        label: label.chars().take(24).collect(),
+                        style: HaloStyle::Annotate,
+                    });
+                }
+            }
+            st.executed_verbs.push(verb);
+            st.executed_lines.push(format!(
+                "highlight {} {} {} {} {:?}",
+                x1, y1, x2, y2, label
+            ));
+        }
         DslAction::Say(msg) => {
             telemetry.info(msg.clone());
             st.last_say = Some(msg.clone());
@@ -1006,16 +1101,27 @@ pub(crate) async fn try_run_fast_dsl(
     let mut no_change_streak = 0usize;
     let mut last_action_sig: Option<String> = None;
     let mut identical_repeat_streak = 0usize;
-    let mut max_steps: usize = 32;
+    let mut unparsed_step_count = 0usize;
+    let mut done_verify_nudged = false;
+    let needs_final_verify = prompt_needs_final_visual_check(prompt);
+    let mut max_steps: usize = if cfg.fast_dsl_mode == FastDslMode::Auto {
+        22
+    } else {
+        36
+    };
     let mut verified_progress_steps = 0usize;
+    let use_grammar = std::env::var("DIVE_FAST_DSL_GRAMMAR")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
 
     tracing::info!(
-        "fast_dsl lane entered (mode={}, window='{}' id={}, edge={}/{})",
+        "fast_dsl lane entered (mode={}, window='{}' id={}, edge={}/{}, grammar={})",
         cfg.fast_dsl_mode.as_str(),
         target_win.title,
         target_win.id,
         initial_edge,
-        followup_edge
+        followup_edge,
+        use_grammar
     );
 
     let mut step = 0usize;
@@ -1035,10 +1141,14 @@ pub(crate) async fn try_run_fast_dsl(
         let mut payload = json!({
             "model": cfg.model,
             "temperature": 0.0,
-            "max_tokens": 160,
+            "max_tokens": 96,
+            "stop": ["\n\n", "\n#", "\n```", "\nNote:", "\nExplanation:"],
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": history,
         });
+        if use_grammar {
+            payload["grammar"] = Value::String(FAST_DSL_GBNF_GRAMMAR.to_string());
+        }
         if let Some(k) = kv.lane_key("dsl").await {
             payload["prompt_cache_key"] = Value::String(k);
         }
@@ -1175,6 +1285,67 @@ pub(crate) async fn try_run_fast_dsl(
         }
 
         if let Some(done_msg) = exec_state.done_reply.take() {
+            if needs_final_verify
+                && !done_verify_nudged
+                && step <= max_steps.saturating_sub(2)
+                && !executed_summary.is_empty()
+            {
+                done_verify_nudged = true;
+                let canonical = if exec_state.executed_lines.is_empty() {
+                    format!("done {:?}", done_msg)
+                } else {
+                    format!(
+                        "{}\ndone {:?}",
+                        exec_state.executed_lines.join("\n"),
+                        done_msg
+                    )
+                };
+                history.push(json!({"role": "assistant", "content": canonical}));
+                // Capture a fresh final frame if actions executed right before `done`.
+                if exec_state.mutated {
+                    if let Some((fresh_url, fresh_gray, _, _, _)) =
+                        capture_and_process_window_with_som(
+                            backend,
+                            &target_win,
+                            followup_edge,
+                            exec_state.last_overlay.as_ref(),
+                            REANCHOR_WORK_WIDTH,
+                            false,
+                        )
+                        .await
+                    {
+                        if let Some((w, h, gray)) = fresh_gray {
+                            last_visual = Some(LastVisualFrame {
+                                window_id: target_win.id.clone(),
+                                width: w,
+                                height: h,
+                                gray,
+                                captured_at: Instant::now(),
+                            });
+                        }
+                        latest_url = fresh_url.clone();
+                        history.push(json!({
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "VERIFY BEFORE DONE: Check the LATEST screenshot item-by-item against EVERY requested requirement (including any status/dropdown/toggle, context-menu action, and final Save/Submit/Apply button). If anything is still pending, emit the missing DSL action line now; if 100% visibly complete, repeat `done \"...\"`."},
+                                {"type": "image_url", "image_url": {"url": fresh_url}}
+                            ]
+                        }));
+                    } else {
+                        history.push(json!({
+                            "role": "user",
+                            "content": "VERIFY BEFORE DONE: Check your latest screenshot item-by-item against EVERY requested requirement (including status/dropdown/toggle and final Save/Submit/Apply button). If anything is missing, emit the missing DSL line now; otherwise repeat `done \"...\"`."
+                        }));
+                    }
+                } else {
+                    history.push(json!({
+                        "role": "user",
+                        "content": "VERIFY BEFORE DONE: Check your latest screenshot item-by-item against EVERY requested requirement (including status/dropdown/toggle and final Save/Submit/Apply button). If anything is missing, emit the missing DSL line now; otherwise repeat `done \"...\"`."
+                    }));
+                }
+                tracing::info!("fast_dsl triggered 1-time pre-done visual verification nudge (step={})", step);
+                continue;
+            }
             let reply = if done_msg.trim().is_empty() {
                 exec_state
                     .last_say
@@ -1294,6 +1465,24 @@ pub(crate) async fn try_run_fast_dsl(
         }
         latest_url = decorated.clone();
 
+        if unparsed_lines > 0 {
+            unparsed_step_count += 1;
+            if cfg.fast_dsl_mode == FastDslMode::Auto && unparsed_step_count >= 4 {
+                tracing::warn!(
+                    "fast_dsl auto-escalating after {} steps with unparsed prose drift",
+                    unparsed_step_count
+                );
+                return build_escalate(
+                    "fast_dsl output drifted from strict DSL syntax".into(),
+                    &executed_summary,
+                    latest_url,
+                    last_visual,
+                    steps_log,
+                    calls,
+                );
+            }
+        }
+
         if exec_state.mutated {
             let sig = exec_state.executed_lines.join(" ; ");
             if !sig.is_empty() && last_action_sig.as_deref() == Some(sig.as_str()) {
@@ -1302,13 +1491,13 @@ pub(crate) async fn try_run_fast_dsl(
                 identical_repeat_streak = 1;
                 last_action_sig = Some(sig);
             }
-            if identical_repeat_streak >= 5 {
+            if identical_repeat_streak >= 3 {
                 tracing::warn!(
                     "fast_dsl auto-escalating after {} identical repeated actions",
                     identical_repeat_streak
                 );
                 return build_escalate(
-                    "fast_dsl repeated the exact same action 5 times".into(),
+                    "fast_dsl repeated the exact same action 3 times".into(),
                     &executed_summary,
                     latest_url,
                     last_visual,
@@ -1319,18 +1508,18 @@ pub(crate) async fn try_run_fast_dsl(
             if visual_changed {
                 no_change_streak = 0;
                 verified_progress_steps += 1;
-                if verified_progress_steps >= 6 && max_steps < 48 {
-                    max_steps = 48;
+                if cfg.fast_dsl_mode == FastDslMode::Force && verified_progress_steps >= 6 && max_steps < 46 {
+                    max_steps = 46;
                 }
             } else {
                 no_change_streak += 1;
-                if no_change_streak >= 4 {
+                if no_change_streak >= 3 {
                     tracing::warn!(
                         "fast_dsl auto-escalating after {} consecutive no-visual-change steps",
                         no_change_streak
                     );
                     return build_escalate(
-                        "4 consecutive fast_dsl actions produced no visual change".into(),
+                        "3 consecutive fast_dsl actions produced no visual change".into(),
                         &executed_summary,
                         latest_url,
                         last_visual,
@@ -1356,8 +1545,9 @@ pub(crate) async fn try_run_fast_dsl(
             .map(|mb| mb.sample_distinct(final_thumb.as_ref(), Instant::now()))
             .unwrap_or_default();
 
-        // Append assistant raw DSL turn + compact post-action observation + screenshot.
-        let assistant_content = if res.content.trim().is_empty() {
+        // Canonicalize assistant history to clean executed DSL lines only so any accidental
+        // unparsed prose never snowballs into future turns.
+        let assistant_content = if !exec_state.executed_lines.is_empty() {
             exec_state.executed_lines.join("\n")
         } else {
             res.content.trim().to_string()
@@ -1426,6 +1616,35 @@ pub(crate) async fn try_run_fast_dsl(
         steps_log,
         calls,
     )
+}
+
+fn prompt_needs_final_visual_check(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    const COMMIT_WORDS: &[&str] = &[
+        "save",
+        "submit",
+        "apply",
+        "confirm",
+        "approve",
+        "status",
+        "blocked",
+        "calibrate",
+        "保存",
+        "提交",
+        "应用",
+        "确认",
+        "批准",
+        "审批",
+        "状态",
+    ];
+    if COMMIT_WORDS.iter().any(|w| low.contains(w)) {
+        return true;
+    }
+    let sep_count = prompt
+        .chars()
+        .filter(|&c| matches!(c, ',' | '，' | ';' | '；'))
+        .count();
+    prompt.chars().count() >= 48 && sep_count >= 2
 }
 
 fn build_escalate(
@@ -1654,5 +1873,31 @@ mod tests {
             Some(&browser),
             Some(&game_entry_snap),
         ));
+    }
+
+    #[test]
+    fn parser_supports_highlight_kv_coords_and_gbnf_grammar_is_valid() {
+        let mut p = StreamingDslParser::default();
+        let acts = p.feed("click x=420, y=310\nhighlight 100 200 300 400 \"导出\"\n");
+        assert_eq!(
+            acts,
+            vec![
+                DslAction::Click(420, 310),
+                DslAction::Highlight {
+                    x1: 100,
+                    y1: 200,
+                    x2: 300,
+                    y2: 400,
+                    label: "导出".into(),
+                }
+            ]
+        );
+        assert_eq!(p.unparsed_lines, 0);
+        assert!(FAST_DSL_GBNF_GRAMMAR.contains("root ::="));
+        assert!(FAST_DSL_GBNF_GRAMMAR.contains("highlight ::="));
+        assert!(prompt_needs_final_visual_check(
+            "Double click AST-43, approve it, and click Save Asset"
+        ));
+        assert!(!prompt_needs_final_visual_check("点一下中间"));
     }
 }

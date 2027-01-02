@@ -1518,6 +1518,7 @@ pub(super) async fn execute_agent_tool(
     mut trace: Option<&mut ToolWindowTrace>,
     motion_buf_out: Option<&mut Option<super::motion_buffer::MotionRingBuffer>>,
     system_audio: Option<&dyn crate::types::SystemAudioProvider>,
+    screen_memory: Option<&crate::planner::screen_memory::ScreenMemoryStore>,
 ) -> (String, Option<String>, bool) {
     if matches!(
         name,
@@ -2925,7 +2926,7 @@ pub(super) async fn execute_agent_tool(
             let mut saved_file_bytes: Option<u64> = None;
             if ok {
                 if is_save {
-                    for wait_ms in [150u64, 200, 250] {
+                    for wait_ms in [150u64, 200, 250, 300] {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         if let Some(aw) = backend
                             .list_windows(true, false)
@@ -3139,6 +3140,14 @@ pub(super) async fn execute_agent_tool(
                 if let Some(bytes) = saved_file_bytes {
                     receipt["saved_bytes"] = json!(bytes);
                 }
+            } else if ok && is_save && save_target_path.is_some() && !active_window_changed {
+                receipt["saved_file_verified"] = json!(false);
+                if let Some(ref sp) = save_target_path {
+                    receipt["saved_path"] = json!(sp.display().to_string());
+                }
+                receipt["save_warning"] = json!(
+                    "Ctrl+S did NOT update the file on disk within 900ms. An active inline cell/text editor or open find/replace pane may have intercepted Ctrl+S (or pending edits were not committed yet). Press Enter (to commit a spreadsheet cell) or Escape (to close an inline pane), then send Ctrl+S again and verify via read_file before concluding."
+                );
             }
             if let Some(ctrls) = modal_dialog_controls {
                 receipt["dialog_controls"] = json!(ctrls);
@@ -3663,6 +3672,152 @@ pub(super) async fn execute_agent_tool(
             }
             (receipt.to_string(), None, !ok)
         }
+        "recall_screen" => {
+            let Some(sm) = screen_memory else {
+                return (
+                    json!({"ok": false, "error": "screen memory is disabled (DIVE_SCREEN_MEMORY=0)"})
+                        .to_string(),
+                    None,
+                    true,
+                );
+            };
+            if !sm.is_enabled() {
+                return (
+                    json!({"ok": false, "error": "screen memory is disabled (DIVE_SCREEN_MEMORY=0)"})
+                        .to_string(),
+                    None,
+                    true,
+                );
+            }
+            let minutes_ago = args
+                .get("minutes_ago")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10)
+                .clamp(1, 120);
+            let query = args.get("query").and_then(|v| v.as_str());
+            let seq = args.get("seq").and_then(|v| v.as_u64());
+            let res = sm.recall(minutes_ago, query, seq);
+            let timeline_json: Vec<Value> = res
+                .timeline
+                .iter()
+                .map(|e| {
+                    json!({
+                        "seq": e.seq,
+                        "age_s": e.age_s,
+                        "window_id": e.window_id,
+                        "title": e.window_title,
+                        "app": e.app_exe,
+                        "doc_path": e.doc_path,
+                        "action": e.action_note,
+                    })
+                })
+                .collect();
+            let selected_json = res.selected.as_ref().map(|s| {
+                json!({
+                    "seq": s.seq,
+                    "age_s": s.age_s,
+                    "title": s.window_title,
+                    "app": s.app_exe,
+                    "doc_path": s.doc_path,
+                    "action": s.action_note,
+                })
+            });
+            let receipt = json!({
+                "ok": true,
+                "total_stored": res.total_stored,
+                "matched_count": res.matched_count,
+                "selected": selected_json,
+                "attached_image": res.image_data_url.is_some(),
+                "timeline": timeline_json,
+            });
+            (receipt.to_string(), res.image_data_url, false)
+        }
+        "highlight_screen" => {
+            if args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
+                backend.clear_halo();
+                return (json!({"ok": true, "cleared": true}).to_string(), None, false);
+            }
+            let wid = match parse_optional_window_id(args) {
+                Ok(v) => v,
+                Err(e) => return (format!("error: {}", e), None, true),
+            };
+            let Some(w) = resolve_window_arg(backend, wid).await else {
+                return ("error: window not found".into(), None, true);
+            };
+            let Some(bounds_str) = w.bounds.as_deref() else {
+                return ("error: target window has no screen bounds".into(), None, true);
+            };
+            let parts: Vec<i32> = bounds_str
+                .split(',')
+                .filter_map(|p| p.trim().parse::<i32>().ok())
+                .collect();
+            if parts.len() != 4 || parts[2] <= parts[0] || parts[3] <= parts[1] {
+                return ("error: invalid target window bounds".into(), None, true);
+            }
+            let (wl, wt, wr, wb) = (parts[0], parts[1], parts[2], parts[3]);
+            let ww = (wr - wl) as f64;
+            let wh = (wb - wt) as f64;
+            let (nx, ny, nw, nh) = if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                args.get("x1").and_then(|v| v.as_i64()),
+                args.get("y1").and_then(|v| v.as_i64()),
+                args.get("x2").and_then(|v| v.as_i64()),
+                args.get("y2").and_then(|v| v.as_i64()),
+            ) {
+                let lx = x1.min(x2).clamp(0, 1000);
+                let rx = x1.max(x2).clamp(0, 1000);
+                let ty = y1.min(y2).clamp(0, 1000);
+                let by = y1.max(y2).clamp(0, 1000);
+                (
+                    (lx + rx) / 2,
+                    (ty + by) / 2,
+                    Some(((rx - lx) as f64 / 1000.0 * ww).round() as i32),
+                    Some(((by - ty) as f64 / 1000.0 * wh).round() as i32),
+                )
+            } else if let (Some(x), Some(y)) = (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+            ) {
+                (x.clamp(0, 1000), y.clamp(0, 1000), Some(72), Some(46))
+            } else {
+                return (
+                    "error: provide either (x, y) or (x1, y1, x2, y2) in 0..1000 coords".into(),
+                    None,
+                    true,
+                );
+            };
+            let sx = wl + ((nx as f64 / 1000.0) * ww).round() as i32;
+            let sy = wt + ((ny as f64 / 1000.0) * wh).round() as i32;
+            let label = args
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("标记位置")
+                .chars()
+                .take(24)
+                .collect::<String>();
+            backend.emit_halo(&HaloTarget {
+                x: sx,
+                y: sy,
+                width: nw,
+                height: nh,
+                label: label.clone(),
+                style: HaloStyle::Annotate,
+            });
+            (
+                json!({
+                    "ok": true,
+                    "window_id": w.id,
+                    "screen_center": [sx, sy],
+                    "size_px": [nw.unwrap_or(72), nh.unwrap_or(46)],
+                    "label": label,
+                    "zero_click": true,
+                })
+                .to_string(),
+                None,
+                false,
+            )
+        }
         "listen_system_audio" => {
             let Some(sa) = system_audio else {
                 return (
@@ -3988,7 +4143,12 @@ pub(super) async fn execute_agent_tool(
                         }
                     }
                 }
-                match backend.capture_window(&w, cfg.visual_max_edge).await {
+                let cap_edge = if backend.available_memory_mb().is_some_and(|mb| mb < 640) {
+                    cfg.visual_max_edge.min(896)
+                } else {
+                    cfg.visual_max_edge
+                };
+                match backend.capture_window(&w, cap_edge).await {
                     Ok(url) => {
                         let mut receipt = json!({
                             "ok": true,

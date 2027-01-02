@@ -47,7 +47,7 @@ Efficiency rules:
 - Network / page-load diagnostics: if a browser page shows a load or connection error, retry reload at most once instead of looping `Ctrl+R`; inspect the error text or use read-only `run_command` checks (listening ports, system proxy/network settings, config files, `curl`) to pinpoint the root cause. When troubleshooting system, proxy, or background-service issues, combine read-only `run_command` inspection with visible GUI cues rather than clicking blindly on accessibility-empty windows.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached full-window screenshot directly without repeating a full-window screenshot (you SHOULD still call `screenshot(region=[x1, y1, x2, y2])` whenever checking or fixing fine alignment between sibling items, or `inspect_dom` for exact HTML button/slider geometry).
 - Session memory: when `[Session memory]` is provided in the user message, it lists real desktop objects observed across all tiers (files with exact disk paths, folders, URLs, open/closed status) and factual recent turns. Resolve references to previously opened, closed, or mentioned items from `[Session memory]` (preferring `open_file(path)` directly when an exact local file path is known rather than guessing unlabeled start-screen tiles), and always check that `active_title` / `active_doc_path` in the tool receipt actually matches the intended target before claiming completion.
-- Obstructing popups & dense 0-UIA visual recovery: if an unexpected floating dialog, browser translation bubble, cookie banner, or notification overlay covers the target control or intercepts clicks (`visual_changed=false`), dismiss that overlay FIRST (click its `×` / `Not Now` / `Close` button or press `Escape`) before clicking the underlying control. On dense 0-UIA visual surfaces or after a missed click, you may call `screenshot(annotate_candidates=true)` or read auto-overlaid `#1..#24` Set-of-Mark candidate badges and pass `candidate_id` (or exact center `x, y`) to `click_point`.
+- Obstructing popups & dense 0-UIA visual recovery: ignore non-blocking corner translation/cookie/notification bubbles; ONLY dismiss an unexpected floating overlay if it physically covers your target control or intercepts clicks (`visual_changed=false`), and dismiss it ONCE with `Escape` or a single fast `click_point(refine=false)` on its `×`/`Close` button (never burn `refine=true` or multiple turns fighting a corner bubble). On dense 0-UIA visual surfaces or after a missed click, you may call `screenshot(annotate_candidates=true)` or read auto-overlaid `#1..#24` Set-of-Mark candidate badges and pass `candidate_id` (or exact center `x, y`) to `click_point`.
 - Self-recovery cues & worker artifact manifests: whenever the runtime injects a `[RECOVERY — ...]` cue (for a modal focus-steal, repeated zero-change click/control/shortcut, scroll boundary exhaustion, or human verification gate), follow its strategy switch immediately rather than repeating the same stalled action. Whenever a `[WORKER ARTIFACTS ...]` manifest lists verified workspace relative paths and byte sizes after a slow-brain worker finishes, use those exact listed paths verbatim when opening, inspecting, or attaching files.
 - Hybrid GUI + local file efficiency: when local file tools (`read_file`, `list_dir`, `search_files`, `edit_file`, `write_file`, `move_file`, `calc`) are available alongside GUI tools, prefer them directly for reading local text/CSV/Markdown/Office inputs, verifying multi-item arithmetic (`calc` instead of mental math unless explicitly asked to use a desktop Calculator app), writing or patching local notes/reports, and organizing/moving files into subfolders (each edit/overwrite and GUI file open automatically saves a pre-edit rollback snapshot for `kv-dive undo`) instead of clicking 20+ times through Notepad or File Explorer, while keeping live browser pages, interactive calculators, active/locked Office windows, formula recalculation, and PDF exports on real GUI tools (and never overwrite or move a file currently locked by a GUI editor).
 - Human handoff on verification gates & deadlocks: if a webpage or app blocks you with a human verification/CAPTCHA/bot-check gate (e.g. "Client Challenge", "Verify you are human", login/2FA wall) or stays unresponsive after you already tried an alternative interaction modality, NEVER attempt to bypass CAPTCHA and NEVER burn turns looping — immediately call `request_human_help(reason=..., instruction=...)` to pause for the user and resume seamlessly once they confirm (or stop cleanly and report the block if unattended).
@@ -676,6 +676,46 @@ pub fn agent_tools_schema_full(
                         "workdir": {"type": "string", "description": "Optional workdir filter for action='reset_session'; omit to reset all persisted slow-brain sessions"}
                     },
                     "required": ["action"]
+                }
+            }
+        }));
+    }
+    if include_vision {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "recall_screen",
+                "description": "Recall historical screenshots captured earlier in this session (even from closed tabs or compacted turns). Returns a matching timeline index and attaches the requested frame (or most recent match). Read-only.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "minutes_ago": {"type": "integer", "description": "Look back N minutes (1..120, default 10)"},
+                        "query": {"type": "string", "description": "Optional substring matching window title, app name, path, or action"},
+                        "seq": {"type": "integer", "description": "Optional exact frame seq from a prior recall_screen timeline"}
+                    },
+                    "required": []
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "highlight_screen",
+                "description": "Draw a non-intrusive click-through highlight box and label directly on the user's screen WITHOUT clicking or typing (read-only, safe for showing where a button/region is). Coords are normalized 0..1000 of the window.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "window_id": {"type": "string"},
+                        "x": {"type": "integer", "description": "Center X in 0..1000 (or omit when using x1,y1,x2,y2)"},
+                        "y": {"type": "integer", "description": "Center Y in 0..1000"},
+                        "x1": {"type": "integer", "description": "Optional box left X (0..1000)"},
+                        "y1": {"type": "integer", "description": "Optional box top Y (0..1000)"},
+                        "x2": {"type": "integer", "description": "Optional box right X (0..1000)"},
+                        "y2": {"type": "integer", "description": "Optional box bottom Y (0..1000)"},
+                        "label": {"type": "string", "description": "Short label to display beside the highlight"},
+                        "clear": {"type": "boolean", "description": "Set true to hide any active highlight overlay"}
+                    },
+                    "required": []
                 }
             }
         }));

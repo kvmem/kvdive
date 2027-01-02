@@ -197,6 +197,9 @@ impl DesktopBackend for EvalBackendWrapper {
     fn clear_halo(&self) {
         self.inner.clear_halo();
     }
+    fn available_memory_mb(&self) -> Option<u64> {
+        self.inner.available_memory_mb()
+    }
     async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
         let mode = {
             let mut st = self.confirm.lock().unwrap_or_else(|e| e.into_inner());

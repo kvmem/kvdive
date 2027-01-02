@@ -272,6 +272,7 @@ pub enum HaloStyle {
     Click,
     Preview,
     Risky,
+    Annotate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1582,6 +1583,12 @@ pub trait DesktopBackend: Send + Sync {
     fn emit_halo(&self, _halo: &HaloTarget) {}
 
     fn clear_halo(&self) {}
+
+    /// Optional hint of available physical RAM in MiB so heavy background captures
+    /// (motion buffers, screen memory archiving) shed load gracefully under memory pressure.
+    fn available_memory_mb(&self) -> Option<u64> {
+        None
+    }
 
     /// Request explicit local confirmation before executing a high-risk/destructive GUI action.
     /// Interactive desktop backends show a non-focus-stealing Confirm / Cancel / Stop overlay;

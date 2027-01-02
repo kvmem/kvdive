@@ -576,6 +576,17 @@ mod linux_impl {
             }
         }
 
+        fn available_memory_mb(&self) -> Option<u64> {
+            let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    return Some(kb / 1024);
+                }
+            }
+            None
+        }
+
         async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
             if let Some(h) = &self.hud {
                 h.request_confirmation(req).await

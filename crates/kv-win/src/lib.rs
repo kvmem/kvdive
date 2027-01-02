@@ -599,6 +599,10 @@ mod win_impl {
             }
         }
 
+        fn available_memory_mb(&self) -> Option<u64> {
+            win_system::system_memory_status().map(|s| s.avail_phys_mb)
+        }
+
         async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision {
             if let Some(h) = &self.hud {
                 h.request_confirmation(req).await
