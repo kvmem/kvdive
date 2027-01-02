@@ -1516,6 +1516,7 @@ pub(super) async fn execute_agent_tool(
     cancel: CancellationToken,
     launched_window_out: Option<&mut Option<WindowInfo>>,
     mut trace: Option<&mut ToolWindowTrace>,
+    motion_buf_out: Option<&mut Option<super::motion_buffer::MotionRingBuffer>>,
 ) -> (String, Option<String>, bool) {
     if matches!(
         name,
@@ -3894,6 +3895,42 @@ pub(super) async fn execute_agent_tool(
                         }
                     }
                 }
+                let observe_ms = args
+                    .get("observe_ms")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&ms| ms >= 100)
+                    .map(|ms| ms.clamp(300, 4000));
+                let mut observed_changes: Option<usize> = None;
+                if let Some(ms) = observe_ms {
+                    let motion_cfg = super::motion_buffer::MotionBufferConfig::from_env();
+                    if motion_cfg.enabled && !cancel.is_cancelled() {
+                        let baseline_thumb = last_visual
+                            .filter(|lv| lv.window_id == w.id)
+                            .and_then(|lv| {
+                                super::motion_buffer::thumb_from_gray(
+                                    lv.width, lv.height, &lv.gray,
+                                )
+                            });
+                        let buf = super::motion_buffer::observe_window_motion_duration(
+                            backend,
+                            &w,
+                            baseline_thumb,
+                            ms,
+                            motion_cfg,
+                            cancel.clone(),
+                        )
+                        .await;
+                        observed_changes = Some(buf.total_changes());
+                        if let Some(slot) = motion_buf_out {
+                            *slot = Some(buf);
+                        }
+                    } else if !cancel.is_cancelled() {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                        }
+                    }
+                }
                 match backend.capture_window(&w, cfg.visual_max_edge).await {
                     Ok(url) => {
                         let mut receipt = json!({
@@ -3902,6 +3939,12 @@ pub(super) async fn execute_agent_tool(
                             "title": w.title,
                             "coord_space": "normalized_0_to_1000_of_window (follow the faint 100..900 dashed grid lines to the bottom X and left/right Y rulers; top edge has 4px ticks so tab bars stay unobstructed; red dashed lines mark exact center 500,500 — NEVER use raw JPEG pixel coords)"
                         });
+                        if let Some(ms) = observe_ms {
+                            receipt["observed_ms"] = json!(ms);
+                            if let Some(chg) = observed_changes {
+                                receipt["motion_changes"] = json!(chg);
+                            }
+                        }
                         if let Some(act) = screenshot_focus_activated {
                             receipt["focus_activated"] = json!(act);
                         }

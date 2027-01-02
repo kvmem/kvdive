@@ -1137,20 +1137,37 @@ impl DesktopEngine {
     }
 
     /// Post-turn lock-free background compaction hook: runs AFTER the turn reply is
-    /// already produced (zero latency added to user reply). If Soft Watermark is
-    /// exceeded and the server supports `prefill_only`, compacts a snapshot outside
-    /// the `AgentSession` mutex, prefills the standby alternate lane (`dive-agent-a`
-    /// or `dive-agent-b`) with `kv_priority: "background"`, and CAS-commits ONLY if
-    /// `turn_seq` is unchanged and prefill succeeded cleanly.
+    /// already produced (zero latency added to user reply). If Soft Watermark or real
+    /// idle rollover ratio (default 85% of `effective_max_context`) is exceeded and the
+    /// server supports `prefill_only`, compacts a snapshot outside the `AgentSession`
+    /// mutex, prefills the standby alternate lane (`dive-agent-a` or `dive-agent-b`)
+    /// with `kv_priority: "background"`, and CAS-commits ONLY if `turn_seq` is unchanged
+    /// and prefill succeeded cleanly. On backends without `prefill_only`, falls back to
+    /// synchronous idle compaction strictly once real `prompt_tokens >= idle_rollover_tokens`.
     async fn maybe_schedule_post_turn_bg_compaction(&self, cfg: &EngineConfig) {
+        let caps = self.kv.capabilities().await;
         if !cfg.kvcache_enabled
             || !self.kv.enabled()
             || !self.kv.api_mode().supports_kvmem_extensions()
+            || !caps.prefill_only
         {
-            return;
-        }
-        let caps = self.kv.capabilities().await;
-        if !caps.prefill_only {
+            let rolled = {
+                let mut session = self.agent.lock().await;
+                session.maybe_sync_idle_rollover(&caps)
+            };
+            if let Some((before, after, prompt_tokens, threshold)) = rolled {
+                tracing::info!(
+                    "post-turn sync idle rollover compacted history (prompt_tokens={}/{}, msgs {} -> {}, est_tokens {} -> {}, images {} -> {})",
+                    prompt_tokens,
+                    threshold,
+                    before.messages,
+                    after.messages,
+                    before.est_tokens,
+                    after.est_tokens,
+                    before.live_images,
+                    after.live_images
+                );
+            }
             return;
         }
         let plan = {
@@ -1166,8 +1183,9 @@ impl DesktopEngine {
             || !compaction_has_meaningful_reduction(&plan.raw_history, &draft_history)
         {
             tracing::debug!(
-                "post-turn background compaction skipped (seq={}, no meaningful reduction)",
-                plan.captured_seq
+                "post-turn background compaction skipped (seq={}, trigger={}, no meaningful reduction)",
+                plan.captured_seq,
+                plan.trigger
             );
             return;
         }
@@ -1181,6 +1199,8 @@ impl DesktopEngine {
             cfg.folder_actions,
         );
         let model = cfg.model.clone();
+        let enable_thinking =
+            cfg.thinking_settings().normalized().mode == crate::types::ThinkingMode::On;
         let settle_ms = self.bg_compact_settle_ms.load(Ordering::Acquire);
         let bg_cancel = self.kv.begin_bg_compact().await;
         let kv = self.kv.clone();
@@ -1196,12 +1216,13 @@ impl DesktopEngine {
                 return;
             }
             match kv
-                .prefill_compacted_agent_lane(
+                .prefill_compacted_agent_lane_with_thinking(
                     plan.standby_lane.lane_name(),
                     &model,
                     &sys,
                     tools,
                     draft_history.clone(),
+                    enable_thinking,
                     bg_cancel.clone(),
                 )
                 .await
@@ -1224,9 +1245,12 @@ impl DesktopEngine {
                     };
                     if committed {
                         tracing::info!(
-                            "post-turn background compaction CAS committed -> {} (seq={}, msgs {} -> {}, est_tokens {} -> {}, images {} -> {}, prompt_tokens={}, cached_tokens={}, prefill_ms={})",
+                            "post-turn background compaction CAS committed -> {} (seq={}, trigger={}, last_prompt_tokens={}/{}, msgs {} -> {}, est_tokens {} -> {}, images {} -> {}, prefill_prompt_tokens={}, cached_tokens={}, prefill_ms={})",
                             plan.standby_lane.cache_key(),
                             plan.captured_seq,
+                            plan.trigger,
+                            plan.prompt_tokens,
+                            plan.idle_rollover_tokens,
                             plan.before_stats.messages,
                             after_stats.messages,
                             plan.before_stats.est_tokens,

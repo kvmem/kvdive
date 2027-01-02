@@ -330,7 +330,7 @@ fn decode_rgb(data_url: &str) -> Option<RgbImage> {
     Some(image::load_from_memory(&bytes).ok()?.to_rgb8())
 }
 
-fn encode_jpeg_url(img: &RgbImage, quality: u8) -> Option<String> {
+pub(super) fn encode_jpeg_url(img: &RgbImage, quality: u8) -> Option<String> {
     let mut buf = Vec::with_capacity(64 * 1024);
     let mut enc = JpegEncoder::new_with_quality(&mut buf, quality);
     enc.encode_image(img).ok()?;

@@ -1510,7 +1510,33 @@ impl KvMemClient {
         model: &str,
         sys_prompt: &str,
         tools: Value,
+        compacted_history: Vec<Value>,
+        cancel: CancellationToken,
+    ) -> Result<PrefillResult> {
+        self.prefill_compacted_agent_lane_with_thinking(
+            target_lane,
+            model,
+            sys_prompt,
+            tools,
+            compacted_history,
+            false,
+            cancel,
+        )
+        .await
+    }
+
+    /// Background zero-decode prefill for a compacted standby agent lane (`dive-agent-a`
+    /// or `dive-agent-b`), matching the caller's active `enable_thinking` template setting
+    /// so the prefilled KV prefix aligns byte-for-byte with the next interactive turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prefill_compacted_agent_lane_with_thinking(
+        &self,
+        target_lane: &str,
+        model: &str,
+        sys_prompt: &str,
+        tools: Value,
         mut compacted_history: Vec<Value>,
+        enable_thinking: bool,
         cancel: CancellationToken,
     ) -> Result<PrefillResult> {
         if cancel.is_cancelled() {
@@ -1595,7 +1621,7 @@ impl KvMemClient {
             "kv_priority": KvPriority::Background.as_str(),
             "prefill_only": true,
             "kv_reason": "post_turn_bg_compact",
-            "chat_template_kwargs": {"enable_thinking": false},
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
             "messages": msgs,
         });
         let req = self

@@ -17428,3 +17428,120 @@ async fn e2e_click_point_snaps_to_unique_nearby_uia_control() {
     assert_eq!(val["snapped_to_control"]["to"], json!([500, 500]));
     assert!(val.get("target_mismatch").is_none());
 }
+
+#[tokio::test]
+async fn e2e_screenshot_observe_ms_attaches_motion_trajectory_frames() {
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_obs".into(),
+            "screenshot".into(),
+            json!({"observe_ms": 400}),
+        )]),
+        MockReply::Content("已完整观察动态卡片变化。".into()),
+    ])
+    .await;
+
+    let make_rgb = |box_x: Option<u32>| -> (u32, u32, Vec<u8>) {
+        let (w, h) = (320u32, 240u32);
+        let mut buf = vec![240u8; (w * h * 3) as usize];
+        if let Some(x0) = box_x {
+            for y in 60..160 {
+                for x in x0..(x0 + 90).min(w) {
+                    let idx = ((y * w + x) * 3) as usize;
+                    buf[idx] = 20;
+                    buf[idx + 1] = 40;
+                    buf[idx + 2] = 200;
+                }
+            }
+        }
+        (w, h, buf)
+    };
+    let make_jpeg_url = |box_x: Option<u32>| -> String {
+        let (w, h, raw) = make_rgb(box_x);
+        let img = image::RgbImage::from_raw(w, h, raw).unwrap();
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
+        enc.encode_image(&img).unwrap();
+        format!(
+            "data:image/jpeg;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, out)
+        )
+    };
+
+    let empty_snap = UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Dynamic Stage".into(),
+        bounds: "0,0,1280,720".into(),
+        truncated: false,
+        elements: vec![],
+    };
+    // Opening baseline (blank) -> flash card left -> flash card right -> final blank frame
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Dynamic Stage")],
+        uia_snapshots: VecDeque::from(vec![empty_snap]),
+        capture_frames: VecDeque::from(vec![make_jpeg_url(None), make_jpeg_url(None)]),
+        capture_rgb_frames: VecDeque::from(vec![
+            make_rgb(None),
+            make_rgb(Some(20)),
+            make_rgb(Some(180)),
+            make_rgb(None),
+        ]),
+        ..Default::default()
+    });
+    let engine = make_engine(backend, url, false);
+    let out = engine.run("观察舞台上闪现的卡片并总结").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(out.reply.contains("观察"));
+
+    let reqs = rec.lock().unwrap();
+    let last_msgs = reqs.last().unwrap().body["messages"].as_array().unwrap();
+    let tool_receipt = last_msgs
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let rval: Value = serde_json::from_str(tool_receipt).unwrap();
+    assert_eq!(rval["observed_ms"], json!(400));
+    assert!(
+        rval["motion_changes"].as_u64().unwrap_or(0) >= 1,
+        "expected >= 1 motion change recorded, receipt={}",
+        tool_receipt
+    );
+
+    let img_user_msg = last_msgs
+        .iter()
+        .rev()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|p| p["type"] == "image_url"))
+        })
+        .expect("expected multimodal screenshot message");
+    let parts = img_user_msg["content"].as_array().unwrap();
+    let img_count = parts.iter().filter(|p| p["type"] == "image_url").count();
+    let text_joined: String = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        img_count >= 2,
+        "expected >= 1 [MOTION FRAME] + 1 [LIVE SCREENSHOT], got {} images; text={}",
+        img_count,
+        text_joined
+    );
+    assert!(
+        text_joined.contains("[MOTION FRAME 1/"),
+        "expected [MOTION FRAME caption, got: {}",
+        text_joined
+    );
+    assert!(
+        text_joined.contains("[LIVE SCREENSHOT #"),
+        "expected final [LIVE SCREENSHOT caption, got: {}",
+        text_joined
+    );
+}

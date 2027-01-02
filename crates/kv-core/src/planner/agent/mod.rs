@@ -2,6 +2,7 @@ mod draw;
 mod exec;
 mod final_verify;
 pub(crate) mod guardrails;
+mod motion_buffer;
 mod reanchor;
 mod schema;
 pub mod subgoal;
@@ -45,6 +46,7 @@ use crate::types::{
 use exec::{execute_agent_tool, PinnedTarget, ToolWindowTrace};
 use futures_util::future::join_all;
 use kv_client::{KvMemClient, ServerCapabilities, AGENT_SEED_USER, LANE_AGENT_A, LANE_AGENT_B};
+use motion_buffer::{thumb_from_gray, watch_window_motion_loop, MotionBufferConfig, MotionRingBuffer};
 use reanchor::LastVisualFrame;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -555,6 +557,7 @@ pub struct CompactionEnvOverrides {
     pub hard_tokens: Option<usize>,
     pub hard_images: Option<usize>,
     pub hard_messages: Option<usize>,
+    pub idle_rollover_ratio_pct: Option<u8>,
 }
 
 impl CompactionEnvOverrides {
@@ -565,6 +568,20 @@ impl CompactionEnvOverrides {
             .filter(|&n| n > 0)
     }
 
+    fn parse_ratio_pct_env(name: &str) -> Option<u8> {
+        let raw = std::env::var(name).ok()?;
+        let s = raw.trim();
+        if let Ok(f) = s.parse::<f64>() {
+            if (0.50..=0.95).contains(&f) {
+                return Some((f * 100.0).round() as u8);
+            }
+            if (50.0..=95.0).contains(&f) {
+                return Some(f.round() as u8);
+            }
+        }
+        None
+    }
+
     pub fn from_env() -> Self {
         Self {
             soft_tokens: Self::parse_env("DIVE_COMPACT_SOFT_TOKENS"),
@@ -573,6 +590,7 @@ impl CompactionEnvOverrides {
             hard_tokens: Self::parse_env("DIVE_COMPACT_HARD_TOKENS"),
             hard_images: Self::parse_env("DIVE_COMPACT_HARD_IMAGES"),
             hard_messages: Self::parse_env("DIVE_COMPACT_HARD_MESSAGES"),
+            idle_rollover_ratio_pct: Self::parse_ratio_pct_env("DIVE_COMPACT_IDLE_RATIO"),
         }
     }
 }
@@ -605,6 +623,7 @@ pub struct CompactionWatermarks {
     pub hard_tokens: usize,
     pub hard_images: usize,
     pub hard_messages: usize,
+    pub idle_rollover_tokens: usize,
 }
 
 impl CompactionWatermarks {
@@ -613,6 +632,9 @@ impl CompactionWatermarks {
     }
 
     pub fn resolve(caps: &ServerCapabilities, env: CompactionEnvOverrides) -> Self {
+        let idle_pct = env.idle_rollover_ratio_pct.unwrap_or(85).clamp(50, 95) as usize;
+        let eff_ctx = caps.effective_max_context() as usize;
+        let idle_rollover_tokens = eff_ctx.saturating_mul(idle_pct).saturating_div(100).max(1);
         let is_kvmem_sparse = caps.kvmem_sparse_paging || caps.max_context >= 65_536;
         if is_kvmem_sparse {
             let max_ctx = caps.max_context as usize;
@@ -652,6 +674,7 @@ impl CompactionWatermarks {
                 hard_tokens,
                 hard_images,
                 hard_messages,
+                idle_rollover_tokens,
             }
         } else {
             let max_ctx = caps.max_context as usize;
@@ -681,6 +704,7 @@ impl CompactionWatermarks {
                 hard_tokens,
                 hard_images,
                 hard_messages,
+                idle_rollover_tokens,
             }
         }
     }
@@ -692,6 +716,16 @@ impl CompactionWatermarks {
         stats.est_tokens >= self.soft_tokens
             || stats.live_images >= self.soft_images
             || stats.messages >= self.soft_messages
+    }
+
+    pub fn exceeds_idle_ratio_only(&self, stats: HistoryStats, last_prompt_tokens: u64) -> bool {
+        stats.messages > 0
+            && last_prompt_tokens > 0
+            && last_prompt_tokens >= self.idle_rollover_tokens as u64
+    }
+
+    pub fn exceeds_idle_rollover(&self, stats: HistoryStats, last_prompt_tokens: u64) -> bool {
+        self.exceeds_soft(stats) || self.exceeds_idle_ratio_only(stats, last_prompt_tokens)
     }
 
     pub fn exceeds_hard(&self, stats: HistoryStats) -> bool {
@@ -716,6 +750,9 @@ pub(crate) struct BgCompactionPlan {
     pub standby_lane: AgentSlot,
     pub raw_history: Vec<Value>,
     pub before_stats: HistoryStats,
+    pub trigger: &'static str,
+    pub prompt_tokens: u64,
+    pub idle_rollover_tokens: usize,
 }
 
 /// Generic reason explaining why screenshots stored earlier in `AgentSession`
@@ -841,6 +878,7 @@ pub struct AgentSession {
     turn_seq: u64,
     active_lane: AgentSlot,
     bg_compact_attempted_seq: Option<u64>,
+    last_prompt_tokens: u64,
     watermark_overrides: Option<CompactionEnvOverrides>,
     visual_dirty: Option<VisualDirtyReason>,
     saved_window_shot: Option<SavedWindowShot>,
@@ -861,6 +899,7 @@ impl AgentSession {
             turn_seq: 0,
             active_lane: AgentSlot::A,
             bg_compact_attempted_seq: None,
+            last_prompt_tokens: 0,
             watermark_overrides: None,
             visual_dirty: None,
             saved_window_shot: None,
@@ -874,8 +913,13 @@ impl AgentSession {
         self.turn_seq = self.turn_seq.wrapping_add(1);
         self.active_lane = AgentSlot::A;
         self.bg_compact_attempted_seq = None;
+        self.last_prompt_tokens = 0;
         self.visual_dirty = None;
         self.saved_window_shot = None;
+    }
+
+    pub fn last_prompt_tokens(&self) -> u64 {
+        self.last_prompt_tokens
     }
 
     pub fn has_saved_window_shot(&self) -> bool {
@@ -923,7 +967,8 @@ impl AgentSession {
         }
     }
 
-    /// Evaluate Soft Watermark and anti-spin guard under the session lock, returning
+    /// Evaluate Soft Watermark or real server-reported idle rollover ratio (default 85%
+    /// of `effective_max_context`) and anti-spin guard under the session lock, returning
     /// an owned history snapshot if a post-turn background compaction should proceed.
     pub(crate) fn prepare_post_turn_bg_compaction(
         &mut self,
@@ -937,16 +982,55 @@ impl AgentSession {
         }
         let watermarks = self.resolve_watermarks(caps);
         let stats = HistoryStats::measure(&self.history);
-        if !watermarks.exceeds_soft(stats) {
+        if !watermarks.exceeds_idle_rollover(stats, self.last_prompt_tokens) {
             return None;
         }
+        let trigger = if watermarks.exceeds_idle_ratio_only(stats, self.last_prompt_tokens) {
+            "idle_ratio"
+        } else {
+            "soft_watermark"
+        };
         self.bg_compact_attempted_seq = Some(self.turn_seq);
         Some(BgCompactionPlan {
             captured_seq: self.turn_seq,
             standby_lane: self.active_lane.other(),
             raw_history: self.history.clone(),
             before_stats: stats,
+            trigger,
+            prompt_tokens: self.last_prompt_tokens,
+            idle_rollover_tokens: watermarks.idle_rollover_tokens,
         })
+    }
+
+    /// Synchronous idle rollover fallback for backends without KVMem `prefill_only`:
+    /// triggers ONLY when actual server-reported `prompt_tokens` crossed the idle
+    /// rollover ratio (default 85% of context), so normal multi-turn cloud sessions
+    /// stay 100% append-only while never crashing with context overflow on the next turn.
+    pub(crate) fn maybe_sync_idle_rollover(
+        &mut self,
+        caps: &ServerCapabilities,
+    ) -> Option<(HistoryStats, HistoryStats, u64, usize)> {
+        if self.history.is_empty() || self.bg_compact_attempted_seq == Some(self.turn_seq) {
+            return None;
+        }
+        let watermarks = self.resolve_watermarks(caps);
+        let before = HistoryStats::measure(&self.history);
+        if !watermarks.exceeds_idle_ratio_only(before, self.last_prompt_tokens) {
+            return None;
+        }
+        self.bg_compact_attempted_seq = Some(self.turn_seq);
+        let mut draft = self.history.clone();
+        sanitize_history_vec(&mut draft);
+        if draft.is_empty() || !compaction_has_meaningful_reduction(&self.history, &draft) {
+            return None;
+        }
+        let after = HistoryStats::measure(&draft);
+        let reported = self.last_prompt_tokens;
+        self.history = draft;
+        self.compacted_up_to = 0;
+        self.last_prompt_tokens = 0;
+        self.saved_window_shot = None;
+        Some((before, after, reported, watermarks.idle_rollover_tokens))
     }
 
     /// CAS atomic commit for post-turn background compaction: succeeds ONLY if no
@@ -963,6 +1047,7 @@ impl AgentSession {
         self.history = compacted_history;
         self.compacted_up_to = 0;
         self.active_lane = standby_lane;
+        self.last_prompt_tokens = 0;
         self.saved_window_shot = None;
         true
     }
@@ -1163,6 +1248,7 @@ impl AgentSession {
     /// compact and KVMem prefix reuse stays high while preserving non-image user text.
     fn sanitize_history(&mut self) {
         self.compacted_up_to = 0;
+        self.last_prompt_tokens = 0;
         sanitize_history_vec(&mut self.history);
     }
 
@@ -1858,6 +1944,7 @@ impl AgentSession {
         let compact_budget_chars: usize = watermarks.hard_budget_chars();
         let shrink_max_tok_chars: usize = compact_budget_chars.saturating_sub(8_000);
         let default_vision_window_max: usize = if max_ctx >= 60_000 { 56 } else { 28 };
+        let motion_cfg = MotionBufferConfig::from_env();
 
         let mut subgoal_tracker = subgoal::SubgoalTracker::new(cfg.max_extended_steps);
         let mut recovery_advisor = subgoal::RecoveryAdvisor::new(
@@ -2050,32 +2137,102 @@ impl AgentSession {
             let is_adaptive_short_step = think_plan.consumed_adaptive_slot;
             let mut used_kv: &KvMemClient = active_kv;
             let mut executed_tier = tier_decision.tier;
-            let primary_res = active_kv
-                .complete_stream_with_progress(
-                    &payload,
-                    Duration::from_secs(60),
-                    cancel.clone(),
-                    |prog| {
-                        let secs = prog.elapsed_ms as f64 / 1000.0;
-                        if !prog.tool_name.is_empty() && prog.args_bytes >= 120 {
-                            telemetry.thinking(format!(
-                                "正在编写{} ({:.1} KB · {:.1}s)…",
-                                friendly_stream_tool_label(&prog.tool_name),
-                                prog.args_bytes as f64 / 1024.0,
-                                secs
-                            ));
-                        } else if prog.content_bytes >= 60 {
-                            telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
-                        } else if prog.reasoning_bytes >= 80 && prog.tool_name.is_empty() {
-                            if is_adaptive_short_step {
-                                telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
-                            } else {
-                                telemetry.thinking(format!("深度思考中 ({:.1}s)…", secs));
+            let watch_target_opt: Option<(WindowInfo, Option<motion_buffer::GrayThumb>)> =
+                if motion_cfg.enabled && include_vision && took_screenshot_this_turn {
+                    last_visual_win
+                        .as_ref()
+                        .filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window())
+                        .and_then(|w| {
+                            let lv = last_visual.as_ref().filter(|lv| lv.window_id == w.id)?;
+                            Some((w.clone(), thumb_from_gray(lv.width, lv.height, &lv.gray)))
+                        })
+                } else {
+                    None
+                };
+            let (primary_res, mut think_motion): (_, Option<(String, MotionRingBuffer)>) =
+                if let Some((watch_win, base_thumb)) = watch_target_opt {
+                    let motion_buf =
+                        std::sync::Mutex::new(MotionRingBuffer::new(motion_cfg, base_thumb));
+                    let watch_cancel = cancel.child_token();
+                    let llm_fut = active_kv.complete_stream_with_progress(
+                        &payload,
+                        Duration::from_secs(60),
+                        cancel.clone(),
+                        |prog| {
+                            let secs = prog.elapsed_ms as f64 / 1000.0;
+                            if !prog.tool_name.is_empty() && prog.args_bytes >= 120 {
+                                telemetry.thinking(format!(
+                                    "正在编写{} ({:.1} KB · {:.1}s)…",
+                                    friendly_stream_tool_label(&prog.tool_name),
+                                    prog.args_bytes as f64 / 1024.0,
+                                    secs
+                                ));
+                            } else if prog.content_bytes >= 60 {
+                                telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
+                            } else if prog.reasoning_bytes >= 80 && prog.tool_name.is_empty() {
+                                if is_adaptive_short_step {
+                                    telemetry.thinking(format!("短思考定位中 ({:.1}s)…", secs));
+                                } else {
+                                    telemetry.thinking(format!("深度思考中 ({:.1}s)…", secs));
+                                }
                             }
+                        },
+                    );
+                    let watch_fut = watch_window_motion_loop(
+                        backend,
+                        &watch_win,
+                        &motion_buf,
+                        watch_cancel.clone(),
+                    );
+                    let r = {
+                        tokio::pin!(llm_fut);
+                        tokio::pin!(watch_fut);
+                        tokio::select! {
+                            res = &mut llm_fut => {
+                                watch_cancel.cancel();
+                                res
+                            }
+                            _ = &mut watch_fut => llm_fut.await,
                         }
-                    },
-                )
-                .await;
+                    };
+                    let buf = motion_buf.into_inner().unwrap_or_else(|e| e.into_inner());
+                    let captured = if !buf.is_empty() {
+                        Some((watch_win.id, buf))
+                    } else {
+                        None
+                    };
+                    (r, captured)
+                } else {
+                    let r = active_kv
+                        .complete_stream_with_progress(
+                            &payload,
+                            Duration::from_secs(60),
+                            cancel.clone(),
+                            |prog| {
+                                let secs = prog.elapsed_ms as f64 / 1000.0;
+                                if !prog.tool_name.is_empty() && prog.args_bytes >= 120 {
+                                    telemetry.thinking(format!(
+                                        "正在编写{} ({:.1} KB · {:.1}s)…",
+                                        friendly_stream_tool_label(&prog.tool_name),
+                                        prog.args_bytes as f64 / 1024.0,
+                                        secs
+                                    ));
+                                } else if prog.content_bytes >= 60 {
+                                    telemetry.thinking(format!("正在组织回复 ({:.1}s)…", secs));
+                                } else if prog.reasoning_bytes >= 80 && prog.tool_name.is_empty() {
+                                    if is_adaptive_short_step {
+                                        telemetry
+                                            .thinking(format!("短思考定位中 ({:.1}s)…", secs));
+                                    } else {
+                                        telemetry
+                                            .thinking(format!("深度思考中 ({:.1}s)…", secs));
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                    (r, None)
+                };
             let res_final = match primary_res {
                 Ok(r) => Ok(r),
                 Err(e) if use_fast_tier && !cancel.is_cancelled() => {
@@ -2191,6 +2348,9 @@ impl AgentSession {
                 }
             };
             tiered_router.record_llm_call(executed_tier);
+            if res.usage.prompt_tokens > 0 {
+                self.last_prompt_tokens = res.usage.prompt_tokens;
+            }
             if use_live_agent_anchor && calls == 0 && !use_fast_tier {
                 if res.usage.cached_tokens > 0 {
                     used_kv.mark_speculative_hit().await;
@@ -2553,6 +2713,7 @@ impl AgentSession {
                                     async_worker_enabled,
                                     telemetry,
                                     cancel_c,
+                                    None,
                                     None,
                                     None,
                                 ))
@@ -3020,6 +3181,7 @@ impl AgentSession {
                     let worker_call_started_sys = std::time::SystemTime::now();
                     let mut launched_window_info: Option<WindowInfo> = None;
                     let mut captured_window: Option<WindowInfo> = None;
+                    let mut step_observe_motion: Option<MotionRingBuffer> = None;
                     let mut draw_used_saved_shot = false;
                     let mut tool_win_trace = ToolWindowTrace {
                         ctrl_map_fresh_for_win: if ctrl_map_fresh
@@ -3496,6 +3658,7 @@ impl AgentSession {
                                         cancel.clone(),
                                         Some(&mut launched_window_info),
                                         Some(&mut tool_win_trace),
+                                        Some(&mut step_observe_motion),
                                     ))
                                     .await
                                 }
@@ -6087,6 +6250,55 @@ impl AgentSession {
                             took_screenshot_this_turn = true;
                             failure_guard.reset();
                         }
+                        let live_shot_wid = full_window_meta
+                            .as_ref()
+                            .map(|(w, _, _)| w.id.as_str())
+                            .or_else(|| {
+                                if img_caption.starts_with("[LIVE SCREENSHOT") {
+                                    last_visual.as_ref().map(|lv| lv.window_id.as_str())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(shot_wid) = live_shot_wid {
+                            let mut merged_motion: Option<MotionRingBuffer> = None;
+                            if let Some((twid, tbuf)) = think_motion.take() {
+                                if twid == shot_wid {
+                                    merged_motion = Some(tbuf);
+                                }
+                            }
+                            if let Some(obuf) = step_observe_motion.take() {
+                                match merged_motion.as_mut() {
+                                    Some(existing) => existing.extend_from(obuf),
+                                    None => merged_motion = Some(obuf),
+                                }
+                            }
+                            if let Some(mbuf) = merged_motion {
+                                let final_thumb = last_visual
+                                    .as_ref()
+                                    .filter(|lv| lv.window_id == shot_wid)
+                                    .and_then(|lv| thumb_from_gray(lv.width, lv.height, &lv.gray));
+                                let sampled =
+                                    mbuf.sample_distinct(final_thumb.as_ref(), Instant::now());
+                                if !sampled.is_empty() {
+                                    tracing::info!(
+                                        "agent attached {} motion trajectory frame(s) (polls={}, changes={}, window={}) before screenshot #{}",
+                                        sampled.len(),
+                                        mbuf.total_polls(),
+                                        mbuf.total_changes(),
+                                        shot_wid,
+                                        screenshot_seq
+                                    );
+                                    for mf in sampled {
+                                        pending_images.push(PendingImage {
+                                            url: mf.data_url,
+                                            caption: mf.caption,
+                                            full_window: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         pending_images.push(PendingImage {
                             url: img,
                             caption: img_caption,
@@ -6825,9 +7037,152 @@ impl AgentSession {
 const IMAGE_BUDGET_EQUIV_CHARS: usize = 1_800;
 const CHARS_PER_EST_TOKEN: usize = 3;
 
+const COMPACTED_CONTEXT_HEADER: &str = "[COMPACTED EARLIER CONTEXT";
+const COMPACTED_SUMMARY_MAX_CHARS: usize = 1_600;
+
+fn extract_compacted_snippet_lines(drained: &[Value]) -> (Vec<String>, usize) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut omitted_imgs: usize = 0;
+
+    for m in drained {
+        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        match role {
+            "user" => {
+                let mut text_parts: Vec<String> = Vec::new();
+                if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                    if s.starts_with(COMPACTED_CONTEXT_HEADER) {
+                        for ln in s.lines().skip(1) {
+                            let t = ln.trim();
+                            if t.starts_with("- ") {
+                                lines.push(t.to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    text_parts.push(s.to_string());
+                } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+                    for part in arr {
+                        if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                            omitted_imgs += 1;
+                        } else if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            text_parts.push(t.to_string());
+                        }
+                    }
+                }
+                let joined = text_parts.join(" ");
+                let cleaned: String = joined
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| {
+                        !l.is_empty()
+                            && !l.starts_with("SYSTEM CHECK:")
+                            && !l.starts_with("[LIVE SCREENSHOT")
+                            && !l.starts_with("[MOTION FRAME")
+                            && !l.starts_with("[Desktop context]")
+                            && !l.starts_with("[Visible controls]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !compact.is_empty() {
+                    let clip: String = compact.chars().take(120).collect();
+                    lines.push(format!("- user: {}", clip));
+                }
+            }
+            "assistant" => {
+                if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                    let t = s.trim();
+                    if !t.is_empty()
+                        && t != "Ready."
+                        && t != "Acknowledged earlier context summary."
+                    {
+                        let compact = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let clip: String = compact.chars().take(120).collect();
+                        lines.push(format!("- assistant: {}", clip));
+                    }
+                }
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+                    let mut calls_desc: Vec<String> = Vec::new();
+                    for tc in tcs.iter().take(4) {
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        let detail = tc
+                            .pointer("/function/arguments")
+                            .and_then(|v| v.as_str())
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .and_then(|a| {
+                                for k in ["path", "url", "name", "target", "command", "key"] {
+                                    if let Some(sv) = a.get(k).and_then(|v| v.as_str()) {
+                                        let trimmed = sv.trim();
+                                        if !trimmed.is_empty() {
+                                            let c: String = trimmed.chars().take(36).collect();
+                                            return Some(format!("{}={}", k, c));
+                                        }
+                                    }
+                                }
+                                None
+                            });
+                        match detail {
+                            Some(d) => calls_desc.push(format!("{}({})", name, d)),
+                            None => calls_desc.push(name.to_string()),
+                        }
+                    }
+                    if !calls_desc.is_empty() {
+                        lines.push(format!("- actions: {}", calls_desc.join(", ")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (lines, omitted_imgs)
+}
+
+fn build_compacted_summary_pair(drained: &[Value]) -> Option<[Value; 2]> {
+    if drained.len() < 3 {
+        return None;
+    }
+    let (all_lines, omitted_imgs) = extract_compacted_snippet_lines(drained);
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    for line in all_lines.into_iter().rev() {
+        let len = line.chars().count() + 1;
+        if used_chars + len > COMPACTED_SUMMARY_MAX_CHARS && !kept_rev.is_empty() {
+            break;
+        }
+        used_chars += len;
+        kept_rev.push(line);
+    }
+    kept_rev.reverse();
+    let img_note = if omitted_imgs > 0 {
+        format!(", {} earlier screenshots omitted", omitted_imgs)
+    } else {
+        String::new()
+    };
+    let header = format!(
+        "{} — {} earlier messages rolled over{}; recent turns follow verbatim]",
+        COMPACTED_CONTEXT_HEADER,
+        drained.len(),
+        img_note
+    );
+    let body = if kept_rev.is_empty() {
+        header
+    } else {
+        format!("{}\n{}", header, kept_rev.join("\n"))
+    };
+    Some([
+        json!({"role": "user", "content": body}),
+        json!({"role": "assistant", "content": "Acknowledged earlier context summary."}),
+    ])
+}
+
 /// Compact an agent history vector in place: keep at most the last 16 messages
-/// anchored on a user turn boundary, truncate verbose tool outputs, strip prior-turn
-/// screenshots while keeping non-image user text, and shrink oversized tool arguments.
+/// anchored on a user turn boundary (preserving a bounded `[COMPACTED EARLIER CONTEXT]`
+/// summary pair when >= 3 older messages are rolled over), truncate verbose tool outputs,
+/// strip prior-turn screenshots while keeping non-image user text, and shrink oversized
+/// tool arguments.
 pub(crate) fn sanitize_history_vec(history: &mut Vec<Value>) {
     if history.len() > 16 {
         let keep_from = history.len() - 16;
@@ -6843,7 +7198,11 @@ pub(crate) fn sanitize_history_vec(history: &mut Vec<Value>) {
             })
             .unwrap_or(0);
         if start > 0 {
-            history.drain(..start);
+            let drained: Vec<Value> = history.drain(..start).collect();
+            if let Some([sum_u, sum_a]) = build_compacted_summary_pair(&drained) {
+                history.insert(0, sum_a);
+                history.insert(0, sum_u);
+            }
         }
     }
     for m in history.iter_mut() {
@@ -10639,6 +10998,7 @@ mod tests {
                 hard_tokens: Some(30_000),
                 hard_images: Some(8),
                 hard_messages: Some(20),
+                idle_rollover_ratio_pct: Some(80),
             },
         );
         assert_eq!(wm_ov.soft_tokens, 60_000);
@@ -10647,6 +11007,8 @@ mod tests {
         assert_eq!(wm_ov.hard_images, 15);
         assert_eq!(wm_ov.soft_messages, 40);
         assert_eq!(wm_ov.hard_messages, 40);
+        assert_eq!(wm_ov.idle_rollover_tokens, 32_768 * 80 / 100);
+        assert_eq!(wm_64k.idle_rollover_tokens, 65_536 * 85 / 100);
 
         // Empty history never triggers soft or hard watermark
         assert!(!wm_std.exceeds_soft(HistoryStats::default()));
@@ -10742,6 +11104,82 @@ mod tests {
         assert!(!session.has_history());
         assert!(!session.commit_post_turn_bg_compaction(4, AgentSlot::A, vec![json!({"role":"user","content":"stale"})]));
         assert!(!session.has_history());
+    }
+
+    #[test]
+    fn idle_rollover_ratio_triggers_bg_compaction_and_preserves_earlier_summary() {
+        let caps_64k = ServerCapabilities {
+            probed: true,
+            prefill_only: true,
+            max_context: 65_536,
+            kvmem_sparse_paging: true,
+            ..Default::default()
+        };
+        let mut session = AgentSession::new();
+        session.turn_seq = 1;
+        // Build 22 turns (> 16 keep tail) with low character count (well below soft_tokens=32768)
+        for i in 0..11 {
+            session.history.push(json!({
+                "role": "user",
+                "content": format!("Step {} check file C:/work/report_{}.xlsx", i, i)
+            }));
+            session.history.push(json!({
+                "role": "assistant",
+                "content": format!("Verified report_{}.xlsx total={}", i, 1000 + i)
+            }));
+        }
+        // Below 85% and below soft_messages=32 -> does not trigger yet
+        session.last_prompt_tokens = 50_000;
+        assert!(session.prepare_post_turn_bg_compaction(&caps_64k).is_none());
+
+        // Crosses 85% of 65536 (55705) -> triggers idle_ratio rollover!
+        session.last_prompt_tokens = 56_000;
+        let plan = session
+            .prepare_post_turn_bg_compaction(&caps_64k)
+            .expect("85% prompt_tokens should trigger proactive idle rollover");
+        assert_eq!(plan.trigger, "idle_ratio");
+        assert_eq!(plan.prompt_tokens, 56_000);
+        assert_eq!(plan.idle_rollover_tokens, 65_536 * 85 / 100);
+
+        let mut draft = plan.raw_history.clone();
+        sanitize_history_vec(&mut draft);
+        assert!(draft.len() < plan.raw_history.len());
+        assert!(compaction_has_meaningful_reduction(&plan.raw_history, &draft));
+        let first_text = draft[0]["content"].as_str().unwrap_or("");
+        assert!(
+            first_text.starts_with(COMPACTED_CONTEXT_HEADER),
+            "expected compacted earlier-context header, got: {}",
+            first_text
+        );
+        assert!(
+            first_text.contains("report_0.xlsx"),
+            "compacted summary must retain facts from drained earlier turns"
+        );
+        assert_eq!(draft[1]["role"], "assistant");
+
+        // Second rollover must carry forward earlier facts without double-nesting header
+        for i in 11..22 {
+            draft.push(json!({"role": "user", "content": format!("Turn {} check", i)}));
+            draft.push(json!({"role": "assistant", "content": format!("Done {}", i)}));
+        }
+        sanitize_history_vec(&mut draft);
+        let second_text = draft[0]["content"].as_str().unwrap_or("");
+        assert_eq!(
+            second_text.matches(COMPACTED_CONTEXT_HEADER).count(),
+            1,
+            "second rollover must flatten prior summary rather than nesting headers"
+        );
+
+        // Non-prefill_only sync fallback triggers ONLY at >= 85% and resets last_prompt_tokens
+        let mut sync_session = AgentSession::new();
+        sync_session.turn_seq = 2;
+        sync_session.history = plan.raw_history;
+        sync_session.last_prompt_tokens = 56_000;
+        let sync_res = sync_session
+            .maybe_sync_idle_rollover(&caps_64k)
+            .expect("sync idle rollover should compact at >= 85%");
+        assert!(sync_res.1.messages < sync_res.0.messages);
+        assert_eq!(sync_session.last_prompt_tokens(), 0);
     }
 
     #[test]
