@@ -35,6 +35,10 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+/// Maximum 4 stop sequences (OpenAI API / KVMem hard limit is 4 strings) to halt
+/// Fast-DSL decoding the instant the model tries to append comments, fences, or prose.
+pub const FAST_DSL_STOP_SEQUENCES: [&str; 4] = ["\n\n", "\n#", "\n```", "\nNote:"];
+
 /// Optional GBNF grammar for llama.cpp-compatible servers that support grammar-constrained
 /// decoding (`DIVE_FAST_DSL_GRAMMAR=1`), guaranteeing 100% syntactically valid single/combo
 /// Action DSL lines with zero wasted prose tokens.
@@ -1142,7 +1146,7 @@ pub(crate) async fn try_run_fast_dsl(
             "model": cfg.model,
             "temperature": 0.0,
             "max_tokens": 96,
-            "stop": ["\n\n", "\n#", "\n```", "\nNote:", "\nExplanation:"],
+            "stop": FAST_DSL_STOP_SEQUENCES,
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": history,
         });
@@ -1895,6 +1899,7 @@ mod tests {
         assert_eq!(p.unparsed_lines, 0);
         assert!(FAST_DSL_GBNF_GRAMMAR.contains("root ::="));
         assert!(FAST_DSL_GBNF_GRAMMAR.contains("highlight ::="));
+        assert!(FAST_DSL_STOP_SEQUENCES.len() <= 4);
         assert!(prompt_needs_final_visual_check(
             "Double click AST-43, approve it, and click Save Asset"
         ));

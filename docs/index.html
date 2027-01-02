@@ -10,7 +10,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://kvmem.github.io/kvdive/" />
   <meta property="og:title" content="KV-Dive — Native Rust Full-Duplex Desktop Agent" />
-  <meta property="og:description" content="v0.7.0: 3.88x faster with KVMem, Fast-DSL 6/8 (-46.5% median), OS system-audio loopback, recall_screen visual memory, zero-click highlight, 0ms steer, and 3-line MCP for Claude Code &amp; Codex." />
+  <meta property="og:description" content="v0.7.0: 3.88x faster with KVMem, Fast-DSL 8/8 (100%, -63.3% median), OS system-audio loopback, recall_screen visual memory, zero-click highlight, 0ms steer, and 3-line MCP for Claude Code &amp; Codex." />
   <meta property="og:image" content="https://kvmem.github.io/kvdive/assets/hero-banner.svg" />
   <meta name="twitter:card" content="summary_large_image" />
   <style>
@@ -275,7 +275,7 @@
       <h1>Sub-Second, Full-Duplex Desktop Agent in One Rust Binary</h1>
       <p>
         Control Windows 10/11, Linux X11, and macOS by voice, system audio, chat, routines, or MCP.
-        Start zero-GPU in 30 seconds — or unlock 3.88× KVMem speedups, <code>--fast-dsl</code> visual streaming (6/8, -46.5% median), <code>recall_screen</code> memory, and zero-click screen highlights.
+        Start zero-GPU in 30 seconds — or unlock 3.88× KVMem speedups, <code>--fast-dsl</code> visual streaming (8/8 = 100%, -63.3% median), <code>recall_screen</code> memory, and zero-click screen highlights.
       </p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">View on GitHub</a>
@@ -518,8 +518,8 @@ kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --ch
             <tr>
               <td><strong>Pure-Canvas Visual (<code>V01..V08</code>)</strong></td>
               <td>RTX 5060 8 GB · <code>--fast-dsl</code> (v0.7.0)</td>
-              <td class="ok">6/8 (Held-out 3/3)</td>
-              <td>Beats JSON 4/8 (+25 pp) with -46.5% median wall (50.6s vs 94.5s), -30.5% TTFA, 96.4% KV reuse</td>
+              <td class="ok">8/8 (100% · Held-out 3/3)</td>
+              <td>Beats JSON 4/8 (+50 pp, +4/-0) with -63.3% median wall (34.7s vs 94.5s), -52.1% total, -59.3% TTFA (3.33s), -56.2% tokens, 94.4% KV</td>
             </tr>
             <tr>
               <td><strong>OS System Audio Loopback (Layer 1)</strong></td>
