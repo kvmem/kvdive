@@ -599,7 +599,6 @@ async fn execute_dsl_action(
     win: &WindowInfo,
     action: DslAction,
     st: &mut StepExecState,
-    last_visual: &Option<LastVisualFrame>,
     motion_cfg: MotionBufferConfig,
     telemetry: &TurnTelemetry,
     cancel: &CancellationToken,
@@ -834,14 +833,10 @@ async fn execute_dsl_action(
             if motion_cfg.enabled && ms >= 300 {
                 let mut wait_cfg = motion_cfg;
                 wait_cfg.max_frames = wait_cfg.max_frames.min(2);
-                let base_thumb = last_visual
-                    .as_ref()
-                    .filter(|lv| lv.window_id == win.id)
-                    .and_then(|lv| thumb_from_gray(lv.width, lv.height, &lv.gray));
                 let buf = observe_window_motion_duration(
                     backend,
                     win,
-                    base_thumb,
+                    None,
                     ms,
                     wait_cfg,
                     cancel.clone(),
@@ -1066,7 +1061,6 @@ pub(crate) async fn try_run_fast_dsl(
                         &target_win,
                         act,
                         &mut st,
-                        &last_visual,
                         motion_cfg,
                         telemetry,
                         &cancel,
@@ -1087,7 +1081,6 @@ pub(crate) async fn try_run_fast_dsl(
                         &target_win,
                         act,
                         &mut st,
-                        &last_visual,
                         motion_cfg,
                         telemetry,
                         &cancel,

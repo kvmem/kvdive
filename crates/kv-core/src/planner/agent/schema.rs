@@ -43,7 +43,7 @@ Efficiency rules:
 - Rich-text character formatting (subscript, superscript, bold, italic, color): NEVER type raw Markdown/ASCII syntax (such as `~2~`, `^2^`, or `**text**`) into a rich-text word processor or its Find & Replace box — that inserts literal punctuation characters instead of real formatting. Use genuine character-formatting styles/markup (or select the target characters in the document body and toggle the editor's formatting shortcut/button) and verify the saved document actually contains formatted spans (e.g. `<sub>`/`<sup>` via `read_file`).
 - Cross-app local file grounding: whenever the user's request references a local input file path (e.g. `.md`, `.txt`, `.csv`, `.json`, `.pdf`, `.xlsx`, `.docx`) alongside a browser or desktop UI task, ALWAYS read that local input file FIRST (via `read_file` or `delegate_worker`) before filling any form, typing values, or clicking submit — NEVER invent or hallucinate entries from memory. Likewise, whenever the request asks to save/write/export a local output file in addition to a browser/UI submission, create and verify that non-empty output file before replying.
 - Precision magnifying glass: whenever aiming at small toolbar icons, dense menu rows, truncated table headers, or after a click/hover missed (the screenshot marks your last pointer landing spot with a red crosshair), call `zoom_region(x, y)` to inspect a crisp 1:1 native-pixel crop and read the exact window `(x, y)` coordinates directly from the top cyan (X) and left yellow (Y) 0..1000 ruler labels before calling `click_point`. Whenever calling `click_point` or `drag_point` on a labeled button, link, or control, ALWAYS pass its exact visible on-screen text label in `target` (never a generic color/shape like `"red button"`), and explicitly choose `refine`: set `refine=false` for large/clear buttons, tabs, cards, tiles, or slider tracks (>= 40px) whose center is already clear from the border 0..1000 rulers (fast 1-pass), and set `refine=true` for tiny/dense icons (<= 32px), dense toolbar clusters, small eye/close/checkbox icons, or after a missed click. In slide/canvas editors, double-click inside a text box to enter text-editing mode (blinking caret inside text, not outer resize handles) before selecting lines or applying character formatting.
-- Dynamic animations & transient flashes: intermediate 640px `[MOTION FRAME]` previews are already captured automatically in the background while you think — whenever `[MOTION FRAME]` previews appear before a `[LIVE SCREENSHOT]`, read them in chronological order to track motion or vanished text, and read exact 0..1000 click/drag coordinates strictly from the final `[LIVE SCREENSHOT]`. NEVER waste time calling `screenshot(observe_ms=...)` when an interactive control/target can already be clicked, dragged, drawn, or typed right now! Pass `screenshot(observe_ms=1000..2500)` ONLY when the UI is mid-animation or mid-loading with NO action possible yet (it returns early automatically once the screen settles).
+- Dynamic animations & transient flashes: on pure visual/canvas stages, intermediate 640px `[MOTION FRAME]` previews may be attached automatically before a `[LIVE SCREENSHOT]` — read them in chronological order to track motion or vanished text, and read exact 0..1000 click/drag coordinates strictly from the final `[LIVE SCREENSHOT]`.
 - Network / page-load diagnostics: if a browser page shows a load or connection error, retry reload at most once instead of looping `Ctrl+R`; inspect the error text or use read-only `run_command` checks (listening ports, system proxy/network settings, config files, `curl`) to pinpoint the root cause. When troubleshooting system, proxy, or background-service issues, combine read-only `run_command` inspection with visible GUI cues rather than clicking blindly on accessibility-empty windows.
 - If a `[Handoff from compact control inspector ...]` block or a live window screenshot is attached in the user message, count any `Already executed steps` toward the requested total and execute ONLY the remaining steps, and inspect the attached full-window screenshot directly without repeating a full-window screenshot (you SHOULD still call `screenshot(region=[x1, y1, x2, y2])` whenever checking or fixing fine alignment between sibling items, or `inspect_dom` for exact HTML button/slider geometry).
 - Session memory: when `[Session memory]` is provided in the user message, it lists real desktop objects observed across all tiers (files with exact disk paths, folders, URLs, open/closed status) and factual recent turns. Resolve references to previously opened, closed, or mentioned items from `[Session memory]` (preferring `open_file(path)` directly when an exact local file path is known rather than guessing unlabeled start-screen tiles), and always check that `active_title` / `active_doc_path` in the tool receipt actually matches the intended target before claiming completion.
@@ -369,6 +369,32 @@ pub fn agent_tools_schema_with_files(
         }),
     ];
     if include_vision {
+        let mut screenshot_props = serde_json::Map::new();
+        screenshot_props.insert("window_id".into(), json!({"type": "string"}));
+        screenshot_props.insert("full_screen".into(), json!({"type": "boolean"}));
+        screenshot_props.insert(
+            "annotate_candidates".into(),
+            json!({"type": "boolean", "description": "When true on dense 0-UIA visual surfaces, overlays numbered Set-of-Mark badges (#1..#24) and returns their exact 0..1000 centers"}),
+        );
+        screenshot_props.insert(
+            "region".into(),
+            json!({
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 4,
+                "maxItems": 4,
+                "description": "Optional [x1, y1, x2, y2] in 0..1000 window coordinates to zoom a native-resolution HD strip (e.g. [200, 440, 800, 680] spanning neighboring items to verify exact horizontal/vertical alignment with fine 20-unit global rulers)"
+            }),
+        );
+        if super::motion_buffer::observe_schema_enabled() {
+            screenshot_props.insert(
+                "observe_ms".into(),
+                json!({
+                    "type": "integer",
+                    "description": "Optional max observation window in milliseconds (300..2500, exits early once motion settles) ONLY for active canvas animations with no action available yet"
+                }),
+            );
+        }
         tools.push(json!({
             "type": "function",
             "function": {
@@ -376,22 +402,7 @@ pub fn agent_tools_schema_with_files(
                 "description": "Capture a screenshot of the active/specified window (with 100..900 dashed grid rulers; if a click_point/hover just ran on this window, a small red crosshair marks where it landed so you can verify or adjust), a native-resolution cropped `region` strip `[x1, y1, x2, y2]` in 0..1000 window coords (with fine 20/50-unit GLOBAL window coordinates for precision sibling alignment and dense web UI checks), or the full desktop (`full_screen=true`).",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "window_id": {"type": "string"},
-                        "full_screen": {"type": "boolean"},
-                        "annotate_candidates": {"type": "boolean", "description": "When true on dense 0-UIA visual surfaces, overlays numbered Set-of-Mark badges (#1..#24) and returns their exact 0..1000 centers"},
-                        "region": {
-                            "type": "array",
-                            "items": {"type": "integer"},
-                            "minItems": 4,
-                            "maxItems": 4,
-                            "description": "Optional [x1, y1, x2, y2] in 0..1000 window coordinates to zoom a native-resolution HD strip (e.g. [200, 440, 800, 680] spanning neighboring items to verify exact horizontal/vertical alignment with fine 20-unit global rulers)"
-                        },
-                        "observe_ms": {
-                            "type": "integer",
-                            "description": "Optional max observation window in milliseconds (300..2500, exits early once motion settles) ONLY when the UI is mid-animation/loading with no action available yet; never use when you can already click, drag, draw, or type immediately"
-                        }
-                    },
+                    "properties": Value::Object(screenshot_props),
                     "required": []
                 }
             }

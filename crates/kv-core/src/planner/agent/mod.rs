@@ -2138,22 +2138,24 @@ impl AgentSession {
             let is_adaptive_short_step = think_plan.consumed_adaptive_slot;
             let mut used_kv: &KvMemClient = active_kv;
             let mut executed_tier = tier_decision.tier;
-            let watch_target_opt: Option<(WindowInfo, Option<motion_buffer::GrayThumb>)> =
-                if motion_cfg.enabled && include_vision && took_screenshot_this_turn {
-                    last_visual_win
-                        .as_ref()
-                        .filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window())
-                        .and_then(|w| {
-                            let lv = last_visual.as_ref().filter(|lv| lv.window_id == w.id)?;
-                            Some((w.clone(), thumb_from_gray(lv.width, lv.height, &lv.gray)))
-                        })
-                } else {
-                    None
-                };
+            let watch_target_opt: Option<WindowInfo> = if motion_cfg.enabled
+                && include_vision
+                && took_screenshot_this_turn
+                && (motion_cfg.force_all_windows || visual_only_window)
+            {
+                last_visual_win
+                    .as_ref()
+                    .filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window())
+                    .cloned()
+            } else {
+                None
+            };
             let (primary_res, mut think_motion): (_, Option<(String, MotionRingBuffer)>) =
-                if let Some((watch_win, base_thumb)) = watch_target_opt {
+                if let Some(watch_win) = watch_target_opt {
+                    // Use `None` so Poll #1 sets a same-pipeline (640->160) baseline, preventing
+                    // cross-resolution (1280->480->160 vs 640->160) false positives on static UI.
                     let motion_buf =
-                        std::sync::Mutex::new(MotionRingBuffer::new(motion_cfg, base_thumb));
+                        std::sync::Mutex::new(MotionRingBuffer::new(motion_cfg, None));
                     let watch_cancel = cancel.child_token();
                     let llm_fut = active_kv.complete_stream_with_progress(
                         &payload,

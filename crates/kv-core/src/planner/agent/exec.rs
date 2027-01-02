@@ -3904,17 +3904,10 @@ pub(super) async fn execute_agent_tool(
                 if let Some(ms) = observe_ms {
                     let motion_cfg = super::motion_buffer::MotionBufferConfig::from_env();
                     if motion_cfg.enabled && !cancel.is_cancelled() {
-                        let baseline_thumb = last_visual
-                            .filter(|lv| lv.window_id == w.id)
-                            .and_then(|lv| {
-                                super::motion_buffer::thumb_from_gray(
-                                    lv.width, lv.height, &lv.gray,
-                                )
-                            });
                         let buf = super::motion_buffer::observe_window_motion_duration(
                             backend,
                             &w,
-                            baseline_thumb,
+                            None,
                             ms,
                             motion_cfg,
                             cancel.clone(),

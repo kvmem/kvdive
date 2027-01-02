@@ -22,6 +22,11 @@ pub(super) type GrayThumb = (u32, u32, Vec<u8>);
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MotionBufferConfig {
     pub(super) enabled: bool,
+    /// When false (default), passive LLM-think background polling ONLY activates on pure
+    /// visual/canvas windows (`visual_only_window`), keeping normal UIA Office/browser
+    /// windows at zero capture overhead and zero RAM pressure.
+    /// Set `DIVE_MOTION_BUFFER=force` to poll all windows.
+    pub(super) force_all_windows: bool,
     pub(super) interval_ms: u64,
     pub(super) max_frames: usize,
     pub(super) max_ring_slots: usize,
@@ -34,6 +39,7 @@ impl Default for MotionBufferConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            force_all_windows: false,
             interval_ms: MOTION_DEFAULT_INTERVAL_MS,
             max_frames: MOTION_DEFAULT_MAX_FRAMES,
             max_ring_slots: MOTION_MAX_RING_SLOTS,
@@ -51,6 +57,8 @@ impl MotionBufferConfig {
             let low = v.trim().to_ascii_lowercase();
             if matches!(low.as_str(), "0" | "false" | "off" | "no") {
                 cfg.enabled = false;
+            } else if matches!(low.as_str(), "force" | "all") {
+                cfg.force_all_windows = true;
             }
         }
         if let Ok(v) = std::env::var("DIVE_MOTION_INTERVAL_MS") {
@@ -65,6 +73,21 @@ impl MotionBufferConfig {
         }
         cfg
     }
+}
+
+/// Whether to expose the `observe_ms` parameter on the `screenshot` tool schema.
+/// Defaults to `false` so local 35B models do not spam timed `observe_ms` waits while
+/// ordinary web pages or Office apps load; set `DIVE_MOTION_OBSERVE=1` for animation-only
+/// benchmarks that explicitly need active observation windows.
+pub(super) fn observe_schema_enabled() -> bool {
+    std::env::var("DIVE_MOTION_OBSERVE")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -586,5 +609,25 @@ mod tests {
             decoded.width(),
             decoded.height()
         );
+    }
+
+    #[test]
+    fn none_baseline_establishes_same_pipeline_reference_with_zero_static_false_positives() {
+        let base = solid_rgb(640, 360, [245, 245, 245]);
+        let mut buf = MotionRingBuffer::new(MotionBufferConfig::default(), None);
+        let t0 = Instant::now();
+        // Poll 1 establishes the in-pipeline baseline without recording a bogus change.
+        assert!(!buf.push_rgb(&base, t0 + Duration::from_millis(280)));
+        // Repeated static polls produce 0 frames even if caller's final_thumb came from another scale.
+        assert!(!buf.push_rgb(&base, t0 + Duration::from_millis(560)));
+        assert!(!buf.push_rgb(&base, t0 + Duration::from_millis(840)));
+        assert_eq!(buf.total_changes(), 0);
+        assert!(buf.sample_distinct(None, t0 + Duration::from_secs(1)).is_empty());
+
+        // Subsequent real motion IS captured cleanly.
+        let mut moved = base.clone();
+        draw_box(&mut moved, 120, 90, 140, 120, [20, 40, 180]);
+        assert!(buf.push_rgb(&moved, t0 + Duration::from_millis(1120)));
+        assert_eq!(buf.total_changes(), 1);
     }
 }
