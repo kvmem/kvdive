@@ -10,7 +10,7 @@
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://kvmem.github.io/kvdive/" />
   <meta property="og:title" content="KV-Dive — Native Rust Full-Duplex Desktop Agent" />
-  <meta property="og:description" content="3.88x faster with KVMem, 96–99% KV reuse, 0ms barge-in steer, HUD 2.0 click-through, declarative routines, file undo, and 3-line MCP setup for Claude Code &amp; Codex." />
+  <meta property="og:description" content="v0.7.0: 3.88x faster with KVMem, Fast-DSL 6/8 (-46.5% median), OS system-audio loopback, recall_screen visual memory, zero-click highlight, 0ms steer, and 3-line MCP for Claude Code &amp; Codex." />
   <meta property="og:image" content="https://kvmem.github.io/kvdive/assets/hero-banner.svg" />
   <meta name="twitter:card" content="summary_large_image" />
   <style>
@@ -271,11 +271,11 @@
 
   <main class="container">
     <section class="hero">
-      <div class="pill">NATIVE RUST · WINDOWS 10/11 &amp; LINUX X11 · ZERO-GPU OR LOCAL KVMEM · MIT</div>
+      <div class="pill">v0.7.0 · NATIVE RUST · WIN 11 / LINUX X11 / MACOS ARM64 · SYSTEM AUDIO &amp; FAST-DSL · MIT</div>
       <h1>Sub-Second, Full-Duplex Desktop Agent in One Rust Binary</h1>
       <p>
-        Control Windows 10/11, Linux X11, and macOS by voice, chat, declarative routines, or MCP.
-        Start zero-GPU with Anthropic/OpenAI in 30 seconds — or unlock 3.88× local speedups with KVMem co-design.
+        Control Windows 10/11, Linux X11, and macOS by voice, system audio, chat, routines, or MCP.
+        Start zero-GPU in 30 seconds — or unlock 3.88× KVMem speedups, <code>--fast-dsl</code> visual streaming (6/8, -46.5% median), <code>recall_screen</code> memory, and zero-click screen highlights.
       </p>
       <div class="hero-cta">
         <a class="btn btn-primary" href="https://github.com/kvmem/kvdive">View on GitHub</a>
@@ -510,7 +510,25 @@ kv-dive --mic                           # HUD 2.0 + Alt+Space Spotlight (or --ch
               <td>web 4/4 (50.4s · 1.05s/step), complex 5/6, visual 3/4, safety 3/4 · Glimmer 254.8 tok/s</td>
             </tr>
             <tr>
-              <td><strong>Windows 11 8 GB Local GPU</strong></td>
+              <td><strong>Windows 11 Daily Gauntlet (15 Tasks)</strong></td>
+              <td>RTX 5060 8 GB · <code>Qwen4-35B-A3B</code> Hybrid</td>
+              <td class="ok">10/15 · peak 12/15</td>
+              <td>v0.7.0: live web 6/7, 3.86 s/step (-42.1% vs v0.6.0), 97.8% KV reuse, 0 timeouts, 0 UIA respawns</td>
+            </tr>
+            <tr>
+              <td><strong>Pure-Canvas Visual (<code>V01..V08</code>)</strong></td>
+              <td>RTX 5060 8 GB · <code>--fast-dsl</code> (v0.7.0)</td>
+              <td class="ok">6/8 (Held-out 3/3)</td>
+              <td>Beats JSON 4/8 (+25 pp) with -46.5% median wall (50.6s vs 94.5s), -30.5% TTFA, 96.4% KV reuse</td>
+            </tr>
+            <tr>
+              <td><strong>OS System Audio Loopback (Layer 1)</strong></td>
+              <td>Win11 WASAPI + Linux Pulse · SenseVoice CPU</td>
+              <td class="ok">50 → 217/1000 (E2)</td>
+              <td>0 MiB VRAM, 0 silence hallucinations, 42–94 ms idle CPU ASR, instant recall in 102 ms</td>
+            </tr>
+            <tr>
+              <td><strong>Windows 11 8 GB Local GPU (Phase 1–3)</strong></td>
               <td>RTX 5060 8 GB · <code>--concurrency 1</code></td>
               <td class="ok">25/29 (86.2%)</td>
               <td>safety+windows 8/8 (100%), research 9/9 (100%), 94–96% KV reuse, DXGI 33.0 ms</td>

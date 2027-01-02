@@ -58,9 +58,9 @@ Three hard desktop interaction tasks back-to-back in **20.1 seconds at 1× real 
 
 ## Why KV-Dive?
 
-- **Fast enough for daily work** — Native OS capture (`DXGI` on Windows, `XDamage + MIT-SHM` on Linux) + [KVMem](https://github.com/kvmem/kvmem) prefix reuse cuts multi-step runs by **3.88×** (`96–99%` KV hit). Also runs zero-GPU with Anthropic (automatic `<=3` prompt cache breakpoints), OpenAI, DeepSeek, DashScope, OpenRouter, Ollama, vLLM, or `llama-server`.
-- **Interrupt or steer in `0 ms`** — Redirect mid-flight while keeping completed work, or touch your physical mouse to take over instantly. Hard `SIGKILL` mid-drag still releases keys in `4.2 ms`.
-- **HUD 2.0, saved endpoint profiles & resilient voice pipeline** — Click-passthrough HUD with 60s 3-step onboarding, generic user-saved endpoint hot-switching (Win DPAPI / Unix `0600`), local-only user habits, in-HUD Routines & Undo panels, 3-second safe mic test, live mic meter & KV badge, adaptive pause VAD, context-grounded ASR repair, and pluggable ASR backends (`sensevoice`, `qwen3`, `openai-audio`, `omni-chat`).
+- **Fast enough for daily work** — Native OS capture (`DXGI` on Windows, `XDamage + MIT-SHM` on Linux) + [KVMem](https://github.com/kvmem/kvmem) prefix reuse cuts multi-step runs by **3.88×** (`96–99%` KV hit). Optional streaming **Fast-DSL** (`--fast-dsl`) hits **`1.3–1.6 s/step`** on pure-pixel canvases (`6/8 = 75.0%`, held-out `3/3`, `-46.5%` median wall vs JSON). Also runs zero-GPU with Anthropic (automatic `<=3` prompt cache breakpoints), OpenAI, DeepSeek, DashScope, OpenRouter, Ollama, vLLM, or `llama-server`.
+- **Interrupt or steer in `0 ms` + Hear desktop audio & remember your screen** — Redirect mid-flight while keeping completed work, or touch your physical mouse to take over instantly. Opt-in **OS System Audio Loopback** (`--system-audio` / `--system-audio-probe`, Windows WASAPI + Linux Pulse/PipeWire) transcribes browser/meeting audio into live context with zero GPU VRAM; bounded **Visual Memory** (`recall_screen`) lets you query earlier windows/errors, and **Zero-Click Highlight** (`highlight_screen`) circles targets on screen without clicking. Hard `SIGKILL` mid-drag still releases keys in `4.2 ms`.
+- **HUD 2.0, saved endpoint profiles & resilient voice pipeline** — Click-passthrough HUD with 60s 3-step onboarding, generic user-saved endpoint hot-switching (Win DPAPI / Unix `0600`), local-only user habits, in-HUD Routines & Undo panels, 3-second safe mic test, live mic meter & KV badge, adaptive pause VAD, context-grounded ASR repair, native `MiniCPM-o 5.5` full-duplex WebSocket mode (`--omni-duplex`), and pluggable ASR backends (`sensevoice`, `qwen3`, `openai-audio`, `omni-chat`).
 - **Declarative routines, undo, fine-grained security policy & graceful human handoff** — Run 10 built-in or HUD-saved parameterized workflows (`kv-dive routine`), roll back pre-edit snapshots (`kv-dive undo`), inspect sanitized JSONL logs & HUD Audit Timeline (`kv-dive audit`), enforce read-only / writable-root / domain-allowlist sandboxes (`DIVE_READ_ONLY`, `DIVE_WRITABLE_ROOTS`, `DIVE_ALLOWED_DOMAINS`, `DIVE_BLOCKED_DOMAINS`), check releases via `kv-dive update --check`, and pause cleanly via `request_human_help` on anti-bot/CAPTCHA, 2FA, or payment gates.
 - **Two brains on one GPU + hard safety boundaries** — Offload multi-file analysis to a pluggable background CLI worker (Claude Code, Codex, OpenCode, generic) via a foreground-yielding proxy; destructive clicks require physical confirmation (`DIVE_CONFIRM_GATE=1`).
 
@@ -163,7 +163,8 @@ Same RTX 4090, same `Qwen4-35B-A3B`, same 8-department spreadsheet. Right (`KV-D
 |---|---|---|
 | **Linux · RTX 4070 Ti SUPER 16 GB** | `Qwen4-35B-A3B` · KVMem | Clean **`28/28` (`100%`)** · Dirty colloquial **`38/39` (`97.4%`)** |
 | **Linux · RTX 4090 24 GB (Phase 3 Complex)** | `Qwen4-35B-A3B` · KVMem | **`15/18`** (`web 4/4` in `50.4 s` / `1.05 s/step`, `complex 5/6`, `visual 3/4`, `safety 3/4`) |
-| **Windows 11 · RTX 5060 8 GB (Daily Gauntlet)** | `Qwen4-35B-A3B` · Hybrid Daily | **`10/15` (`66.7%`)** (`Dev 5/5`, Office/Cross-App `5/8`, live web `5/7`, `6.67 s/step`, **`97.5%`** KV reuse, `0` UIA busy) |
+| **Windows 11 · RTX 5060 8 GB (Daily Gauntlet)** | `Qwen4-35B-A3B` · Hybrid Daily | **`10/15` (`66.7%`, peak `12/15 = 80.0%`)** (`v0.7.0`: live web `6/7`, **`3.86 s/step`**, **`97.8%`** KV reuse, `0` timeouts, `0` UIA respawns) |
+| **Windows 11 · RTX 5060 8 GB (Pure-Canvas Visual `V01..V08`)** | `Qwen4-35B-A3B` · `--fast-dsl` | **`6/8` (`75.0%`, Held-out `3/3 = 100%`)** vs JSON `4/8` — median **`50.6 s` (`-46.5%`)**, total **`-26.1%`**, TTFA **`-30.5%`**, **`96.4%`** KV |
 | **Windows 11 · RTX 5060 8 GB (Phase 1–3 + Voice)** | `Qwen4-35B-A3B` + SenseVoice | **`25/29` (`86.2%`)** (`safety+windows 8/8`, `research 9/9`) · Local bilingual ASR **`84.6%`** entity accuracy (`5.2%` CER) |
 | **Tri-Platform Gates (Linux · Win11 · macOS ARM64)** | Phase 4 + L2 Endurance + L3 Onboarding | Phase 4 **`70/70` (`100%`)** · 20-turn endurance + undo **`60/60` (`100%`)** · First-5-min **`24/24` (`6.7–10.0 s`)** |
 | **1× Split Financial Sheet (RTX 4090)** | KVMem vs stateless cold prefill | **`14.5 s`** (`97%` KV hit) vs `56.1 s` (`0%` hit) — **`3.88×` faster** |
@@ -233,6 +234,9 @@ Full reference in [docs/en/configuration.md](docs/en/configuration.md), [docs/pe
 | `DIVE_TIERED_THINKING` / `DIVE_FAST_MODEL` | `0` / _(unset)_ | Opt-in adaptive thinking budgets (`LOW`/`HIGH`) or dual-endpoint fast routing (#17) |
 | `DIVE_VAD_SILENCE_MS` / `DIVE_ASR_REPAIR` | `750` / `1` | Adaptive VAD silence threshold and context-grounded ASR repair |
 | `DIVE_ASR_BACKEND` | `sensevoice` | Pluggable ASR (`sensevoice` local, `openai-audio` Whisper/Groq, `omni-chat`) |
+| `DIVE_SYSTEM_AUDIO` | `0` | Set to `1` (or `--system-audio`) for OS speaker loopback transcription (`--system-audio-probe 6` to test) |
+| `DIVE_FAST_DSL` / `DIVE_FAST_DSL_GRAMMAR` | `off` / `0` | Streaming Action DSL fast-lane (`auto` \| `force`) and optional GBNF grammar for `llama.cpp` |
+| `DIVE_SCREEN_MEMORY` | `1` | Bounded local visual history for read-only `recall_screen` (set `0` to disable; auto-skips password/private windows) |
 | `KVDIVE_WORKER_CMD` / `DIVE_ASYNC_WORKER` | _(unset)_ / `1` | Background slow-brain CLI worker with foreground yielding |
 
 </details>

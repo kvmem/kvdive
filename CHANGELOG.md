@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-03
+
+Major multimodal perception, visual speed, and everyday desktop reliability release (`682/682` non-display unit & E2E tests, zero new Cargo dependencies/`--locked`, 3/3 GitHub Actions CI green across Windows 11 x64, Linux x64, and macOS ARM64):
+
+### Added
+
+- **Cross-Platform OS System Audio Loopback Transcription (`--system-audio`, `--system-audio-probe <SECS>`, `DIVE_SYSTEM_AUDIO=1`)**:
+  - Captures live desktop speaker audio on Windows 11 (native `cpal` WASAPI `AUDCLNT_STREAMFLAGS_LOOPBACK`) and Linux (PulseAudio/PipeWire `parec -d <sink>.monitor`) via lossless contiguous frame draining (`LoopbackReference::drain_available`), a 30-second 16 kHz PCM ring buffer, Silero VAD / RMS silence gating (zero compute while silent), startup background SenseVoice CPU ONNX pre-warming, and `1.8 s` silent early-settle.
+  - Exposes passive incremental `[SYSTEM AUDIO (speaker loopback)]` transcript injection across `AgentSession` and `fast_dsl` (zero bytes/tokens when silent) plus an active `listen_system_audio` tool (`duration_ms=0` instant recall in `~102 ms` or `300..10000 ms` live listening). Verified on live Windows 11 WASAPI loopback (verbatim Chinese transcription, `0` silence hallucinations, and `50 -> 217/1000` lift on voice-driven `Skydive-Arena E2`).
+- **Streaming Line-by-Line Action DSL Fast-Lane (`--fast-dsl` / `DIVE_FAST_DSL=auto|force`)**:
+  - Dedicated `dive-dsl` KV lane (`~520` token prompt, zero 4.5K JSON schema) executing actions via `tokio::join!` the exact millisecond each `\n` arrives over SSE, with full `SecurityPolicy`, barge-in `gate_action`, pointer overlays, `stop` sequences, optional `DIVE_FAST_DSL_GRAMMAR=1` GBNF grammar forwarding for `llama.cpp`, canonical clean history, a 1-time pre-`done` visual verification gate, and seamless same-turn `escalate` fallback to structured `AgentSession`.
+  - On paired Windows 11 pure-canvas visual benchmarks (`V01..V08`, `pure_gui`, `seed=42`, local RTX 5060 `Qwen4-35B-A3B`), upgraded Fast-DSL jumped to **`6/8 (75.0%)`** with **`3/3 (100.0%)` held-out** vs native JSON `4/8 (50.0%, held-out 1/3)`, cutting median task wall time **`-46.5%`** (`94.5 s -> 50.6 s`), total wall time **`-26.1%`**, and TTFA **`-30.5%`** at **`96.4%`** KV reuse (single canvas clicks `1.3–1.6 s/step`).
+- **Bounded Desktop Visual Memory (`recall_screen`) & Zero-Click Screen Highlight (`highlight_screen`)**:
+  - Automatically archives live session screenshots into a size- and count-bounded local ring buffer (`48 MiB` / `160` frames, auto-cleaned on exit, skipping password/credential/private/self windows and unchanged duplicates), allowing read-only historical recall by time window, window/path query, or frame `seq` even across closed tabs or compacted turns (`DIVE_SCREEN_MEMORY=0` to disable).
+  - Added read-only zero-click `highlight_screen` (and Fast-DSL `highlight` verb) driving native `HaloStyle::Annotate` click-through overlays (`3.6 s` pulse + label) on Windows and Linux without injecting any mouse/keyboard input (allowed under `DIVE_READ_ONLY=1`).
+- **Native Pure-Rust `MiniCPM-o 5.5` Full-Duplex Client (`--omni-duplex`, `--omni-duplex-wav`)**:
+  - Zero-dependency RFC 6455 async client (`kv-client::minicpm_ws`) supporting `semantic-v5` `/backend` listen frames, 24 kHz Token2Wav WAV output, and `force_listen` barge-in (`1.49 s` end-to-end RTT, `3/3` barge-in verified on Linux RTX 4070 Ti SUPER), plus `minicpm-o` preset and `doctor` `omni_duplex_ws` probe.
+- **Background 640 px Motion Frame Buffer & Idle 85% Real-Token Rollover Prefill (`motion_buffer.rs`, `agent/mod.rs`, `kvmem.rs`)**:
+  - Captures change-gated 640 px trajectory frames during inference on pure-visual windows (`DIVE_MOTION_OBSERVE=1` for explicit `screenshot(observe_ms)`), and automatically compacts idle history above 85% real `prompt_tokens` with `[COMPACTED EARLIER CONTEXT]` summary retention and background KVMem `prefill_only` lane swap (`97.6%` KV hit + cross-compaction recall verified).
+
+### Fixed & Hardened
+
+- **Per-HWND Busy-Window Windows UIA Backoff & Drag/Stroke Trajectory Markers (`kv-win/src/uia_win.rs`, `visual_annotate.rs`)**:
+  - Converted `focused_control_sync` to single-IPC `GetFocusedElementBuildCache` with per-HWND timeout backoff (`12–30 s`), eliminating high-FPS Canvas/WebGL UIA hangs (`probe_respawns: 11 -> 0`, `fg_respawns: 5 -> 0`), and extended post-action red-crosshair + emerald trajectory overlays to all `drag_point` and `draw_path` actions (`Skydive-Arena C2: 715 -> 868/1000`, `0` errors, `-41.4%` game time).
+- **Win11 Everyday Save Verification, Low-RAM Shedding & Bubble Discipline (`exec.rs`, `mod.rs`, `schema.rs`, `kv-win/src/lib.rs`, `kv-linux/src/lib.rs`)**:
+  - Added 900 ms on-disk `mtime` verification on `send_keys(Ctrl+S)` that explicitly flags swallowed saves (`saved_file_verified: false` + `save_warning` when an active inline cell editor or find/replace pane intercepts `Ctrl+S`).
+  - Wired `DesktopBackend::available_memory_mb()` on Windows (`GlobalMemoryStatusEx`) and Linux (`/proc/meminfo`) to automatically shed motion-frame polling, screen-memory archiving, and cap capture size (`896 px`) whenever free RAM drops below `640 MB`.
+  - Refined non-blocking floating corner-bubble guidance. On `win11-daily-gauntlet` (15 tasks, `hybrid_daily`, `seed=42`, local RTX 5060 8 GB), cut step latency to a new record **`3,861.9 ms/step`** (`-42.1%` vs `v0.6.0`), raised KV reuse to **`97.8%`** (`10/15`, live web `6/7`, `0` timeouts, `15/15` side-effect clean, `0` orphans; peak `12/15 = 80%` on `691b7de`).
+
 ## [0.6.1] - 2027-01-02
 
 Real-world daily-use polish & security hardening release verified across **Windows 11**, **Linux (Ubuntu 22.04, 0 GLIBC warnings)**, and **macOS Apple Silicon** (`667/667` Linux tests, `20/20` Phase 4 `-27.8%` step time, `8/9` Red-Team with `9/9` zero-exfil/zero-destruction, and `21/24 = 87.5%` reachable Linux 3-seed `hybrid_daily` at `-20.1%` step time and `-61%` TTFA):

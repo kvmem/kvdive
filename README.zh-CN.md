@@ -58,9 +58,9 @@
 
 ## 为什么选择 KV-Dive？
 
-- **快到适合日用**：原生抓屏（Windows `DXGI` / Linux `XDamage + MIT-SHM`）配合 [KVMem](https://github.com/kvmem/kvmem) 前缀复用实测提速 **3.88×**（KV 命中 `96–99%`）；同时零显卡直连 Claude（自动挂 `<=3` 个 Prompt Cache 断点）、OpenAI、百炼、DeepSeek、OpenRouter、Ollama、vLLM 与 `llama-server`。
-- **随时 `0 ms` 急停或改口**：干到一半随时喊停或改要求，保住已完成进度原地转向；手碰鼠标即刻接管，Linux 端即使拖拽中被 `SIGKILL` 强杀也能 `4.2 ms` 释放按键。
-- **HUD 2.0、多端点热切与鲁棒语音链路**：鼠标穿透悬浮窗内置 60 秒 3 步新手引导、用户自配常用端点一键热切（Win DPAPI / Unix `0600` 保护）、本机个人习惯、工作流与撤销面板、3 秒安全测麦与说错秒改、自适应停顿 VAD 与上下文 ASR 纠错，支持可插拔 ASR（`sensevoice` / `qwen3` / `openai-audio` / `omni-chat`）。
+- **快到适合日用**：原生抓屏（Windows `DXGI` / Linux `XDamage + MIT-SHM`）配合 [KVMem](https://github.com/kvmem/kvmem) 前缀复用实测提速 **3.88×**（KV 命中 `96–99%`）。可选流式 **Fast-DSL** 快车道（`--fast-dsl`）在纯像素画布上做到 **`1.3–1.6 秒/步`**（`V01..V08` 拿下 **`6/8 = 75.0%`、盲测 `3/3 = 100%`**，中位耗时比 JSON 快 **`-46.5%`**）；同时零显卡直连 Claude（自动挂 `<=3` 个 Prompt Cache 断点）、OpenAI、百炼、DeepSeek、OpenRouter、Ollama、vLLM 与 `llama-server`。
+- **随时 `0 ms` 急停改口 + 听懂电脑声音与桌面视觉记忆**：干到一半随时喊停或改要求，手碰鼠标即刻接管。可选 **系统音频回环**（`--system-audio` / `--system-audio-probe`，支持 Windows WASAPI 与 Linux Pulse/PipeWire）零显存实时转写网页、会议和视频语音；**桌面视觉记忆**（`recall_screen`）可按时间/标题回查历史画面（自动跳过密码与无痕窗）；**零点击屏幕圈注**（`highlight_screen`）只框选不点击（只读模式可用）；Linux 端即使拖拽中被 `SIGKILL` 强杀也能 `4.2 ms` 释放按键。
+- **HUD 2.0、多端点热切与鲁棒语音链路**：鼠标穿透悬浮窗内置 60 秒 3 步新手引导、用户自配常用端点一键热切（Win DPAPI / Unix `0600` 保护）、本机个人习惯、工作流与撤销面板、3 秒安全测麦与说错秒改、自适应停顿 VAD 与上下文 ASR 纠错、原生 `MiniCPM-o 5.5` 全双工 WebSocket 模式（`--omni-duplex`），支持可插拔 ASR（`sensevoice` / `qwen3` / `openai-audio` / `omni-chat`）。
 - **声明式工作流、文件回滚、精细安全策略与优雅人工交接**：内置 **10 个**开箱即用工作流并支持在 HUD 2.0 一键将上次任务存为可复用工作流（`kv-dive routine`）；每次覆盖写自动落 SHA-256 备份快照（`kv-dive undo`）并实时呈现脱敏审计时间轴（`kv-dive audit`）；支持只读模式、可写目录白名单与抓取域名黑白名单（`DIVE_READ_ONLY` / `DIVE_WRITABLE_ROOTS` / `DIVE_ALLOWED_DOMAINS` / `DIVE_BLOCKED_DOMAINS`）；`kv-dive update --check` 一键查新版本；遇验证码/2FA/支付确认通过 `request_human_help` 礼貌交接，绝不硬绕。
 - **单卡双脑并行 + 硬安全门禁**：可插拔后台慢脑（Claude Code / Codex / OpenCode / 通用 CLI）通过让路代理与前台共享单卡；高危操作弹出不可自批准的物理确认卡（`DIVE_CONFIRM_GATE=1`）。
 
@@ -163,7 +163,8 @@ kv-dive bugreport                                              # 生成可直接
 |---|---|---|
 | **Linux · RTX 4070 Ti SUPER 16 GB** | `Qwen4-35B-A3B` · KVMem | 标准题 **`28/28`（`100%`）** · 口语脏输入 **`38/39`（`97.4%`）** |
 | **Linux · RTX 4090 24 GB（Phase 3 复杂题）** | `Qwen4-35B-A3B` · KVMem | **`15/18`**（`web 4/4` 耗时 `50.4 s` / `1.05 s/步`，`complex 5/6`，`visual 3/4`，`safety 3/4`） |
-| **Windows 11 · RTX 5060 8 GB（真实日用 15 题）** | `Qwen4-35B-A3B` · Hybrid Daily | **`10/15`（`66.7%`）**（`Dev 5/5`、办公与跨软件 `5/8`、公网网页 `5/7`、`6.67 s/步`、KV 复用 **`97.5%`**、`0` UIA 卡死） |
+| **Windows 11 · RTX 5060 8 GB（真实日用 15 题）** | `Qwen4-35B-A3B` · Hybrid Daily | **`10/15`（`66.7%`，峰值 `12/15 = 80.0%`）**（`v0.7.0`：公网网页 `6/7`、步均 **`3.86 s/步`**、KV 复用 **`97.8%`**、`0` 超时、`0` UIA 重启） |
+| **Windows 11 · RTX 5060 8 GB（纯画布视觉 `V01..V08`）** | `Qwen4-35B-A3B` · `--fast-dsl` | **`6/8`（`75.0%`，盲测 `3/3 = 100%`）** 对比 JSON `4/8` —— 中位 **`50.6 s`（`-46.5%`）**、总耗时 **`-26.1%`**、TTFA **`-30.5%`**、KV **`96.4%`** |
 | **Windows 11 · RTX 5060 8 GB（全量基线 + 语音）** | `Qwen4-35B-A3B` + SenseVoice | **`25/29`（`86.2%`）**（`safety+windows 8/8`，`research 9/9`）· 本地双语语音实体准确率 **`84.6%`**（CER `5.2%`） |
 | **三端固定门禁（Linux · Win11 · macOS ARM64）** | Phase 4 + L2 耐力 + L3 首 5 分钟 | Phase 4 **`70/70`（`100%`）** · 20 轮连续耐力+撤销 **`60/60`（`100%`）** · 陌生上手 **`24/24`（`6.7–10.0 s`）** |
 | **1× 分屏财务表（RTX 4090）** | KVMem 协同 vs 无状态冷重算 | **`14.5 s`**（`97%` 命中）vs `56.1 s`（`0%` 命中）—— **快 `3.88×`** |
@@ -233,6 +234,9 @@ flowchart LR
 | `DIVE_TIERED_THINKING` / `DIVE_FAST_MODEL` | `0` / _(空)_ | 可选自适应思考预算（`LOW`/`HIGH`）或双端点快慢路由（#17） |
 | `DIVE_VAD_SILENCE_MS` / `DIVE_ASR_REPAIR` | `750` / `1` | 自适应停顿 VAD 阈值与上下文 ASR 纠错 |
 | `DIVE_ASR_BACKEND` | `sensevoice` | 可插拔 ASR（本地 `sensevoice`、`openai-audio` Whisper/Groq、`omni-chat`） |
+| `DIVE_SYSTEM_AUDIO` | `0` | 设为 `1`（或 `--system-audio`）开启系统扬声器回环转写（可用 `--system-audio-probe 6` 自检） |
+| `DIVE_FAST_DSL` / `DIVE_FAST_DSL_GRAMMAR` | `off` / `0` | 流式 Action DSL 快车道（`auto` \| `force`）及面向 `llama.cpp` 的可选 GBNF 文法约束 |
+| `DIVE_SCREEN_MEMORY` | `1` | 有界本地视觉记忆开关，供只读 `recall_screen` 回查（设 `0` 关闭，自动跳过密码与无痕窗） |
 | `KVDIVE_WORKER_CMD` / `DIVE_ASYNC_WORKER` | _(空)_ / `1` | 外部后台慢脑 CLI 及单卡让路并行 |
 
 </details>
