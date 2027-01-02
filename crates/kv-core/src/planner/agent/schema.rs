@@ -685,13 +685,13 @@ pub fn agent_tools_schema_full(
             "type": "function",
             "function": {
                 "name": "listen_system_audio",
-                "description": "Recall recently transcribed speech from desktop speaker loopback (duration_ms=0) or actively listen for 300..10000 ms of live system audio from browser tabs, media players, or meetings (exits early once speech settles). Use whenever a task mentions spoken audio, voiceovers, meetings, or audio instructions.",
+                "description": "Recall recently transcribed desktop speaker audio (duration_ms=0) or briefly listen for live speech (300..10000 ms, auto-exits when speech settles or stays silent). Note: new system speech is ALREADY auto-injected as [SYSTEM AUDIO] on every step — pass duration_ms=0 for instant recall without waiting, and only pass duration_ms=2000..4000 if audio is currently playing or expected right now.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "duration_ms": {
                             "type": "integer",
-                            "description": "0 to immediately recall buffered speech and flush any in-progress utterance (default 0), or 300..10000 to wait and listen for incoming system speech"
+                            "description": "0 to immediately recall buffered speech and flush any in-progress utterance (default 0, preferred when transcripts were already injected), or 300..10000 to wait for incoming live speech"
                         },
                         "recall_secs": {
                             "type": "integer",

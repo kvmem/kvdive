@@ -493,6 +493,18 @@ impl SystemAudioMonitor {
             let cancel_w = cancel.clone();
             let asr_w = asr.clone();
             tokio::spawn(async move {
+                // Pre-warm the configured ASR engine once on monitor startup (zero GPU for local
+                // SenseVoice ONNX) so the very first spoken utterance transcribes in ~50-100 ms
+                // instead of stalling on a cold model load mid-task.
+                match asr_w.ensure_started(false).await {
+                    Ok(ms) if ms > 0 => {
+                        tracing::info!("system_audio ASR pre-warmed in {}ms", ms);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::debug!("system_audio ASR pre-warm deferred: {}", e);
+                    }
+                }
                 loop {
                     let chunk = tokio::select! {
                         biased;
@@ -598,6 +610,7 @@ impl SystemAudioMonitor {
         if duration_ms > 0 {
             let max_wait = Duration::from_millis(duration_ms.clamp(300, 10_000));
             let deadline = t0 + max_wait;
+            let start_act = self.last_activity_ms.load(Ordering::Relaxed);
             let mut saw_new_transcript = false;
             loop {
                 let now = Instant::now();
@@ -608,12 +621,23 @@ impl SystemAudioMonitor {
                 if cur_seq > start_seq {
                     saw_new_transcript = true;
                 }
-                if saw_new_transcript && self.in_flight_asr.load(Ordering::Acquire) == 0 {
-                    let now_ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
-                    let last_act = self.last_activity_ms.load(Ordering::Relaxed);
-                    if now_ms.saturating_sub(last_act) >= SILENCE_TAIL_MS {
-                        break;
-                    }
+                let now_ms = now.saturating_duration_since(self.epoch).as_millis() as u64;
+                let last_act = self.last_activity_ms.load(Ordering::Relaxed);
+                let in_flight = self.in_flight_asr.load(Ordering::Acquire);
+                if saw_new_transcript && in_flight == 0 && now_ms.saturating_sub(last_act) >= SILENCE_TAIL_MS {
+                    break;
+                }
+                // If speech already occurred earlier in this session (`start_seq > 0`) and the
+                // speaker stays completely silent for >= 1.8s with no ASR in flight, exit early
+                // instead of blocking the agent for 5-10s waiting on a finished audio stream.
+                if !saw_new_transcript
+                    && start_seq > 0
+                    && in_flight == 0
+                    && last_act <= start_act
+                    && t0.elapsed() >= Duration::from_millis(1800)
+                    && now_ms.saturating_sub(last_act) >= 1800
+                {
+                    break;
                 }
                 let step = (deadline - now).min(Duration::from_millis(120));
                 tokio::select! {
