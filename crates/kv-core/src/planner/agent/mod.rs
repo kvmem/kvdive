@@ -53,7 +53,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use ui::{has_substantive_controls_in_snap, snapshot_control_map};
-use visual_annotate::process_window_screenshot_with_som;
+use visual_annotate::{process_window_screenshot_with_som, PointerOverlay};
 
 static FAKE_ACTION_CLAIM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:已为你|已为您|已经帮你|已帮你|已打开|已选择|已点击|已关闭|已输入|已保存|已切换|已搜索|已滚动|already\s+(?:opened|clicked|selected|closed)|i\s+have\s+(?:opened|clicked|selected|closed))").unwrap()
@@ -1432,7 +1432,7 @@ impl AgentSession {
         let mut last_visual: Option<LastVisualFrame> = None;
         let mut last_visual_win: Option<WindowInfo> = None;
         let mut latest_state_digest: Option<CompactGrayGrid> = None;
-        let mut last_pointer: Option<(String, i32, i32, Instant)> = None;
+        let mut last_pointer: Option<(String, PointerOverlay, Instant)> = None;
         let mut just_zoomed_win: Option<(String, Instant)> = None;
         let mut last_som_candidates: Vec<SomCandidate> = Vec::new();
         let mut last_som_win_id = String::new();
@@ -2512,8 +2512,11 @@ impl AgentSession {
                     let visual_ref = last_visual.as_ref();
                     let ptr_ref = last_pointer
                         .as_ref()
-                        .filter(|(_, _, _, ts)| ts.elapsed() <= Duration::from_secs(15))
-                        .map(|(w, x, y, _)| (w.as_str(), *x, *y));
+                        .filter(|(_, _, ts)| ts.elapsed() <= Duration::from_secs(15))
+                        .and_then(|(w, ov, _)| {
+                            let (x, y) = ov.primary_point()?;
+                            Some((w.as_str(), x, y))
+                        });
                     let need_fresh_shot =
                         (had_prior_turn_history || handoff.is_some()) && !took_screenshot_this_turn;
                     let cancel_c = cancel.clone();
@@ -3358,10 +3361,13 @@ impl AgentSession {
                                     );
                                     let ptr_ref = last_pointer
                                         .as_ref()
-                                        .filter(|(_, _, _, ts)| {
+                                        .filter(|(_, _, ts)| {
                                             ts.elapsed() <= Duration::from_secs(15)
                                         })
-                                        .map(|(w, x, y, _)| (w.as_str(), *x, *y));
+                                        .and_then(|(w, ov, _)| {
+                                            let (x, y) = ov.primary_point()?;
+                                            Some((w.as_str(), x, y))
+                                        });
                                     let target_wid_hint = args
                                         .get("window_id")
                                         .and_then(|v| v.as_str())
@@ -4096,67 +4102,46 @@ impl AgentSession {
                         && (visual_only_window
                             || last_visual.is_some()
                             || matches!(tc.name.as_str(), "draw_path" | "drag_point"));
-                    let (overlap_target_wid, overlap_ptr_xy): (Option<String>, Option<(i32, i32)>) =
-                        if can_overlap_visual {
-                            serde_json::from_str::<Value>(&out_text)
-                                .ok()
-                                .and_then(|v| {
-                                    let cancelled_gate = v
-                                        .get("cancelled_by_user")
+                    let (overlap_target_wid, overlap_ptr_overlay): (
+                        Option<String>,
+                        Option<PointerOverlay>,
+                    ) = if can_overlap_visual {
+                        serde_json::from_str::<Value>(&out_text)
+                            .ok()
+                            .and_then(|v| {
+                                let cancelled_gate = v
+                                    .get("cancelled_by_user")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false);
+                                let is_hover = v
+                                    .get("button")
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
+                                let switched = v.get("title_changed").and_then(|x| x.as_bool())
+                                    == Some(true)
+                                    || v.get("active_window_changed")
                                         .and_then(|x| x.as_bool())
-                                        .unwrap_or(false);
-                                    let is_hover = v
-                                        .get("button")
-                                        .and_then(|x| x.as_str())
-                                        .is_some_and(|b| b.eq_ignore_ascii_case("hover"));
-                                    let switched = v.get("title_changed").and_then(|x| x.as_bool())
-                                        == Some(true)
-                                        || v.get("active_window_changed")
-                                            .and_then(|x| x.as_bool())
-                                            == Some(true);
-                                    if cancelled_gate || is_hover || switched {
-                                        return None;
-                                    }
-                                    let wid = v
-                                        .get("active_window_id")
-                                        .and_then(|x| x.as_str())
-                                        .filter(|s| !s.is_empty())
-                                        .or_else(|| {
-                                            v.get("window_id")
-                                                .and_then(|x| x.as_str())
-                                                .filter(|s| !s.is_empty())
-                                        })?
-                                        .to_string();
-                                    let ptr = if tc.name == "click_point" {
-                                        v.get("clicked")
-                                            .and_then(|x| x.as_array())
-                                            .and_then(|a| {
-                                                Some((
-                                                    a.first()?.as_i64()? as i32,
-                                                    a.get(1)?.as_i64()? as i32,
-                                                ))
-                                            })
-                                    } else if tc.name == "drag_point"
-                                        && v.get("visual_changed").and_then(|x| x.as_bool())
-                                            == Some(false)
-                                    {
-                                        v.get("from")
-                                            .and_then(|x| x.as_array())
-                                            .and_then(|a| {
-                                                Some((
-                                                    a.first()?.as_i64()? as i32,
-                                                    a.get(1)?.as_i64()? as i32,
-                                                ))
-                                            })
-                                    } else {
-                                        None
-                                    };
-                                    Some((Some(wid), ptr))
-                                })
-                                .unwrap_or((None, None))
-                        } else {
-                            (None, None)
-                        };
+                                        == Some(true);
+                                if cancelled_gate || is_hover || switched {
+                                    return None;
+                                }
+                                let wid = v
+                                    .get("active_window_id")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        v.get("window_id")
+                                            .and_then(|x| x.as_str())
+                                            .filter(|s| !s.is_empty())
+                                    })?
+                                    .to_string();
+                                let ptr = PointerOverlay::from_tool_receipt(&tc.name, &v);
+                                Some((Some(wid), ptr))
+                            })
+                            .unwrap_or((None, None))
+                    } else {
+                        (None, None)
+                    };
                     let mut ui_diff_queried_active = false;
                     if should_run_ui_diff {
                         let pre_diff_hold_epoch = telemetry.soft_hold_epoch();
@@ -4199,7 +4184,7 @@ impl AgentSession {
                                         backend,
                                         &aw,
                                         followup_edge,
-                                        overlap_ptr_xy,
+                                        overlap_ptr_overlay.as_ref(),
                                         REANCHOR_WORK_WIDTH,
                                         auto_som_overlap,
                                     )
@@ -4494,12 +4479,12 @@ impl AgentSession {
                                     .map(|s| s.to_string())
                                 {
                                     just_zoomed_win = None;
-                                    let ptr_xy = last_pointer
+                                    let ptr_overlay = last_pointer
                                         .as_ref()
-                                        .filter(|(pw, _, _, ts)| {
+                                        .filter(|(pw, _, ts)| {
                                             *pw == wid && ts.elapsed() <= Duration::from_secs(15)
                                         })
-                                        .map(|(_, lx, ly, _)| (*lx, *ly));
+                                        .map(|(_, ov, _)| ov);
                                     let want_som = serde_json::from_str::<Value>(&tc.arguments)
                                         .ok()
                                         .and_then(|a| {
@@ -4513,7 +4498,7 @@ impl AgentSession {
                                     let (decorated, gray_opt, ptr_marked, som_cands, canvas_box) =
                                         process_window_screenshot_with_som(
                                             &raw_img,
-                                            ptr_xy,
+                                            ptr_overlay,
                                             REANCHOR_WORK_WIDTH,
                                             want_som,
                                         );
@@ -4539,9 +4524,8 @@ impl AgentSession {
                                     }
                                     let mut parsed_dirty = false;
                                     if ptr_marked {
-                                        if let Some((lx, ly)) = ptr_xy {
-                                            parsed["last_pointer_marked"] =
-                                                json!({"x": lx, "y": ly});
+                                        if let Some(ov) = ptr_overlay {
+                                            parsed["last_pointer_marked"] = ov.to_receipt_json();
                                             parsed_dirty = true;
                                         }
                                     }
@@ -4669,42 +4653,19 @@ impl AgentSession {
                                 last_som_candidates.clear();
                                 last_som_win_id.clear();
                                 last_som_win = None;
-                            } else if let (Some(wid), Some(arr)) = (
-                                v.get("window_id").and_then(|x| x.as_str()),
-                                v.get("clicked").and_then(|x| x.as_array()),
-                            ) {
-                                if let (Some(cx), Some(cy)) = (
-                                    arr.first().and_then(|n| n.as_i64()),
-                                    arr.get(1).and_then(|n| n.as_i64()),
-                                ) {
-                                    last_pointer = Some((
-                                        wid.to_string(),
-                                        cx as i32,
-                                        cy as i32,
-                                        Instant::now(),
-                                    ));
-                                }
-                            } else if tc.name == "drag_point"
-                                && v.get("visual_changed").and_then(|x| x.as_bool()) == Some(false)
+                            } else if let Some(ov) = PointerOverlay::from_tool_receipt(&tc.name, &v)
                             {
-                                if let (Some(wid), Some(arr)) = (
-                                    v.get("active_window_id")
-                                        .and_then(|x| x.as_str())
-                                        .filter(|s| !s.is_empty())
-                                        .or_else(|| v.get("window_id").and_then(|x| x.as_str())),
-                                    v.get("from").and_then(|x| x.as_array()),
-                                ) {
-                                    if let (Some(fx), Some(fy)) = (
-                                        arr.first().and_then(|n| n.as_i64()),
-                                        arr.get(1).and_then(|n| n.as_i64()),
-                                    ) {
-                                        last_pointer = Some((
-                                            wid.to_string(),
-                                            fx as i32,
-                                            fy as i32,
-                                            Instant::now(),
-                                        ));
-                                    }
+                                if let Some(wid) = v
+                                    .get("active_window_id")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        v.get("window_id")
+                                            .and_then(|x| x.as_str())
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                {
+                                    last_pointer = Some((wid.to_string(), ov, Instant::now()));
                                 }
                             }
                             // Auto-attach a fresh post-action screenshot on visual actions once
@@ -4812,19 +4773,17 @@ impl AgentSession {
                                         caps.tight_vram_moe,
                                         est_chars,
                                     );
-                                    let drag_failed_visual = tc.name == "drag_point"
-                                        && v.get("visual_changed").and_then(|x| x.as_bool())
-                                            == Some(false);
-                                    let ptr_xy_now = if tc.name == "click_point"
-                                        || drag_failed_visual
-                                    {
+                                    let ptr_overlay_now = if matches!(
+                                        tc.name.as_str(),
+                                        "click_point" | "drag_point" | "draw_path"
+                                    ) {
                                         last_pointer
                                             .as_ref()
-                                            .filter(|(pw, _, _, ts)| {
+                                            .filter(|(pw, _, ts)| {
                                                 *pw == aw.id
                                                     && ts.elapsed() <= Duration::from_secs(15)
                                             })
-                                            .map(|(_, lx, ly, _)| (*lx, *ly))
+                                            .map(|(_, ov, _)| ov)
                                     } else {
                                         None
                                     };
@@ -4832,7 +4791,7 @@ impl AgentSession {
                                         backend,
                                         &aw,
                                         followup_edge,
-                                        ptr_xy_now,
+                                        ptr_overlay_now,
                                         REANCHOR_WORK_WIDTH,
                                         auto_som,
                                     )
@@ -4879,24 +4838,23 @@ impl AgentSession {
                                             screenshot_seq += 1;
                                             just_zoomed_win = None;
                                             last_region = None;
-                                            let drag_failed_visual = tc.name == "drag_point"
-                                                && v.get("visual_changed")
-                                                    .and_then(|x| x.as_bool())
-                                                    == Some(false);
-                                            let ptr_xy = if tc.name == "click_point"
-                                                || drag_failed_visual
-                                            {
+                                            let ptr_overlay = if matches!(
+                                                tc.name.as_str(),
+                                                "click_point" | "drag_point" | "draw_path"
+                                            ) {
                                                 last_pointer
                                                     .as_ref()
-                                                    .filter(|(pw, _, _, ts)| {
+                                                    .filter(|(pw, _, ts)| {
                                                         *pw == aw.id
                                                             && ts.elapsed()
                                                                 <= Duration::from_secs(15)
                                                     })
-                                                    .map(|(_, lx, ly, _)| (*lx, *ly))
+                                                    .map(|(_, ov, _)| ov)
                                             } else {
                                                 None
                                             };
+                                            let ptr_xy =
+                                                ptr_overlay.and_then(|ov| ov.primary_point());
                                             if auto_som {
                                                 last_som_candidates = som_cands;
                                                 last_som_win_id = aw.id.clone();
@@ -5047,9 +5005,9 @@ impl AgentSession {
                                                 ]);
                                             }
                                             if ptr_marked {
-                                                if let Some((lx, ly)) = ptr_xy {
+                                                if let Some(ov) = ptr_overlay {
                                                     v["last_pointer_marked"] =
-                                                        json!({"x": lx, "y": ly});
+                                                        ov.to_receipt_json();
                                                 }
                                             }
                                             out_text = v.to_string();
@@ -5058,15 +5016,22 @@ impl AgentSession {
                                             } else {
                                                 String::new()
                                             };
+                                            let marker_note = if ptr_marked
+                                                && ptr_overlay.is_some_and(|ov| ov.is_trajectory())
+                                            {
+                                                "; green ring = drag/stroke start, red crosshair = end — adjust coordinates directly if offset from target"
+                                            } else {
+                                                ""
+                                            };
                                             img_caption = if som_line.is_empty() {
                                                 format!(
-                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY and proceed directly without calling screenshot() again]",
-                                                    screenshot_seq
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view; read normalized 0..1000 coordinates directly off the 100..900 border rulers (red dashed lines = 500,500; NEVER raw pixels) of THIS image ONLY{} and proceed directly without calling screenshot() again]",
+                                                    screenshot_seq, marker_note
                                                 )
                                             } else {
                                                 format!(
-                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; read normalized 0..1000 coordinates off the 100..900 border rulers (NEVER raw pixels), pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first]\n{}",
-                                                    screenshot_seq, som_line
+                                                    "[LIVE SCREENSHOT #{} — UPDATED post-action view with Set-of-Mark candidate badges; read normalized 0..1000 coordinates off the 100..900 border rulers (NEVER raw pixels), pick a badge `candidate_id` or exact (x,y), or dismiss any obstructing popup first{}]\n{}",
+                                                    screenshot_seq, marker_note, som_line
                                                 )
                                             };
                                             if !aw.min && !aw.is_self_window() {

@@ -41,7 +41,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_IsReadOnlyAttributeId, UIA_IsSelectionItemPatternAvailablePropertyId,
     UIA_IsTextEditPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
     UIA_IsValuePatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
     UIA_RadioButtonControlTypeId, UIA_RangeValueIsReadOnlyPropertyId, UIA_RangeValuePatternId,
     UIA_RuntimeIdPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
     UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
@@ -53,6 +53,7 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 enum UiaCmd {
     ReadTree {
@@ -169,7 +170,7 @@ impl UiaLane {
                             if reply.is_closed() {
                                 continue;
                             }
-                            let res = focused_control_sync(auto);
+                            let res = focused_control_sync(auto, point_cache_req.as_ref());
                             let _ = reply.send(res);
                         }
                         UiaCmd::ElementAtPoint { x, y, reply } => {
@@ -309,6 +310,85 @@ async fn wait_flag_clear(busy: &AtomicBool, max_wait_ms: u64) -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
+struct SlowHwndEntry {
+    consecutive_timeouts: u8,
+    cooldown_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+/// Per-HWND adaptive cooldown tracker for UIA probes and shallow background tree crawls.
+///
+/// Busy 60 FPS Canvas / WebGL / game renderers can starve cross-process Windows UIA COM queries
+/// for 3–13s per call. Backing off probes per HWND (after 2 consecutive timeouts) eliminates
+/// multi-second stalls and wedged-thread respawn storms on that window while keeping UIA 100%
+/// immediate on every other HWND (including modal `#32770` dialogs or Office windows).
+struct ProbeBackoffTracker {
+    base_cooldown: Duration,
+    max_cooldown: Duration,
+    threshold: u8,
+    entries: HashMap<isize, SlowHwndEntry>,
+}
+
+impl ProbeBackoffTracker {
+    fn new(base_cooldown: Duration, max_cooldown: Duration, threshold: u8) -> Self {
+        Self {
+            base_cooldown,
+            max_cooldown,
+            threshold: threshold.max(1),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn is_cooled_down(&self, hwnd: isize, now: Instant) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        self.entries
+            .get(&hwnd)
+            .and_then(|e| e.cooldown_until)
+            .is_some_and(|until| now < until)
+    }
+
+    fn record_success(&mut self, hwnd: isize) {
+        if hwnd != 0 {
+            self.entries.remove(&hwnd);
+        }
+    }
+
+    fn record_timeout(&mut self, hwnd: isize, now: Instant) -> Option<Duration> {
+        if hwnd == 0 {
+            return None;
+        }
+        if self.entries.len() >= 32 {
+            self.entries
+                .retain(|_, v| now.saturating_duration_since(v.last_seen) < Duration::from_secs(120));
+        }
+        let entry = self.entries.entry(hwnd).or_insert(SlowHwndEntry {
+            consecutive_timeouts: 0,
+            cooldown_until: None,
+            last_seen: now,
+        });
+        entry.last_seen = now;
+        entry.consecutive_timeouts = entry.consecutive_timeouts.saturating_add(1);
+        if entry.consecutive_timeouts >= self.threshold {
+            let exp = (entry.consecutive_timeouts - self.threshold).min(3) as u32;
+            let mult = 1u32 << exp;
+            let cd = self
+                .base_cooldown
+                .saturating_mul(mult)
+                .min(self.max_cooldown);
+            entry.cooldown_until = Some(now + cd);
+            return Some(cd);
+        }
+        None
+    }
+}
+
+fn current_foreground_hwnd_raw() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
 /// Three-lane self-healing COM UIA worker:
 /// - `fg`: explicit foreground tool calls (`inspect_window` >360 / `act_control`), auto-respawned
 ///   if a synchronous COM `Invoke()` or tree walk ever wedges on a modal dialog;
@@ -321,6 +401,8 @@ pub struct UiaWorker {
     probe: Mutex<UiaLane>,
     fg_respawns: AtomicUsize,
     probe_respawns: AtomicUsize,
+    probe_backoff: Mutex<ProbeBackoffTracker>,
+    bg_backoff: Mutex<ProbeBackoffTracker>,
 }
 
 impl UiaWorker {
@@ -331,6 +413,16 @@ impl UiaWorker {
             probe: Mutex::new(UiaLane::spawn("kv-uia-probe")),
             fg_respawns: AtomicUsize::new(0),
             probe_respawns: AtomicUsize::new(0),
+            probe_backoff: Mutex::new(ProbeBackoffTracker::new(
+                Duration::from_secs(12),
+                Duration::from_secs(30),
+                2,
+            )),
+            bg_backoff: Mutex::new(ProbeBackoffTracker::new(
+                Duration::from_secs(15),
+                Duration::from_secs(30),
+                2,
+            )),
         }
     }
 
@@ -398,9 +490,47 @@ impl UiaWorker {
         Err(anyhow!("UIA worker busy"))
     }
 
+    fn is_probe_cooled_down(&self, hwnd: isize) -> bool {
+        self.probe_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_cooled_down(hwnd, Instant::now())
+    }
+
+    fn note_probe_success(&self, hwnd: isize) {
+        self.probe_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_success(hwnd);
+    }
+
+    fn note_probe_timeout(&self, hwnd: isize, kind: &str) {
+        let cd = self
+            .probe_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_timeout(hwnd, Instant::now());
+        if let Some(dur) = cd {
+            tracing::debug!(
+                "UIA probe '{}' backing off busy HWND=0x{:x} for {}s",
+                kind,
+                hwnd as usize,
+                dur.as_secs()
+            );
+        }
+    }
+
     pub async fn focused_control(&self) -> Option<(u32, String)> {
+        let fg_hwnd = current_foreground_hwnd_raw();
+        if self.is_probe_cooled_down(fg_hwnd) {
+            return None;
+        }
         let (mut tx, busy) = self.probe_handle();
         if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 120).await {
+            self.note_probe_timeout(fg_hwnd, "focused_control/busy");
+            if self.is_probe_cooled_down(fg_hwnd) {
+                return None;
+            }
             // Only respawn the read-only probe lane if it has been genuinely stuck >=3s,
             // never on routine 100-250ms cross-process Windows UIA IPC latency.
             if Self::respawn_lane_if_wedged(
@@ -419,16 +549,30 @@ impl UiaWorker {
         if tx.send(UiaCmd::FocusedControl { reply }).is_err() {
             return None;
         }
-        tokio::time::timeout(Duration::from_millis(220), rx)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
+        match tokio::time::timeout(Duration::from_millis(220), rx).await {
+            Ok(Ok(res)) => {
+                self.note_probe_success(fg_hwnd);
+                res
+            }
+            Ok(Err(_)) => None,
+            Err(_) => {
+                self.note_probe_timeout(fg_hwnd, "focused_control/timeout");
+                None
+            }
+        }
     }
 
     pub async fn element_at_point(&self, x: i32, y: i32) -> Option<String> {
+        let fg_hwnd = current_foreground_hwnd_raw();
+        if self.is_probe_cooled_down(fg_hwnd) {
+            return None;
+        }
         let (mut tx, busy) = self.probe_handle();
         if busy.load(Ordering::Acquire) && !wait_flag_clear(&busy, 150).await {
+            self.note_probe_timeout(fg_hwnd, "element_at_point/busy");
+            if self.is_probe_cooled_down(fg_hwnd) {
+                return None;
+            }
             if Self::respawn_lane_if_wedged(
                 &self.probe,
                 &self.probe_respawns,
@@ -445,11 +589,17 @@ impl UiaWorker {
         if tx.send(UiaCmd::ElementAtPoint { x, y, reply }).is_err() {
             return None;
         }
-        tokio::time::timeout(Duration::from_millis(320), rx)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
+        match tokio::time::timeout(Duration::from_millis(320), rx).await {
+            Ok(Ok(res)) => {
+                self.note_probe_success(fg_hwnd);
+                res
+            }
+            Ok(Err(_)) => None,
+            Err(_) => {
+                self.note_probe_timeout(fg_hwnd, "element_at_point/timeout");
+                None
+            }
+        }
     }
 
     pub async fn read_tree(
@@ -459,19 +609,33 @@ impl UiaWorker {
         max_depth: usize,
         include_text: bool,
     ) -> Result<UiaTreeSnapshot> {
+        let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
+        let hwnd_raw = hwnd.0 as isize;
         let is_bg = max_elements <= 360;
         let (tx, timeout_ms) = if is_bg {
+            if self
+                .bg_backoff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_cooled_down(hwnd_raw, Instant::now())
+            {
+                return Err(anyhow!("UIA background crawl backed off on busy window"));
+            }
             if !wait_flag_clear(&self.bg.busy, 250).await {
+                let _ = self
+                    .bg_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_timeout(hwnd_raw, Instant::now());
                 return Err(anyhow!("UIA worker busy"));
             }
             (self.bg.tx.clone(), 1100)
         } else {
             (self.acquire_fg_tx(1100).await?, 2200)
         };
-        let hwnd = id_to_hwnd(&target.id).ok_or_else(|| anyhow!("Invalid window id"))?;
         let (reply, rx) = tokio::sync::oneshot::channel();
         tx.send(UiaCmd::ReadTree {
-            hwnd: hwnd.0 as isize,
+            hwnd: hwnd_raw,
             max_elements,
             max_depth,
             include_text,
@@ -479,10 +643,31 @@ impl UiaWorker {
         })
         .map_err(|_| anyhow!("UIA worker stopped"))?;
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-            Ok(Ok(res)) => res,
+            Ok(Ok(res)) => {
+                if is_bg && res.is_ok() {
+                    self.bg_backoff
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_success(hwnd_raw);
+                }
+                res
+            }
             Ok(Err(_)) => Err(anyhow!("UIA read canceled")),
             Err(_) => {
-                if !is_bg {
+                if is_bg {
+                    let cd = self
+                        .bg_backoff
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record_timeout(hwnd_raw, Instant::now());
+                    if let Some(dur) = cd {
+                        tracing::debug!(
+                            "UIA bg read_tree backing off busy HWND=0x{:x} for {}s",
+                            hwnd_raw as usize,
+                            dur.as_secs()
+                        );
+                    }
+                } else {
                     Self::respawn_lane_if_wedged(
                         &self.fg,
                         &self.fg_respawns,
@@ -657,8 +842,28 @@ fn format_focused_control(prog: &str, name: Option<&str>, is_password: bool) -> 
     prog.to_string()
 }
 
-fn focused_control_sync(auto: &IUIAutomation) -> Option<(u32, String)> {
+fn focused_control_sync(
+    auto: &IUIAutomation,
+    point_cache_req: Option<&IUIAutomationCacheRequest>,
+) -> Option<(u32, String)> {
     unsafe {
+        if let Some(req) = point_cache_req {
+            if let Ok(el) = auto.GetFocusedElementBuildCache(req) {
+                let pid = el.CachedProcessId().ok()? as u32;
+                let ct = el.CachedControlType().ok()?;
+                let (_, prog) = control_type_name(ct);
+                let is_pw = el
+                    .CachedIsPassword()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let name = if is_pw {
+                    None
+                } else {
+                    el.CachedName().ok().map(|b| b.to_string())
+                };
+                return Some((pid, format_focused_control(prog, name.as_deref(), is_pw)));
+            }
+        }
         let el = auto.GetFocusedElement().ok()?;
         let pid = el.CurrentProcessId().ok()? as u32;
         let ct = el.CurrentControlType().ok()?;
@@ -771,6 +976,7 @@ fn build_point_cache_request(auto: &IUIAutomation) -> Option<IUIAutomationCacheR
     unsafe {
         let req = auto.CreateCacheRequest().ok()?;
         for prop in [
+            UIA_ProcessIdPropertyId,
             UIA_ControlTypePropertyId,
             UIA_NamePropertyId,
             UIA_HelpTextPropertyId,
@@ -2337,5 +2543,48 @@ mod tests {
             super::format_focused_control("ControlType.Edit", Some("   "), false),
             "ControlType.Edit"
         );
+    }
+
+    #[test]
+    fn probe_backoff_cools_down_busy_hwnd_without_blocking_other_windows() {
+        let mut tracker = super::ProbeBackoffTracker::new(
+            std::time::Duration::from_secs(12),
+            std::time::Duration::from_secs(30),
+            2,
+        );
+        let t0 = std::time::Instant::now();
+        let canvas_hwnd: isize = 0x1001;
+        let dialog_hwnd: isize = 0x2002;
+
+        // First timeout does not trigger cooldown yet.
+        assert!(tracker.record_timeout(canvas_hwnd, t0).is_none());
+        assert!(!tracker.is_cooled_down(canvas_hwnd, t0));
+
+        // Second consecutive timeout triggers 12s cooldown for canvas_hwnd only.
+        assert_eq!(
+            tracker.record_timeout(canvas_hwnd, t0 + std::time::Duration::from_millis(300)),
+            Some(std::time::Duration::from_secs(12))
+        );
+        assert!(tracker.is_cooled_down(canvas_hwnd, t0 + std::time::Duration::from_secs(5)));
+        // Unrelated dialog / Office HWND stays 100% immediate.
+        assert!(!tracker.is_cooled_down(dialog_hwnd, t0 + std::time::Duration::from_secs(5)));
+
+        // After cooldown elapses, another timeout escalates to 24s (capped at 30s).
+        let t_after = t0 + std::time::Duration::from_secs(13);
+        assert!(!tracker.is_cooled_down(canvas_hwnd, t_after));
+        assert_eq!(
+            tracker.record_timeout(canvas_hwnd, t_after),
+            Some(std::time::Duration::from_secs(24))
+        );
+        let t_after2 = t_after + std::time::Duration::from_secs(25);
+        assert_eq!(
+            tracker.record_timeout(canvas_hwnd, t_after2),
+            Some(std::time::Duration::from_secs(30))
+        );
+
+        // Any successful probe clears backoff immediately.
+        tracker.record_success(canvas_hwnd);
+        assert!(!tracker.is_cooled_down(canvas_hwnd, t_after2));
+        assert!(tracker.record_timeout(canvas_hwnd, t_after2).is_none());
     }
 }

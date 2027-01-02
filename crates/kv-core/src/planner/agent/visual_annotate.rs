@@ -93,6 +93,195 @@ pub(super) fn draw_text_pill(
     }
 }
 
+/// Visual coordinate grounding overlay drawn onto the post-action screenshot sent to the VLM
+/// (always AFTER pristine grayscale extraction so pixel-diff & SoM detectors see clean pixels).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PointerOverlay {
+    /// Single `click_point` / hover target `(x, y)` in normalized `0..1000` window space.
+    Point(i32, i32),
+    /// `drag_point` trajectory `(x1, y1) -> (x2, y2)` in normalized `0..1000` window space.
+    Drag { x1: i32, y1: i32, x2: i32, y2: i32 },
+    /// `draw_path` stroke anchor endpoints `(start, end)` (capped at 4 strokes) in `0..1000` space.
+    PathEndpoints(Vec<((i32, i32), (i32, i32))>),
+}
+
+impl PointerOverlay {
+    /// Primary `(x, y)` anchor (end point for drag/draw, point itself for clicks) for zoom crops.
+    pub(crate) fn primary_point(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::Point(x, y) => Some((*x, *y)),
+            Self::Drag { x2, y2, .. } => Some((*x2, *y2)),
+            Self::PathEndpoints(eps) => eps.last().map(|(_, end)| *end),
+        }
+    }
+
+    pub(crate) fn is_trajectory(&self) -> bool {
+        matches!(self, Self::Drag { .. } | Self::PathEndpoints(_))
+    }
+
+    /// Extract a visual grounding overlay from a `click_point` / `drag_point` / `draw_path` receipt.
+    pub(crate) fn from_tool_receipt(tool_name: &str, v: &serde_json::Value) -> Option<Self> {
+        match tool_name {
+            "click_point" => {
+                let arr = v.get("clicked")?.as_array()?;
+                let x = arr.first()?.as_i64()? as i32;
+                let y = arr.get(1)?.as_i64()? as i32;
+                Some(Self::Point(x, y))
+            }
+            "drag_point" => {
+                let from = v.get("from")?.as_array()?;
+                let to = v.get("to")?.as_array()?;
+                let x1 = from.first()?.as_i64()? as i32;
+                let y1 = from.get(1)?.as_i64()? as i32;
+                let x2 = to.first()?.as_i64()? as i32;
+                let y2 = to.get(1)?.as_i64()? as i32;
+                Some(Self::Drag { x1, y1, x2, y2 })
+            }
+            "draw_path" => {
+                let arr = v.get("stroke_endpoints")?.as_array()?;
+                let mut eps = Vec::new();
+                for pair in arr.iter().take(4) {
+                    let pair_arr = pair.as_array()?;
+                    let s = pair_arr.first()?.as_array()?;
+                    let e = pair_arr.get(1)?.as_array()?;
+                    let sx = s.first()?.as_i64()? as i32;
+                    let sy = s.get(1)?.as_i64()? as i32;
+                    let ex = e.first()?.as_i64()? as i32;
+                    let ey = e.get(1)?.as_i64()? as i32;
+                    eps.push(((sx, sy), (ex, ey)));
+                }
+                (!eps.is_empty()).then_some(Self::PathEndpoints(eps))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_receipt_json(&self) -> serde_json::Value {
+        match self {
+            Self::Point(x, y) => serde_json::json!({"x": x, "y": y}),
+            Self::Drag { x1, y1, x2, y2 } => {
+                serde_json::json!({"from": [x1, y1], "to": [x2, y2]})
+            }
+            Self::PathEndpoints(eps) => {
+                let strokes: Vec<serde_json::Value> = eps
+                    .iter()
+                    .map(|((sx, sy), (ex, ey))| serde_json::json!([[sx, sy], [ex, ey]]))
+                    .collect();
+                serde_json::json!({"strokes": strokes})
+            }
+        }
+    }
+}
+
+fn pointer_marker_enabled() -> bool {
+    !std::env::var("DIVE_POINTER_MARKER")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(false)
+}
+
+/// Draw a hollow emerald-green start ring (open center so target stays visible).
+fn draw_start_ring(img: &mut RgbImage, px: i32, py: i32, label: Option<&str>) {
+    let white = [255, 255, 255];
+    let green = [28, 226, 132];
+    for dy in -11i32..=11 {
+        for dx in -11i32..=11 {
+            let d2 = dx * dx + dy * dy;
+            if (56..=121).contains(&d2) {
+                blend_px(img, px + dx, py + dy, white, 0.72);
+            }
+        }
+    }
+    for dy in -10i32..=10 {
+        for dx in -10i32..=10 {
+            let d2 = dx * dx + dy * dy;
+            if (64..=100).contains(&d2) {
+                blend_px(img, px + dx, py + dy, green, 0.96);
+            }
+        }
+    }
+    if let Some(txt) = label {
+        let lx = if px + 14 + 68 < img.width() as i32 {
+            px + 12
+        } else {
+            px - 74
+        };
+        let ly = if py - 24 >= 2 { py - 24 } else { py + 12 };
+        draw_text_pill(img, lx, ly, txt, [235, 255, 245], [14, 118, 68], 1);
+    }
+}
+
+/// Draw a thin dashed high-contrast connector between `(x1, y1)` and `(x2, y2)`.
+fn draw_dashed_connector(img: &mut RgbImage, x1: i32, y1: i32, x2: i32, y2: i32, alpha: f32) {
+    let dx = (x2 - x1) as f64;
+    let dy = (y2 - y1) as f64;
+    let dist = dx.hypot(dy);
+    if dist < 14.0 {
+        return;
+    }
+    let steps = dist.ceil() as i32;
+    let white = [255, 255, 255];
+    let amber = [255, 184, 38];
+    for i in 10..(steps - 10) {
+        if ((i / 6) & 1) == 1 {
+            continue;
+        }
+        let t = i as f64 / steps as f64;
+        let px = (x1 as f64 + dx * t).round() as i32;
+        let py = (y1 as f64 + dy * t).round() as i32;
+        blend_px(img, px, py - 1, white, alpha * 0.65);
+        blend_px(img, px, py + 1, white, alpha * 0.65);
+        blend_px(img, px, py, amber, alpha);
+    }
+}
+
+fn norm_to_px(nx: i32, ny: i32, w: u32, h: u32) -> (i32, i32) {
+    let px = ((nx.clamp(0, 1000) as f64 / 1000.0) * (w as i32 - 1) as f64).round() as i32;
+    let py = ((ny.clamp(0, 1000) as f64 / 1000.0) * (h as i32 - 1) as f64).round() as i32;
+    (px, py)
+}
+
+fn draw_pointer_overlay(img: &mut RgbImage, overlay: &PointerOverlay) -> bool {
+    let (w, h) = img.dimensions();
+    if w < 64 || h < 64 || !pointer_marker_enabled() {
+        return false;
+    }
+    match overlay {
+        PointerOverlay::Point(lx, ly) => {
+            let (px, py) = norm_to_px(*lx, *ly, w, h);
+            let lbl = format!("({},{})", lx, ly);
+            draw_crosshair(img, px, py, Some(&lbl));
+            true
+        }
+        PointerOverlay::Drag { x1, y1, x2, y2 } => {
+            let (p1x, p1y) = norm_to_px(*x1, *y1, w, h);
+            let (p2x, p2y) = norm_to_px(*x2, *y2, w, h);
+            draw_dashed_connector(img, p1x, p1y, p2x, p2y, 0.72);
+            let start_lbl = format!("({},{})", x1, y1);
+            let end_lbl = format!("({},{})", x2, y2);
+            draw_start_ring(img, p1x, p1y, Some(&start_lbl));
+            draw_crosshair(img, p2x, p2y, Some(&end_lbl));
+            true
+        }
+        PointerOverlay::PathEndpoints(eps) => {
+            if eps.is_empty() {
+                return false;
+            }
+            let last_idx = eps.len() - 1;
+            for (idx, ((sx, sy), (ex, ey))) in eps.iter().take(4).enumerate() {
+                let (p1x, p1y) = norm_to_px(*sx, *sy, w, h);
+                let (p2x, p2y) = norm_to_px(*ex, *ey, w, h);
+                draw_dashed_connector(img, p1x, p1y, p2x, p2y, 0.42);
+                let show_lbl = idx == 0 || idx == last_idx;
+                let s_lbl = show_lbl.then(|| format!("({},{})", sx, sy));
+                let e_lbl = show_lbl.then(|| format!("({},{})", ex, ey));
+                draw_start_ring(img, p1x, p1y, s_lbl.as_deref());
+                draw_crosshair(img, p2x, p2y, e_lbl.as_deref());
+            }
+            true
+        }
+    }
+}
+
 /// Draw a hollow high-contrast red crosshair (open 4px center so the glyph underneath stays visible).
 fn draw_crosshair(img: &mut RgbImage, px: i32, py: i32, label: Option<&str>) {
     let arm = 16i32;
@@ -274,7 +463,7 @@ pub(super) type ProcessedScreenshotWithSom = (
 /// encodes JPEG exactly once.
 pub(crate) fn process_window_rgb_with_som(
     mut img: RgbImage,
-    last_ptr: Option<(i32, i32)>,
+    last_ptr: Option<&PointerOverlay>,
     reanchor_w: u32,
     enable_som: bool,
 ) -> ProcessedScreenshotWithSom {
@@ -295,16 +484,7 @@ pub(crate) fn process_window_rgb_with_som(
     if w >= 240 && h >= 160 {
         crate::grounding::overlay::draw_window_ruler_0_to_1000_in_place(&mut img);
     }
-    let mut ptr_marked = false;
-    if let Some((lx, ly)) = last_ptr {
-        if w >= 64 && h >= 64 {
-            let px = ((lx.clamp(0, 1000) as f64 / 1000.0) * (w as i32 - 1) as f64).round() as i32;
-            let py = ((ly.clamp(0, 1000) as f64 / 1000.0) * (h as i32 - 1) as f64).round() as i32;
-            let lbl = format!("({},{})", lx, ly);
-            draw_crosshair(&mut img, px, py, Some(&lbl));
-            ptr_marked = true;
-        }
-    }
+    let ptr_marked = last_ptr.is_some_and(|ov| draw_pointer_overlay(&mut img, ov));
     let encoded = encode_jpeg_url(&img, 86).unwrap_or_default();
     (encoded, gray, ptr_marked, som_candidates, canvas_box)
 }
@@ -312,7 +492,7 @@ pub(crate) fn process_window_rgb_with_som(
 /// Single-pass screenshot processor from an encoded data URL (fallback when raw RGB is unavailable).
 pub(super) fn process_window_screenshot_with_som(
     raw_data_url: &str,
-    last_ptr: Option<(i32, i32)>,
+    last_ptr: Option<&PointerOverlay>,
     reanchor_w: u32,
     enable_som: bool,
 ) -> ProcessedScreenshotWithSom {
@@ -336,7 +516,7 @@ pub(crate) async fn capture_and_process_window_with_som(
     backend: &dyn crate::types::DesktopBackend,
     target: &crate::types::WindowInfo,
     max_edge: u32,
-    last_ptr: Option<(i32, i32)>,
+    last_ptr: Option<&PointerOverlay>,
     reanchor_w: u32,
     enable_som: bool,
 ) -> Option<ProcessedScreenshotWithSom> {
@@ -358,11 +538,11 @@ pub(crate) async fn capture_and_process_window_with_som(
 
 /// Single-pass screenshot processor: decodes `raw_data_url` ONCE into `RgbImage`, extracts
 /// the unannotated grayscale `LastVisualFrame` buffer, draws the 0..1000 border rulers and
-/// optional red last-pointer crosshair in-place, and encodes JPEG ONCE (eliminating 2 extra
+/// optional pointer/trajectory overlay in-place, and encodes JPEG ONCE (eliminating 2 extra
 /// JPEG decodes + 1 re-encode per screenshot).
 pub(crate) fn process_window_screenshot_once(
     raw_data_url: &str,
-    last_ptr: Option<(i32, i32)>,
+    last_ptr: Option<&PointerOverlay>,
     reanchor_w: u32,
 ) -> ProcessedScreenshot {
     let (encoded, gray, marked, _, _) =
@@ -441,7 +621,8 @@ mod tests {
     #[test]
     fn process_window_screenshot_once_extracts_unannotated_gray_and_draws_ruler_and_crosshair() {
         let url = blank_png_url(640, 360, [240, 240, 240]);
-        let (out, gray_opt, marked) = process_window_screenshot_once(&url, Some((500, 500)), 480);
+        let ptr = PointerOverlay::Point(500, 500);
+        let (out, gray_opt, marked) = process_window_screenshot_once(&url, Some(&ptr), 480);
         assert!(marked);
         let (gw, gh, gray) = gray_opt.expect("grayscale buffer extracted");
         assert_eq!(gw, 480);
@@ -471,8 +652,9 @@ mod tests {
     #[test]
     fn process_window_rgb_with_som_annotates_pristine_rgb_in_one_encode() {
         let img = RgbImage::from_pixel(640, 360, Rgb([236, 236, 236]));
+        let ptr = PointerOverlay::Point(500, 500);
         let (out, gray_opt, marked, som, _) =
-            process_window_rgb_with_som(img, Some((500, 500)), 480, false);
+            process_window_rgb_with_som(img, Some(&ptr), 480, false);
         assert!(out.starts_with("data:image/jpeg;base64,"));
         assert!(marked);
         assert!(som.is_empty());
@@ -497,5 +679,79 @@ mod tests {
         );
         let arm = decoded.get_pixel(328, 180);
         assert!(arm[0] > 170 && arm[1] < 110, "arm={:?}", arm);
+    }
+
+    #[test]
+    fn process_window_rgb_draws_drag_and_path_endpoints_after_pristine_gray() {
+        let img = RgbImage::from_pixel(640, 360, Rgb([235, 235, 235]));
+        let drag = PointerOverlay::Drag {
+            x1: 250,
+            y1: 420,
+            x2: 750,
+            y2: 420,
+        };
+        let (out, gray_opt, marked, _, _) =
+            process_window_rgb_with_som(img, Some(&drag), 480, false);
+        assert!(marked);
+        let (_, _, gray) = gray_opt.expect("pristine gray");
+        assert!(gray.iter().all(|&p| p >= 225));
+        let decoded = decode_rgb(&out).expect("valid jpeg");
+        // Start ring around x=160, y=151: ring pixel (169, 151) is greenish, center stays light.
+        let start_center = decoded.get_pixel(160, 151);
+        let start_ring = decoded.get_pixel(169, 151);
+        assert!(
+            start_center[0] > 200 && start_center[1] > 200,
+            "start_center={:?}",
+            start_center
+        );
+        assert!(
+            start_ring[1] > 170 && start_ring[0] < 120,
+            "expected green start ring, got {:?}",
+            start_ring
+        );
+        // End crosshair around x=479, y=151: arm pixel (487, 151) is reddish.
+        let end_arm = decoded.get_pixel(487, 151);
+        assert!(
+            end_arm[0] > 170 && end_arm[1] < 110,
+            "expected red end crosshair, got {:?}",
+            end_arm
+        );
+
+        let img2 = RgbImage::from_pixel(640, 360, Rgb([30, 36, 54]));
+        let path = PointerOverlay::PathEndpoints(vec![((300, 600), (700, 600))]);
+        let (out2, gray2, marked2, _, _) =
+            process_window_rgb_with_som(img2, Some(&path), 480, false);
+        assert!(marked2);
+        assert!(gray2.expect("pristine gray").2.iter().all(|&p| p <= 50));
+        let dec2 = decode_rgb(&out2).expect("valid jpeg");
+        let e_arm2 = dec2.get_pixel(456, 216);
+        assert!(
+            e_arm2[0] > 170 && e_arm2[1] < 110,
+            "expected red draw_path end crosshair, got {:?}",
+            e_arm2
+        );
+    }
+
+    #[test]
+    fn pointer_overlay_from_tool_receipt_parses_click_drag_and_draw_path() {
+        let click_v = serde_json::json!({"clicked": [412, 628]});
+        assert_eq!(
+            PointerOverlay::from_tool_receipt("click_point", &click_v),
+            Some(PointerOverlay::Point(412, 628))
+        );
+        let drag_v = serde_json::json!({"from": [200, 650], "to": [550, 640], "visual_changed": true});
+        assert_eq!(
+            PointerOverlay::from_tool_receipt("drag_point", &drag_v),
+            Some(PointerOverlay::Drag {
+                x1: 200,
+                y1: 650,
+                x2: 550,
+                y2: 640
+            })
+        );
+        let draw_v = serde_json::json!({"stroke_endpoints": [[[180, 690], [490, 680]]]});
+        let parsed = PointerOverlay::from_tool_receipt("draw_path", &draw_v).unwrap();
+        assert_eq!(parsed.primary_point(), Some((490, 680)));
+        assert!(parsed.is_trajectory());
     }
 }

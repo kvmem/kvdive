@@ -5286,6 +5286,15 @@ pub(super) async fn execute_agent_tool(
                 }
             }
             let stroke_bounds = [min_x, min_y, max_x, max_y];
+            let stroke_endpoints: Vec<[[i32; 2]; 2]> = compiled
+                .iter()
+                .filter_map(|s| {
+                    let first = s.first()?;
+                    let last = s.last()?;
+                    Some([[first[0], first[1]], [last[0], last[1]]])
+                })
+                .take(4)
+                .collect();
             let mut after_win: Option<WindowInfo> = None;
             let mut after_title = w.title.clone();
             let mut assess_confirmed = false;
@@ -5372,6 +5381,7 @@ pub(super) async fn execute_agent_tool(
                 "strokes_requested": strokes_n,
                 "total_points": total_pts,
                 "stroke_bounds": stroke_bounds,
+                "stroke_endpoints": stroke_endpoints,
                 "aspect_ratio": (aspect * 100.0).round() / 100.0,
                 "before_title": before_win.title,
                 "active_title": after_title,
