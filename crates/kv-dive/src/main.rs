@@ -96,6 +96,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
     if args.fast_dsl && !cfg.fast_dsl_mode.is_enabled() {
         cfg.fast_dsl_mode = kv_core::types::FastDslMode::Auto;
     }
+    if args.system_audio {
+        cfg.system_audio_enabled = true;
+    }
 
     if args.dump_config {
         let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
@@ -226,14 +229,53 @@ async fn async_main(args: CliArgs) -> Result<()> {
         return run_replay_wav(&wav_path, args.context_vocab.as_deref()).await;
     }
 
+    if let Some(probe_secs) = args.system_audio_probe {
+        let secs = probe_secs.clamp(1, 10);
+        let mon = kv_audio::SystemAudioMonitor::start(
+            kv_audio::SystemAudioConfig::from_audio_dir(find_audio_dir()),
+        );
+        // Give WASAPI/Pulse loopback a brief moment to initialize stream before listening.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let snap = mon
+            .listen(
+                secs * 1000,
+                secs.max(5),
+                false,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+        let now = std::time::Instant::now();
+        let out = serde_json::json!({
+            "active": snap.active,
+            "backend": snap.backend,
+            "is_playing": snap.is_playing,
+            "listened_ms": snap.listened_ms,
+            "peak_rms": ((snap.peak_rms as f64) * 1000.0).round() / 1000.0,
+            "transcripts": snap.segments.iter().map(|s| serde_json::json!({
+                "seq": s.seq,
+                "age_ms": now.saturating_duration_since(s.ended_at).as_millis() as u64,
+                "duration_ms": s.duration_ms,
+                "rms": ((s.rms as f64) * 1000.0).round() / 1000.0,
+                "text": s.text,
+            })).collect::<Vec<_>>(),
+        });
+        mon.shutdown();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
     if let Some(spoken) = args.run {
         kv_core::grounding::browser_bridge::ensure_started();
         let backend = Arc::new(PlatformBackend::new(None));
-        let engine = Arc::new(DesktopEngine::new(backend, cfg));
+        let (engine, sys_audio_guard) = attach_system_audio(DesktopEngine::new(backend, cfg.clone()), &cfg);
+        let engine = Arc::new(engine);
         if args.warm {
             let _ = engine.warm().await;
         }
         let outcome = engine.run(&spoken).await;
+        if let Some(m) = sys_audio_guard {
+            m.shutdown();
+        }
         if outcome.error.is_none() && !outcome.cancelled && !outcome.steps.is_empty() {
             let rec = kv_core::routine::LastRunRecord {
                 spoken: spoken.clone(),
@@ -263,7 +305,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
         let hud = HudHandle::start(headless, takeover, sig_tx);
         hud.set_sound_enabled(kv_audio::is_sound_enabled());
         let backend: Arc<dyn DesktopBackend> = Arc::new(PlatformBackend::new(Some(hud.clone())));
-        let engine = Arc::new(DesktopEngine::new(backend.clone(), mcp_cfg.clone()));
+        let (engine, _sys_audio_guard) =
+            attach_system_audio(DesktopEngine::new(backend.clone(), mcp_cfg.clone()), &mcp_cfg);
+        let engine = Arc::new(engine);
         return run_mcp_mode(engine, backend, mcp_cfg, hud, sig_rx).await;
     }
 
@@ -283,7 +327,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
             inner: PlatformBackend::new(hud_opt.clone()),
             confirm: confirm_state.clone(),
         });
-        let engine = Arc::new(DesktopEngine::new(backend, eval_cfg));
+        let (engine, sys_audio_guard) =
+            attach_system_audio(DesktopEngine::new(backend, eval_cfg.clone()), &eval_cfg);
+        let engine = Arc::new(engine);
         let sig_task = sig_rx_opt.map(|mut sig_rx| {
             let eng_s = engine.clone();
             tokio::spawn(async move {
@@ -295,6 +341,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
             })
         });
         let res = run_eval_server(engine, confirm_state, hud_opt.clone()).await;
+        if let Some(m) = sys_audio_guard {
+            m.shutdown();
+        }
         if let Some(t) = sig_task {
             t.abort();
         }
@@ -342,11 +391,13 @@ async fn async_main(args: CliArgs) -> Result<()> {
         let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
         let sink = make_activity_sink(hud.clone());
         let kv_sink = make_kv_metrics_sink(hud.clone());
-        let engine = Arc::new(
-            DesktopEngine::new(backend, cfg)
+        let (engine, _sys_audio_guard) = attach_system_audio(
+            DesktopEngine::new(backend, cfg.clone())
                 .with_activity_sink(sink)
                 .with_kv_metrics_sink(kv_sink),
+            &cfg,
         );
+        let engine = Arc::new(engine);
         wire_worker_completion_sink(&engine, hud.clone()).await;
         return run_chat_mode(engine, hud, sig_rx, prefs).await;
     }
@@ -381,14 +432,93 @@ async fn async_main(args: CliArgs) -> Result<()> {
     let backend = Arc::new(PlatformBackend::new(Some(hud.clone())));
     let sink = make_activity_sink(hud.clone());
     let kv_sink = make_kv_metrics_sink(hud.clone());
-    let engine = Arc::new(
-        DesktopEngine::new(backend, cfg)
+    let (engine, _sys_audio_guard) = attach_system_audio(
+        DesktopEngine::new(backend, cfg.clone())
             .with_activity_sink(sink)
             .with_kv_metrics_sink(kv_sink),
+        &cfg,
     );
+    let engine = Arc::new(engine);
     wire_worker_completion_sink(&engine, hud.clone()).await;
 
     run_mic_mode(engine, hud, sig_rx, prefs).await
+}
+
+struct KvSystemAudioAdapter {
+    monitor: Arc<kv_audio::SystemAudioMonitor>,
+}
+
+#[async_trait::async_trait]
+impl kv_core::types::SystemAudioProvider for KvSystemAudioAdapter {
+    fn is_active(&self) -> bool {
+        self.monitor.is_active()
+    }
+
+    fn backend_name(&self) -> &str {
+        self.monitor.backend_name()
+    }
+
+    fn poll_transcripts_since(&self, last_seq: u64) -> Vec<kv_core::types::SystemAudioTranscript> {
+        let now = std::time::Instant::now();
+        self.monitor
+            .poll_transcripts_since(last_seq)
+            .into_iter()
+            .map(|s| kv_core::types::SystemAudioTranscript {
+                seq: s.seq,
+                age_ms: now.saturating_duration_since(s.ended_at).as_millis() as u64,
+                duration_ms: s.duration_ms,
+                text: s.text,
+            })
+            .collect()
+    }
+
+    async fn listen(
+        &self,
+        duration_ms: u64,
+        recall_secs: u64,
+        include_wav: bool,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<kv_core::types::SystemAudioListenResult> {
+        let snap = self
+            .monitor
+            .listen(duration_ms, recall_secs, include_wav, cancel)
+            .await;
+        let now = std::time::Instant::now();
+        Ok(kv_core::types::SystemAudioListenResult {
+            active: snap.active,
+            backend: snap.backend,
+            is_playing: snap.is_playing,
+            listened_ms: snap.listened_ms,
+            peak_rms: snap.peak_rms,
+            segments: snap
+                .segments
+                .into_iter()
+                .map(|s| kv_core::types::SystemAudioTranscript {
+                    seq: s.seq,
+                    age_ms: now.saturating_duration_since(s.ended_at).as_millis() as u64,
+                    duration_ms: s.duration_ms,
+                    text: s.text,
+                })
+                .collect(),
+            wav_base64: snap.wav_base64,
+        })
+    }
+}
+
+fn attach_system_audio(
+    engine: DesktopEngine,
+    cfg: &EngineConfig,
+) -> (DesktopEngine, Option<Arc<kv_audio::SystemAudioMonitor>>) {
+    if !cfg.system_audio_enabled {
+        return (engine, None);
+    }
+    let mon = kv_audio::SystemAudioMonitor::start(kv_audio::SystemAudioConfig::from_audio_dir(
+        find_audio_dir(),
+    ));
+    let adapter: Arc<dyn kv_core::types::SystemAudioProvider> = Arc::new(KvSystemAudioAdapter {
+        monitor: mon.clone(),
+    });
+    (engine.with_system_audio(adapter), Some(mon))
 }
 
 #[cfg(target_os = "linux")]

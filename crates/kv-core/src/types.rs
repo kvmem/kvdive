@@ -899,6 +899,8 @@ pub struct EngineConfig {
     pub fast_route_mode: FastRouteMode,
     #[serde(default)]
     pub fast_dsl_mode: FastDslMode,
+    #[serde(default)]
+    pub system_audio_enabled: bool,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
     pub window_visual_refine: bool,
@@ -948,6 +950,7 @@ impl Default for EngineConfig {
             fast_enabled: false,
             fast_route_mode: FastRouteMode::default(),
             fast_dsl_mode: FastDslMode::default(),
+            system_audio_enabled: false,
             compact_enabled: false,
             visual_enabled: false,
             window_visual_refine: false,
@@ -1123,6 +1126,7 @@ impl EngineConfig {
             fast_enabled,
             fast_route_mode,
             fast_dsl_mode: FastDslMode::from_env(),
+            system_audio_enabled: env_on("DIVE_SYSTEM_AUDIO"),
             compact_enabled: env_on("DIVE_COMPACT"),
             visual_enabled: env_on("DIVE_VISUAL"),
             window_visual_refine: env_on("DIVE_WINDOW_REFINE")
@@ -1684,6 +1688,47 @@ pub trait ConfirmGate: Send + Sync {
     async fn request_confirmation(&self, req: &ConfirmRequest) -> ConfirmDecision;
 }
 
+/// Single transcribed speech segment captured from OS speaker loopback audio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemAudioTranscript {
+    pub seq: u64,
+    pub age_ms: u64,
+    pub duration_ms: u64,
+    pub text: String,
+}
+
+/// Result returned by [`SystemAudioProvider::listen`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemAudioListenResult {
+    pub active: bool,
+    pub backend: String,
+    pub is_playing: bool,
+    pub listened_ms: u64,
+    pub peak_rms: f32,
+    pub segments: Vec<SystemAudioTranscript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wav_base64: Option<String>,
+}
+
+/// OS-agnostic provider for desktop speaker-loopback transcription and on-demand listening.
+/// Implemented in `kv-dive` via `kv-audio::SystemAudioMonitor` so `kv-core` stays free of
+/// OS audio driver dependencies.
+#[async_trait]
+pub trait SystemAudioProvider: Send + Sync {
+    fn is_active(&self) -> bool;
+    fn backend_name(&self) -> &str;
+    /// Non-blocking poll of any newly transcribed system-audio segments with `seq > last_seq`.
+    fn poll_transcripts_since(&self, last_seq: u64) -> Vec<SystemAudioTranscript>;
+    /// Recall recent transcripts (`duration_ms == 0`) or actively listen for `300..=10_000 ms`.
+    async fn listen(
+        &self,
+        duration_ms: u64,
+        recall_secs: u64,
+        include_wav: bool,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<SystemAudioListenResult>;
+}
+
 #[async_trait]
 impl<T: DesktopBackend + ?Sized> WindowControl for T {
     async fn list_windows(
@@ -1817,6 +1862,8 @@ impl<T: DesktopBackend + ?Sized> ConfirmGate for T {
     }
 }
 }
+
+pub use capabilities::{SystemAudioListenResult, SystemAudioProvider, SystemAudioTranscript};
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_adaptive_think_budget(raw: Option<&str>) -> u32 {

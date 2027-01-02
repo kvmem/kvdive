@@ -27,8 +27,8 @@ use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
 use crate::policy::SecurityPolicy;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{
-    DesktopBackend, EngineConfig, FastDslMode, MouseButton, UiaTreeSnapshot, WindowAction,
-    WindowInfo,
+    DesktopBackend, EngineConfig, FastDslMode, MouseButton, SystemAudioProvider, UiaTreeSnapshot,
+    WindowAction, WindowInfo,
 };
 use kv_client::{KvMemClient, ServerCapabilities};
 use serde_json::{json, Value};
@@ -879,6 +879,7 @@ pub(crate) async fn try_run_fast_dsl(
     prompt: &str,
     focused: Option<&WindowInfo>,
     prewarm: Option<&PrewarmedScreen>,
+    system_audio: Option<&dyn SystemAudioProvider>,
     telemetry: &TurnTelemetry,
     cancel: CancellationToken,
 ) -> FastDslOutcome {
@@ -959,6 +960,21 @@ pub(crate) async fn try_run_fast_dsl(
     });
     let mut latest_url = first_url.clone();
 
+    let mut last_sys_audio_seq: u64 = 0;
+    let init_audio_note = system_audio
+        .map(|sa| {
+            let segs = sa.poll_transcripts_since(0);
+            if let Some(ms) = segs.iter().map(|s| s.seq).max() {
+                last_sys_audio_seq = ms;
+            }
+            if segs.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", super::format_system_audio_block(&segs))
+            }
+        })
+        .unwrap_or_default();
+
     let mut history: Vec<Value> = vec![
         json!({"role": "system", "content": FAST_DSL_SYSTEM_PROMPT}),
         json!({
@@ -967,8 +983,8 @@ pub(crate) async fn try_run_fast_dsl(
                 {
                     "type": "text",
                     "text": format!(
-                        "[Window: {} (id={}) | normalized 0..1000 border rulers]\nTask: {}\nEmit your first DSL action line now (or `escalate \"reason\"` if full tools are needed).",
-                        target_win.title, target_win.id, prompt
+                        "[Window: {} (id={}) | normalized 0..1000 border rulers]\nTask: {}{}\nEmit your first DSL action line now (or `escalate \"reason\"` if full tools are needed).",
+                        target_win.title, target_win.id, prompt, init_audio_note
                     )
                 },
                 {"type": "image_url", "image_url": {"url": first_url}}
@@ -1372,9 +1388,22 @@ pub(crate) async fn try_run_fast_dsl(
         } else {
             ""
         };
+        let audio_note = system_audio
+            .map(|sa| {
+                let segs = sa.poll_transcripts_since(last_sys_audio_seq);
+                if let Some(ms) = segs.iter().map(|s| s.seq).max() {
+                    last_sys_audio_seq = last_sys_audio_seq.max(ms);
+                }
+                if segs.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{}", super::format_system_audio_block(&segs))
+                }
+            })
+            .unwrap_or_default();
         let obs_line = format!(
-            "[Step {} | visual_changed={}{}{}{} | emit next DSL line or `done \"...\"`]",
-            step, visual_changed, marker_hint, err_hint, repeat_hint
+            "[Step {} | visual_changed={}{}{}{} | emit next DSL line or `done \"...\"`]{}",
+            step, visual_changed, marker_hint, err_hint, repeat_hint, audio_note
         );
         let mut parts: Vec<Value> = Vec::with_capacity(motion_frames.len() * 2 + 2);
         let mut captions: Vec<String> = Vec::with_capacity(motion_frames.len() + 1);

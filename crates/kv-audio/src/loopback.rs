@@ -100,6 +100,25 @@ impl LoopbackReference {
         }
         out
     }
+
+    /// Drain all currently queued 16 kHz mono reference samples without inserting artificial
+    /// zero-padding or dropping mid-speech backlog frames.
+    ///
+    /// Returns `(samples, is_idle)` where `is_idle` is `true` when the queue is empty and
+    /// no loopback packet has arrived for more than `LOOPBACK_SILENCE_TIMEOUT` (e.g. Windows
+    /// WASAPI loopback pausing packets while the system speaker is silent).
+    pub fn drain_available(&self) -> (Vec<f32>, bool) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = g
+            .last_push
+            .map(|t| t.elapsed() > LOOPBACK_SILENCE_TIMEOUT)
+            .unwrap_or(true);
+        if g.queue.is_empty() {
+            return (Vec::new(), stale);
+        }
+        let out: Vec<f32> = g.queue.drain(..).collect();
+        (out, false)
+    }
 }
 
 #[cfg(windows)]

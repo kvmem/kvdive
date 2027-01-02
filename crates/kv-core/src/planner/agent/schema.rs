@@ -68,6 +68,22 @@ pub fn agent_tools_schema_with_files(
     include_shell: bool,
     include_files: bool,
 ) -> Value {
+    agent_tools_schema_full(
+        include_worker,
+        include_vision,
+        include_shell,
+        include_files,
+        false,
+    )
+}
+
+pub fn agent_tools_schema_full(
+    include_worker: bool,
+    include_vision: bool,
+    include_shell: bool,
+    include_files: bool,
+    include_system_audio: bool,
+) -> Value {
     let inspect_window_desc = if include_vision {
         "Inspect UI Automation controls and visible text of the foreground or specified window. Returns key, kind, name, and value plus snapshot counts/truncation flags (`elements`, `doc_elements`, `matches`, `shown`, `tree_truncated`, `output_truncated`). Note: `filter` matches individual element name/value/kind only (querying a header or year returns only that cell, not sibling titles/columns), and changing `filter` does not expand a `tree_truncated=true` snapshot; omit `filter` with `include_text=true` to read surrounding tables, lists, or results (or use `filter=\"Hyperlink\"` and check the returned element kind to narrow to clickable titles/links), and fall back to `screenshot(full_screen=false)` if filtered lookups or a truncated snapshot do not reveal the content."
     } else {
@@ -660,6 +676,29 @@ pub fn agent_tools_schema_with_files(
                         "workdir": {"type": "string", "description": "Optional workdir filter for action='reset_session'; omit to reset all persisted slow-brain sessions"}
                     },
                     "required": ["action"]
+                }
+            }
+        }));
+    }
+    if include_system_audio {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "listen_system_audio",
+                "description": "Recall recently transcribed speech from desktop speaker loopback (duration_ms=0) or actively listen for 300..10000 ms of live system audio from browser tabs, media players, or meetings (exits early once speech settles). Use whenever a task mentions spoken audio, voiceovers, meetings, or audio instructions.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "duration_ms": {
+                            "type": "integer",
+                            "description": "0 to immediately recall buffered speech and flush any in-progress utterance (default 0), or 300..10000 to wait and listen for incoming system speech"
+                        },
+                        "recall_secs": {
+                            "type": "integer",
+                            "description": "How many recent seconds of transcribed system audio to include (1..30, default 20)"
+                        }
+                    },
+                    "required": []
                 }
             }
         }));

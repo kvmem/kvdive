@@ -17630,3 +17630,120 @@ async fn e2e_fast_dsl_streams_actions_and_escalates_cleanly() {
     assert_eq!(out2.route, "fast_dsl->agent");
     assert!(out2.reply.contains("接手完成"), "reply={}", out2.reply);
 }
+
+#[tokio::test]
+async fn e2e_system_audio_passive_transcript_and_listen_tool() {
+    use kv_core::types::{SystemAudioListenResult, SystemAudioProvider, SystemAudioTranscript};
+
+    struct MockSysAudio {
+        segments: std::sync::Mutex<Vec<SystemAudioTranscript>>,
+        listen_calls: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    #[async_trait]
+    impl SystemAudioProvider for MockSysAudio {
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn backend_name(&self) -> &str {
+            "mock-loopback+sensevoice"
+        }
+        fn poll_transcripts_since(&self, last_seq: u64) -> Vec<SystemAudioTranscript> {
+            self.segments
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.seq > last_seq)
+                .cloned()
+                .collect()
+        }
+        async fn listen(
+            &self,
+            duration_ms: u64,
+            recall_secs: u64,
+            _include_wav: bool,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> anyhow::Result<SystemAudioListenResult> {
+            self.listen_calls
+                .lock()
+                .unwrap()
+                .push((duration_ms, recall_secs));
+            let mut g = self.segments.lock().unwrap();
+            if g.len() < 2 {
+                g.push(SystemAudioTranscript {
+                    seq: 2,
+                    age_ms: 400,
+                    duration_ms: 1400,
+                    text: "请把第三季度预算改成十五万".into(),
+                });
+            }
+            Ok(SystemAudioListenResult {
+                active: true,
+                backend: "mock-loopback+sensevoice".into(),
+                is_playing: false,
+                listened_ms: duration_ms.min(50),
+                peak_rms: 0.18,
+                segments: g.clone(),
+                wav_base64: None,
+            })
+        }
+    }
+
+    let sa = Arc::new(MockSysAudio {
+        segments: std::sync::Mutex::new(vec![SystemAudioTranscript {
+            seq: 1,
+            age_ms: 1200,
+            duration_ms: 1100,
+            text: "欢迎进入会前改周报".into(),
+        }]),
+        listen_calls: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let (url, rec) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::ToolCalls(vec![(
+            "tc_listen".into(),
+            "listen_system_audio".into(),
+            json!({"duration_ms": 2000, "recall_secs": 15}),
+        )]),
+        MockReply::Content("已听到系统语音要求将第三季度预算改为 15 万。".into()),
+    ])
+    .await;
+
+    let backend = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Weekly Report Sheet")],
+        ..Default::default()
+    });
+    let mut cfg = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg.kvmem_url = url;
+    cfg.kvcache_enabled = true;
+    cfg.compact_enabled = false;
+    cfg.system_audio_enabled = true;
+    let engine = DesktopEngine::new(backend, cfg).with_system_audio(sa.clone());
+    let out = engine.run("听一下网页语音指令并总结").await;
+    assert_eq!(out.route, "delegate->agent");
+    assert!(out.reply.contains("15 万"), "reply={}", out.reply);
+    assert_eq!(*sa.listen_calls.lock().unwrap(), vec![(2000, 15)]);
+
+    let reqs = rec.lock().unwrap();
+    let agent_req = reqs
+        .iter()
+        .find(|r| {
+            r.body["tools"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|t| t["function"]["name"] == "listen_system_audio"))
+        })
+        .expect("listen_system_audio must be exposed in tools schema when system_audio enabled");
+    let msgs_str = serde_json::to_string(&agent_req.body["messages"]).unwrap();
+    assert!(
+        msgs_str.contains("[SYSTEM AUDIO (speaker loopback)]")
+            && msgs_str.contains("欢迎进入会前改周报"),
+        "expected passive initial system audio transcript on turn 1, got: {}",
+        msgs_str
+    );
+    let last_msgs_str = serde_json::to_string(&reqs.last().unwrap().body["messages"]).unwrap();
+    assert!(
+        last_msgs_str.contains("请把第三季度预算改成十五万"),
+        "expected listen_system_audio transcript in tool receipt"
+    );
+}

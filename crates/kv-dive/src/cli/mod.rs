@@ -89,6 +89,14 @@ pub struct CliArgs {
     #[arg(long)]
     pub fast_dsl: bool,
 
+    /// Enable OS speaker-loopback system audio transcription (`DIVE_SYSTEM_AUDIO=1`)
+    #[arg(long)]
+    pub system_audio: bool,
+
+    /// Listen to OS speaker loopback for N seconds (1..10), print JSON transcript summary, and exit
+    #[arg(long, value_name = "SECS")]
+    pub system_audio_probe: Option<u64>,
+
     /// Print effective validated runtime configuration as JSON and exit
     #[arg(long)]
     pub dump_config: bool,
@@ -274,6 +282,7 @@ pub fn should_hide_windows_console_with_env(args: &CliArgs, env_no_console: bool
         || args.run.is_some()
         || args.test_audio.is_some()
         || args.replay_wav.is_some()
+        || args.system_audio_probe.is_some()
     {
         return None;
     }

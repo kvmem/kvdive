@@ -1,7 +1,7 @@
 use crate::grounding::resolve::resolve_target_window;
 pub use crate::planner::agent::VisualDirtyReason;
 use crate::planner::agent::{
-    agent_tools_schema_with_files, compaction_has_meaningful_reduction, sanitize_history_vec,
+    agent_tools_schema_full, compaction_has_meaningful_reduction, sanitize_history_vec,
     AgentSession,
     AgentSlot, CompactionEnvOverrides, HistoryStats,
 };
@@ -17,7 +17,7 @@ use crate::runtime::intent::{
 use crate::runtime::memory::{describe_focus, EntityKind, EntityStatus, SessionMemory};
 use crate::types::{
     ActivityEvent, ActivityKind, ActivitySink, DesktopBackend, EngineConfig, FastRouteMode,
-    HudKvMetrics, KvMetricsSink, ThinkingSettings, WindowAction, WindowInfo,
+    HudKvMetrics, KvMetricsSink, SystemAudioProvider, ThinkingSettings, WindowAction, WindowInfo,
 };
 use base64::Engine as _;
 use kv_client::{KvMemClient, LlmApiMode, ServerCapabilities};
@@ -417,6 +417,7 @@ pub struct DesktopEngine {
     bg_compact_settle_ms: AtomicU64,
     activity_sink: Option<ActivitySink>,
     kv_metrics_sink: Option<KvMetricsSink>,
+    system_audio: Option<Arc<dyn SystemAudioProvider>>,
 }
 
 impl DesktopEngine {
@@ -493,6 +494,7 @@ impl DesktopEngine {
             ),
             activity_sink: None,
             kv_metrics_sink: None,
+            system_audio: None,
         }
     }
 
@@ -677,6 +679,14 @@ impl DesktopEngine {
 
     pub fn with_kv_metrics_sink(mut self, sink: KvMetricsSink) -> Self {
         self.kv_metrics_sink = Some(sink);
+        self
+    }
+
+    pub fn with_system_audio(mut self, provider: Arc<dyn SystemAudioProvider>) -> Self {
+        if let Ok(mut g) = self.agent.try_lock() {
+            g.set_system_audio(Some(provider.clone()));
+        }
+        self.system_audio = Some(provider);
         self
     }
 
@@ -1063,11 +1073,12 @@ impl DesktopEngine {
         let epoch_before = dirty_epoch.load(Ordering::Acquire);
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let agent_sys = AgentSession::system_prompt(&cfg, include_vision);
-        let agent_tools = agent_tools_schema_with_files(
+        let agent_tools = agent_tools_schema_full(
             cfg.worker.is_some(),
             include_vision,
             cfg.shell_actions,
             cfg.folder_actions,
+            self.system_audio.is_some(),
         );
         if let Some(old) = self.prewarm_handle.lock().await.take() {
             old.abort();
@@ -1192,11 +1203,12 @@ impl DesktopEngine {
         let after_stats = HistoryStats::measure(&draft_history);
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = AgentSession::system_prompt(cfg, include_vision);
-        let tools = agent_tools_schema_with_files(
+        let tools = agent_tools_schema_full(
             cfg.worker.is_some(),
             include_vision,
             cfg.shell_actions,
             cfg.folder_actions,
+            self.system_audio.is_some(),
         );
         let model = cfg.model.clone();
         let enable_thinking =
@@ -1873,6 +1885,7 @@ impl DesktopEngine {
                         &classified.prompt,
                         focused.as_ref(),
                         prewarmed.as_ref(),
+                        self.system_audio.as_deref(),
                         &telemetry,
                         cancel.clone(),
                     )

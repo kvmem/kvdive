@@ -5,6 +5,7 @@ pub mod capture;
 pub mod chime;
 pub mod loopback;
 pub mod playback;
+pub mod system_audio;
 pub mod vad;
 
 pub use aec::{
@@ -17,6 +18,9 @@ pub use chime::{
     play_chime_async, set_sound_enabled, ChimeKind,
 };
 pub use playback::{start_audio_playback, AudioPlayback};
+pub use system_audio::{
+    SystemAudioConfig, SystemAudioMonitor, SystemAudioSegment, SystemAudioSnapshot,
+};
 pub use vad::{
     chatter_guard_enabled_from_env, evaluate_chatter_guard, AdaptivePauseConfig, ChatterDecision,
     ChatterFilterReason, VadConfig,

@@ -26,7 +26,9 @@ pub(crate) use guardrails::{
     parse_and_validate_send_keys_chords, parse_window_bounds, visual_click_confirm_label,
 };
 pub(crate) use reanchor::REANCHOR_WORK_WIDTH;
-pub use schema::{agent_tools_schema, agent_tools_schema_with_files, AGENT_SYSTEM_PROMPT};
+pub use schema::{
+    agent_tools_schema, agent_tools_schema_full, agent_tools_schema_with_files, AGENT_SYSTEM_PROMPT,
+};
 pub use ui::{format_agent_prewarm_context, format_context_hint, format_visible_controls};
 pub(crate) use ui::{
     attach_ui_diff, attach_ui_diff_with_options, project_control_rows, resolve_window_arg,
@@ -41,8 +43,8 @@ use crate::planner::verify::{GRID_H, GRID_LEN, GRID_W};
 use crate::planner::worker::BackgroundWorkerManager;
 use crate::runtime::engine::TurnTelemetry;
 use crate::types::{
-    DesktopBackend, EngineConfig, ThinkingMode, ThinkingSettings, UiaTreeSnapshot, WindowInfo,
-    MAX_THINKING_BUDGET,
+    DesktopBackend, EngineConfig, SystemAudioProvider, SystemAudioTranscript, ThinkingMode,
+    ThinkingSettings, UiaTreeSnapshot, WindowInfo, MAX_THINKING_BUDGET,
 };
 use exec::{execute_agent_tool, PinnedTarget, ToolWindowTrace};
 use futures_util::future::join_all;
@@ -867,6 +869,18 @@ fn draw_path_failed_with_partial_mutation(
     })
 }
 
+pub(super) fn format_system_audio_block(segs: &[SystemAudioTranscript]) -> String {
+    let mut lines = Vec::with_capacity(segs.len() + 1);
+    lines.push("[SYSTEM AUDIO (speaker loopback)]".to_string());
+    for s in segs.iter().rev().take(8).rev() {
+        let age_s = (s.age_ms as f64) / 1000.0;
+        let clean = s.text.replace(['\r', '\n'], " ");
+        let preview: String = clean.chars().take(240).collect();
+        lines.push(format!("- (-{:.1}s) \"{}\"", age_s, preview));
+    }
+    lines.join("\n")
+}
+
 struct PendingImage {
     url: String,
     caption: String,
@@ -884,6 +898,8 @@ pub struct AgentSession {
     visual_dirty: Option<VisualDirtyReason>,
     saved_window_shot: Option<SavedWindowShot>,
     saved_window_shot_soft_ttl_override: Option<Duration>,
+    system_audio: Option<Arc<dyn SystemAudioProvider>>,
+    last_sys_audio_seq: u64,
 }
 
 impl Default for AgentSession {
@@ -905,7 +921,18 @@ impl AgentSession {
             visual_dirty: None,
             saved_window_shot: None,
             saved_window_shot_soft_ttl_override: None,
+            system_audio: None,
+            last_sys_audio_seq: 0,
         }
+    }
+
+    pub fn set_system_audio(&mut self, provider: Option<Arc<dyn SystemAudioProvider>>) {
+        self.system_audio = provider;
+        self.last_sys_audio_seq = 0;
+    }
+
+    pub fn has_system_audio(&self) -> bool {
+        self.system_audio.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -917,6 +944,16 @@ impl AgentSession {
         self.last_prompt_tokens = 0;
         self.visual_dirty = None;
         self.saved_window_shot = None;
+        if let Some(sa) = self.system_audio.as_ref() {
+            if let Some(max_seq) = sa
+                .poll_transcripts_since(self.last_sys_audio_seq)
+                .iter()
+                .map(|s| s.seq)
+                .max()
+            {
+                self.last_sys_audio_seq = max_seq;
+            }
+        }
     }
 
     pub fn last_prompt_tokens(&self) -> u64 {
@@ -1233,11 +1270,12 @@ impl AgentSession {
                 &sys,
                 AGENT_SEED_USER,
                 false,
-                Some(agent_tools_schema_with_files(
+                Some(agent_tools_schema_full(
                     cfg.worker.is_some(),
                     include_vision,
                     cfg.shell_actions,
                     cfg.folder_actions,
+                    cfg.system_audio_enabled,
                 )),
                 16,
                 cancel,
@@ -1393,11 +1431,12 @@ impl AgentSession {
         let dirty_reason = self.visual_dirty.take();
         let include_vision = cfg.visual_enabled && caps.vision_supported();
         let sys = Self::system_prompt(cfg, include_vision);
-        let tools = agent_tools_schema_with_files(
+        let tools = agent_tools_schema_full(
             cfg.worker.is_some(),
             include_vision,
             cfg.shell_actions,
             cfg.folder_actions,
+            self.system_audio.is_some(),
         );
 
         let agent_anchor = match focused {
@@ -1753,6 +1792,17 @@ impl AgentSession {
                     "[LOCAL FILE GROUNDING: The request references existing local input file(s) ({}) not visible in the current window. Read them FIRST via `read_file` before filling any form, typing entries, or clicking submit — NEVER invent or guess values from memory, and write any requested local output file via `write_file` before replying.]",
                     paths_preview
                 ));
+            }
+        }
+        if let Some(sa) = self.system_audio.as_ref() {
+            task_parts.push(format!(
+                "[System audio loopback active ({}) — spoken audio from desktop apps/browser/meetings is automatically transcribed into [SYSTEM AUDIO] notes as it arrives; call listen_system_audio(duration_ms=0..10000) whenever you need to recall recent speech or wait for spoken instructions.]",
+                sa.backend_name()
+            ));
+            let initial_audio = sa.poll_transcripts_since(self.last_sys_audio_seq);
+            if let Some(max_s) = initial_audio.iter().map(|s| s.seq).max() {
+                self.last_sys_audio_seq = self.last_sys_audio_seq.max(max_s);
+                task_parts.push(format_system_audio_block(&initial_audio));
             }
         }
         if turn1_visual.is_some() {
@@ -2668,6 +2718,7 @@ impl AgentSession {
                 recent_inspect_calls.clear();
                 let batch_n = res.tool_calls.len();
                 telemetry.observe(format!("并行读取 {} 项信息…", batch_n));
+                let sys_audio_arc = self.system_audio.clone();
                 let futs = res.tool_calls.iter().map(|tc| {
                     let cwd = default_cwd.as_deref();
                     let open_docs = &open_doc_paths;
@@ -2683,6 +2734,7 @@ impl AgentSession {
                     let need_fresh_shot =
                         (had_prior_turn_history || handoff.is_some()) && !took_screenshot_this_turn;
                     let cancel_c = cancel.clone();
+                    let sys_audio_c = sys_audio_arc.clone();
                     async move {
                         let t0 = Instant::now();
                         let (out_text, img_opt, is_err) = match serde_json::from_str::<Value>(&tc.arguments) {
@@ -2719,6 +2771,7 @@ impl AgentSession {
                                     None,
                                     None,
                                     None,
+                                    sys_audio_c.as_deref(),
                                 ))
                                 .await
                             }
@@ -3662,6 +3715,7 @@ impl AgentSession {
                                         Some(&mut launched_window_info),
                                         Some(&mut tool_win_trace),
                                         Some(&mut step_observe_motion),
+                                        self.system_audio.as_deref(),
                                     ))
                                     .await
                                 }
@@ -6308,6 +6362,15 @@ impl AgentSession {
                             full_window: full_window_meta,
                         });
                     }
+                    if tc.name == "listen_system_audio" {
+                        if let Some(ms) = parsed_receipt
+                            .as_ref()
+                            .and_then(|v| v.get("max_seq"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            self.last_sys_audio_seq = self.last_sys_audio_seq.max(ms);
+                        }
+                    }
                     if let Some((tool_name, error_reason)) = failure_guard_break_now.take() {
                         tracing::warn!(
                             "agent consecutive-failure circuit breaker triggered: tool='{}' streak={} err={}",
@@ -6508,6 +6571,20 @@ impl AgentSession {
                 }
             }
 
+            let new_sys_audio = self
+                .system_audio
+                .as_ref()
+                .map(|sa| sa.poll_transcripts_since(self.last_sys_audio_seq))
+                .unwrap_or_default();
+            if let Some(max_s) = new_sys_audio.iter().map(|s| s.seq).max() {
+                self.last_sys_audio_seq = self.last_sys_audio_seq.max(max_s);
+            }
+            let sys_audio_block = if new_sys_audio.is_empty() {
+                None
+            } else {
+                Some(format_system_audio_block(&new_sys_audio))
+            };
+
             if !pending_images.is_empty() {
                 let has_live_screenshot = pending_images
                     .iter()
@@ -6551,6 +6628,9 @@ impl AgentSession {
                         });
                     }
                 }
+                if let Some(ref audio_txt) = sys_audio_block {
+                    captions.push(audio_txt.clone());
+                }
                 parts.push(json!({"type": "text", "text": captions.join("\n")}));
                 self.history.push(json!({"role": "user", "content": parts}));
                 if let Some(shot) = pushed_full_shot {
@@ -6560,6 +6640,11 @@ impl AgentSession {
                         turn_mutated_since_shot = false;
                     }
                 }
+            } else if let Some(audio_txt) = sys_audio_block {
+                self.history.push(json!({
+                    "role": "user",
+                    "content": audio_txt
+                }));
             }
 
             subgoal_tracker.record_step(&batch_milestones, batch_any_verified_progress);

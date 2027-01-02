@@ -1517,6 +1517,7 @@ pub(super) async fn execute_agent_tool(
     launched_window_out: Option<&mut Option<WindowInfo>>,
     mut trace: Option<&mut ToolWindowTrace>,
     motion_buf_out: Option<&mut Option<super::motion_buffer::MotionRingBuffer>>,
+    system_audio: Option<&dyn crate::types::SystemAudioProvider>,
 ) -> (String, Option<String>, bool) {
     if matches!(
         name,
@@ -3661,6 +3662,69 @@ pub(super) async fn execute_agent_tool(
                 receipt["error"] = json!(err);
             }
             (receipt.to_string(), None, !ok)
+        }
+        "listen_system_audio" => {
+            let Some(sa) = system_audio else {
+                return (
+                    json!({
+                        "ok": false,
+                        "error": "system audio loopback is not enabled; start with --system-audio or DIVE_SYSTEM_AUDIO=1"
+                    })
+                    .to_string(),
+                    None,
+                    true,
+                );
+            };
+            let duration_ms = args
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .map(|ms| if ms == 0 { 0 } else { ms.clamp(300, 10_000) })
+                .unwrap_or(0);
+            let recall_secs = args
+                .get("recall_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 30);
+            telemetry.observe(if duration_ms > 0 {
+                format!("正在监听系统音频 ({:.1}s)…", duration_ms as f64 / 1000.0)
+            } else {
+                "正在回查最近系统音频转写…".into()
+            });
+            match sa.listen(duration_ms, recall_secs, false, cancel).await {
+                Ok(res) => {
+                    let max_seq = res.segments.iter().map(|s| s.seq).max().unwrap_or(0);
+                    let transcripts: Vec<Value> = res
+                        .segments
+                        .iter()
+                        .map(|s| {
+                            json!({
+                                "seq": s.seq,
+                                "age_s": ((s.age_ms as f64) / 100.0).round() / 10.0,
+                                "duration_ms": s.duration_ms,
+                                "text": s.text,
+                            })
+                        })
+                        .collect();
+                    let receipt = json!({
+                        "ok": true,
+                        "active": res.active,
+                        "backend": res.backend,
+                        "is_playing": res.is_playing,
+                        "listened_ms": res.listened_ms,
+                        "peak_rms": ((res.peak_rms as f64) * 1000.0).round() / 1000.0,
+                        "max_seq": max_seq,
+                        "transcript_count": transcripts.len(),
+                        "transcripts": transcripts,
+                    });
+                    (receipt.to_string(), None, false)
+                }
+                Err(e) => (
+                    json!({"ok": false, "error": format!("listen_system_audio failed: {}", e)})
+                        .to_string(),
+                    None,
+                    true,
+                ),
+            }
         }
         "request_human_help" => {
             let reason = args
