@@ -3899,7 +3899,7 @@ pub(super) async fn execute_agent_tool(
                     .get("observe_ms")
                     .and_then(|v| v.as_u64())
                     .filter(|&ms| ms >= 100)
-                    .map(|ms| ms.clamp(300, 4000));
+                    .map(|ms| ms.clamp(300, 2500));
                 let mut observed_changes: Option<usize> = None;
                 if let Some(ms) = observe_ms {
                     let motion_cfg = super::motion_buffer::MotionBufferConfig::from_env();

@@ -388,8 +388,12 @@ pub(super) async fn watch_window_motion_loop(
     }
 }
 
-/// Actively observe `win` for `duration_ms` (clamped `300..=4000` ms) capturing changed
-/// 640px motion frames every `<= 250ms`, waking immediately if `cancel` fires.
+/// Actively observe `win` for up to `duration_ms` (clamped `300..=2500` ms) capturing changed
+/// 640px motion frames every `<= 250ms`, waking immediately on `cancel` or early-settle:
+/// - Once motion has been observed (`total_changes >= 1`), 2 consecutive quiet polls (~500ms)
+///   signal the animation/transition settled, so we return immediately instead of burning idle time.
+/// - If the screen stays completely static for 4 consecutive polls (~1000ms, `total_changes == 0`),
+///   return early so an unnecessary `observe_ms` call never stalls interactive tasks.
 pub(super) async fn observe_window_motion_duration(
     backend: &dyn DesktopBackend,
     win: &WindowInfo,
@@ -398,12 +402,13 @@ pub(super) async fn observe_window_motion_duration(
     cfg: MotionBufferConfig,
     cancel: CancellationToken,
 ) -> MotionRingBuffer {
-    let dur = Duration::from_millis(duration_ms.clamp(300, 4000));
+    let dur = Duration::from_millis(duration_ms.clamp(300, 2500));
     let step_interval = Duration::from_millis(cfg.interval_ms.clamp(120, 250));
     let max_edge = cfg.max_edge;
     let buf = Mutex::new(MotionRingBuffer::new(cfg, baseline));
     let deadline = Instant::now() + dur;
     let mut consecutive_failures = 0u8;
+    let mut quiet_streak = 0u8;
 
     // Take an immediate opening sample if no baseline was supplied.
     let need_opening = buf
@@ -436,7 +441,22 @@ pub(super) async fn observe_window_motion_duration(
             r = cap_fut => r,
         };
         match outcome {
-            Ok(_) => consecutive_failures = 0,
+            Ok(changed) => {
+                consecutive_failures = 0;
+                if changed {
+                    quiet_streak = 0;
+                } else {
+                    quiet_streak = quiet_streak.saturating_add(1);
+                    let saw_motion = buf
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .total_changes()
+                        > 0;
+                    if (saw_motion && quiet_streak >= 2) || (!saw_motion && quiet_streak >= 4) {
+                        break;
+                    }
+                }
+            }
             Err(()) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 if consecutive_failures >= 2 {
