@@ -1858,47 +1858,120 @@ impl DesktopEngine {
                     .map(|p| p.agent_prefilled || p.prefilled_compact || p.vision_preencoded)
                     .unwrap_or(false);
                 let recent_turns = self.snapshot_planner_memory().await;
-                let mut agent = self.agent.lock().await;
-                if let Some(reason) = self.take_pending_visual_dirty() {
-                    agent.mark_visual_dirty(reason);
+                let agent_has_history = self.agent.lock().await.has_history();
+                let mut dsl_completed: Option<TurnOutcome> = None;
+                let mut dsl_handoff: Option<String> = None;
+                let mut dsl_handoff_image = None;
+                let mut dsl_prior_steps: Vec<String> = Vec::new();
+                let mut dsl_prior_calls: usize = 0;
+                let mut dsl_escalated = false;
+                if cfg.fast_dsl_mode.is_enabled() && !agent_has_history {
+                    match crate::planner::agent::fast_dsl::try_run_fast_dsl(
+                        self.backend.as_ref(),
+                        &self.kv,
+                        &cfg,
+                        &classified.prompt,
+                        focused.as_ref(),
+                        prewarmed.as_ref(),
+                        &telemetry,
+                        cancel.clone(),
+                    )
+                    .await
+                    {
+                        crate::planner::agent::fast_dsl::FastDslOutcome::Skip => {}
+                        crate::planner::agent::fast_dsl::FastDslOutcome::Completed {
+                            reply,
+                            steps,
+                            calls,
+                        } => {
+                            if telemetry.actions_count() > 0 {
+                                self.mark_visual_dirty(VisualDirtyReason::ExternalScreenChange);
+                                *self.prewarmed_screen.lock().await = None;
+                            }
+                            dsl_completed = Some(TurnOutcome {
+                                reply,
+                                route: "fast_dsl".into(),
+                                steps,
+                                agent_calls: calls,
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
+                                prewarm_hit,
+                                cancelled: cancel.is_cancelled(),
+                                turn_mode: classified.mode.as_str().into(),
+                                ..Default::default()
+                            });
+                        }
+                        crate::planner::agent::fast_dsl::FastDslOutcome::Escalate {
+                            reason,
+                            handoff,
+                            handoff_image,
+                            steps,
+                            calls,
+                        } => {
+                            tracing::info!(
+                                "fast_dsl escalated to structured agent (calls={}, steps={}, reason={})",
+                                calls,
+                                steps.len(),
+                                reason
+                            );
+                            dsl_handoff = Some(handoff);
+                            dsl_handoff_image = handoff_image;
+                            dsl_prior_steps = steps;
+                            dsl_prior_calls = calls;
+                            dsl_escalated = true;
+                        }
+                    }
                 }
-                let ares = Box::pin(agent.run_turn_with_tiered(
-                    self.backend.as_ref(),
-                    &self.kv,
-                    self.fast_kv.as_ref(),
-                    &cfg,
-                    &classified.prompt,
-                    audio_data_url.as_deref(),
-                    None,
-                    None,
-                    focused.as_ref(),
-                    &others,
-                    prewarmed,
-                    recent_turns.as_deref(),
-                    is_steer,
-                    &self.workers,
-                    self.async_worker_enabled(),
-                    Some(&self.live_thinking),
-                    &telemetry,
-                    cancel.clone(),
-                ))
-                .await;
-                TurnOutcome {
-                    reply: ares.reply,
-                    route: format!("{}->agent", route),
-                    steps: ares.steps,
-                    agent_calls: ares.calls,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    prewarm_hit,
-                    cancelled: cancel.is_cancelled(),
-                    error: ares.error,
-                    turn_mode: classified.mode.as_str().into(),
-                    tier_fast_calls: ares.metrics.tier_fast_calls,
-                    tier_strong_calls: ares.metrics.tier_strong_calls,
-                    tier_escalations: ares.metrics.tier_escalations,
-                    recovery_interventions: ares.metrics.recovery_interventions,
-                    extended_steps_used: ares.metrics.extended_steps_used,
-                    ..Default::default()
+                if let Some(done_outcome) = dsl_completed {
+                    done_outcome
+                } else {
+                    let mut agent = self.agent.lock().await;
+                    if let Some(reason) = self.take_pending_visual_dirty() {
+                        agent.mark_visual_dirty(reason);
+                    }
+                    let ares = Box::pin(agent.run_turn_with_tiered(
+                        self.backend.as_ref(),
+                        &self.kv,
+                        self.fast_kv.as_ref(),
+                        &cfg,
+                        &classified.prompt,
+                        audio_data_url.as_deref(),
+                        dsl_handoff.as_deref(),
+                        dsl_handoff_image,
+                        focused.as_ref(),
+                        &others,
+                        if dsl_escalated { None } else { prewarmed },
+                        recent_turns.as_deref(),
+                        is_steer,
+                        &self.workers,
+                        self.async_worker_enabled(),
+                        Some(&self.live_thinking),
+                        &telemetry,
+                        cancel.clone(),
+                    ))
+                    .await;
+                    let mut combined_steps = dsl_prior_steps;
+                    combined_steps.extend(ares.steps);
+                    TurnOutcome {
+                        reply: ares.reply,
+                        route: if dsl_escalated {
+                            "fast_dsl->agent".into()
+                        } else {
+                            format!("{}->agent", route)
+                        },
+                        steps: combined_steps,
+                        agent_calls: dsl_prior_calls + ares.calls,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        prewarm_hit,
+                        cancelled: cancel.is_cancelled(),
+                        error: ares.error,
+                        turn_mode: classified.mode.as_str().into(),
+                        tier_fast_calls: ares.metrics.tier_fast_calls,
+                        tier_strong_calls: ares.metrics.tier_strong_calls,
+                        tier_escalations: ares.metrics.tier_escalations,
+                        recovery_interventions: ares.metrics.recovery_interventions,
+                        extended_steps_used: ares.metrics.extended_steps_used,
+                        ..Default::default()
+                    }
                 }
             }
         };

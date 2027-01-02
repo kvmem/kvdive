@@ -85,6 +85,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub hud: bool,
 
+    /// Enable streaming line-by-line Action DSL fast-lane on pure-visual surfaces (`DIVE_FAST_DSL=auto`)
+    #[arg(long)]
+    pub fast_dsl: bool,
+
     /// Print effective validated runtime configuration as JSON and exit
     #[arg(long)]
     pub dump_config: bool,

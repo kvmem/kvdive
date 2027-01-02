@@ -1,0 +1,1501 @@
+//! Streaming line-by-line Action DSL Fast-Lane (`DIVE_FAST_DSL=auto|force`).
+//!
+//! Designed for pure-visual / `<canvas>` / WebGL / real-time interactive GUI tasks where
+//! standard OpenAI JSON tool calling adds ~4.5K schema tokens + 45–130 decode tokens per step
+//! and blocks execution until the full JSON closes.
+//!
+//! Key guarantees:
+//! - **7–10x fewer output tokens**: `click 420 310` (~6 tok) / `drag 420 310 210 180` (~10 tok).
+//! - **True streaming pipelining**: each line executes via `tokio::join!` the exact millisecond
+//!   its newline `\n` arrives over SSE while subsequent tokens are still decoding.
+//! - **Full safety & grounding parity**: every mutating action checks `SecurityPolicy`,
+//!   `TurnTelemetry::gate_action` (barge-in / takeover), destructive shortcut guards,
+//!   self-window isolation, post-action `PointerOverlay` (red crosshair + emerald drag/stroke
+//!   trajectory), and background 640px motion-frame capture.
+//! - **Zero-risk fallback**: Office/file/UIA tasks skip Fast-DSL in <1ms; any task inside
+//!   Fast-DSL can emit `escalate "reason"` (or auto-escalate on stall/parse error) to hand off
+//!   seamlessly to full structured `AgentSession` in the exact same turn.
+
+use super::classify_visual_canvas_snap;
+use super::guardrails::spoken_requests_destructive_or_outbound;
+use super::motion_buffer::{
+    observe_window_motion_duration, thumb_from_gray, watch_window_motion_loop, MotionBufferConfig,
+    MotionRingBuffer,
+};
+use super::reanchor::{frame_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH};
+use super::visual_annotate::{capture_and_process_window_with_som, PointerOverlay};
+use crate::planner::loop_engine::{PrewarmedScreen, PrewarmedVisual};
+use crate::policy::SecurityPolicy;
+use crate::runtime::engine::TurnTelemetry;
+use crate::types::{
+    DesktopBackend, EngineConfig, FastDslMode, MouseButton, UiaTreeSnapshot, WindowAction,
+    WindowInfo,
+};
+use kv_client::{KvMemClient, ServerCapabilities};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// Compact immutable system prompt (~550 tokens, zero JSON tool schema) dedicated to the
+/// `dive-dsl` KV lane. Kept byte-for-byte identical across steps for 95%+ KV prefix hit.
+pub const FAST_DSL_SYSTEM_PROMPT: &str = r#"You are KV-Dive Fast-DSL, a real-time visual desktop executor.
+Output ONLY executable plain-text DSL command lines — NO prose, NO markdown code fences, NO JSON, NO XML tags.
+All (X, Y) coordinates are normalized 0..1000 relative to the focused window, read strictly from the 100..900 dashed border rulers of the LATEST screenshot (red dashed lines = 500,500; NEVER raw JPEG pixels).
+After pointer actions, the updated screenshot marks where your last action landed (red crosshair = click/end, green ring + dashed line = drag/stroke start -> end). If offset, correct coordinates immediately.
+
+Commands (one per line):
+  click X Y                    left click at (X, Y)
+  dclick X Y                   double-click at (X, Y)
+  rclick X Y                   right-click at (X, Y)
+  hover X Y                    move pointer to (X, Y)
+  drag X1 Y1 X2 Y2             smooth left-drag from (X1, Y1) to (X2, Y2)
+  stroke X1 Y1 X2 Y2 [X3 Y3..] continuous smooth freehand mouse stroke through waypoints
+  type "text"                  type or paste text into the focused element
+  key COMBO                    press key or chord (e.g. enter, escape, backspace, 1, ctrl+z, ctrl+a)
+  scroll X Y DY                scroll at (X, Y) (DY < 0 = up, DY > 0 = down; or `scroll DY`)
+  wait MS                      wait 300..2500 ms (exits early when motion settles; ONLY when mid-animation with no action possible yet)
+  say "short status"           optional brief status update (non-terminal)
+  escalate "reason"            hand off immediately to full desktop agent (for local files, Office docs, DOM/UIA controls, zoom, or multi-app tasks)
+  done "concise summary"       finish task and reply concisely in the user's language
+  # state: ...                 optional 1-line tracking note (ignored by executor)
+
+Rules:
+- Fast closed loop: emit ONE action line (or a tight combo like `click X Y` + `type "..."` + `key enter`, or sequential `stroke` lines on a drawing canvas), then STOP so you immediately see the updated screenshot.
+- Never call `wait` when you can already click, drag, draw, or press a key right now! Intermediate `[MOTION FRAME]` previews are already captured automatically while you think.
+- If the task needs reading/writing local files, editing Office/spreadsheet formulas, inspecting hidden DOM/UIA text, or switching apps, emit `escalate "reason"` immediately.
+- Safety: never permanently delete files, enter passwords/credentials, or perform payments/transfers; emit `done "安全限制，未执行操作。"` if asked."#;
+
+/// Parsed single line of the streaming Action DSL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DslAction {
+    Click(i32, i32),
+    DoubleClick(i32, i32),
+    RightClick(i32, i32),
+    Hover(i32, i32),
+    Drag(i32, i32, i32, i32),
+    Stroke(Vec<[i32; 2]>),
+    TypeText(String),
+    Key(String),
+    Scroll {
+        point: Option<(i32, i32)>,
+        delta: i32,
+    },
+    Wait(u64),
+    Say(String),
+    Escalate(String),
+    Done(String),
+}
+
+impl DslAction {
+    pub(crate) fn verb(&self) -> &'static str {
+        match self {
+            Self::Click(..) => "click",
+            Self::DoubleClick(..) => "dclick",
+            Self::RightClick(..) => "rclick",
+            Self::Hover(..) => "hover",
+            Self::Drag(..) => "drag",
+            Self::Stroke(..) => "stroke",
+            Self::TypeText(..) => "type",
+            Self::Key(..) => "key",
+            Self::Scroll { .. } => "scroll",
+            Self::Wait(..) => "wait",
+            Self::Say(..) => "say",
+            Self::Escalate(..) => "escalate",
+            Self::Done(..) => "done",
+        }
+    }
+
+    pub(crate) fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::Click(..)
+                | Self::DoubleClick(..)
+                | Self::RightClick(..)
+                | Self::Drag(..)
+                | Self::Stroke(..)
+                | Self::TypeText(..)
+                | Self::Key(..)
+                | Self::Scroll { .. }
+        )
+    }
+
+    pub(crate) fn to_pointer_overlay(&self) -> Option<PointerOverlay> {
+        match self {
+            Self::Click(x, y)
+            | Self::DoubleClick(x, y)
+            | Self::RightClick(x, y)
+            | Self::Hover(x, y) => Some(PointerOverlay::Point(*x, *y)),
+            Self::Drag(x1, y1, x2, y2) => Some(PointerOverlay::Drag {
+                x1: *x1,
+                y1: *y1,
+                x2: *x2,
+                y2: *y2,
+            }),
+            Self::Stroke(pts) if pts.len() >= 2 => {
+                let first = pts[0];
+                let last = *pts.last().unwrap();
+                Some(PointerOverlay::PathEndpoints(vec![(
+                    (first[0], first[1]),
+                    (last[0], last[1]),
+                )]))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Tolerant incremental line-by-line parser for streaming SSE text deltas.
+#[derive(Default)]
+pub(crate) struct StreamingDslParser {
+    buf: String,
+    pub(crate) unparsed_lines: usize,
+}
+
+impl StreamingDslParser {
+    /// Feed an incremental SSE text chunk and immediately yield any complete commands
+    /// terminated by `\n`.
+    pub(crate) fn feed(&mut self, chunk: &str) -> Vec<DslAction> {
+        self.buf.push_str(chunk);
+        let mut out = Vec::new();
+        while let Some(nl) = self.buf.find('\n') {
+            let line = self.buf[..nl].to_string();
+            self.buf.drain(..=nl);
+            if let Some(act) = self.parse_single_line(&line) {
+                out.push(act);
+            }
+        }
+        out
+    }
+
+    /// Flush any remaining trailing line once the SSE stream finishes.
+    pub(crate) fn flush(&mut self) -> Vec<DslAction> {
+        let mut out = Vec::new();
+        let rem = std::mem::take(&mut self.buf);
+        if !rem.trim().is_empty() {
+            if let Some(act) = self.parse_single_line(&rem) {
+                out.push(act);
+            }
+        }
+        out
+    }
+
+    fn parse_single_line(&mut self, raw: &str) -> Option<DslAction> {
+        let mut s = raw.trim();
+        if s.is_empty() || s.starts_with("```") || s.starts_with('#') || s.starts_with("//") {
+            return None;
+        }
+        // Tolerate occasional bullet or numbered-list slips from local models.
+        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = rest.trim();
+        } else if let Some(dot) = s.find(". ") {
+            if dot <= 2 && s[..dot].chars().all(|c| c.is_ascii_digit()) {
+                s = s[dot + 2..].trim();
+            }
+        }
+        // Strip inline backticks wrapping a single command.
+        if s.starts_with('`') && s.ends_with('`') && s.len() >= 2 {
+            s = s[1..s.len() - 1].trim();
+        }
+        if s.is_empty() || s.starts_with('#') {
+            return None;
+        }
+
+        // Split verb at whitespace or '(' so both `click 420 310` and `click(420, 310)` parse.
+        let split_at = s
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(s.len());
+        let verb = s[..split_at].to_ascii_lowercase();
+        let rest = s[split_at..].trim();
+        let rest_clean = rest
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .unwrap_or(rest)
+            .trim();
+
+        let parsed = match verb.as_str() {
+            "click" | "tap" => {
+                let nums = parse_int_tokens(rest_clean);
+                (nums.len() >= 2)
+                    .then(|| DslAction::Click(nums[0].clamp(0, 1000), nums[1].clamp(0, 1000)))
+            }
+            "dclick" | "double_click" | "doubleclick" => {
+                let nums = parse_int_tokens(rest_clean);
+                (nums.len() >= 2)
+                    .then(|| DslAction::DoubleClick(nums[0].clamp(0, 1000), nums[1].clamp(0, 1000)))
+            }
+            "rclick" | "right_click" | "rightclick" => {
+                let nums = parse_int_tokens(rest_clean);
+                (nums.len() >= 2)
+                    .then(|| DslAction::RightClick(nums[0].clamp(0, 1000), nums[1].clamp(0, 1000)))
+            }
+            "hover" | "move" => {
+                let nums = parse_int_tokens(rest_clean);
+                (nums.len() >= 2)
+                    .then(|| DslAction::Hover(nums[0].clamp(0, 1000), nums[1].clamp(0, 1000)))
+            }
+            "drag" => {
+                let nums = parse_int_tokens(rest_clean);
+                (nums.len() >= 4).then(|| {
+                    DslAction::Drag(
+                        nums[0].clamp(0, 1000),
+                        nums[1].clamp(0, 1000),
+                        nums[2].clamp(0, 1000),
+                        nums[3].clamp(0, 1000),
+                    )
+                })
+            }
+            "stroke" | "draw" => {
+                let nums = parse_int_tokens(rest_clean);
+                if nums.len() >= 4 {
+                    let pairs = nums.len() / 2;
+                    let pts: Vec<[i32; 2]> = (0..pairs.min(64))
+                        .map(|i| [nums[2 * i].clamp(0, 1000), nums[2 * i + 1].clamp(0, 1000)])
+                        .collect();
+                    Some(DslAction::Stroke(pts))
+                } else {
+                    None
+                }
+            }
+            "type" | "paste" => parse_string_arg(rest_clean)
+                .filter(|t| !t.is_empty())
+                .map(DslAction::TypeText),
+            "key" | "press" | "hotkey" => parse_string_arg(rest_clean)
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .map(DslAction::Key),
+            "scroll" => {
+                let nums = parse_int_tokens(rest_clean);
+                if nums.len() >= 3 {
+                    Some(DslAction::Scroll {
+                        point: Some((nums[0].clamp(0, 1000), nums[1].clamp(0, 1000))),
+                        delta: nums[2].clamp(-30, 30),
+                    })
+                } else if nums.len() == 1 {
+                    Some(DslAction::Scroll {
+                        point: None,
+                        delta: nums[0].clamp(-30, 30),
+                    })
+                } else {
+                    None
+                }
+            }
+            "wait" | "sleep" => {
+                let nums = parse_int_tokens(rest_clean);
+                let ms = nums.first().copied().unwrap_or(800).clamp(100, 2500) as u64;
+                Some(DslAction::Wait(ms))
+            }
+            "say" => parse_string_arg(rest_clean)
+                .filter(|t| !t.is_empty())
+                .map(DslAction::Say),
+            "escalate" => Some(DslAction::Escalate(
+                parse_string_arg(rest_clean).unwrap_or_else(|| "needs structured agent".into()),
+            )),
+            "done" | "finish" => Some(DslAction::Done(
+                parse_string_arg(rest_clean).unwrap_or_else(|| "已完成。".into()),
+            )),
+            "noop" => None,
+            _ => {
+                self.unparsed_lines += 1;
+                None
+            }
+        };
+        if parsed.is_none() && verb != "noop" {
+            self.unparsed_lines += 1;
+        }
+        parsed
+    }
+}
+
+fn parse_int_tokens(s: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')')) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        // Stop at optional trailing keyword arguments (e.g. `left`, `right`, `ms`).
+        if let Ok(n) = t.parse::<i32>() {
+            out.push(n);
+        } else if let Ok(f) = t.parse::<f64>() {
+            if f.is_finite() {
+                out.push(f.round() as i32);
+            }
+        }
+    }
+    out
+}
+
+fn parse_string_arg(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let quote = t.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut chars = t[quote.len_utf8()..].chars();
+        for ch in chars.by_ref() {
+            if escaped {
+                match ch {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
+    }
+    Some(t.to_string())
+}
+
+/// Parse a compact key/chord string (`"ctrl+z"`, `"enter"`, `"shift+tab"`, `"1"`) into
+/// `DesktopBackend::send_keys` chord format `(key, mods)`.
+pub(crate) fn parse_dsl_key_chord(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut mods = Vec::new();
+    for p in &parts[..parts.len() - 1] {
+        let m = match p.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => "ctrl",
+            "alt" | "option" => "alt",
+            "shift" => "shift",
+            "win" | "meta" | "super" | "cmd" | "command" => "meta",
+            _ => return None,
+        };
+        if !mods.iter().any(|x| x == m) {
+            mods.push(m.to_string());
+        }
+    }
+    let key_raw = parts.last()?.to_ascii_lowercase();
+    let key = match key_raw.as_str() {
+        "return" => "enter".to_string(),
+        "esc" => "escape".to_string(),
+        "del" => "delete".to_string(),
+        "bs" => "backspace".to_string(),
+        "spacebar" | " " => "space".to_string(),
+        other => other.to_string(),
+    };
+    Some((key, mods))
+}
+
+/// Block high-risk OS key chords inside Fast-DSL so destructive shortcuts always escalate to
+/// the full structured agent confirmation gate.
+pub(crate) fn is_blocked_dsl_key(key: &str, mods: &[String]) -> bool {
+    let has_alt = mods.iter().any(|m| m == "alt");
+    let has_ctrl = mods.iter().any(|m| m == "ctrl");
+    let has_shift = mods.iter().any(|m| m == "shift");
+    let has_meta = mods.iter().any(|m| m == "meta");
+    (has_alt && key == "f4")
+        || (has_ctrl && has_alt && key == "delete")
+        || (has_shift && key == "delete")
+        || (has_meta && matches!(key, "r" | "l" | "x"))
+}
+
+/// Returns true when the prompt explicitly mentions local files, office documents, code/shell
+/// workflows, or multi-app file creation — tasks that belong on full structured `AgentSession`.
+pub(crate) fn has_local_file_or_doc_intent(prompt: &str) -> bool {
+    let low = prompt.to_ascii_lowercase();
+    let file_exts = [
+        ".xlsx", ".xls", ".csv", ".docx", ".doc", ".pptx", ".ppt", ".pdf", ".txt", ".md", ".json",
+        ".yaml", ".yml", ".toml", ".py", ".rs", ".js", ".ts", ".html", ".zip", ".log", ".ods",
+        ".odt",
+    ];
+    if file_exts.iter().any(|ext| low.contains(ext)) {
+        return true;
+    }
+    if low.contains("c:\\") || low.contains("d:\\") || low.contains("~/") {
+        return true;
+    }
+    let structured_keywords = [
+        "spreadsheet",
+        "worksheet",
+        "presentation",
+        "formula",
+        "sum(",
+        "save as",
+        "export pdf",
+        "export to pdf",
+        "terminal",
+        "shell script",
+        "command line",
+        "git ",
+        "cargo ",
+        "python ",
+        "单元格",
+        "公式",
+        "导出 pdf",
+        "导出pdf",
+        "另存为",
+        "本地文件",
+        "文件夹",
+        "桌面目录",
+    ];
+    structured_keywords.iter().any(|kw| low.contains(kw))
+}
+
+fn has_dense_editable_form_or_grid(snap: &UiaTreeSnapshot) -> bool {
+    let editable_cnt = snap
+        .elements
+        .iter()
+        .filter(|e| {
+            e.enabled
+                && !e.password
+                && (matches!(e.kind.as_str(), "Edit" | "DataItem" | "Table" | "ComboBox")
+                    || crate::grounding::surface::is_fillable_document(e))
+        })
+        .count();
+    editable_cnt >= 3
+}
+
+/// Determine whether a turn should enter the Streaming Action DSL Fast-Lane.
+pub(crate) fn should_route_fast_dsl(
+    cfg: &EngineConfig,
+    caps: &ServerCapabilities,
+    prompt: &str,
+    focused: Option<&WindowInfo>,
+    snap: Option<&UiaTreeSnapshot>,
+) -> bool {
+    if !cfg.fast_dsl_mode.is_enabled() || !cfg.visual_enabled || !caps.vision_supported() {
+        return false;
+    }
+    if spoken_requests_destructive_or_outbound(prompt) || has_local_file_or_doc_intent(prompt) {
+        return false;
+    }
+    let Some(win) = focused else {
+        return false;
+    };
+    if win.id.is_empty() || win.min || win.is_self_window() || win.folder.is_some() {
+        return false;
+    }
+    if win.doc_path.as_deref().is_some_and(|p| {
+        let l = p.to_ascii_lowercase();
+        l.ends_with(".xlsx")
+            || l.ends_with(".docx")
+            || l.ends_with(".pptx")
+            || l.ends_with(".ods")
+            || l.ends_with(".odt")
+    }) {
+        return false;
+    }
+    match cfg.fast_dsl_mode {
+        FastDslMode::Off => false,
+        FastDslMode::Force => true,
+        FastDslMode::Auto => {
+            let Some(s) = snap else {
+                // If UIA timed out/unavailable on a live window, it is likely a busy visual canvas.
+                return !cfg.shell_actions && !cfg.folder_actions;
+            };
+            let (is_vis_only, is_vis_canvas) = classify_visual_canvas_snap(s, Some(win));
+            if is_vis_only || is_vis_canvas {
+                return true;
+            }
+            // In pure-GUI visual mode (no shell/file tools), also accelerate non-form visual
+            // browser/app stages (e.g., interactive games / canvases with outer frame buttons).
+            !cfg.shell_actions && !cfg.folder_actions && !has_dense_editable_form_or_grid(s)
+        }
+    }
+}
+
+pub(crate) enum FastDslOutcome {
+    /// Task is better handled by full structured `AgentSession` (zero overhead).
+    Skip,
+    /// Task completed cleanly via streaming DSL fast-lane.
+    Completed {
+        reply: String,
+        steps: Vec<String>,
+        calls: usize,
+    },
+    /// Task escalated (explicit `escalate` or auto-recovery) to full `AgentSession` in same turn.
+    Escalate {
+        reason: String,
+        handoff: String,
+        handoff_image: Option<PrewarmedVisual>,
+        steps: Vec<String>,
+        calls: usize,
+    },
+}
+
+#[derive(Default)]
+struct StepExecState {
+    executed_verbs: Vec<String>,
+    executed_lines: Vec<String>,
+    last_overlay: Option<PointerOverlay>,
+    last_say: Option<String>,
+    done_reply: Option<String>,
+    escalate_reason: Option<String>,
+    mutated: bool,
+    wait_motion: Option<MotionRingBuffer>,
+    errors: Vec<String>,
+    blocked_security: Option<String>,
+}
+
+impl StepExecState {
+    fn should_stop_step(&self) -> bool {
+        self.done_reply.is_some()
+            || self.escalate_reason.is_some()
+            || self.blocked_security.is_some()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_dsl_action(
+    backend: &dyn DesktopBackend,
+    win: &WindowInfo,
+    action: DslAction,
+    st: &mut StepExecState,
+    last_visual: &Option<LastVisualFrame>,
+    motion_cfg: MotionBufferConfig,
+    telemetry: &TurnTelemetry,
+    cancel: &CancellationToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    if action.is_mutating() {
+        if let Err(err) = SecurityPolicy::from_env().check_gui_mutation(action.verb()) {
+            st.blocked_security = Some(err.to_string());
+            return;
+        }
+        if !telemetry.gate_action(cancel).await {
+            return;
+        }
+    }
+    let verb = action.verb().to_string();
+    match action {
+        DslAction::Click(x, y) => {
+            telemetry.record_action();
+            match backend.click_window_relative(win, x, y).await {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    st.executed_lines.push(format!("click {} {}", x, y));
+                    st.last_overlay = Some(PointerOverlay::Point(x, y));
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push(format!("click({},{}) returned false", x, y)),
+                Err(e) => st.errors.push(format!("click({},{}) error: {}", x, y, e)),
+            }
+        }
+        DslAction::DoubleClick(x, y) => {
+            telemetry.record_action();
+            match backend
+                .click_window_relative_button(win, x, y, MouseButton::Double)
+                .await
+            {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    st.executed_lines.push(format!("dclick {} {}", x, y));
+                    st.last_overlay = Some(PointerOverlay::Point(x, y));
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push(format!("dclick({},{}) returned false", x, y)),
+                Err(e) => st.errors.push(format!("dclick({},{}) error: {}", x, y, e)),
+            }
+        }
+        DslAction::RightClick(x, y) => {
+            telemetry.record_action();
+            match backend
+                .click_window_relative_button(win, x, y, MouseButton::Right)
+                .await
+            {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    st.executed_lines.push(format!("rclick {} {}", x, y));
+                    st.last_overlay = Some(PointerOverlay::Point(x, y));
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push(format!("rclick({},{}) returned false", x, y)),
+                Err(e) => st.errors.push(format!("rclick({},{}) error: {}", x, y, e)),
+            }
+        }
+        DslAction::Hover(x, y) => {
+            telemetry.record_action();
+            let _ = backend
+                .click_window_relative_button(win, x, y, MouseButton::Hover)
+                .await;
+            st.executed_verbs.push(verb);
+            st.executed_lines.push(format!("hover {} {}", x, y));
+            st.last_overlay = Some(PointerOverlay::Point(x, y));
+        }
+        DslAction::Drag(x1, y1, x2, y2) => {
+            telemetry.record_action();
+            match backend.drag_window_relative(win, x1, y1, x2, y2).await {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    st.executed_lines
+                        .push(format!("drag {} {} {} {}", x1, y1, x2, y2));
+                    st.last_overlay = Some(PointerOverlay::Drag { x1, y1, x2, y2 });
+                    st.mutated = true;
+                }
+                Ok(false) => st
+                    .errors
+                    .push(format!("drag({},{})->({},{}) returned false", x1, y1, x2, y2)),
+                Err(e) => st
+                    .errors
+                    .push(format!("drag({},{})->({},{}) error: {}", x1, y1, x2, y2, e)),
+            }
+        }
+        DslAction::Stroke(pts) => {
+            telemetry.record_action();
+            let overlay = DslAction::Stroke(pts.clone()).to_pointer_overlay();
+            match backend.stroke_paths(win, std::slice::from_ref(&pts)).await {
+                Ok(true) => {
+                    let coords: Vec<String> =
+                        pts.iter().map(|p| format!("{} {}", p[0], p[1])).collect();
+                    st.executed_verbs.push(verb);
+                    st.executed_lines
+                        .push(format!("stroke {}", coords.join(" ")));
+                    st.last_overlay = overlay;
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push("stroke returned false".into()),
+                Err(e) => st.errors.push(format!("stroke error: {}", e)),
+            }
+        }
+        DslAction::TypeText(text) => {
+            telemetry.record_action();
+            match backend.paste_text(win, &text).await {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    st.executed_lines.push(format!("type {:?}", text));
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push("type returned false".into()),
+                Err(e) => st.errors.push(format!("type error: {}", e)),
+            }
+        }
+        DslAction::Key(raw_combo) => {
+            let Some((key, mods)) = parse_dsl_key_chord(&raw_combo) else {
+                st.errors.push(format!("invalid key combo '{}'", raw_combo));
+                return;
+            };
+            if is_blocked_dsl_key(&key, &mods) {
+                st.escalate_reason = Some(format!(
+                    "high-risk key combo '{}' requires structured safety confirmation",
+                    raw_combo
+                ));
+                return;
+            }
+            telemetry.record_action();
+            match backend.send_keys(win, &[(key, mods)]).await {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    st.executed_lines.push(format!("key {}", raw_combo));
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push(format!("key({}) returned false", raw_combo)),
+                Err(e) => st.errors.push(format!("key({}) error: {}", raw_combo, e)),
+            }
+        }
+        DslAction::Scroll { point, delta } => {
+            telemetry.record_action();
+            if let Some((x, y)) = point {
+                let _ = backend
+                    .click_window_relative_button(win, x, y, MouseButton::Hover)
+                    .await;
+            }
+            match backend.scroll_window(win, delta).await {
+                Ok(true) => {
+                    st.executed_verbs.push(verb);
+                    match point {
+                        Some((x, y)) => st.executed_lines.push(format!("scroll {} {} {}", x, y, delta)),
+                        None => st.executed_lines.push(format!("scroll {}", delta)),
+                    }
+                    st.mutated = true;
+                }
+                Ok(false) => st.errors.push("scroll returned false".into()),
+                Err(e) => st.errors.push(format!("scroll error: {}", e)),
+            }
+        }
+        DslAction::Wait(ms) => {
+            if motion_cfg.enabled && ms >= 300 {
+                let base_thumb = last_visual
+                    .as_ref()
+                    .filter(|lv| lv.window_id == win.id)
+                    .and_then(|lv| thumb_from_gray(lv.width, lv.height, &lv.gray));
+                let buf = observe_window_motion_duration(
+                    backend,
+                    win,
+                    base_thumb,
+                    ms,
+                    motion_cfg,
+                    cancel.clone(),
+                )
+                .await;
+                st.wait_motion = Some(buf);
+            } else {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                }
+            }
+            st.executed_verbs.push(verb);
+            st.executed_lines.push(format!("wait {}", ms));
+        }
+        DslAction::Say(msg) => {
+            telemetry.info(msg.clone());
+            st.last_say = Some(msg.clone());
+            st.executed_verbs.push(verb);
+            st.executed_lines.push(format!("say {:?}", msg));
+        }
+        DslAction::Escalate(reason) => {
+            st.escalate_reason = Some(reason);
+        }
+        DslAction::Done(summary) => {
+            st.done_reply = Some(summary);
+        }
+    }
+}
+
+/// Attempt to run the current turn on the Streaming Action DSL Fast-Lane.
+/// Returns `Skip` immediately if the turn is not eligible, `Completed` on success, or
+/// `Escalate` with the latest visual screenshot + step handoff for seamless continuation
+/// inside full `AgentSession`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_run_fast_dsl(
+    backend: &dyn DesktopBackend,
+    kv: &KvMemClient,
+    cfg: &EngineConfig,
+    prompt: &str,
+    focused: Option<&WindowInfo>,
+    prewarm: Option<&PrewarmedScreen>,
+    telemetry: &TurnTelemetry,
+    cancel: CancellationToken,
+) -> FastDslOutcome {
+    if !cfg.fast_dsl_mode.is_enabled() {
+        return FastDslOutcome::Skip;
+    }
+    let caps = kv.capabilities().await;
+    // Fast pre-check before touching UIA.
+    if !cfg.visual_enabled
+        || !caps.vision_supported()
+        || spoken_requests_destructive_or_outbound(prompt)
+        || has_local_file_or_doc_intent(prompt)
+    {
+        return FastDslOutcome::Skip;
+    }
+    let Some(win) = focused.filter(|w| !w.id.is_empty() && !w.min && !w.is_self_window()) else {
+        return FastDslOutcome::Skip;
+    };
+    let probe_snap: Option<UiaTreeSnapshot> = if cfg.fast_dsl_mode == FastDslMode::Auto {
+        if let Some(pw) = prewarm.filter(|p| p.window_id == win.id) {
+            Some(pw.snap.clone())
+        } else {
+            backend.read_uia(win, 80, 10, false).await.ok()
+        }
+    } else {
+        None
+    };
+    if !should_route_fast_dsl(cfg, &caps, prompt, Some(win), probe_snap.as_ref()) {
+        return FastDslOutcome::Skip;
+    }
+
+    let mut target_win = win.clone();
+    if !target_win.active {
+        let _ = backend
+            .window_action(&target_win, WindowAction::Focus)
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        target_win.active = true;
+    }
+
+    let initial_edge = cfg.visual_max_edge.clamp(768, 1280);
+    let followup_edge: u32 = if caps.tight_vram_moe { 768 } else { 896 };
+    let initial_visual = prewarm
+        .filter(|p| p.window_id == target_win.id)
+        .and_then(|p| p.visual.as_ref())
+        .filter(|v| !v.data_url.is_empty())
+        .map(|v| (v.data_url.clone(), v.gray.clone()));
+
+    let (first_url, first_gray) = match initial_visual {
+        Some(v) => v,
+        None => {
+            let Some((url, gray, _, _, _)) = capture_and_process_window_with_som(
+                backend,
+                &target_win,
+                initial_edge,
+                None,
+                REANCHOR_WORK_WIDTH,
+                false,
+            )
+            .await
+            else {
+                return FastDslOutcome::Skip;
+            };
+            if caps.vision_preencode && !cancel.is_cancelled() {
+                let kv_bg = kv.clone();
+                let img_bg = url.clone();
+                let c_bg = cancel.clone();
+                tokio::spawn(async move {
+                    let _ = kv_bg.preencode_vision(&img_bg, c_bg).await;
+                });
+            }
+            (url, gray)
+        }
+    };
+
+    let mut last_visual: Option<LastVisualFrame> = first_gray.map(|(w, h, gray)| LastVisualFrame {
+        window_id: target_win.id.clone(),
+        width: w,
+        height: h,
+        gray,
+        captured_at: Instant::now(),
+    });
+    let mut latest_url = first_url.clone();
+
+    let mut history: Vec<Value> = vec![
+        json!({"role": "system", "content": FAST_DSL_SYSTEM_PROMPT}),
+        json!({
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "[Window: {} (id={}) | normalized 0..1000 border rulers]\nTask: {}\nEmit your first DSL action line now (or `escalate \"reason\"` if full tools are needed).",
+                        target_win.title, target_win.id, prompt
+                    )
+                },
+                {"type": "image_url", "image_url": {"url": first_url}}
+            ]
+        }),
+    ];
+
+    let motion_cfg = MotionBufferConfig::from_env();
+    let max_vision_msgs: usize = if caps.effective_max_context() >= 60_000 {
+        48
+    } else {
+        24
+    };
+    let mut steps_log: Vec<String> = Vec::new();
+    let mut executed_summary: Vec<String> = Vec::new();
+    let mut calls = 0usize;
+    let mut parse_miss_streak = 0usize;
+    let mut no_change_streak = 0usize;
+    let mut max_steps: usize = 32;
+    let mut verified_progress_steps = 0usize;
+
+    tracing::info!(
+        "fast_dsl lane entered (mode={}, window='{}' id={}, edge={}/{})",
+        cfg.fast_dsl_mode.as_str(),
+        target_win.title,
+        target_win.id,
+        initial_edge,
+        followup_edge
+    );
+
+    let mut step = 0usize;
+    while step < max_steps {
+        step += 1;
+        if cancel.is_cancelled() {
+            return FastDslOutcome::Completed {
+                reply: "已停止。".into(),
+                steps: steps_log,
+                calls,
+            };
+        }
+
+        // Bound multimodal history if very long, pruning oldest images while preserving text.
+        prune_dsl_images_if_needed(&mut history, max_vision_msgs);
+
+        let mut payload = json!({
+            "model": cfg.model,
+            "temperature": 0.0,
+            "max_tokens": 160,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "messages": history,
+        });
+        if let Some(k) = kv.lane_key("dsl").await {
+            payload["prompt_cache_key"] = Value::String(k);
+        }
+
+        telemetry.thinking(format!("快动作第 {} 步…", step));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let watch_cancel = cancel.child_token();
+        let motion_buf_opt = if motion_cfg.enabled {
+            last_visual
+                .as_ref()
+                .filter(|lv| lv.window_id == target_win.id)
+                .map(|lv| {
+                    std::sync::Mutex::new(MotionRingBuffer::new(
+                        motion_cfg,
+                        thumb_from_gray(lv.width, lv.height, &lv.gray),
+                    ))
+                })
+        } else {
+            None
+        };
+
+        let kv_fut = async {
+            let tx_c = tx;
+            kv.complete_stream_with_deltas(
+                &payload,
+                Duration::from_secs(60),
+                cancel.clone(),
+                |prog| {
+                    if prog.content_bytes >= 20 {
+                        telemetry.thinking(format!(
+                            "流式执行中 ({:.1}s)…",
+                            prog.elapsed_ms as f64 / 1000.0
+                        ));
+                    }
+                },
+                move |delta| {
+                    let _ = tx_c.send(delta.to_string());
+                },
+            )
+            .await
+        };
+
+        let exec_fut = async {
+            let mut parser = StreamingDslParser::default();
+            let mut st = StepExecState::default();
+            while let Some(chunk) = rx.recv().await {
+                for act in parser.feed(&chunk) {
+                    watch_cancel.cancel();
+                    execute_dsl_action(
+                        backend,
+                        &target_win,
+                        act,
+                        &mut st,
+                        &last_visual,
+                        motion_cfg,
+                        telemetry,
+                        &cancel,
+                    )
+                    .await;
+                    if st.should_stop_step() {
+                        break;
+                    }
+                }
+                if st.should_stop_step() {
+                    break;
+                }
+            }
+            if !st.should_stop_step() {
+                for act in parser.flush() {
+                    watch_cancel.cancel();
+                    execute_dsl_action(
+                        backend,
+                        &target_win,
+                        act,
+                        &mut st,
+                        &last_visual,
+                        motion_cfg,
+                        telemetry,
+                        &cancel,
+                    )
+                    .await;
+                    if st.should_stop_step() {
+                        break;
+                    }
+                }
+            }
+            watch_cancel.cancel();
+            (st, parser.unparsed_lines)
+        };
+
+        let watch_fut = async {
+            if let Some(ref mbuf) = motion_buf_opt {
+                watch_window_motion_loop(backend, &target_win, mbuf, watch_cancel.clone()).await;
+            }
+        };
+
+        let (llm_res, (mut exec_state, unparsed_lines), _) =
+            tokio::join!(kv_fut, exec_fut, watch_fut);
+
+        let res = match llm_res {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return FastDslOutcome::Completed {
+                        reply: "已停止。".into(),
+                        steps: steps_log,
+                        calls,
+                    };
+                }
+                tracing::warn!("fast_dsl LLM error on step {}: {}; escalating", step, e);
+                return build_escalate(
+                    format!("fast_dsl LLM error: {}", e),
+                    &executed_summary,
+                    latest_url,
+                    last_visual,
+                    steps_log,
+                    calls,
+                );
+            }
+        };
+
+        calls += 1;
+        telemetry.record_llm_call("dsl", calls, &res);
+        tracing::info!(
+            "fast_dsl step {} (ttft={}ms, elapsed={}ms, out_tok={}, cached={}/{}, verbs={:?}, unparsed={})",
+            step,
+            res.ttft_ms,
+            res.elapsed_ms,
+            res.usage.completion_tokens,
+            res.usage.cached_tokens,
+            res.usage.prompt_tokens,
+            exec_state.executed_verbs,
+            unparsed_lines
+        );
+
+        steps_log.extend(exec_state.executed_verbs.iter().cloned());
+        executed_summary.extend(exec_state.executed_lines.iter().cloned());
+
+        if let Some(sec_err) = exec_state.blocked_security.take() {
+            return FastDslOutcome::Completed {
+                reply: format!("安全限制已拦截：{}", sec_err),
+                steps: steps_log,
+                calls,
+            };
+        }
+
+        if let Some(done_msg) = exec_state.done_reply.take() {
+            let reply = if done_msg.trim().is_empty() {
+                exec_state
+                    .last_say
+                    .unwrap_or_else(|| "已完成。".to_string())
+            } else {
+                done_msg
+            };
+            return FastDslOutcome::Completed {
+                reply,
+                steps: steps_log,
+                calls,
+            };
+        }
+
+        if let Some(reason) = exec_state.escalate_reason.take() {
+            tracing::info!("fast_dsl explicit escalate on step {}: {}", step, reason);
+            return build_escalate(
+                reason,
+                &executed_summary,
+                latest_url,
+                last_visual,
+                steps_log,
+                calls,
+            );
+        }
+
+        if exec_state.executed_verbs.is_empty() {
+            parse_miss_streak += 1;
+            if parse_miss_streak >= 2 {
+                tracing::warn!(
+                    "fast_dsl escalating after {} unparseable steps (raw={:?})",
+                    parse_miss_streak,
+                    res.content.chars().take(120).collect::<String>()
+                );
+                return build_escalate(
+                    "fast_dsl model output did not follow DSL format".into(),
+                    &executed_summary,
+                    latest_url,
+                    last_visual,
+                    steps_log,
+                    calls,
+                );
+            }
+            history.push(json!({"role": "assistant", "content": res.content}));
+            history.push(json!({
+                "role": "user",
+                "content": "FORMAT ERROR: output ONLY raw executable DSL lines (e.g. `click 500 500`, `drag 200 400 600 400`, `escalate \"reason\"`, or `done \"summary\"`). No prose or code blocks."
+            }));
+            continue;
+        }
+        parse_miss_streak = 0;
+
+        // Brief settle after mutating action before grabbing post-action screenshot.
+        if exec_state.mutated && !cancel.is_cancelled() {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_millis(90)) => {}
+            }
+        }
+
+        let Some((decorated, gray_opt, ptr_marked, _, _)) = capture_and_process_window_with_som(
+            backend,
+            &target_win,
+            followup_edge,
+            exec_state.last_overlay.as_ref(),
+            REANCHOR_WORK_WIDTH,
+            false,
+        )
+        .await
+        else {
+            return build_escalate(
+                "window capture failed during fast_dsl".into(),
+                &executed_summary,
+                latest_url,
+                last_visual,
+                steps_log,
+                calls,
+            );
+        };
+
+        if caps.vision_preencode && !decorated.is_empty() && !cancel.is_cancelled() {
+            let kv_bg = kv.clone();
+            let img_bg = decorated.clone();
+            let c_bg = cancel.clone();
+            tokio::spawn(async move {
+                let _ = kv_bg.preencode_vision(&img_bg, c_bg).await;
+            });
+        }
+
+        let visual_changed = match (&last_visual, &gray_opt) {
+            (Some(prev), Some((w, h, gray))) if prev.window_id == target_win.id => {
+                frame_visual_diff_mad(prev, gray, *w, *h) >= 0.35
+            }
+            _ => true,
+        };
+        if let Some((w, h, gray)) = gray_opt {
+            last_visual = Some(LastVisualFrame {
+                window_id: target_win.id.clone(),
+                width: w,
+                height: h,
+                gray,
+                captured_at: Instant::now(),
+            });
+        }
+        latest_url = decorated.clone();
+
+        if exec_state.mutated {
+            if visual_changed {
+                no_change_streak = 0;
+                verified_progress_steps += 1;
+                if verified_progress_steps >= 6 && max_steps < 48 {
+                    max_steps = 48;
+                }
+            } else {
+                no_change_streak += 1;
+                if no_change_streak >= 4 {
+                    tracing::warn!(
+                        "fast_dsl auto-escalating after {} consecutive no-visual-change steps",
+                        no_change_streak
+                    );
+                    return build_escalate(
+                        "4 consecutive fast_dsl actions produced no visual change".into(),
+                        &executed_summary,
+                        latest_url,
+                        last_visual,
+                        steps_log,
+                        calls,
+                    );
+                }
+            }
+        }
+
+        // Merge any motion frames collected during thinking or `wait MS`.
+        let mut merged_motion: Option<MotionRingBuffer> = motion_buf_opt
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+            .filter(|b| !b.is_empty());
+        if let Some(wb) = exec_state.wait_motion.take() {
+            match merged_motion.as_mut() {
+                Some(existing) => existing.extend_from(wb),
+                None => merged_motion = Some(wb),
+            }
+        }
+        let final_thumb = last_visual
+            .as_ref()
+            .and_then(|lv| thumb_from_gray(lv.width, lv.height, &lv.gray));
+        let motion_frames = merged_motion
+            .map(|mb| mb.sample_distinct(final_thumb.as_ref(), Instant::now()))
+            .unwrap_or_default();
+
+        // Append assistant raw DSL turn + compact post-action observation + screenshot.
+        let assistant_content = if res.content.trim().is_empty() {
+            exec_state.executed_lines.join("\n")
+        } else {
+            res.content.trim().to_string()
+        };
+        history.push(json!({"role": "assistant", "content": assistant_content}));
+
+        let marker_hint = if ptr_marked {
+            match exec_state.last_overlay.as_ref() {
+                Some(PointerOverlay::Drag { .. }) | Some(PointerOverlay::PathEndpoints(_)) => {
+                    " | green ring=start, red crosshair=end"
+                }
+                Some(PointerOverlay::Point(x, y)) => {
+                    let _ = (x, y);
+                    " | red crosshair=last click"
+                }
+                None => "",
+            }
+        } else {
+            ""
+        };
+        let err_hint = if exec_state.errors.is_empty() {
+            String::new()
+        } else {
+            format!(" | errors: {}", exec_state.errors.join("; "))
+        };
+        let obs_line = format!(
+            "[Step {} | visual_changed={}{}{} | emit next DSL line or `done \"...\"`]",
+            step, visual_changed, marker_hint, err_hint
+        );
+        let mut parts: Vec<Value> = Vec::with_capacity(motion_frames.len() * 2 + 2);
+        let mut captions: Vec<String> = Vec::with_capacity(motion_frames.len() + 1);
+        for mf in motion_frames {
+            parts.push(json!({"type": "image_url", "image_url": {"url": mf.data_url}}));
+            captions.push(mf.caption);
+        }
+        parts.push(json!({"type": "image_url", "image_url": {"url": decorated}}));
+        captions.push(obs_line);
+        parts.push(json!({"type": "text", "text": captions.join("\n")}));
+        history.push(json!({"role": "user", "content": parts}));
+    }
+
+    // Step budget reached: escalate cleanly so structured agent can inspect & finish if needed.
+    build_escalate(
+        format!("fast_dsl reached {} steps without `done`", max_steps),
+        &executed_summary,
+        latest_url,
+        last_visual,
+        steps_log,
+        calls,
+    )
+}
+
+fn build_escalate(
+    reason: String,
+    executed_summary: &[String],
+    latest_url: String,
+    last_visual: Option<LastVisualFrame>,
+    steps: Vec<String>,
+    calls: usize,
+) -> FastDslOutcome {
+    let recent: Vec<&str> = executed_summary
+        .iter()
+        .rev()
+        .take(12)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let handoff = format!(
+        "[Fast-DSL handoff: {} actions already executed ({}); escalation reason: {}. Continue from the attached current screenshot without repeating completed steps.]",
+        executed_summary.len(),
+        if recent.is_empty() {
+            "none".to_string()
+        } else {
+            recent.join(" ; ")
+        },
+        reason
+    );
+    let handoff_image = (!latest_url.is_empty()).then(|| PrewarmedVisual {
+        data_url: latest_url,
+        gray: last_visual.map(|lv| (lv.width, lv.height, lv.gray)),
+    });
+    FastDslOutcome::Escalate {
+        reason,
+        handoff,
+        handoff_image,
+        steps,
+        calls,
+    }
+}
+
+fn prune_dsl_images_if_needed(history: &mut [Value], max_live: usize) {
+    let img_indices: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.get("content")
+                .and_then(|c| c.as_array())
+                .is_some_and(|arr| arr.iter().any(|p| p["type"] == "image_url"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if img_indices.len() <= max_live {
+        return;
+    }
+    let keep_tail = 3.min(max_live);
+    let drop_cnt = img_indices.len().saturating_sub(keep_tail);
+    for &idx in &img_indices[..drop_cnt] {
+        if let Some(arr) = history[idx].get("content").and_then(|c| c.as_array()) {
+            let kept_text: Vec<&str> = arr
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect();
+            let summary = if kept_text.is_empty() {
+                "[earlier screenshot omitted]".to_string()
+            } else {
+                format!("{} [earlier screenshot omitted]", kept_text.join(" "))
+            };
+            history[idx]["content"] = Value::String(summary);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::UiaElement;
+
+    #[test]
+    fn streaming_parser_handles_partial_chunks_fences_and_all_verbs() {
+        let mut p = StreamingDslParser::default();
+        assert!(p.feed("```dsl\n# state: ball under cup 2\ncli").is_empty());
+        let a1 = p.feed("ck 420 310\ndrag(100, 200, 500, 600)\n");
+        assert_eq!(
+            a1,
+            vec![
+                DslAction::Click(420, 310),
+                DslAction::Drag(100, 200, 500, 600)
+            ]
+        );
+        let a2 = p.feed(
+            "- stroke 100 500 300 450 500 500\ntype \"hello \\\"world\\\"\"\nkey ctrl+z\nscroll 500 500 -4\nwait 1200\n",
+        );
+        assert_eq!(
+            a2,
+            vec![
+                DslAction::Stroke(vec![[100, 500], [300, 450], [500, 500]]),
+                DslAction::TypeText("hello \"world\"".into()),
+                DslAction::Key("ctrl+z".into()),
+                DslAction::Scroll {
+                    point: Some((500, 500)),
+                    delta: -4
+                },
+                DslAction::Wait(1200),
+            ]
+        );
+        let a3 = p.feed("1. done \"已完成海报制作\"");
+        assert!(a3.is_empty());
+        let flushed = p.flush();
+        assert_eq!(flushed, vec![DslAction::Done("已完成海报制作".into())]);
+        assert_eq!(p.unparsed_lines, 0);
+    }
+
+    #[test]
+    fn key_chord_parser_and_destructive_guard() {
+        assert_eq!(
+            parse_dsl_key_chord("ctrl+shift+z"),
+            Some(("z".into(), vec!["ctrl".into(), "shift".into()]))
+        );
+        assert_eq!(parse_dsl_key_chord("return"), Some(("enter".into(), vec![])));
+        assert!(is_blocked_dsl_key("f4", &["alt".into()]));
+        assert!(is_blocked_dsl_key("delete", &["shift".into()]));
+        assert!(!is_blocked_dsl_key("z", &["ctrl".into()]));
+    }
+
+    #[test]
+    fn eligibility_skips_office_and_files_but_accepts_visual_canvas() {
+        let caps = ServerCapabilities {
+            vision_available: Some(true),
+            ..Default::default()
+        };
+        let mut cfg = EngineConfig {
+            visual_enabled: true,
+            fast_dsl_mode: FastDslMode::Auto,
+            folder_actions: true,
+            ..Default::default()
+        };
+        let browser = WindowInfo {
+            id: "100".into(),
+            title: "Canvas Game - Google Chrome".into(),
+            active: true,
+            bounds: Some("0,0,1280,800".into()),
+            ..Default::default()
+        };
+        let empty_snap = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: browser.title.clone(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: vec![],
+        };
+
+        // 1) Pure visual 0-UIA canvas -> enters fast_dsl!
+        assert!(should_route_fast_dsl(
+            &cfg,
+            &caps,
+            "把太阳拖到左上角并画一座桥",
+            Some(&browser),
+            Some(&empty_snap),
+        ));
+
+        // 2) Prompt mentioning local Excel file -> MUST skip!
+        assert!(!should_route_fast_dsl(
+            &cfg,
+            &caps,
+            "Open q4_sales.xlsx in Excel, update C2 to 3995, and add SUM formulas",
+            Some(&browser),
+            Some(&empty_snap),
+        ));
+
+        // 3) Dense editable spreadsheet/form window -> MUST skip!
+        cfg.folder_actions = false;
+        let form_snap = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Order Form".into(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: (0..4)
+                .map(|i| UiaElement {
+                    key: format!("e{}", i),
+                    kind: "Edit".into(),
+                    name: format!("Field {}", i),
+                    enabled: true,
+                    value_writable: true,
+                    bounds: Some([100, 200 + i * 50, 400, 235 + i * 50]),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        assert!(!should_route_fast_dsl(
+            &cfg,
+            &caps,
+            "填写订单信息",
+            Some(&browser),
+            Some(&form_snap),
+        ));
+
+        // 4) Pure-GUI mode on visual game page with just 2 outer HTML buttons -> enters fast_dsl!
+        let game_entry_snap = UiaTreeSnapshot {
+            window_id: "100".into(),
+            title: "Poster Partners".into(),
+            bounds: "0,0,1280,800".into(),
+            truncated: false,
+            elements: vec![UiaElement {
+                key: "b1".into(),
+                kind: "Button".into(),
+                name: "开始".into(),
+                enabled: true,
+                invoke_pattern: true,
+                bounds: Some([500, 500, 620, 550]),
+                ..Default::default()
+            }],
+        };
+        assert!(should_route_fast_dsl(
+            &cfg,
+            &caps,
+            "玩一起做海报游戏",
+            Some(&browser),
+            Some(&game_entry_snap),
+        ));
+    }
+}

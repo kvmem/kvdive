@@ -17545,3 +17545,88 @@ async fn e2e_screenshot_observe_ms_attaches_motion_trajectory_frames() {
         text_joined
     );
 }
+
+#[tokio::test]
+async fn e2e_fast_dsl_streams_actions_and_escalates_cleanly() {
+    let make_rgb = |val: u8| -> (u32, u32, Vec<u8>) { (320, 240, vec![val; 320 * 240 * 3]) };
+    let empty_snap = || UiaTreeSnapshot {
+        window_id: "100".into(),
+        title: "Canvas Arena".into(),
+        bounds: "0,0,1280,800".into(),
+        truncated: false,
+        elements: vec![],
+    };
+
+    // 1) Pure-visual canvas task completes directly on `fast_dsl` with zero `tools` schema
+    let (url1, rec1) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::Content("click 500 720\ndrag 300 400 180 200\n".into()),
+        MockReply::Content("done \"已完成画布拖拽。\"".into()),
+    ])
+    .await;
+    let backend1 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Arena")],
+        uia_snapshots: VecDeque::from(vec![empty_snap(), empty_snap()]),
+        capture_rgb_frames: VecDeque::from(vec![make_rgb(240), make_rgb(200), make_rgb(160)]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg1 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg1.kvmem_url = url1;
+    cfg1.kvcache_enabled = true;
+    cfg1.compact_enabled = false;
+    cfg1.shell_actions = false;
+    cfg1.folder_actions = false;
+    cfg1.fast_dsl_mode = FastDslMode::Auto;
+    let engine1 = DesktopEngine::new(backend1.clone(), cfg1);
+    let out1 = engine1.run("把太阳拖到左上角").await;
+    assert_eq!(out1.route, "fast_dsl");
+    assert!(out1.reply.contains("画布拖拽"), "reply={}", out1.reply);
+    let actions1 = backend1.st.lock().unwrap().actions.clone();
+    assert!(
+        actions1.iter().any(|a| a == "click_rel:100:500,720"),
+        "expected DSL click, got {actions1:?}"
+    );
+    assert!(
+        actions1.iter().any(|a| a == "drag_rel:100:300,400->180,200"),
+        "expected DSL drag, got {actions1:?}"
+    );
+    {
+        let reqs1 = rec1.lock().unwrap();
+        let dsl_req = reqs1
+            .iter()
+            .find(|r| r.body["prompt_cache_key"] == "dive-dsl")
+            .expect("expected request on dive-dsl lane");
+        assert!(
+            dsl_req.body.get("tools").is_none(),
+            "fast_dsl request must omit JSON tools schema"
+        );
+    }
+
+    // 2) Explicit `escalate` hands off seamlessly to structured `AgentSession` in same turn
+    let (url2, _rec2) = spawn_mock_kvmem(vec![
+        MockReply::Content(r#"{"multi":true,"op":"delegate"}"#.into()),
+        MockReply::Content("click 500 500\nescalate \"need structured inspector\"\n".into()),
+        MockReply::ToolCalls(vec![("tc1".into(), "list_windows".into(), json!({}))]),
+        MockReply::Content("已由完整代理接手完成。".into()),
+    ])
+    .await;
+    let backend2 = StatefulMockBackend::new(BackendState {
+        windows: vec![browser_win("Canvas Arena")],
+        uia_snapshots: VecDeque::from(vec![empty_snap(), empty_snap()]),
+        capture_rgb_frames: VecDeque::from(vec![make_rgb(240), make_rgb(190)]),
+        mutate_on_action: true,
+        ..Default::default()
+    });
+    let mut cfg2 = EngineConfig::from_env_and_prefs(HashMap::new(), true, true);
+    cfg2.kvmem_url = url2;
+    cfg2.kvcache_enabled = true;
+    cfg2.compact_enabled = false;
+    cfg2.shell_actions = false;
+    cfg2.folder_actions = false;
+    cfg2.fast_dsl_mode = FastDslMode::Auto;
+    let engine2 = DesktopEngine::new(backend2, cfg2);
+    let out2 = engine2.run("检查窗口并继续完成任务").await;
+    assert_eq!(out2.route, "fast_dsl->agent");
+    assert!(out2.reply.contains("接手完成"), "reply={}", out2.reply);
+}

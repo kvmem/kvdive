@@ -1,5 +1,6 @@
 mod draw;
 mod exec;
+pub(crate) mod fast_dsl;
 mod final_verify;
 pub(crate) mod guardrails;
 mod motion_buffer;
@@ -8049,7 +8050,7 @@ fn history_has_image(history: &[Value]) -> bool {
     })
 }
 
-fn classify_visual_canvas_snap(
+pub(super) fn classify_visual_canvas_snap(
     snap: &UiaTreeSnapshot,
     win: Option<&WindowInfo>,
 ) -> (bool, bool) {

@@ -714,6 +714,53 @@ pub fn clamp_max_extended_steps(steps: usize) -> usize {
     steps.clamp(DEFAULT_AGENT_BASE_STEPS, MAX_ALLOWED_EXTENDED_STEPS)
 }
 
+/// Streaming line-by-line Action DSL fast-lane policy (`DIVE_FAST_DSL`).
+///
+/// When enabled on pure-visual / canvas / real-time GUI surfaces, KV-Dive omits the
+/// ~4.5K-token JSON tool schema, streams compact 6-10 token action lines (`click X Y`,
+/// `drag X1 Y1 X2 Y2`, `stroke ...`, `type "..."`, `key ...`, `wait MS`, `done "..."`),
+/// executes each action the instant its newline arrives, and escalates seamlessly back to
+/// full structured `AgentSession` via `escalate "reason"` whenever Office/file/UIA tools
+/// are needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastDslMode {
+    #[default]
+    Off,
+    Auto,
+    Force,
+}
+
+impl FastDslMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Force => "force",
+        }
+    }
+
+    pub fn parse_env_value(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" | "disabled" => Some(Self::Off),
+            "1" | "true" | "on" | "yes" | "auto" | "visual" => Some(Self::Auto),
+            "force" | "always" | "all" => Some(Self::Force),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("DIVE_FAST_DSL")
+            .ok()
+            .and_then(|v| Self::parse_env_value(&v))
+            .unwrap_or(Self::Off)
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Optional dual-tier routing configuration (Issue #17):
 /// 1. Dual-endpoint / dual-model routing (`fastModel`, `fastUrl`, `fastApiKey`, `fastApiMode`)
 ///    routes routine low-ambiguity UI steps to a lightweight model while escalating planning,
@@ -850,6 +897,8 @@ pub struct EngineConfig {
     pub fast_enabled: bool,
     #[serde(default)]
     pub fast_route_mode: FastRouteMode,
+    #[serde(default)]
+    pub fast_dsl_mode: FastDslMode,
     pub compact_enabled: bool,
     pub visual_enabled: bool,
     pub window_visual_refine: bool,
@@ -898,6 +947,7 @@ impl Default for EngineConfig {
             shell_actions: false,
             fast_enabled: false,
             fast_route_mode: FastRouteMode::default(),
+            fast_dsl_mode: FastDslMode::default(),
             compact_enabled: false,
             visual_enabled: false,
             window_visual_refine: false,
@@ -1072,6 +1122,7 @@ impl EngineConfig {
             shell_actions: allow_apps && allow_system_input && env_on("DIVE_SHELL"),
             fast_enabled,
             fast_route_mode,
+            fast_dsl_mode: FastDslMode::from_env(),
             compact_enabled: env_on("DIVE_COMPACT"),
             visual_enabled: env_on("DIVE_VISUAL"),
             window_visual_refine: env_on("DIVE_WINDOW_REFINE")

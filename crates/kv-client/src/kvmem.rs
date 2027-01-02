@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 pub const LANE_FAST: &str = "dive-fast";
+pub const LANE_DSL: &str = "dive-dsl";
 pub const LANE_COMPACT: &str = "dive-compact";
 pub const LANE_COMPACT_LIVE: &str = "dive-compact-live";
 pub const LANE_AGENT: &str = "dive-agent";
@@ -1113,6 +1114,7 @@ impl KvMemClient {
         };
         let key = match resolved {
             "fast" => LANE_FAST,
+            "dsl" => LANE_DSL,
             "compact" => LANE_COMPACT,
             "compact-live" => LANE_COMPACT_LIVE,
             "agent" => LANE_AGENT,
@@ -2389,8 +2391,41 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
-        self.complete_stream_with_optional_timeouts(payload, Some(timeout), None, cancel, on_progress)
-            .await
+        self.complete_stream_with_optional_timeouts(
+            payload,
+            Some(timeout),
+            None,
+            cancel,
+            on_progress,
+            |_| {},
+        )
+        .await
+    }
+
+    /// Streaming SSE completion that invokes `on_delta` immediately for every non-empty
+    /// text content chunk as tokens arrive (enabling line-by-line streaming DSL execution
+    /// before `[DONE]`), while still reporting periodic `on_progress` updates and full usage.
+    pub async fn complete_stream_with_deltas<F, D>(
+        &self,
+        payload: &Value,
+        timeout: Duration,
+        cancel: CancellationToken,
+        on_progress: F,
+        on_delta: D,
+    ) -> Result<ChatResult>
+    where
+        F: FnMut(StreamProgress) + Send,
+        D: FnMut(&str) + Send,
+    {
+        self.complete_stream_with_optional_timeouts(
+            payload,
+            Some(timeout),
+            None,
+            cancel,
+            on_progress,
+            on_delta,
+        )
+        .await
     }
 
     /// Streaming SSE completion with explicit [`StreamTimeouts`] control across all
@@ -2405,20 +2440,29 @@ impl KvMemClient {
     where
         F: FnMut(StreamProgress) + Send,
     {
-        self.complete_stream_with_optional_timeouts(payload, None, Some(timeouts), cancel, on_progress)
-            .await
+        self.complete_stream_with_optional_timeouts(
+            payload,
+            None,
+            Some(timeouts),
+            cancel,
+            on_progress,
+            |_| {},
+        )
+        .await
     }
 
-    async fn complete_stream_with_optional_timeouts<F>(
+    async fn complete_stream_with_optional_timeouts<F, D>(
         &self,
         payload: &Value,
         idle_timeout: Option<Duration>,
         explicit_timeouts: Option<StreamTimeouts>,
         cancel: CancellationToken,
         on_progress: F,
+        on_delta: D,
     ) -> Result<ChatResult>
     where
         F: FnMut(StreamProgress) + Send,
+        D: FnMut(&str) + Send,
     {
         let mode = self.api_mode();
         let can_retry = mode == LlmApiMode::OpenAiCompatible
@@ -2465,11 +2509,11 @@ impl KvMemClient {
         let reader = timing.into_reader(resp.bytes_stream());
         match mode {
             LlmApiMode::OpenAiCompatible => {
-                self.consume_stream_openai_compatible(reader, t0, cancel, on_progress)
+                self.consume_stream_openai_compatible(reader, t0, cancel, on_progress, on_delta)
                     .await
             }
             mode => {
-                self.consume_stream_provider(mode, reader, t0, cancel, on_progress)
+                self.consume_stream_provider(mode, reader, t0, cancel, on_progress, on_delta)
                     .await
             }
         }
@@ -2614,17 +2658,19 @@ impl KvMemClient {
         Ok(StreamOpenOutcome::Ready(resp, timing))
     }
 
-    async fn consume_stream_openai_compatible<S, B, F>(
+    async fn consume_stream_openai_compatible<S, B, F, D>(
         &self,
         mut reader: StagedSseReader<S>,
         t0: Instant,
         cancel: CancellationToken,
         mut on_progress: F,
+        mut on_delta: D,
     ) -> Result<ChatResult>
     where
         S: futures_util::Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
         B: AsRef<[u8]>,
         F: FnMut(StreamProgress) + Send,
+        D: FnMut(&str) + Send,
     {
         let mut lines = Vec::new();
         let mut content = String::new();
@@ -2692,6 +2738,7 @@ impl KvMemClient {
                             ttft_ms = t0.elapsed().as_millis() as u64;
                         }
                         content.push_str(c);
+                        on_delta(c);
                     }
                 }
                 if let Some(audio) = delta.get("audio") {
@@ -2819,18 +2866,20 @@ impl KvMemClient {
         })
     }
 
-    async fn consume_stream_provider<S, B, F>(
+    async fn consume_stream_provider<S, B, F, D>(
         &self,
         mode: LlmApiMode,
         mut reader: StagedSseReader<S>,
         t0: Instant,
         cancel: CancellationToken,
         mut on_progress: F,
+        mut on_delta: D,
     ) -> Result<ChatResult>
     where
         S: futures_util::Stream<Item = std::result::Result<B, reqwest::Error>> + Unpin,
         B: AsRef<[u8]>,
         F: FnMut(StreamProgress) + Send,
+        D: FnMut(&str) + Send,
     {
         let mut lines = Vec::new();
         let mut event_name = String::new();
@@ -2874,7 +2923,11 @@ impl KvMemClient {
                             if let Some(err_msg) = extract_error_message(&v) {
                                 oa_acc.stream_error = Some(err_msg);
                             }
+                            let prev_len = oa_acc.content.len();
                             let tok = oa_acc.on_event(kind, &v);
+                            if oa_acc.content.len() > prev_len {
+                                on_delta(&oa_acc.content[prev_len..]);
+                            }
                             (
                                 tok,
                                 oa_acc.saw_done,
@@ -2888,7 +2941,11 @@ impl KvMemClient {
                             if let Some(err_msg) = extract_error_message(&v) {
                                 an_acc.stream_error = Some(err_msg);
                             }
+                            let prev_len = an_acc.content.len();
                             let tok = an_acc.on_event(kind, &v);
+                            if an_acc.content.len() > prev_len {
+                                on_delta(&an_acc.content[prev_len..]);
+                            }
                             (
                                 tok,
                                 an_acc.saw_done,

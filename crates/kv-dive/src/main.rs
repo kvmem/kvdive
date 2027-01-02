@@ -84,7 +84,7 @@ async fn async_main(args: CliArgs) -> Result<()> {
             kv_audio::set_sound_enabled(sound);
         }
     }
-    let cfg = apply_prefs_to_config(
+    let mut cfg = apply_prefs_to_config(
         EngineConfig::from_env_and_prefs(
             prefs.defaults.clone(),
             prefs.allow_apps,
@@ -93,6 +93,9 @@ async fn async_main(args: CliArgs) -> Result<()> {
         .with_worker(prefs.worker.clone()),
         &prefs,
     );
+    if args.fast_dsl && !cfg.fast_dsl_mode.is_enabled() {
+        cfg.fast_dsl_mode = kv_core::types::FastDslMode::Auto;
+    }
 
     if args.dump_config {
         let snap = RuntimeConfigSnapshot::from_engine_config(&cfg);
