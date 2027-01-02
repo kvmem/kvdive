@@ -419,6 +419,77 @@ class MiniCpmBridgeTests(unittest.TestCase):
             {"foreground_only": True},
         )
 
+    def test_media_turn_folds_text_into_system_and_historical_image_keeps_fastpath(self) -> None:
+        # 1. Active media turn must fold user prompt text into `system` because
+        # upstream `llama-omni-server` drops `user_text` whenever image/audio is present.
+        flat, ws_msgs, has_img, has_aud = bridge.prepare_request_messages(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Read the exact invoice code."},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                    ],
+                }
+            ],
+            tools=None,
+        )
+        self.assertTrue(has_img)
+        self.assertFalse(has_aud)
+        self.assertEqual(ws_msgs[0]["role"], "system")
+        self.assertIn("Read the exact invoice code.", ws_msgs[0]["content"])
+        self.assertEqual(ws_msgs[1]["role"], "user")
+        self.assertEqual(ws_msgs[1]["content"][0]["type"], "image_url")
+        self.assertEqual(len(flat), 1)
+
+        # 2. Historical image in prior messages must NOT force subsequent text-only
+        # turns off the shared-weight `/v1/chat/completions` KV-cache fast path.
+        _, _, has_img2, has_aud2 = bridge.prepare_request_messages(
+            [
+                {"role": "system", "content": "Desktop agent."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Old screenshot"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                    ],
+                },
+                {"role": "assistant", "content": "Saw invoice."},
+                {"role": "user", "content": "Reply READY."},
+            ],
+            tools=None,
+        )
+        self.assertFalse(has_img2)
+        self.assertFalse(has_aud2)
+
+    def test_middle_history_trim_preserves_leading_system_prompt(self) -> None:
+        sys_msg = {"role": "system", "content": "SYSTEM_TOOLS_PREFIX " * 400}
+        msgs = [sys_msg, {"role": "user", "content": "INITIAL_USER_GOAL"}]
+        for i in range(40):
+            msgs.append({"role": "assistant", "content": f"step_{i} " + ("x" * 1200)})
+            msgs.append({"role": "user", "content": f"obs_{i} " + ("y" * 1200)})
+        trimmed = bridge._trim_flat_messages_preserving_system(msgs, max_prompt_tokens=6000)
+        self.assertEqual(trimmed[0], sys_msg)
+        self.assertEqual(trimmed[1]["content"], "INITIAL_USER_GOAL")
+        self.assertIn("obs_39", trimmed[-1]["content"])
+        self.assertLess(len(trimmed), len(msgs))
+
+        # Single oversized observation (e.g. huge webpage dump) must also be bounded
+        # without touching the leading system prompt.
+        huge_msgs = [
+            sys_msg,
+            {"role": "user", "content": "Inspect web page"},
+            {"role": "user", "content": "HEAD_MARKER " + ("z" * 40000) + " TAIL_MARKER"},
+        ]
+        trimmed_huge = bridge._trim_flat_messages_preserving_system(huge_msgs, max_prompt_tokens=5000)
+        self.assertEqual(trimmed_huge[0], sys_msg)
+        self.assertIn("HEAD_MARKER", trimmed_huge[-1]["content"])
+        self.assertIn("TAIL_MARKER", trimmed_huge[-1]["content"])
+        self.assertLessEqual(
+            sum(bridge._estimate_tokens(m["content"]) for m in trimmed_huge),
+            5100,
+        )
+
     def test_apply_and_revert_llama_omni_patch_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             srv_dir = Path(td) / "tools" / "server"

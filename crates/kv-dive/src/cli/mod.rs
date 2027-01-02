@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod eval;
 pub mod modes;
+pub mod omni_duplex;
 pub mod replay;
 pub mod routine;
 pub mod setup;
@@ -23,6 +24,14 @@ pub struct CliArgs {
     /// Start full-duplex local voice assistant (default when no mode flag or subcommand is given)
     #[arg(long)]
     pub mic: bool,
+
+    /// Start native full-duplex MiniCPM-o 5.5 audio/screen streaming mode (`DIVE_OMNI_WS`)
+    #[arg(long)]
+    pub omni_duplex: bool,
+
+    /// Stream a local WAV file into native full-duplex MiniCPM-o 5.5 (`DIVE_OMNI_WS`) and print JSON report
+    #[arg(long, value_name = "PATH")]
+    pub omni_duplex_wav: Option<PathBuf>,
 
     /// Start interactive non-blocking terminal chat mode
     #[arg(long)]
@@ -119,7 +128,7 @@ pub enum CliCommand {
         /// Optional slow-brain CLI adapter preset: claude-code, codex, antigravity, opencode, dsh
         #[arg(long)]
         worker: Option<String>,
-        /// Optional high-accuracy cloud/Omni or local ASR preset: dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, sensevoice
+        /// Optional high-accuracy cloud/Omni or local ASR preset: minicpm-o, dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, sensevoice
         #[arg(long)]
         asr_preset: Option<String>,
         /// Optional ASR API key for cloud/Omni voice transcription (stored via Windows DPAPI or Unix chmod 0600)
@@ -257,6 +266,7 @@ pub fn should_hide_windows_console_with_env(args: &CliArgs, env_no_console: bool
         || args.list_inputs
         || args.dump_config
         || args.input_reaper
+        || args.omni_duplex_wav.is_some()
         || args.run.is_some()
         || args.test_audio.is_some()
         || args.replay_wav.is_some()

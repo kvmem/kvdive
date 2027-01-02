@@ -14,6 +14,7 @@ use cli::modes::{
     run_chat_mode, run_check, run_mcp_mode, run_mic_mode, run_replay_wav, run_test_audio,
     wire_worker_completion_sink, worker_terminal_env_override,
 };
+use cli::omni_duplex::{run_omni_duplex_mode, run_omni_duplex_wav_probe};
 use cli::replay::{run_replay, ReplayOptions};
 use cli::routine::run_routine_command;
 use cli::setup::{
@@ -298,6 +299,31 @@ async fn async_main(args: CliArgs) -> Result<()> {
             h.close();
         }
         return res;
+    }
+
+    if let Some(wav_path) = args.omni_duplex_wav {
+        let backend: Option<Arc<dyn DesktopBackend>> = if args.headless {
+            None
+        } else {
+            Some(Arc::new(PlatformBackend::new(None)))
+        };
+        let barge_after = std::env::var("DIVE_OMNI_BARGE_AFTER_UNIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let report = run_omni_duplex_wav_probe(&wav_path, backend, args.headless, barge_after).await?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    if args.omni_duplex {
+        kv_core::grounding::browser_bridge::ensure_started();
+        #[cfg(target_os = "linux")]
+        let _reaper = spawn_linux_reaper();
+        let headless = std::env::var("DIVE_HUD").as_deref() == Ok("0") || args.headless;
+        let cfg = configure_interactive_mode(cfg);
+        let backend: Arc<dyn DesktopBackend> = Arc::new(PlatformBackend::new(None));
+        let engine = Arc::new(DesktopEngine::new(backend.clone(), cfg));
+        return run_omni_duplex_mode(engine, backend, headless, prefs.input_device.clone()).await;
     }
 
     if args.chat {

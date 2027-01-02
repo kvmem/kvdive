@@ -505,6 +505,14 @@ def prepare_request_messages(
         else:
             flat.insert(0, {"role": "system", "content": tools_hint})
 
+    # Guard the shared-weight `/v1/chat/completions` context window (12,288 tokens on
+    # `llama-omni-server`, max_prompt ~11,232). If total tokens exceed `max_prompt`,
+    # upstream truncates from token 0 — wiping the system prompt and dropping KV cache
+    # reuse from ~96% to 0% (~40s cold prefills). Preserve the leading `system` message
+    # byte-for-byte so `ChatCache::systems` still restores in ~26 ms, and trim only
+    # the oldest middle conversation turns when approaching the limit.
+    flat = _trim_flat_messages_preserving_system(flat)
+
     # Build WS turn_based messages: fold prior history or >1,100-char context into
     # system_prompt so stock ws_handler.cpp's 1,200-char non-system cap never drops tokens.
     ws_messages: list[dict[str, Any]] = []
@@ -523,25 +531,132 @@ def prepare_request_messages(
             system_chunks.append("\n\n".join(hist_lines))
 
     last_text = str(last["text"] or "").strip()
-    if len(last_text) > 1100:
-        overflow_head = last_text[:-900]
-        tail_keep = last_text[-900:]
-        system_chunks.append(f"Current turn observation context:\n{overflow_head}")
-        last_text = f"(Continued from observation context above)\n{tail_keep}"
-    if not last_text:
-        last_text = "Please respond based on the attached media."
+    last_has_image = any(m.get("type") == "image_url" for m in last["media"])
+    last_has_audio = any(m.get("type") == "audio" for m in last["media"])
+
+    if last["media"]:
+        # Upstream `llama-omni-server` (`omni.cpp`) evaluates `vision_embed`,
+        # `audio_embed`, and `user_text` in an `if / else if / else if` chain,
+        # so any user text sent alongside image or audio in `turn_based` mode
+        # is silently dropped. Fold the full current-turn text into `system`
+        # so the model sees both the instructions/observations and the media.
+        if last_text:
+            system_chunks.append(
+                "Current user request and context (refer to the attached media in the user turn):\n"
+                + last_text
+            )
+        last_text = ""
+    else:
+        if len(last_text) > 1100:
+            overflow_head = last_text[:-900]
+            tail_keep = last_text[-900:]
+            system_chunks.append(f"Current turn observation context:\n{overflow_head}")
+            last_text = f"(Continued from observation context above)\n{tail_keep}"
+        if not last_text:
+            last_text = "Please respond based on the attached media."
 
     if system_chunks:
         ws_messages.append({"role": "system", "content": "\n\n".join(system_chunks)})
 
     if last["media"]:
-        content_arr: list[dict[str, Any]] = [{"type": "text", "text": last_text}]
+        content_arr: list[dict[str, Any]] = []
+        if last_text:
+            content_arr.append({"type": "text", "text": last_text})
         content_arr.extend(last["media"])
         ws_messages.append({"role": "user", "content": content_arr})
     else:
         ws_messages.append({"role": "user", "content": last_text})
 
-    return flat, ws_messages, has_image, has_audio
+    return flat, ws_messages, last_has_image, last_has_audio
+
+
+def _estimate_tokens(text: str) -> int:
+    """Conservative token estimator for mixed CJK + ASCII text."""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_chars
+    return int(ascii_chars / 3.4 + non_ascii * 1.15) + 8
+
+
+def _truncate_text_to_token_budget(text: str, budget_tokens: int) -> str:
+    """Truncate a single oversized observation keeping head and tail within budget."""
+    if budget_tokens <= 64 or _estimate_tokens(text) <= budget_tokens:
+        return text
+    # Approximate max chars conservatively from ratio of estimated tokens to length.
+    est = max(1, _estimate_tokens(text))
+    max_chars = max(200, int(len(text) * (budget_tokens / est) * 0.92))
+    if len(text) <= max_chars:
+        return text
+    head_len = int(max_chars * 0.65)
+    tail_len = max(80, max_chars - head_len - 48)
+    omitted = len(text) - head_len - tail_len
+    return f"{text[:head_len]}\n...[{omitted} chars trimmed for context window]...\n{text[-tail_len:]}"
+
+
+def _trim_flat_messages_preserving_system(
+    flat: list[dict[str, str]],
+    max_prompt_tokens: int = 10_200,
+) -> list[dict[str, str]]:
+    """Keep leading system message byte-for-byte and trim oldest middle turns
+    (and oversized single observations) before `llama-omni-server`'s 11,232-token
+    head-truncation cliff."""
+    if not flat:
+        return flat
+    total = sum(_estimate_tokens(m.get("content", "")) for m in flat)
+    if total <= max_prompt_tokens:
+        return flat
+
+    has_sys = flat[0].get("role") == "system"
+    head = [flat[0]] if has_sys else []
+    body = list(flat[1:]) if has_sys else list(flat)
+    if not body:
+        return flat
+
+    sys_tokens = sum(_estimate_tokens(m.get("content", "")) for m in head)
+    avail_for_body = max(600, max_prompt_tokens - sys_tokens - 64)
+
+    # Always keep the opening user goal (body[0]), capping only if huge.
+    first_budget = min(avail_for_body // 2, 1600) if len(body) > 1 else avail_for_body
+    first_user = {
+        "role": body[0].get("role", "user"),
+        "content": _truncate_text_to_token_budget(body[0].get("content", ""), first_budget),
+    }
+    if len(body) == 1:
+        return head + [first_user]
+
+    tail_candidates = body[1:]
+    remaining = max(400, avail_for_body - _estimate_tokens(first_user["content"]) - 32)
+
+    kept_tail: list[dict[str, str]] = []
+    used = 0
+    for msg in reversed(tail_candidates):
+        content = msg.get("content", "")
+        cost = _estimate_tokens(content)
+        if not kept_tail and cost > remaining:
+            # Always keep the latest message, trimming its oversized body cleanly.
+            capped = _truncate_text_to_token_budget(content, remaining)
+            kept_tail.append({"role": msg.get("role", "user"), "content": capped})
+            used += _estimate_tokens(capped)
+            break
+        if kept_tail and used + cost > remaining:
+            break
+        kept_tail.append(msg)
+        used += cost
+    kept_tail.reverse()
+
+    dropped = len(tail_candidates) - len(kept_tail)
+    out = list(head)
+    out.append(first_user)
+    if dropped > 0:
+        out.append(
+            {
+                "role": "user",
+                "content": f"[Earlier {dropped} intermediate step(s) trimmed to preserve system prompt and KV cache.]",
+            }
+        )
+    out.extend(kept_tail)
+    return out
 
 
 class MiniCpmBridge:

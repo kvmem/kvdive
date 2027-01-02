@@ -29,9 +29,47 @@ SHARED_CHAT_BLOCK = """    // BEGIN KVDIVE_MINICPM_SHARED_CHAT
     auto chat_mutex = std::make_shared<std::mutex>();
     auto chat_ctx_holder = std::make_shared<llama_context *>(nullptr);
     auto chat_model_holder = std::make_shared<llama_model *>(nullptr);
-    auto chat_prev_tokens = std::make_shared<std::vector<llama_token>>();
+    // Hybrid recurrent layers (`qwen35moe` / MiniCPM-o 5.5) require full state
+    // snapshots (`llama_state_seq_get_data`/`set_data`) rather than pure KV truncation.
+    struct KvDiveChatPrefix {
+        std::vector<llama_token> key;
+        std::vector<uint8_t> data;
+        int match(const std::vector<llama_token> & tokens) const {
+            return !key.empty() && key.size() < tokens.size() &&
+                std::equal(key.begin(), key.end(), tokens.begin()) ? (int) key.size() : 0;
+        }
+        void save(llama_context * ctx, const std::vector<llama_token> & tokens, int end) {
+            if (end <= 0 || match(tokens) == end) return;
+            const size_t bytes = llama_state_seq_get_size(ctx, 0);
+            if (!bytes || bytes > 384u * 1024 * 1024) return;
+            key.clear();
+            data.resize(bytes);
+            if (llama_state_seq_get_data(ctx, data.data(), bytes, 0) == bytes) {
+                key.assign(tokens.begin(), tokens.begin() + end);
+            } else {
+                data.clear();
+            }
+        }
+        bool restore(llama_context * ctx) const {
+            return !data.empty() &&
+                llama_state_seq_set_data(ctx, data.data(), data.size(), 0) == data.size() &&
+                llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == (llama_pos) key.size() - 1;
+        }
+    };
+    struct KvDiveChatCache {
+        KvDiveChatPrefix systems[4];
+        KvDiveChatPrefix prompt;
+        unsigned next_sys = 0;
+        void save_system(llama_context * ctx, const std::vector<llama_token> & tokens, int end) {
+            for (auto & entry : systems) {
+                if (entry.match(tokens) == end) return;
+            }
+            systems[next_sys++ % 4].save(ctx, tokens, end);
+        }
+    };
+    auto chat_cache = std::make_shared<KvDiveChatCache>();
 
-    svr.Post("/v1/chat/completions", [&, chat_mutex, chat_ctx_holder, chat_model_holder, chat_prev_tokens](const httplib::Request & req, httplib::Response & res) {
+    svr.Post("/v1/chat/completions", [&, chat_mutex, chat_ctx_holder, chat_model_holder, chat_cache](const httplib::Request & req, httplib::Response & res) {
         std::lock_guard<std::mutex> lock(*chat_mutex);
         json body;
         try {
@@ -58,17 +96,17 @@ SHARED_CHAT_BLOCK = """    // BEGIN KVDIVE_MINICPM_SHARED_CHAT
             return;
         }
 
-        int active_n_ctx = 8192;
+        int active_n_ctx = 12288;
         if (*chat_model_holder != model) {
             if (*chat_ctx_holder) {
                 llama_free(*chat_ctx_holder);
                 *chat_ctx_holder = nullptr;
             }
-            for (int try_ctx : {8192, 4096, 2048}) {
+            for (int try_ctx : {12288, 8192, 4096, 2048}) {
                 llama_context_params cparams = llama_context_default_params();
                 cparams.n_ctx = try_ctx;
-                cparams.n_batch = std::min(1024, try_ctx);
-                cparams.n_ubatch = std::min(512, try_ctx);
+                cparams.n_batch = std::min(512, try_ctx);
+                cparams.n_ubatch = std::min(256, try_ctx);
                 cparams.n_threads = 8;
                 cparams.n_threads_batch = 8;
                 cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -84,7 +122,7 @@ SHARED_CHAT_BLOCK = """    // BEGIN KVDIVE_MINICPM_SHARED_CHAT
                 return;
             }
             *chat_model_holder = model;
-            chat_prev_tokens->clear();
+            *chat_cache = KvDiveChatCache{};
         } else if (*chat_ctx_holder) {
             active_n_ctx = (int)llama_n_ctx(*chat_ctx_holder);
         }
@@ -93,11 +131,14 @@ SHARED_CHAT_BLOCK = """    // BEGIN KVDIVE_MINICPM_SHARED_CHAT
         const llama_vocab * vocab = llama_model_get_vocab(model);
 
         std::string prompt;
+        size_t system_bytes = 0;
         if (body.contains("messages") && body["messages"].is_array()) {
             for (const auto & m : body["messages"]) {
                 std::string role = m.value("role", "user");
                 std::string content = m.value("content", "");
+                const bool leading_sys = (role == "system" && system_bytes == prompt.size());
                 prompt += "<|im_start|>" + role + "\\n" + content + "<|im_end|>\\n";
+                if (leading_sys) system_bytes = prompt.size();
             }
         }
         prompt += "<|im_start|>assistant\\n<think>\\n\\n</think>\\n\\n";
@@ -119,40 +160,78 @@ SHARED_CHAT_BLOCK = """    // BEGIN KVDIVE_MINICPM_SHARED_CHAT
             tokens.erase(tokens.begin(), tokens.begin() + (n_tok - max_prompt));
             n_tok = (int)tokens.size();
         }
+        int system_end = 0;
+        if (system_bytes > 0 && system_bytes < prompt.size()) {
+            std::vector<llama_token> sys(n_tok);
+            int sc = llama_tokenize(vocab, prompt.c_str(), (int)system_bytes, sys.data(), n_tok, true, true);
+            if (sc >= 64 && sc < n_tok && std::equal(sys.begin(), sys.begin() + sc, tokens.begin())) {
+                system_end = sc;
+            }
+        }
 
-        int lcp = 0;
-        const int prev_n = (int)chat_prev_tokens->size();
-        while (lcp < prev_n && lcp < n_tok - 1 && (*chat_prev_tokens)[lcp] == tokens[lcp]) {
-            ++lcp;
+        // Restore best matching hybrid-recurrent snapshot (longest exact prefix).
+        int reused = 0;
+        const KvDiveChatPrefix * best_snap = nullptr;
+        if (int m = chat_cache->prompt.match(tokens); m > reused) {
+            reused = m;
+            best_snap = &chat_cache->prompt;
+        }
+        for (const auto & entry : chat_cache->systems) {
+            if (int m = entry.match(tokens); m > reused) {
+                reused = m;
+                best_snap = &entry;
+            }
         }
         auto * mem = llama_get_memory(ctx);
-        if (lcp == 0 || !llama_memory_seq_rm(mem, 0, lcp, -1)) {
+        if (!best_snap || !best_snap->restore(ctx)) {
             llama_memory_clear(mem, true);
-            lcp = 0;
+            reused = 0;
         }
 
-        const int chunk_sz = 1024;
+        const int chunk_sz = 512;
         llama_batch batch = llama_batch_init(chunk_sz, 0, 1);
-        for (int offset = lcp; offset < n_tok; offset += chunk_sz) {
-            int cur = std::min(chunk_sz, n_tok - offset);
-            for (int i = 0; i < cur; ++i) {
-                batch.token[i] = tokens[offset + i];
-                batch.pos[i] = offset + i;
-                batch.n_seq_id[i] = 1;
-                batch.seq_id[i][0] = 0;
-                batch.logits[i] = (offset + i == n_tok - 1) ? 1 : 0;
+        auto eval_range = [&](int start, int end, bool want_last_logits) -> bool {
+            for (int offset = start; offset < end; offset += chunk_sz) {
+                int cur = std::min(chunk_sz, end - offset);
+                for (int i = 0; i < cur; ++i) {
+                    batch.token[i] = tokens[offset + i];
+                    batch.pos[i] = offset + i;
+                    batch.n_seq_id[i] = 1;
+                    batch.seq_id[i][0] = 0;
+                    batch.logits[i] = (want_last_logits && (offset + i == end - 1)) ? 1 : 0;
+                }
+                batch.n_tokens = cur;
+                if (llama_decode(ctx, batch) != 0) return false;
             }
-            batch.n_tokens = cur;
-            if (llama_decode(ctx, batch) != 0) {
+            return true;
+        };
+
+        int cursor = reused;
+        if (system_end > cursor) {
+            if (!eval_range(cursor, system_end, false)) {
                 llama_batch_free(batch);
-                chat_prev_tokens->clear();
+                res_error(res, format_error_response("llama_decode system prefill failed", "internal_error"));
+                res.status = 500;
+                return;
+            }
+            chat_cache->save_system(ctx, tokens, system_end);
+            cursor = system_end;
+        }
+        if (cursor < n_tok) {
+            if (!eval_range(cursor, n_tok, true)) {
+                llama_batch_free(batch);
                 res_error(res, format_error_response("llama_decode prefill failed", "internal_error"));
                 res.status = 500;
                 return;
             }
+            chat_cache->prompt.save(ctx, tokens, n_tok);
+        } else if (!eval_range(n_tok - 1, n_tok, true)) {
+            llama_batch_free(batch);
+            res_error(res, format_error_response("llama_decode tail failed", "internal_error"));
+            res.status = 500;
+            return;
         }
 
-        *chat_prev_tokens = tokens;
         std::string out_text;
         int n_gen = 0;
         int n_vocab = llama_vocab_n_tokens(vocab);
@@ -190,7 +269,7 @@ SHARED_CHAT_BLOCK = """    // BEGIN KVDIVE_MINICPM_SHARED_CHAT
             {"choices", json::array({
                 {{"index", 0}, {"message", {{"role", "assistant"}, {"content", out_text}}}, {"finish_reason", "stop"}}
             })},
-            {"usage", {{"prompt_tokens", n_tok}, {"completion_tokens", n_gen}, {"total_tokens", n_tok + n_gen}, {"prompt_tokens_details", {{"cached_tokens", lcp}}}}}
+            {"usage", {{"prompt_tokens", n_tok}, {"completion_tokens", n_gen}, {"total_tokens", n_tok + n_gen}, {"prompt_tokens_details", {{"cached_tokens", reused}}}}}
         });
     });
     // END KVDIVE_MINICPM_SHARED_CHAT

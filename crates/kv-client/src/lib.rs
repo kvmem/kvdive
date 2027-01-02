@@ -4,6 +4,7 @@
 
 mod anthropic;
 pub mod kvmem;
+pub mod minicpm_ws;
 pub mod omni;
 mod openai_responses;
 pub mod presets;
@@ -16,6 +17,10 @@ pub use kvmem::{
     COMPACT_SEED_USER, FAST_SEED_USER, LANE_AGENT, LANE_AGENT_A, LANE_AGENT_ANCHOR, LANE_AGENT_B,
     LANE_AGENT_LIVE, LANE_COMPACT, LANE_COMPACT_LIVE, LANE_FAST, LANE_REVIEW, LANE_SPEC,
     LANE_STEER, LANE_VISION,
+};
+pub use minicpm_ws::{
+    decode_data_url_bytes, decode_omni_f32_24k_b64_to_wav, encode_f32_16k_b64,
+    MiniCpmDuplexConfig, MiniCpmDuplexEvent, MiniCpmDuplexSession, MiniCpmDuplexUnit,
 };
 pub use omni::AudioChunk;
 pub use presets::{

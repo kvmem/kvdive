@@ -511,6 +511,18 @@ fn is_spreadsheet_doc_path(doc_path: Option<&str>) -> bool {
         })
 }
 
+fn title_mentions_spreadsheet_file(title: &str) -> bool {
+    let low = title.to_ascii_lowercase();
+    [".xlsx", ".xls", ".xlsm", ".xlsb", ".ods", ".numbers"]
+        .iter()
+        .any(|ext| {
+            low.match_indices(ext).any(|(idx, _)| {
+                let after = low[idx + ext.len()..].chars().next();
+                after.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            })
+        })
+}
+
 /// Extract an active spreadsheet cell coordinate (e.g. `"A1"`, `"B4"`) from an OS-reported
 /// focused control string (such as `ControlType.DataItem "A1"` or `[1/12] TableCell "B4"`).
 /// Returns `None` for Name Box / Edit / ComboBox / formula inputs so jumping via Name Box or
@@ -3193,11 +3205,14 @@ pub(super) async fn execute_agent_tool(
                     .and_then(|aw| aw.control.as_deref())
                     .or(w.control.as_deref())
                     .or_else(|| receipt.get("focused_control").and_then(|v| v.as_str()));
+                let effective_doc_hint = w.doc_path.as_deref().or_else(|| {
+                    title_mentions_spreadsheet_file(&w.title).then_some("sheet.xlsx")
+                });
                 if let Some(grid_hint) = build_uncommitted_grid_input_hint(
                     text_arg,
                     has_modifier,
                     has_commit_key,
-                    w.doc_path.as_deref(),
+                    effective_doc_hint,
                     focused_hint,
                 ) {
                     receipt["hint"] = json!(grid_hint);
@@ -3618,6 +3633,24 @@ pub(super) async fn execute_agent_tool(
                     build_save_dialog_path_noop_hint(effective_title, text, active_window_changed)
                 {
                     receipt["hint"] = json!(dlg_hint);
+                } else {
+                    let focused_hint = observed_active
+                        .as_ref()
+                        .and_then(|aw| aw.control.as_deref())
+                        .or(w.control.as_deref())
+                        .or(paste_live_ctrl.as_deref());
+                    let effective_doc_hint = w.doc_path.as_deref().or_else(|| {
+                        title_mentions_spreadsheet_file(effective_title).then_some("sheet.xlsx")
+                    });
+                    if let Some(grid_hint) = build_uncommitted_grid_input_hint(
+                        Some(text),
+                        false,
+                        false,
+                        effective_doc_hint,
+                        focused_hint,
+                    ) {
+                        receipt["hint"] = json!(grid_hint);
+                    }
                 }
             }
             if let Some(fc) = observed_active.as_ref().and_then(|aw| aw.control.as_ref()) {

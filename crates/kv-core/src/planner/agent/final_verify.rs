@@ -126,14 +126,14 @@ static WRITE_AFTER_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static MOVE_FILE_ZH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?:把|将)\s*[「『《【\x22'`]?([A-Za-z0-9_\-\.\u4e00-\u9fff]+\.(?:txt|md|csv|tsv|json|yaml|yml|toml|xml|xlsx|ods|docx|odt|pptx|odp|pdf|html|htm|py|sh|rs|js|ts|sql|log|png|jpg|jpeg|svg|webp))[」』》】\x22'`]?\s*(?:移动|移|放|归档|搬)(?:到|至|入|进)\s*[「『《【\x22'`]?([A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_\-\./\\\u4e00-\u9fff]*?)/?[」』》】\x22'`]?(?:\s*(?:文件夹|目录|子目录|子文件夹))?(?:$|[\s，,。；;！!？?）\)])"#,
+        r#"(?i)(?:把|将)\s*(?:[^\n，,。；;！!？?]{0,18}?)[「『《【\x22'`]?([A-Za-z0-9_\-\.\u4e00-\u9fff]+\.(?:txt|md|csv|tsv|json|yaml|yml|toml|xml|xlsx|ods|docx|odt|pptx|odp|pdf|html|htm|py|sh|rs|js|ts|sql|log|png|jpg|jpeg|svg|webp))[」』》】\x22'`]?\s*(?:文件|文档|表格|报告|草稿|副本)?\s*(?:移动|移|放|归档|搬)(?:到|至|入|进)\s*[「『《【\x22'`]?([A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_\-\./\\\u4e00-\u9fff]*?)/?[」』》】\x22'`]?(?:\s*(?:文件夹|目录|子目录|子文件夹)(?:里|中|内)?)?(?:$|[\s，,。；;！!？?）\)])"#,
     )
     .unwrap()
 });
 
 static MOVE_FILE_EN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:move|archive)\s+[`'\x22]?([A-Za-z0-9_\-\.\u4e00-\u9fff]+\.(?:txt|md|csv|tsv|json|yaml|yml|toml|xml|xlsx|ods|docx|odt|pptx|odp|pdf|html|htm|py|sh|rs|js|ts|sql|log|png|jpg|jpeg|svg|webp))[`'\x22]?\s+(?:to|into)\s+(?:the\s+)?[`'\x22]?([A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_\-\./\\\u4e00-\u9fff]*?)/?[`'\x22]?(?:\s+(?:folder|directory|dir))?(?:$|[\s,.;!?\)\n])"#,
+        r#"(?i)\b(?:move|archive)\s+(?:(?:the|updated|modified|saved|final|generated|new)\s+){0,3}[`'\x22]?([A-Za-z0-9_\-\.\u4e00-\u9fff]+\.(?:txt|md|csv|tsv|json|yaml|yml|toml|xml|xlsx|ods|docx|odt|pptx|odp|pdf|html|htm|py|sh|rs|js|ts|sql|log|png|jpg|jpeg|svg|webp))[`'\x22]?\s+(?:file\s+)?(?:to|into)\s+(?:the\s+)?[`'\x22]?([A-Za-z0-9_\-\u4e00-\u9fff][A-Za-z0-9_\-\./\\\u4e00-\u9fff]*?)/?[`'\x22]?(?:\s+(?:folder|directory|dir))?(?:$|[\s,.;!?\)\n])"#,
     )
     .unwrap()
 });
@@ -1688,6 +1688,16 @@ mod tests {
         let move_prompt = "保存后把 dispatch_note.docx 移入 ready_to_send 文件夹。";
         assert_eq!(
             extract_requested_file_moves(move_prompt),
+            vec![("dispatch_note.docx".to_string(), "ready_to_send".to_string())]
+        );
+        let move_prompt_adj = "最后把更新后的 dispatch_note.docx 文件移动到 ready_to_send 文件夹里。";
+        assert_eq!(
+            extract_requested_file_moves(move_prompt_adj),
+            vec![("dispatch_note.docx".to_string(), "ready_to_send".to_string())]
+        );
+        let move_prompt_en = "Finally, move the updated dispatch_note.docx file into the ready_to_send folder.";
+        assert_eq!(
+            extract_requested_file_moves(move_prompt_en),
             vec![("dispatch_note.docx".to_string(), "ready_to_send".to_string())]
         );
         assert!(check_requested_file_moves(

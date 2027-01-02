@@ -56,6 +56,14 @@ pub(crate) struct ResolvedAsrPreset {
 
 pub(crate) fn find_asr_preset(raw: &str) -> Option<ResolvedAsrPreset> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "minicpm-o" | "minicpm_o" | "minicpm" | "llama-omni" => Some(ResolvedAsrPreset {
+            id: "minicpm-o",
+            backend: "omni-chat",
+            url: "http://127.0.0.1:18088",
+            model: "minicpm-o-5.5",
+            lang: "zh",
+            api_key_env: None,
+        }),
         "dashscope-omni" | "dashscope" | "qwen-omni" | "omni" => Some(ResolvedAsrPreset {
             id: "dashscope-omni",
             backend: "omni-chat",
@@ -189,7 +197,7 @@ pub(crate) fn resolve_init_provider_non_interactive(
     let asr_preset = match opts.asr_preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(find_asr_preset(raw).ok_or_else(|| {
             anyhow!(
-                "Unknown --asr-preset '{}'. Expected: dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, or sensevoice",
+                "Unknown --asr-preset '{}'. Expected: minicpm-o, dashscope-omni, siliconflow, groq, openai-whisper, local-whisper, or sensevoice",
                 raw
             )
         })?),
@@ -1425,6 +1433,49 @@ pub async fn collect_doctor_report(cfg: &EngineConfig, audio_dir: &Path) -> Doct
                 fix: Some("Verify DIVE_FAST_URL / fastUrl is running or unset fastModel/fastUrl to use single-endpoint mode".into()),
             });
         }
+    }
+
+    // 3c. Optional MiniCPM-o native full-duplex WebSocket endpoint probe
+    let explicit_omni_ws = std::env::var("DIVE_OMNI_WS")
+        .or_else(|_| std::env::var("MINICPM_OMNI_WS"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if provider_lbl == "minicpm-o" || explicit_omni_ws.is_some() {
+        let ws_url = explicit_omni_ws
+            .unwrap_or_else(|| "ws://127.0.0.1:18080/backend".to_string());
+        let health_url = ws_url
+            .strip_prefix("ws://")
+            .map(|rest| {
+                let host_port = rest.split('/').next().unwrap_or("127.0.0.1:18080");
+                format!("http://{}/health", host_port)
+            })
+            .unwrap_or_else(|| "http://127.0.0.1:18080/health".to_string());
+        let ws_ok = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .ok()
+            .map(|c| c.get(&health_url).send());
+        let reachable = match ws_ok {
+            Some(fut) => fut.await.map(|r| r.status().is_success()).unwrap_or(false),
+            None => false,
+        };
+        checks.push(DoctorCheck {
+            id: "omni_duplex_ws".into(),
+            status: if reachable { "ok".into() } else { "info".into() },
+            summary: if reachable {
+                format!(
+                    "{} reachable (native MiniCPM-o 5.5 full-duplex ready via `kv-dive --omni-duplex`)",
+                    ws_url
+                )
+            } else {
+                format!(
+                    "{} not running (optional; start `llama-omni-server` for native `--omni-duplex`)",
+                    ws_url
+                )
+            },
+            fix: None,
+        });
     }
 
     // 4. Audio / VAD / ASR

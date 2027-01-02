@@ -5,11 +5,11 @@
 ## Files
 
 - `bridge.py` — Pure-stdlib OpenAI-compatible HTTP/SSE adapter (`http://127.0.0.1:18088` -> `ws://127.0.0.1:18080/backend`):
-  - **Zero-patch multimodal routing**: forwards desktop screenshots (`image_url`) to MiniCPM-o 5.5's native vision encoder (`max_slice_nums=4`) and spoken WAV input (`input_audio` for `DIVE_ASR_BACKEND=omni-chat`) to MiniCPM-o 5.5's native Whisper audio encoder.
+  - **Zero-patch multimodal routing**: forwards desktop screenshots (`image_url`) to MiniCPM-o 5.5's native vision encoder (`max_slice_nums=4`) and spoken WAV input (`input_audio` for `DIVE_ASR_BACKEND=omni-chat`) to MiniCPM-o 5.5's native Whisper audio encoder, automatically folding media-turn user instructions into `system` so upstream `llama-omni-server` never drops prompt text alongside images or audio.
+  - **KV-cache fast-path preservation**: keeps text-only follow-up steps on the shared-weight `/v1/chat/completions` fast path even when older screenshots remain in history, and trims only oldest middle turns near the context cap so the leading system prompt and prefix KV cache stay intact.
   - **Native 24 kHz Token2Wav voice streaming**: when `modalities` includes `"audio"` (`DIVE_OMNI_OUTPUT=text+audio`), wraps MiniCPM-o 5.5's 24 kHz Float32 audio stream into streaming 24 kHz mono 16-bit WAV chunks inside OpenAI SSE `choices[0].delta.audio.data`, while keeping internal routing, JSON, and tool steps strictly text-only.
   - **Tool-call & `<think>` hygiene**: strips `<think>...</think>` blocks and translates OpenAI `tools` <-> MiniCPM-o 5.5 `<tool_call>` blocks across both JSON and XML (`<tool_call><list_windows/></tool_call>`) dialects.
-  - **Long-observation preservation**: folds >1,100-char UIA/DOM snapshots into `system_prompt` on non-TTS turns so unmodified stock `llama-omni-server` never truncates desktop observations at its 1,200-char user-message cap.
-- `apply_to_llama_omni.py` — Optional idempotent C++ patcher (`--check` / `--revert` supported) adding a single-model shared-weight `POST /v1/chat/completions` fast path with Longest-Common-Prefix (LCP) KV-cache reuse to `tools/server/server-omni.cpp` (zero duplicate VRAM allocation).
+- `apply_to_llama_omni.py` — Optional idempotent C++ patcher (`--check` / `--revert` supported) adding a single-model shared-weight `POST /v1/chat/completions` fast path with prefix KV-cache reuse to `tools/server/server-omni.cpp` (zero duplicate VRAM allocation).
 - `test_bridge.py` — Deterministic offline unit and mock-WebSocket/HTTP integration tests.
 
 ## Quick Start
@@ -20,7 +20,7 @@
 # Example for a 16 GB consumer GPU (e.g. RTX 4070 Ti SUPER 16GB):
 OMNI_SLICE_CAP=4 ./build/bin/llama-omni-server \
   -m /path/to/MiniCPM-o-5_5-gguf/MiniCPM-o-5_5-mix_q3gud_im.gguf \
-  -ngl 99 --n-cpu-moe 16 -c 8192 \
+  -ngl 99 --n-cpu-moe 18 -c 16384 \
   --host 127.0.0.1 --port 18080
 ```
 
@@ -36,11 +36,18 @@ python3 integrations/minicpm-o/bridge.py \
 ### 3. Configure & launch `kv-dive`
 
 ```bash
-kv-dive init --preset minicpm-o --yes
+# Standard desktop agent + optional MiniCPM-o single-model ASR preset
+kv-dive init --preset minicpm-o --asr-preset minicpm-o --yes
 kv-dive doctor
 
-# Optional: enable native 24 kHz MiniCPM-o 5.5 spoken replies & single-model ASR
+# Option A: Turn-based + 24 kHz MiniCPM-o 5.5 spoken replies
 DIVE_OMNI_OUTPUT=text+audio DIVE_ASR_BACKEND=omni-chat kv-dive --mic
+
+# Option B: Native Rust full-duplex streaming mode (16 kHz mic + adaptive screen + 24 kHz Token2Wav + barge-in)
+DIVE_OMNI_WS=ws://127.0.0.1:18080/backend kv-dive --omni-duplex
+
+# Deterministic offline/CI WAV streaming probe (prints JSON metrics)
+DIVE_OMNI_WS=ws://127.0.0.1:18080/backend kv-dive --omni-duplex-wav /path/to/sample.wav --headless
 ```
 
 ## Optional: Shared-Weight LCP KV-Cache Fast Path
