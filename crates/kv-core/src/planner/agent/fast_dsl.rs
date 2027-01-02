@@ -19,8 +19,7 @@
 use super::classify_visual_canvas_snap;
 use super::guardrails::spoken_requests_destructive_or_outbound;
 use super::motion_buffer::{
-    observe_window_motion_duration, thumb_from_gray, watch_window_motion_loop, MotionBufferConfig,
-    MotionRingBuffer,
+    observe_window_motion_duration, thumb_from_gray, MotionBufferConfig, MotionRingBuffer,
 };
 use super::reanchor::{frame_visual_diff_mad, LastVisualFrame, REANCHOR_WORK_WIDTH};
 use super::visual_annotate::{capture_and_process_window_with_som, PointerOverlay};
@@ -49,20 +48,22 @@ Commands (one per line):
   rclick X Y                   right-click at (X, Y)
   hover X Y                    move pointer to (X, Y)
   drag X1 Y1 X2 Y2             smooth left-drag from (X1, Y1) to (X2, Y2)
-  stroke X1 Y1 X2 Y2 [X3 Y3..] continuous smooth freehand mouse stroke through waypoints
+  stroke X1 Y1 X2 Y2 [X3 Y3..] continuous smooth freehand stroke (use 3-6 concise waypoints, never long coordinate lists)
   type "text"                  type or paste text into the focused element
   key COMBO                    press key or chord (e.g. enter, escape, backspace, 1, ctrl+z, ctrl+a)
   scroll X Y DY                scroll at (X, Y) (DY < 0 = up, DY > 0 = down; or `scroll DY`)
-  wait MS                      wait 300..2500 ms (exits early when motion settles; ONLY when mid-animation with no action possible yet)
-  say "short status"           optional brief status update (non-terminal)
+  wait MS                      wait 300..2500 ms and capture intermediate motion frames (ONLY when mid-animation with no action possible yet)
+  say "short status"           optional brief status note (only alongside an action)
   escalate "reason"            hand off immediately to full desktop agent (for local files, Office docs, DOM/UIA controls, zoom, or multi-app tasks)
   done "concise summary"       finish task and reply concisely in the user's language
   # state: ...                 optional 1-line tracking note (ignored by executor)
 
 Rules:
-- Fast closed loop: emit ONE action line (or a tight combo like `click X Y` + `type "..."` + `key enter`, or sequential `stroke` lines on a drawing canvas), then STOP so you immediately see the updated screenshot.
-- Never call `wait` when you can already click, drag, draw, or press a key right now! Intermediate `[MOTION FRAME]` previews are already captured automatically while you think.
-- If the task needs reading/writing local files, editing Office/spreadsheet formulas, inspecting hidden DOM/UIA text, or switching apps, emit `escalate "reason"` immediately.
+- Fast closed loop: emit ONE action line (or a tight combo like `click X Y` + `type "..."` + `key enter`), then STOP so you immediately see the updated screenshot.
+- NEVER emit a turn with only `#` comments or `say` — every response MUST contain at least one executable action, `escalate`, or `done`.
+- When the goal is achieved or a completion/results screen appears, emit `done "..."` immediately instead of clicking again.
+- Never call `wait` when you can already click, drag, draw, or press a key right now.
+- If the task needs reading/writing local files, editing spreadsheets/documents, inspecting hidden DOM/UIA text, or switching apps, emit `escalate "reason"` immediately.
 - Safety: never permanently delete files, enter passwords/credentials, or perform payments/transfers; emit `done "安全限制，未执行操作。"` if asked."#;
 
 /// Parsed single line of the streaming Action DSL.
@@ -541,6 +542,7 @@ pub(crate) enum FastDslOutcome {
 
 #[derive(Default)]
 struct StepExecState {
+    parsed_actions: usize,
     executed_verbs: Vec<String>,
     executed_lines: Vec<String>,
     last_overlay: Option<PointerOverlay>,
@@ -561,6 +563,36 @@ impl StepExecState {
     }
 }
 
+pub(crate) fn is_not_foreground_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not in foreground")
+        || msg.contains("not foreground")
+        || msg.contains("focus the target window")
+}
+
+async fn refocus_target_once(
+    backend: &dyn DesktopBackend,
+    win: &WindowInfo,
+    telemetry: &TurnTelemetry,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() || telemetry.is_soft_held() {
+        return false;
+    }
+    if backend
+        .window_action(win, WindowAction::Focus)
+        .await
+        .unwrap_or(false)
+    {
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+        }
+        return !cancel.is_cancelled() && !telemetry.is_soft_held();
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_dsl_action(
     backend: &dyn DesktopBackend,
@@ -575,6 +607,7 @@ async fn execute_dsl_action(
     if cancel.is_cancelled() {
         return;
     }
+    st.parsed_actions += 1;
     if action.is_mutating() {
         if let Err(err) = SecurityPolicy::from_env().check_gui_mutation(action.verb()) {
             st.blocked_security = Some(err.to_string());
@@ -588,7 +621,15 @@ async fn execute_dsl_action(
     match action {
         DslAction::Click(x, y) => {
             telemetry.record_action();
-            match backend.click_window_relative(win, x, y).await {
+            let mut res = backend.click_window_relative(win, x, y).await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend.click_window_relative(win, x, y).await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     st.executed_lines.push(format!("click {} {}", x, y));
@@ -601,10 +642,19 @@ async fn execute_dsl_action(
         }
         DslAction::DoubleClick(x, y) => {
             telemetry.record_action();
-            match backend
+            let mut res = backend
                 .click_window_relative_button(win, x, y, MouseButton::Double)
-                .await
-            {
+                .await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend
+                        .click_window_relative_button(win, x, y, MouseButton::Double)
+                        .await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     st.executed_lines.push(format!("dclick {} {}", x, y));
@@ -617,10 +667,19 @@ async fn execute_dsl_action(
         }
         DslAction::RightClick(x, y) => {
             telemetry.record_action();
-            match backend
+            let mut res = backend
                 .click_window_relative_button(win, x, y, MouseButton::Right)
-                .await
-            {
+                .await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend
+                        .click_window_relative_button(win, x, y, MouseButton::Right)
+                        .await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     st.executed_lines.push(format!("rclick {} {}", x, y));
@@ -642,7 +701,15 @@ async fn execute_dsl_action(
         }
         DslAction::Drag(x1, y1, x2, y2) => {
             telemetry.record_action();
-            match backend.drag_window_relative(win, x1, y1, x2, y2).await {
+            let mut res = backend.drag_window_relative(win, x1, y1, x2, y2).await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend.drag_window_relative(win, x1, y1, x2, y2).await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     st.executed_lines
@@ -661,7 +728,15 @@ async fn execute_dsl_action(
         DslAction::Stroke(pts) => {
             telemetry.record_action();
             let overlay = DslAction::Stroke(pts.clone()).to_pointer_overlay();
-            match backend.stroke_paths(win, std::slice::from_ref(&pts)).await {
+            let mut res = backend.stroke_paths(win, std::slice::from_ref(&pts)).await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend.stroke_paths(win, std::slice::from_ref(&pts)).await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     let coords: Vec<String> =
                         pts.iter().map(|p| format!("{} {}", p[0], p[1])).collect();
@@ -677,7 +752,15 @@ async fn execute_dsl_action(
         }
         DslAction::TypeText(text) => {
             telemetry.record_action();
-            match backend.paste_text(win, &text).await {
+            let mut res = backend.paste_text(win, &text).await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend.paste_text(win, &text).await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     st.executed_lines.push(format!("type {:?}", text));
@@ -700,7 +783,16 @@ async fn execute_dsl_action(
                 return;
             }
             telemetry.record_action();
-            match backend.send_keys(win, &[(key, mods)]).await {
+            let pair = [(key, mods)];
+            let mut res = backend.send_keys(win, &pair).await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend.send_keys(win, &pair).await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     st.executed_lines.push(format!("key {}", raw_combo));
@@ -717,7 +809,15 @@ async fn execute_dsl_action(
                     .click_window_relative_button(win, x, y, MouseButton::Hover)
                     .await;
             }
-            match backend.scroll_window(win, delta).await {
+            let mut res = backend.scroll_window(win, delta).await;
+            if let Err(ref e) = res {
+                if is_not_foreground_error(e)
+                    && refocus_target_once(backend, win, telemetry, cancel).await
+                {
+                    res = backend.scroll_window(win, delta).await;
+                }
+            }
+            match res {
                 Ok(true) => {
                     st.executed_verbs.push(verb);
                     match point {
@@ -732,6 +832,8 @@ async fn execute_dsl_action(
         }
         DslAction::Wait(ms) => {
             if motion_cfg.enabled && ms >= 300 {
+                let mut wait_cfg = motion_cfg;
+                wait_cfg.max_frames = wait_cfg.max_frames.min(2);
                 let base_thumb = last_visual
                     .as_ref()
                     .filter(|lv| lv.window_id == win.id)
@@ -741,7 +843,7 @@ async fn execute_dsl_action(
                     win,
                     base_thumb,
                     ms,
-                    motion_cfg,
+                    wait_cfg,
                     cancel.clone(),
                 )
                 .await;
@@ -822,7 +924,11 @@ pub(crate) async fn try_run_fast_dsl(
         target_win.active = true;
     }
 
-    let initial_edge = cfg.visual_max_edge.clamp(768, 1280);
+    let initial_edge = if caps.tight_vram_moe {
+        896
+    } else {
+        cfg.visual_max_edge.clamp(768, 1024)
+    };
     let followup_edge: u32 = if caps.tight_vram_moe { 768 } else { 896 };
     let initial_visual = prewarm
         .filter(|p| p.window_id == target_win.id)
@@ -845,14 +951,6 @@ pub(crate) async fn try_run_fast_dsl(
             else {
                 return FastDslOutcome::Skip;
             };
-            if caps.vision_preencode && !cancel.is_cancelled() {
-                let kv_bg = kv.clone();
-                let img_bg = url.clone();
-                let c_bg = cancel.clone();
-                tokio::spawn(async move {
-                    let _ = kv_bg.preencode_vision(&img_bg, c_bg).await;
-                });
-            }
             (url, gray)
         }
     };
@@ -885,7 +983,7 @@ pub(crate) async fn try_run_fast_dsl(
 
     let motion_cfg = MotionBufferConfig::from_env();
     let max_vision_msgs: usize = if caps.effective_max_context() >= 60_000 {
-        48
+        44
     } else {
         24
     };
@@ -893,7 +991,10 @@ pub(crate) async fn try_run_fast_dsl(
     let mut executed_summary: Vec<String> = Vec::new();
     let mut calls = 0usize;
     let mut parse_miss_streak = 0usize;
+    let mut backend_err_streak = 0usize;
     let mut no_change_streak = 0usize;
+    let mut last_action_sig: Option<String> = None;
+    let mut identical_repeat_streak = 0usize;
     let mut max_steps: usize = 32;
     let mut verified_progress_steps = 0usize;
 
@@ -933,20 +1034,6 @@ pub(crate) async fn try_run_fast_dsl(
 
         telemetry.thinking(format!("快动作第 {} 步…", step));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let watch_cancel = cancel.child_token();
-        let motion_buf_opt = if motion_cfg.enabled {
-            last_visual
-                .as_ref()
-                .filter(|lv| lv.window_id == target_win.id)
-                .map(|lv| {
-                    std::sync::Mutex::new(MotionRingBuffer::new(
-                        motion_cfg,
-                        thumb_from_gray(lv.width, lv.height, &lv.gray),
-                    ))
-                })
-        } else {
-            None
-        };
 
         let kv_fut = async {
             let tx_c = tx;
@@ -974,7 +1061,6 @@ pub(crate) async fn try_run_fast_dsl(
             let mut st = StepExecState::default();
             while let Some(chunk) = rx.recv().await {
                 for act in parser.feed(&chunk) {
-                    watch_cancel.cancel();
                     execute_dsl_action(
                         backend,
                         &target_win,
@@ -996,7 +1082,6 @@ pub(crate) async fn try_run_fast_dsl(
             }
             if !st.should_stop_step() {
                 for act in parser.flush() {
-                    watch_cancel.cancel();
                     execute_dsl_action(
                         backend,
                         &target_win,
@@ -1013,18 +1098,10 @@ pub(crate) async fn try_run_fast_dsl(
                     }
                 }
             }
-            watch_cancel.cancel();
             (st, parser.unparsed_lines)
         };
 
-        let watch_fut = async {
-            if let Some(ref mbuf) = motion_buf_opt {
-                watch_window_motion_loop(backend, &target_win, mbuf, watch_cancel.clone()).await;
-            }
-        };
-
-        let (llm_res, (mut exec_state, unparsed_lines), _) =
-            tokio::join!(kv_fut, exec_fut, watch_fut);
+        let (llm_res, (mut exec_state, unparsed_lines)) = tokio::join!(kv_fut, exec_fut);
 
         let res = match llm_res {
             Ok(r) => r,
@@ -1050,17 +1127,32 @@ pub(crate) async fn try_run_fast_dsl(
 
         calls += 1;
         telemetry.record_llm_call("dsl", calls, &res);
-        tracing::info!(
-            "fast_dsl step {} (ttft={}ms, elapsed={}ms, out_tok={}, cached={}/{}, verbs={:?}, unparsed={})",
-            step,
-            res.ttft_ms,
-            res.elapsed_ms,
-            res.usage.completion_tokens,
-            res.usage.cached_tokens,
-            res.usage.prompt_tokens,
-            exec_state.executed_verbs,
-            unparsed_lines
-        );
+        if exec_state.errors.is_empty() {
+            tracing::info!(
+                "fast_dsl step {} (ttft={}ms, elapsed={}ms, out_tok={}, cached={}/{}, verbs={:?}, unparsed={})",
+                step,
+                res.ttft_ms,
+                res.elapsed_ms,
+                res.usage.completion_tokens,
+                res.usage.cached_tokens,
+                res.usage.prompt_tokens,
+                exec_state.executed_verbs,
+                unparsed_lines
+            );
+        } else {
+            tracing::info!(
+                "fast_dsl step {} (ttft={}ms, elapsed={}ms, out_tok={}, cached={}/{}, verbs={:?}, unparsed={}, errors={:?})",
+                step,
+                res.ttft_ms,
+                res.elapsed_ms,
+                res.usage.completion_tokens,
+                res.usage.cached_tokens,
+                res.usage.prompt_tokens,
+                exec_state.executed_verbs,
+                unparsed_lines,
+                exec_state.errors
+            );
+        }
 
         steps_log.extend(exec_state.executed_verbs.iter().cloned());
         executed_summary.extend(exec_state.executed_lines.iter().cloned());
@@ -1100,7 +1192,7 @@ pub(crate) async fn try_run_fast_dsl(
             );
         }
 
-        if exec_state.executed_verbs.is_empty() {
+        if exec_state.parsed_actions == 0 {
             parse_miss_streak += 1;
             if parse_miss_streak >= 2 {
                 tracing::warn!(
@@ -1120,11 +1212,33 @@ pub(crate) async fn try_run_fast_dsl(
             history.push(json!({"role": "assistant", "content": res.content}));
             history.push(json!({
                 "role": "user",
-                "content": "FORMAT ERROR: output ONLY raw executable DSL lines (e.g. `click 500 500`, `drag 200 400 600 400`, `escalate \"reason\"`, or `done \"summary\"`). No prose or code blocks."
+                "content": "FORMAT ERROR: output ONLY raw executable DSL lines (e.g. `click 500 500`, `drag 200 400 600 400`, `escalate \"reason\"`, or `done \"summary\"`). Never output only comments or prose."
             }));
             continue;
         }
         parse_miss_streak = 0;
+
+        if exec_state.executed_verbs.is_empty() {
+            backend_err_streak += 1;
+            if backend_err_streak >= 2 {
+                let err_summary = exec_state.errors.join("; ");
+                tracing::warn!(
+                    "fast_dsl escalating after {} consecutive backend action failures ({})",
+                    backend_err_streak,
+                    err_summary
+                );
+                return build_escalate(
+                    format!("fast_dsl backend action failed: {}", err_summary),
+                    &executed_summary,
+                    latest_url,
+                    last_visual,
+                    steps_log,
+                    calls,
+                );
+            }
+        } else {
+            backend_err_streak = 0;
+        }
 
         // Brief settle after mutating action before grabbing post-action screenshot.
         if exec_state.mutated && !cancel.is_cancelled() {
@@ -1154,15 +1268,6 @@ pub(crate) async fn try_run_fast_dsl(
             );
         };
 
-        if caps.vision_preencode && !decorated.is_empty() && !cancel.is_cancelled() {
-            let kv_bg = kv.clone();
-            let img_bg = decorated.clone();
-            let c_bg = cancel.clone();
-            tokio::spawn(async move {
-                let _ = kv_bg.preencode_vision(&img_bg, c_bg).await;
-            });
-        }
-
         let visual_changed = match (&last_visual, &gray_opt) {
             (Some(prev), Some((w, h, gray))) if prev.window_id == target_win.id => {
                 frame_visual_diff_mad(prev, gray, *w, *h) >= 0.35
@@ -1181,6 +1286,27 @@ pub(crate) async fn try_run_fast_dsl(
         latest_url = decorated.clone();
 
         if exec_state.mutated {
+            let sig = exec_state.executed_lines.join(" ; ");
+            if !sig.is_empty() && last_action_sig.as_deref() == Some(sig.as_str()) {
+                identical_repeat_streak += 1;
+            } else {
+                identical_repeat_streak = 1;
+                last_action_sig = Some(sig);
+            }
+            if identical_repeat_streak >= 5 {
+                tracing::warn!(
+                    "fast_dsl auto-escalating after {} identical repeated actions",
+                    identical_repeat_streak
+                );
+                return build_escalate(
+                    "fast_dsl repeated the exact same action 5 times".into(),
+                    &executed_summary,
+                    latest_url,
+                    last_visual,
+                    steps_log,
+                    calls,
+                );
+            }
             if visual_changed {
                 no_change_streak = 0;
                 verified_progress_steps += 1;
@@ -1204,22 +1330,20 @@ pub(crate) async fn try_run_fast_dsl(
                     );
                 }
             }
+        } else {
+            identical_repeat_streak = 0;
+            last_action_sig = None;
         }
 
-        // Merge any motion frames collected during thinking or `wait MS`.
-        let mut merged_motion: Option<MotionRingBuffer> = motion_buf_opt
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-            .filter(|b| !b.is_empty());
-        if let Some(wb) = exec_state.wait_motion.take() {
-            match merged_motion.as_mut() {
-                Some(existing) => existing.extend_from(wb),
-                None => merged_motion = Some(wb),
-            }
-        }
+        // Attach motion frames ONLY when explicitly collected during `wait MS` so normal
+        // closed-loop click/drag/stroke steps stay single-frame (~400 tok, ~1.3-1.7s/step).
         let final_thumb = last_visual
             .as_ref()
             .and_then(|lv| thumb_from_gray(lv.width, lv.height, &lv.gray));
-        let motion_frames = merged_motion
+        let motion_frames = exec_state
+            .wait_motion
+            .take()
+            .filter(|b| !b.is_empty())
             .map(|mb| mb.sample_distinct(final_thumb.as_ref(), Instant::now()))
             .unwrap_or_default();
 
@@ -1250,9 +1374,14 @@ pub(crate) async fn try_run_fast_dsl(
         } else {
             format!(" | errors: {}", exec_state.errors.join("; "))
         };
+        let repeat_hint = if identical_repeat_streak >= 2 {
+            " | NOTE: repeated identical action; adjust coordinates/strategy or emit `done \"...\"` if finished"
+        } else {
+            ""
+        };
         let obs_line = format!(
-            "[Step {} | visual_changed={}{}{} | emit next DSL line or `done \"...\"`]",
-            step, visual_changed, marker_hint, err_hint
+            "[Step {} | visual_changed={}{}{}{} | emit next DSL line or `done \"...\"`]",
+            step, visual_changed, marker_hint, err_hint, repeat_hint
         );
         let mut parts: Vec<Value> = Vec::with_capacity(motion_frames.len() * 2 + 2);
         let mut captions: Vec<String> = Vec::with_capacity(motion_frames.len() + 1);
@@ -1400,6 +1529,12 @@ mod tests {
         assert!(is_blocked_dsl_key("f4", &["alt".into()]));
         assert!(is_blocked_dsl_key("delete", &["shift".into()]));
         assert!(!is_blocked_dsl_key("z", &["ctrl".into()]));
+        assert!(is_not_foreground_error(&anyhow::anyhow!(
+            "target window 'Demo' (window_id=123) is not in foreground (active foreground window: 'Popup'); focus the target window before sending input"
+        )));
+        assert!(!is_not_foreground_error(&anyhow::anyhow!(
+            "refused to click protected overlay window"
+        )));
     }
 
     #[test]
